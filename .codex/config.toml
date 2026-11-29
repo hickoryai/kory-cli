@@ -1,0 +1,5 @@
+[features]
+# .codex/hooks.json runs only with hooks on. The review-pr gate intercepts the
+# shell path, so keep unified exec off until it has the same hook coverage.
+hooks = true
+unified_exec = false
