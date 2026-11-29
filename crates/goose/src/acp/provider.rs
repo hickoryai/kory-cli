@@ -1,17 +1,18 @@
 use agent_client_protocol::schema::v1::{
-    Annotations as AcpAnnotations, ClientCapabilities, CloseSessionRequest, ContentBlock,
-    ContentChunk, CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
-    CreateTerminalResponse, ElicitationCapabilities, ElicitationFormCapabilities, EnvVariable,
-    HttpHeader, ImageContent, InitializeRequest, InitializeResponse, KillTerminalRequest,
-    KillTerminalResponse, LoadSessionRequest, McpCapabilities, McpServer, McpServerHttp,
-    McpServerStdio, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TerminalOutputRequest, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
-    WaitForTerminalExitRequest, WaitForTerminalExitResponse,
+    Annotations as AcpAnnotations, CancelNotification, ClientCapabilities, CloseSessionRequest,
+    ContentBlock, ContentChunk, CreateElicitationRequest, CreateElicitationResponse,
+    CreateTerminalRequest, CreateTerminalResponse, ElicitationCapabilities,
+    ElicitationFormCapabilities, EnvVariable, HttpHeader, ImageContent, InitializeRequest,
+    InitializeResponse, KillTerminalRequest, KillTerminalResponse, LoadSessionRequest,
+    McpCapabilities, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, ReleaseTerminalRequest,
+    ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, Role as AcpRole, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, SetSessionModeResponse, StopReason, TerminalOutputRequest, TextContent,
+    ToolCallContent, ToolCallStatus, ToolKind, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -2330,10 +2331,20 @@ async fn handle_requests(
             } => {
                 *prompt_response_tx.lock().unwrap() = Some(response_tx.clone());
 
-                let response: Result<PromptResponse, _> = cx
-                    .send_request(PromptRequest::new(session_id, content))
-                    .block_task()
-                    .await;
+                let response = cx
+                    .send_request(PromptRequest::new(session_id.clone(), content))
+                    .block_task();
+                tokio::pin!(response);
+                let response: Result<PromptResponse, _> = tokio::select! {
+                    biased;
+                    result = &mut response => result,
+                    _ = response_tx.closed() => {
+                        // Dropping the UI stream must end the ACP turn too. Otherwise
+                        // this serial request loop holds every follow-up behind it.
+                        let _ = cx.send_notification(CancelNotification::new(session_id));
+                        response.await
+                    }
+                };
 
                 match response {
                     Ok(r) => {
@@ -5778,6 +5789,131 @@ mod tests {
             next_unsolicited(&mut updates).await,
             UnsolicitedUpdate::Settled
         ));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_prompt_stream_cancels_the_agent_and_unblocks_the_next_prompt() {
+        use agent_client_protocol::schema::v1::AgentCapabilities;
+        use agent_client_protocol::{
+            on_receive_notification, on_receive_request, Agent as ScriptedAgent, ByteStreams,
+        };
+        use futures::StreamExt;
+
+        let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+        let (agent_read, client_write) = tokio::io::duplex(64 * 1024);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let (agent_release, agent_cancelled, agent_prompts) =
+            (release.clone(), cancelled.clone(), prompts.clone());
+        tokio::spawn(async move {
+            ScriptedAgent
+                .builder()
+                .on_receive_request(
+                    async |_req: InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            InitializeResponse::new(ProtocolVersion::LATEST)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async |_req: NewSessionRequest, responder, _cx| {
+                        responder.respond(NewSessionResponse::new(SessionId::new("cancel-me")))
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest, responder, cx| {
+                        let first = {
+                            let mut prompts = agent_prompts.lock().unwrap();
+                            prompts.push(req.prompt.clone());
+                            prompts.len() == 1
+                        };
+                        let release = agent_release.clone();
+                        let task_cx = cx.clone();
+                        cx.spawn(async move {
+                            task_cx.send_notification(SessionNotification::new(
+                                req.session_id,
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    ContentBlock::from("started"),
+                                )),
+                            ))?;
+                            if first {
+                                release.notified().await;
+                            }
+                            responder.respond(PromptResponse::new(if first {
+                                StopReason::Cancelled
+                            } else {
+                                StopReason::EndTurn
+                            }))
+                        })
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |req: CancelNotification, _cx| {
+                        agent_cancelled
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.0.to_string());
+                        release.notify_one();
+                        Ok(())
+                    },
+                    on_receive_notification!(),
+                )
+                .connect_to(ByteStreams::new(
+                    agent_write.compat_write(),
+                    agent_read.compat(),
+                ))
+                .await
+        });
+        let provider = AcpProvider::connect_with_transport(
+            "router-acp".to_string(),
+            GooseMode::Auto,
+            test_acp_config(HashMap::new(), None),
+            ByteStreams::new(client_write.compat_write(), client_read.compat()),
+        )
+        .await
+        .unwrap();
+        let model = ModelConfig::new("test-model");
+        let mut first = provider
+            .stream(
+                &model,
+                "",
+                &[Message::user().with_text("long monitor")],
+                &[],
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(first);
+        let mut second = provider
+            .stream(
+                &model,
+                "",
+                &[Message::user().with_text("operator follow-up")],
+                &[],
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(item) = second.next().await {
+                item.unwrap();
+            }
+        })
+        .await
+        .expect("the cancelled monitor must not hold the follow-up");
+        drop(second);
+        assert_eq!(*cancelled.lock().unwrap(), ["cancel-me"]);
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1], vec![ContentBlock::from("operator follow-up")]);
     }
 
     /// A message steered into a running prompt reaches the agent while the prompt is still in
