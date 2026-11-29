@@ -76,6 +76,37 @@ class ReviewPrHookTests(unittest.TestCase):
         self.assertEqual(self.run_hook(self.empty_home, "git push -u origin HEAD").returncode, 0)
         self.assertEqual(self.run_hook(self.empty_home, "gh pr create --draft --body x").returncode, 0)
 
+    def test_missing_pack_refuses_when_branch_cannot_be_read(self) -> None:
+        not_a_repo = self.tmp / "not-a-repo"
+        not_a_repo.mkdir()
+        self.repo = not_a_repo
+        self.assertEqual(self.run_hook(self.empty_home, "git push -u origin HEAD").returncode, 2)
+        self.assertEqual(self.run_hook(self.empty_home, "gh pr create --draft --body x").returncode, 2)
+        self.assertEqual(self.run_hook(self.empty_home, "git status").returncode, 0)
+
+    def test_missing_pack_gates_only_real_push_and_pr_create(self) -> None:
+        git(self.repo, "checkout", "-q", "-b", TICKET)
+        for command in (
+            "git stash push",
+            'git commit -m "do not push"',
+            "echo digit push",
+            "echo through the pr we create",
+            "gh pr view --json body",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(self.empty_home, command).returncode, 0)
+        for command in (
+            "cd /tmp && git push",
+            "git -C . push origin HEAD",
+            "GIT_TRACE=1 git push",
+            "git status\ngit push",
+            "bash -c 'git push'",
+            "gh pr create --draft --body-file body.md",
+            "git push 'unterminated",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(self.empty_home, command).returncode, 2)
+
     def test_broken_pack_fails_closed_only_on_ticket_branch(self) -> None:
         home = self.tmp / "broken-home"
         hooks = home / ".claude" / "skills" / "review-pr" / "hooks"
