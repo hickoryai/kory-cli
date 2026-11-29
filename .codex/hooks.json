@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"; python3 \"$ROOT/scripts/review_pr_hook.py\"",
+            "async": false,
+            "timeout": 30,
+            "statusMessage": "Checking the review-pr author self-review"
+          }
+        ]
+      }
+    ]
+  }
+}
