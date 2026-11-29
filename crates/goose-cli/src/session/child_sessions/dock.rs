@@ -234,7 +234,7 @@ impl Dock {
         if !relay::install(painter) {
             return None;
         }
-        write_raw("\x1b[?2004h");
+        write_raw(BRACKETED_PASTE_ON);
         let accounts = sources
             .router
             .clone()
@@ -798,7 +798,7 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
-        write_raw("\x1b[?2004l");
+        write_raw(BRACKETED_PASTE_OFF);
         relay::remove_painter();
     }
 }
@@ -920,13 +920,18 @@ pub fn resume() {
 }
 
 /// The pane off the screen for as long as it lives: around a prompt that draws its own
-/// question (a tool confirmation) or a program that takes the terminal.
+/// question (a tool confirmation, an elicitation form) or a program that takes the terminal.
+///
+/// Bracketed paste is off meanwhile. The pane turns it on for its own input box, but those
+/// prompts read raw keys: the terminal's `ESC[200~`…`ESC[201~` wrapper would land in the
+/// answer as stray `0~`…`~1` text and corrupt a pasted sign-in code.
 pub struct Hidden;
 
 impl Hidden {
     pub fn new() -> Self {
         with_active(|shared| shared.state.lock().unwrap().question = true);
         suspend();
+        write_raw(BRACKETED_PASTE_OFF);
         Self
     }
 }
@@ -940,9 +945,16 @@ impl Default for Hidden {
 impl Drop for Hidden {
     fn drop(&mut self) {
         with_active(|shared| shared.state.lock().unwrap().question = false);
+        // Only a pane still up reads pastes again; a dropped one already turned them off.
+        if is_up() {
+            write_raw(BRACKETED_PASTE_ON);
+        }
         resume();
     }
 }
+
+const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
+const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
 
 fn with_active<R>(f: impl FnOnce(&Shared) -> R) -> Option<R> {
     let shared = ACTIVE.get()?.lock().unwrap().upgrade()?;
