@@ -12,7 +12,7 @@ The issue is the source of truth for work intended for an upstream pull request.
 - Keep the implementation within the issue's agreed scope.
 - If implementation reveals a material design change, return to the issue before continuing.
 - Every external pull request must link the Ready issue it implements and explain how the verification plan was performed.
-- On a ticket branch (`HAI-<digits>-...`), run the `review-pr` author pass (`references/author-pass.md` in the pack at `~/.claude/skills/review-pr`) before every push. `scripts/review_pr_hook.py` refuses `git push` and `gh pr create` without a passing record for that commit, and refuses both when the pack is missing.
+- On a ticket branch (`HAI-<digits>-...`), run the `review-pr` author pass (`references/author-pass.md` in the pack at `~/.agents/skills/review-pr`) before every push. `scripts/review_pr_hook.py` refuses `git push` and `gh pr create` without a passing record for that commit, and refuses both when the pack is missing.
 - Structure new issues on the matching template in `.github/ISSUE_TEMPLATE/` and set the issue type (e.g. Bug, Feature). `gh issue create` does not apply templates automatically.
 
 Maintainer-directed work, urgent security fixes, release automation, and local or exploratory changes do not require a Ready issue.

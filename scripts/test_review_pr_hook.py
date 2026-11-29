@@ -14,7 +14,16 @@ import unittest
 from pathlib import Path
 
 HOOK = Path(__file__).resolve().parent / "review_pr_hook.py"
-INSTALLED_PACK = Path("~/.claude/skills/review-pr").expanduser()
+INSTALLED_PACK = next(
+    (
+        path.resolve()
+        for path in (Path("~/.agents/skills/review-pr").expanduser(), Path("~/.claude/skills/review-pr").expanduser())
+        if (path / "hooks" / "entry.py").is_file()
+    ),
+    None,
+)
+NEUTRAL = (".agents", "skills")
+LEGACY = (".claude", "skills")
 TICKET = "HAI-1-feature"
 OTHER = "feature-cleanup"
 
@@ -40,32 +49,51 @@ class ReviewPrHookTests(unittest.TestCase):
         self.empty_home = self.tmp / "empty-home"
         self.empty_home.mkdir()
 
-    def run_hook(self, home: Path, command: str) -> subprocess.CompletedProcess[str]:
+    def run_hook(self, home: Path, command: str, skills_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
         payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.repo)}
+        env = {key: value for key, value in os.environ.items() if key != "KORY_SKILLS_DIR"}
+        env["HOME"] = str(home)
+        if skills_dir is not None:
+            env["KORY_SKILLS_DIR"] = str(skills_dir)
         return subprocess.run(
             [sys.executable, str(HOOK)],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
             cwd=self.repo,
-            env={**os.environ, "HOME": str(home)},
+            env=env,
             check=False,
         )
 
-    def home_with_pack(self) -> Path:
-        if not (INSTALLED_PACK / "hooks" / "entry.py").is_file():
+    def home_with_pack(self, layout: tuple[str, str]) -> Path:
+        if INSTALLED_PACK is None:
             self.skipTest("review-pr pack is not installed")
-        home = self.tmp / "home"
-        skills = home / ".claude" / "skills"
+        home = self.tmp / f"home{layout[0]}"
+        skills = home.joinpath(*layout)
         skills.mkdir(parents=True)
-        (skills / "review-pr").symlink_to(INSTALLED_PACK.resolve())
+        (skills / "review-pr").symlink_to(INSTALLED_PACK)
         return home
+
+    def stub_pack(self, skills: Path, name: str) -> None:
+        hooks = skills / "review-pr" / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "entry.py").write_text(f"print({name!r})\n")
+
+    def test_neutral_pack_is_found_before_legacy(self) -> None:
+        home = self.tmp / "stub-home"
+        self.stub_pack(home.joinpath(*LEGACY), "legacy")
+        self.assertEqual(self.run_hook(home, "git status").stdout.strip(), "legacy")
+        self.stub_pack(home.joinpath(*NEUTRAL), "neutral")
+        self.assertEqual(self.run_hook(home, "git status").stdout.strip(), "neutral")
+        skills_dir = self.tmp / "kory-skills"
+        self.stub_pack(skills_dir, "kory-skills-dir")
+        self.assertEqual(self.run_hook(home, "git status", skills_dir).stdout.strip(), "kory-skills-dir")
 
     def test_missing_pack_refuses_ticket_branch_and_names_install_path(self) -> None:
         git(self.repo, "checkout", "-q", "-b", TICKET)
         push = self.run_hook(self.empty_home, "git push -u origin HEAD")
         self.assertEqual(push.returncode, 2)
-        self.assertIn("~/.claude/skills/review-pr", push.stderr)
+        self.assertIn("~/.agents/skills/review-pr", push.stderr)
         self.assertEqual(json.loads(push.stdout)["decision"], "deny")
         create = self.run_hook(self.empty_home, "gh pr create --draft --body-file body.md")
         self.assertEqual(create.returncode, 2)
@@ -109,7 +137,7 @@ class ReviewPrHookTests(unittest.TestCase):
 
     def test_broken_pack_fails_closed_only_on_ticket_branch(self) -> None:
         home = self.tmp / "broken-home"
-        hooks = home / ".claude" / "skills" / "review-pr" / "hooks"
+        hooks = home.joinpath(*NEUTRAL, "review-pr", "hooks")
         hooks.mkdir(parents=True)
         (hooks / "entry.py").write_text("raise RuntimeError('boom')\n")
         git(self.repo, "checkout", "-q", "-b", TICKET)
@@ -120,8 +148,14 @@ class ReviewPrHookTests(unittest.TestCase):
         self.assertEqual(self.run_hook(home, "git push").returncode, 0)
 
     def test_installed_pack_gates_ticket_branch_on_the_record(self) -> None:
-        home = self.home_with_pack()
         git(self.repo, "checkout", "-q", "-b", TICKET)
+        for layout in (NEUTRAL, LEGACY):
+            with self.subTest(layout=layout[0]):
+                self.assert_gated_on_the_record(self.home_with_pack(layout))
+
+    def assert_gated_on_the_record(self, home: Path) -> None:
+        for stale in (self.repo / ".git" / "hickory-author-self-review").glob("*.json"):
+            stale.unlink()
         refused = self.run_hook(home, f"git push -u origin {TICKET}")
         self.assertEqual(refused.returncode, 2)
         self.assertIn("BLOCKED by review-pr", refused.stderr)
@@ -147,10 +181,12 @@ class ReviewPrHookTests(unittest.TestCase):
         self.assertEqual(self.run_hook(home, f"gh pr create --draft --body-file {pr_body}").returncode, 0)
 
     def test_installed_pack_leaves_other_branches_open(self) -> None:
-        home = self.home_with_pack()
         git(self.repo, "checkout", "-q", "-b", OTHER)
-        self.assertEqual(self.run_hook(home, "git push -u origin HEAD").returncode, 0)
-        self.assertEqual(self.run_hook(home, "gh pr create --draft --body x").returncode, 0)
+        for layout in (NEUTRAL, LEGACY):
+            with self.subTest(layout=layout[0]):
+                home = self.home_with_pack(layout)
+                self.assertEqual(self.run_hook(home, "git push -u origin HEAD").returncode, 0)
+                self.assertEqual(self.run_hook(home, "gh pr create --draft --body x").returncode, 0)
 
 
 if __name__ == "__main__":

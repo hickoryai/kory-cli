@@ -2,9 +2,10 @@
 """PreToolUse hook: run the shared review-pr author self-review gate.
 
 The gate lives in the review-pr skill pack, not in this repository. This
-shim finds the pack the way the pack documents it (a checkout copy at
-``.claude/skills/review-pr``, else ``~/.claude/skills/review-pr``) and runs
-its ``hooks/entry.py`` with the same hook payload.
+shim runs the first pack it finds, in ``pack_roots()`` order, through its
+``hooks/entry.py`` with the same hook payload. The agent-neutral install is
+``~/.agents/skills/review-pr``; the ``.claude`` paths are a legacy fallback
+until every install publishes there.
 
 On a ticket branch the pack refuses ``git push`` without a passing author
 record for the pushed commit, and ``gh pr create`` whose description does
@@ -26,13 +27,26 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACK_LINK = "~/.claude/skills/review-pr"
+INSTALL_PATH = "~/.agents/skills/review-pr"
 TICKET_BRANCH_RE = re.compile(r"(?<![A-Za-z])HAI-\d+-", re.IGNORECASE)
 TIMEOUT_SECONDS = 25
 
 
+def pack_roots() -> list[Path]:
+    roots = [REPO_ROOT / ".agents/skills/review-pr"]
+    skills_dir = os.environ.get("KORY_SKILLS_DIR")
+    if skills_dir:
+        roots.append(Path(skills_dir).expanduser() / "review-pr")
+    roots += [
+        Path(INSTALL_PATH).expanduser(),
+        REPO_ROOT / ".claude/skills/review-pr",
+        Path("~/.claude/skills/review-pr").expanduser(),
+    ]
+    return roots
+
+
 def pack_entry() -> Path | None:
-    for root in (REPO_ROOT / ".claude/skills/review-pr", Path(PACK_LINK).expanduser()):
+    for root in pack_roots():
         entry = root / "hooks" / "entry.py"
         if entry.is_file():
             return entry
@@ -136,8 +150,7 @@ def fail_closed(payload: object, problem: str) -> int:
         return 0
     message = (
         f"BLOCKED by review-pr: refusing `{verb}` on a ticket branch or an unreadable branch. {problem} "
-        f"Install the review-pr skill pack at {PACK_LINK} "
-        "(Kory Code code-install publishes it to relay/current/skills/review-pr and links that path)."
+        f"Install the review-pr skill pack at {INSTALL_PATH} (Kory Code code-install publishes it there)."
     )
     print(message, file=sys.stderr)
     print(json.dumps({"decision": "deny", "reason": message}))
