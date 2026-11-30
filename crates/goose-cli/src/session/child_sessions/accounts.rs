@@ -294,6 +294,20 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_antigravity_account_shows_as_gemini_and_still_matches_the_session() {
+        let accounts = goose::providers::router_acp::parse_accounts(
+            br#"{"accounts":[
+            {"id":"antigravity@a","provider":"antigravity","label":"a@x.com","routing":{"available":true}},
+            {"id":"gemini@b","provider":"gemini","label":"b@x.com","routing":{"available":true}}]}"#,
+        )
+        .unwrap();
+        let top = plain(&header_lines(&accounts, Some("antigravity@a"), 120)[0]);
+        assert!(top.starts_with(" ▶ gemini: a@x.com "), "{top}");
+        assert!(top.ends_with("● gemini x2"), "{top}");
+        assert!(!top.contains("antigravity"), "{top}");
+    }
+
+    #[test]
     fn current_account_shows_session_usage_then_weekly_with_the_matching_reserve() {
         let accounts = goose::providers::router_acp::parse_accounts(
             br#"{"accounts":[

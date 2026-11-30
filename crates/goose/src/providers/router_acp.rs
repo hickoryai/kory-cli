@@ -320,10 +320,17 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
                         .map(|reserve| 100.0 - reserve),
                 })
             });
+            let provider = account
+                .provider
+                .unwrap_or_else(|| account.id.split('@').next().unwrap_or_default().to_string());
             RouterAccount {
-                provider: account.provider.unwrap_or_else(|| {
-                    account.id.split('@').next().unwrap_or_default().to_string()
-                }),
+                // Older router-acp builds name the Gemini provider `antigravity`; the id keeps
+                // the router's spelling so it still matches the session's routed agent.
+                provider: if provider == "antigravity" {
+                    "gemini".to_string()
+                } else {
+                    provider
+                },
                 label: account
                     .label
                     .filter(|label| !label.is_empty())
@@ -599,6 +606,29 @@ mod tests {
                 AccountState::Available,
                 AccountState::SignedOut,
                 AccountState::SignedOut
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_antigravity_provider_displays_as_gemini_and_keeps_its_id() {
+        let legacy = parse_accounts(br#"{"accounts":[
+            {"id":"antigravity@a","provider":"antigravity","label":"a@example.com","routing":{"available":true}},
+            {"id":"antigravity@b","routing":{"available":true}}]}"#).unwrap();
+        let canonical = parse_accounts(
+            br#"{"accounts":[{"id":"gemini@a","provider":"gemini","routing":{"available":true}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy
+                .iter()
+                .chain(&canonical)
+                .map(|a| (a.provider.as_str(), a.id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("gemini", "antigravity@a"),
+                ("gemini", "antigravity@b"),
+                ("gemini", "gemini@a")
             ]
         );
     }
