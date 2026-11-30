@@ -226,12 +226,6 @@ pub enum AccountState {
     SignedOut,
 }
 
-impl AccountState {
-    pub fn signed_in(self) -> bool {
-        self != AccountState::SignedOut
-    }
-}
-
 pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
     #[derive(Deserialize)]
     struct Status {
@@ -583,7 +577,6 @@ mod tests {
             AccountState::Paused,
             "authenticated but at a limit is still signed in"
         );
-        assert!(accounts[1].state.signed_in());
         assert_eq!(accounts[2].state, AccountState::SignedOut);
         assert_eq!(
             (
