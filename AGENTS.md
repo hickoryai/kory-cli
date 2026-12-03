@@ -42,6 +42,8 @@ source bin/activate-hermit
 cargo build
 ```
 
+On macOS, set `OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"` before cargo builds so llama.cpp does not pick up OpenSSL 4 headers (see CONTRIBUTING.md, "macOS: point the llama.cpp build at OpenSSL 3").
+
 ## Commands
 
 ### Build

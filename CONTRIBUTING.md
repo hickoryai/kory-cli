@@ -161,6 +161,17 @@ cargo fmt   # format code
 cargo clippy --all-targets -- -D warnings # run the linter
 ```
 
+#### macOS: point the llama.cpp build at OpenSSL 3
+
+`llama-cpp-sys-2` builds a vendored copy of cpp-httplib that does not compile against OpenSSL 4 headers. Homebrew links `openssl@4` into `/opt/homebrew/include`, and cmake picks the newest OpenSSL it finds, so builds fail with `cannot initialize a variable of type 'X509_NAME *'`. Install OpenSSL 3 if needed (`brew install openssl@3`) and set `OPENSSL_ROOT_DIR` for every cargo command that builds `kory`, including `cargo test`:
+
+```
+export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+cargo build --release -p goose-cli --bin kory
+```
+
+If a build already failed this way, clear the stale llama output once and rebuild with the variable set: `rm -rf target/*/build/llama-cpp-sys-2-*`.
+
 ### Node
 
 To run the app:
