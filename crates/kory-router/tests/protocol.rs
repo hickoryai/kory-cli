@@ -1026,13 +1026,23 @@ async fn managed_background_tool_calls_upstream_terminal_without_delegation() {
         let recovered = std::process::Command::new(router_exe())
             .args(["transcript", "--state"])
             .arg(&state)
-            .args(["--session", &sid, "--kind", "managed_background_result", "--limit", "1"])
+            .args([
+                "--session",
+                &sid,
+                "--kind",
+                "managed_background_result",
+                "--limit",
+                "1",
+            ])
             .output()
             .unwrap();
         assert!(recovered.status.success(), "{:?}", recovered);
         let records: Vec<serde_json::Value> = String::from_utf8(recovered.stdout)
-            .unwrap().lines().filter_map(|line| line.trim().strip_prefix("detail: "))
-            .map(|line| serde_json::from_str(line).unwrap()).collect();
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("detail: "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         let result = &records[0];
         assert_eq!(result["terminal_id"], "managed-terminal-1");
         assert_eq!(result["exit_status"]["exitCode"], 0);

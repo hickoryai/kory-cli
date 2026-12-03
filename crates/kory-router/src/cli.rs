@@ -240,6 +240,10 @@ pub enum RouterSubcommand {
         /// Max log entries to include (default: effectively unbounded).
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
+        /// Select one record kind before applying the limit (for example,
+        /// managed_background_result to recover completed terminal diagnostics).
+        #[arg(long)]
+        kind: Option<String>,
     },
     /// Print the state DB's size facts as JSON. Read-only; no row counts.
     StateStats {
@@ -915,6 +919,7 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             state,
             session,
             limit,
+            kind,
         } => {
             let never_prune = crate::state::Retention {
                 max_age: std::time::Duration::MAX,
@@ -925,7 +930,8 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                     anyhow::anyhow!("cannot open router state {} read-only: {e}", path.display())
                 })?;
             let file = state.file_for(&session);
-            let entries = match state.try_log_for(&session, limit.max(1), &[]) {
+            let kinds: Vec<&str> = kind.as_deref().into_iter().collect();
+            let entries = match state.try_log_for(&session, limit.max(1), &kinds) {
                 Ok(Some(entries)) => entries,
                 Ok(None) => anyhow::bail!(
                     "no state file for session {session}: {} does not exist (wrong --state \
@@ -937,11 +943,18 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                 }
             };
             if entries.is_empty() {
-                println!(
-                    "no log entries for session {session} in {} (wrong --state path, or the \
+                if let Some(kind) = kind {
+                    println!(
+                        "no {kind} records for session {session} in {}",
+                        path.display()
+                    );
+                } else {
+                    println!(
+                        "no log entries for session {session} in {} (wrong --state path, or the \
                      session was pruned/never existed)",
-                    path.display()
-                );
+                        path.display()
+                    );
+                }
                 return Ok(());
             }
             println!(

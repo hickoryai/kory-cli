@@ -76,7 +76,16 @@ async fn run_queued_switch(shared: &Arc<Shared>, sid: &str) {
     else {
         return;
     };
-    match switch_pin(shared, sid, &sw.target, &sw.reason, sw.handoff, sw.user_pick).await {
+    match switch_pin(
+        shared,
+        sid,
+        &sw.target,
+        &sw.reason,
+        sw.handoff,
+        sw.user_pick,
+    )
+    .await
+    {
         Ok(lines) => {
             for line in lines {
                 emit(shared, sid, &line);
