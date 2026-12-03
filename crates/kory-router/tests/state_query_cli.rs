@@ -52,6 +52,63 @@ fn assert_envelope(value: &Value, command: &str) {
 }
 
 #[test]
+fn default_state_keeps_legacy_history_when_kory_also_has_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let base = home.join(".local/state");
+    let kory_path = base.join("kory/sessions.db");
+    let legacy_path = base.join("router-acp/sessions.db");
+    let config = dir.path().join("router.yaml");
+    std::fs::create_dir_all(kory_path.parent().unwrap()).unwrap();
+    std::fs::write(&config, "agents: []\n").unwrap();
+
+    let kory_id = {
+        let store = StateStore::load(&kory_path, Retention::default());
+        let id = store.new_session_id(dir.path()).unwrap();
+        store.upsert(
+            id.clone(),
+            session(None, "primary", "Kory history", DAY_START),
+        );
+        id
+    };
+    let default_session = |id: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
+            .env("HOME", &home)
+            .args(["state-query", "--config"])
+            .arg(&config)
+            .args(["v1", "session", "--session", id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "query failed: {output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["session"].clone()
+    };
+    assert_eq!(default_session(&kory_id)["title"], "Kory history");
+
+    std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    let legacy_id = {
+        let store = StateStore::load(&legacy_path, Retention::default());
+        let id = store.new_session_id(dir.path()).unwrap();
+        store.upsert(
+            id.clone(),
+            session(None, "primary", "Original history", DAY_START),
+        );
+        id
+    };
+    assert_eq!(default_session(&legacy_id)["title"], "Original history");
+
+    // Selecting the other store remains supported, without moving or merging
+    // either history, including shards for the very same checkout.
+    write_config(&config, &kory_path);
+    assert_eq!(default_session(&kory_id)["title"], "Kory history");
+    assert!(
+        StateStore::open_readonly(&legacy_path, Retention::default())
+            .unwrap()
+            .get(&legacy_id)
+            .is_some()
+    );
+}
+
+#[test]
 fn v1_state_queries_keep_kory_consumer_shapes_and_retention_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state.db");

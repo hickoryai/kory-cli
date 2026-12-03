@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 pub fn state_dir_for_base(base: &Path) -> PathBuf {
     let kory = base.join("kory");
     let legacy = base.join("router-acp");
-    if kory.exists() || !legacy.exists() {
-        kory
-    } else {
-        legacy
-    }
+    // Kory creates its own directory for other local files too. Its presence
+    // must not move an existing router's sessions or split its account locks.
+    // Keep upgraded installations on their original root; state_file remains
+    // the explicit way to select a separate session store.
+    if legacy.exists() { legacy } else { kory }
 }
 
 pub fn state_dir_for_home(home: &Path) -> PathBuf {
