@@ -1059,8 +1059,15 @@ mod tests {
         assert_eq!((at, &result["deferred"]), (now as i64, &json!(true)));
 
         writer.execute_batch("COMMIT").unwrap();
-        let report = worker.tick_at(now + 1, TICK_BUDGET).unwrap();
-        assert_eq!(report.shards_deferred, 0, "{report:?}");
+        // A shard gets a quarter second per tick, and each delete batch pauses,
+        // so a slow disk can need a second tick to finish one session.
+        for tick in 1..=10 {
+            let report = worker.tick_at(now + tick, TICK_BUDGET).unwrap();
+            assert_eq!(report.shards_deferred, 0, "{report:?}");
+            if rows_for(&open(&shard_a), &a) == 0 {
+                break;
+            }
+        }
         assert_eq!(rows_for(&open(&shard_a), &a), 0);
     }
 

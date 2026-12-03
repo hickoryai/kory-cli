@@ -177,14 +177,18 @@ build-lean:
 # table of relative relocations that Mach-O encodes as LINKEDIT rebase opcodes.
 # A single cross-platform number would either be unreachable on Linux or
 # useless as a regression signal on macOS.
+#
+# Kory's session router is linked into every binary, the lean one included. It
+# added about 6 MiB on Linux (28435760 bytes measured in CI). The macOS number
+# grew by the same allowance and has not been measured.
 
 # Enforce the lean binary's size budget (override with GOOSE_LEAN_MAX_BYTES)
 check-lean-size: build-lean
     #!/usr/bin/env bash
     set -euo pipefail
     case "$(uname -s)" in
-      Darwin) default_max_bytes=17825792 ;;
-      *) default_max_bytes=23068672 ;;
+      Darwin) default_max_bytes=25165824 ;;
+      *) default_max_bytes=30408704 ;;
     esac
     max_bytes="${GOOSE_LEAN_MAX_BYTES:-$default_max_bytes}"
 
