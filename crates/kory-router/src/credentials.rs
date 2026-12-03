@@ -588,6 +588,7 @@ pub(crate) const AGY_NO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "
 /// to the account directory, where every machine sharing the configuration
 /// (Linux included) reads it. Only the login runs here; sessions keep the
 /// real `HOME`, so the tools they run (git, gh) keep their Keychain logins.
+#[cfg(target_os = "macos")]
 pub(crate) fn keychainless_home(login_dir: &Path) -> Result<PathBuf, String> {
     let home = login_dir.join(".keychainless-home");
     crate::local_state::private_dir(&home)?;

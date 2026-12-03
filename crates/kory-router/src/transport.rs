@@ -217,6 +217,7 @@ pub fn raise_open_file_limit() {
             if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
                 return;
             }
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut target = limit.rlim_max;
             #[cfg(target_os = "macos")]
             {
