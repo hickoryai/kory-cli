@@ -3059,7 +3059,7 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
     let reconcile = |key: &str, version: Option<u32>| {
         let mut spec = work("work-1");
         spec.completion_contract_version = version;
-        futures::executor::block_on(planner_workflow::operate(
+        planner_workflow::operate(
             &shared,
             SID,
             None,
@@ -3069,7 +3069,7 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
                 source_revision: head.clone(),
                 evidence: vec!["parent custody".into()],
             },
-        ))
+        )
     };
     let version =
         || planner_workflow::load(&shared, SID).unwrap().unwrap().works["work-1"]
@@ -3085,7 +3085,7 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
     assert_eq!(version(), Some(2));
 
     // Negative control: without a lease that holds it, v1 is still refused.
-    let error = reconcile("before-refusal", Some(1)).unwrap_err();
+    let error = reconcile("before-refusal", Some(1)).await.unwrap_err();
     assert!(error.contains("cannot change the admitted completion contract version"), "{error}");
 
     // The same lease now holds v1: the allocator refuses and records it.
@@ -3099,11 +3099,11 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
     assert!(run.works["work-1"].reason.as_deref().unwrap().contains("reconcile it under that version"));
 
     // A version-less reconcile restates the admitted v2 instead of being refused.
-    reconcile("restate", None).unwrap();
+    reconcile("restate", None).await.unwrap();
     assert_eq!(version(), Some(2));
 
     // Reconciling under the lease's version is accepted and the work dispatches.
-    reconcile("lease-version", Some(1)).unwrap();
+    reconcile("lease-version", Some(1)).await.unwrap();
     assert_eq!(version(), Some(1));
     let run = planner_workflow::load(&shared, SID).unwrap().unwrap();
     assert_eq!(
