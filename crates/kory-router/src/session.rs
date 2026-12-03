@@ -6933,6 +6933,7 @@ async fn wait_for_managed_backgrounds(
         for terminal_id in &terminal_ids {
             let upstream = &upstream;
             let cancellation = &cancellation;
+            let wait_id = &wait_id;
             pending.push(async move {
             let mut request = upstream.send_request(WaitForTerminalExitRequest::new(
                 router_sid.to_string(),
@@ -6949,6 +6950,26 @@ async fn wait_for_managed_backgrounds(
                 ))
                 .block_task()
                 .await?;
+            // The completion is a router-authored prompt, not a downstream
+            // tool update. Persist the observed result before releasing its
+            // custody: a fresh parent otherwise sees only the start receipt.
+            // A failed write follows the RPC-error path and retains the terminal.
+            shared.state.lock().unwrap().log_checked(
+                router_sid,
+                &crate::state::LogEntry {
+                    kind: "managed_background_result".into(),
+                    role: "tool".into(),
+                    summary: format!("Managed terminal {terminal_id} completed"),
+                    detail: Some(serde_json::json!({
+                        "terminal_id": terminal_id,
+                        "wait_id": wait_id,
+                        "exit_status": exited.exit_status,
+                        "output": output,
+                    })),
+                    ..Default::default()
+                },
+            ).map_err(|error| AcpError::internal_error()
+                .data(format!("cannot save managed terminal result: {error}")))?;
             let status = exited
                 .exit_status
                 .exit_code
@@ -10187,7 +10208,7 @@ fn interactive_route_error(candidate: &CandidateId, use_case: &str) -> AcpError 
     ))
 }
 
-async fn switch_pin(
+pub(crate) async fn switch_pin(
     shared: &Arc<Shared>,
     router_sid: &str,
     target: &CandidateId,

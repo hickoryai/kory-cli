@@ -7418,6 +7418,31 @@ async fn model_shorthand_switches_mid_session_and_leaves_prose_alone() {
 }
 
 #[tokio::test]
+async fn model_command_switches_a_pinned_session_without_another_prompt() {
+    let state = temp_state_file("model-command");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         auto_upgrade: {{ enabled: false }}\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("a", &[("m1", 1)], &[]),
+        agent_yaml("b", &[("m2", 2)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=a/m1]\nstart").await?;
+        prompt_text(&cx, &sid, "/model m2").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(
+            text.contains("switched a/m1 → b/m2"),
+            "/model ran its handoff before any further prompt: {text}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn model_shorthand_names_a_cordoned_target_and_recovers_after_clear() {
     let state = temp_state_file("shorthand-cordon");
     let yaml = format!(

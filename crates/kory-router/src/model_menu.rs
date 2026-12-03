@@ -11,7 +11,7 @@ use crate::candidate::{CandidateId, EffortLevel, RequiredCaps, TaskClass};
 use crate::config::{AgentConfig, PlannerDifficulty, PlannerPhase};
 use crate::session::{
     HandoffStyle, Shared, SwitchRequest, persist_runtime_context, refresh_pinned_effort,
-    resolve_candidate_ref, select_planner_target,
+    resolve_candidate_ref, select_planner_target, switch_pin,
 };
 use crate::strategies::{CandidateView, OverrideSource};
 
@@ -59,6 +59,34 @@ pub fn cancel(shared: &Arc<Shared>, sid: &str) {
 }
 
 pub async fn handle(
+    shared: &Arc<Shared>,
+    sid: &str,
+    command: &str,
+    structured: bool,
+) -> Result<(), AcpError> {
+    let result = dispatch(shared, sid, command, structured).await;
+    run_queued_switch(shared, sid).await;
+    result
+}
+
+async fn run_queued_switch(shared: &Arc<Shared>, sid: &str) {
+    let Some(sw) = shared
+        .with_session(sid, |s| s.pending_switch.take())
+        .flatten()
+    else {
+        return;
+    };
+    match switch_pin(shared, sid, &sw.target, &sw.reason, sw.handoff, sw.user_pick).await {
+        Ok(lines) => {
+            for line in lines {
+                emit(shared, sid, &line);
+            }
+        }
+        Err(e) => emit(shared, sid, &format!("Switch to {} failed: {e}", sw.target)),
+    }
+}
+
+async fn dispatch(
     shared: &Arc<Shared>,
     sid: &str,
     command: &str,
