@@ -5,7 +5,7 @@ use console::style;
 use goose::providers::base::{PlanTask, PlanTaskStatus};
 use serde_json::Value;
 
-use super::super::output::{kory_red, kory_yellow, sanitize_terminal_line, sapling_green};
+use super::super::output::{kory_red, kory_yellow, sanitize_terminal_line};
 use super::super::tool_calls::ToolCall;
 
 /// The panel's lines: a heading, then one line per task. None once every task is done, unless
@@ -28,7 +28,7 @@ pub fn panel_lines(tasks: &[PlanTask], turn_active: bool) -> Vec<String> {
 fn task_line(task: &PlanTask) -> String {
     let title = sanitize_terminal_line(task.title.lines().next().unwrap_or_default().trim());
     match task.status {
-        PlanTaskStatus::Completed => sapling_green(format!("● {title}")),
+        PlanTaskStatus::Completed => style(format!("● {title}")).white().bright().to_string(),
         PlanTaskStatus::InProgress => kory_yellow(format!("◐ {title}")),
         PlanTaskStatus::Failed => kory_red(format!("✗ {title}")),
         PlanTaskStatus::Pending => style(format!("○ {title}")).dim().to_string(),

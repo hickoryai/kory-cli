@@ -245,6 +245,7 @@ pub struct RouterAccount {
     pub id: String,
     pub provider: String,
     pub label: String,
+    pub plan: Option<String>,
     pub state: AccountState,
     pub usage: Option<AccountUsage>,
 }
@@ -273,6 +274,7 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
         id: String,
         provider: Option<String>,
         label: Option<String>,
+        plan: Option<String>,
         auth_state: Option<String>,
         routing: Option<Routing>,
         usage: Option<Usage>,
@@ -352,6 +354,7 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
                 .provider
                 .unwrap_or_else(|| account.id.split('@').next().unwrap_or_default().to_string());
             RouterAccount {
+                plan: account.plan.filter(|plan| !plan.is_empty()),
                 provider: if provider == "antigravity" {
                     "gemini".to_string()
                 } else {

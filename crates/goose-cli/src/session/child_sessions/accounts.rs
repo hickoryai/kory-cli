@@ -25,7 +25,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const GREEN: &str = "\x1b[38;2;63;185;80m";
 const AMBER: &str = "\x1b[38;2;210;153;34m";
 const RED: &str = "\x1b[38;2;229;72;77m";
-const WHITE: &str = "\x1b[97m";
+const GRAY: &str = "\x1b[38;2;139;148;158m";
 const DEFAULT_FG: &str = "\x1b[39m";
 const UP: &str = "●";
 const PAUSED: &str = "⏸";
@@ -45,12 +45,22 @@ pub struct AccountBar {
 }
 
 impl AccountBar {
-    pub fn start(source: RouterStateSource, session_id: String) -> Self {
+    pub fn start(
+        source: RouterStateSource,
+        session_id: String,
+        context: impl Fn() -> Option<(usize, usize)> + Send + Sync + 'static,
+    ) -> Self {
         let latest = Arc::new(Mutex::new(Snapshot::default()));
         let painted = latest.clone();
         relay::set_header(Some(Arc::new(move |cols, _lines| {
+            let context = context();
             let snapshot = painted.lock().unwrap();
-            header_lines(&snapshot.accounts, snapshot.active.as_deref(), cols)
+            header_lines(
+                &snapshot.accounts,
+                snapshot.active.as_deref(),
+                context,
+                cols,
+            )
         })));
         let poller = tokio::spawn(async move {
             loop {
@@ -80,8 +90,14 @@ impl Drop for AccountBar {
 }
 
 /// The bar's two rows for a terminal `cols` wide; none before any account is known. Like the
-/// pane's rows, neither reaches the last column, so the terminal never wraps one.
-pub fn header_lines(accounts: &[RouterAccount], active: Option<&str>, cols: usize) -> Vec<String> {
+/// pane's rows, neither reaches the last column, so the terminal never wraps one. The divider
+/// row carries the context bar at its left.
+pub fn header_lines(
+    accounts: &[RouterAccount],
+    active: Option<&str>,
+    context: Option<(usize, usize)>,
+    cols: usize,
+) -> Vec<String> {
     if accounts.is_empty() || cols < 4 {
         return Vec::new();
     }
@@ -91,16 +107,18 @@ pub fn header_lines(accounts: &[RouterAccount], active: Option<&str>, cols: usiz
     let left = active
         .and_then(|id| accounts.iter().find(|account| account.id == id))
         .map(|account| {
-            let usage = account
-                .usage
-                .as_ref()
-                .map(|usage| match usage.max_percent {
-                    Some(max) => format!(" ({}%/{max}%)", usage.percent),
-                    None => format!(" ({}%)", usage.percent),
-                })
-                .unwrap_or_default();
+            let figures = account.usage.as_ref().map(|usage| match usage.max_percent {
+                Some(max) => format!("{}%/{max}%", usage.percent),
+                None => format!("{}%", usage.percent),
+            });
+            let detail = match (&account.plan, figures) {
+                (Some(plan), Some(figures)) => format!(" ({plan}: {figures})"),
+                (Some(plan), None) => format!(" ({plan})"),
+                (None, Some(figures)) => format!(" ({figures})"),
+                (None, None) => String::new(),
+            };
             format!(
-                "{GREEN}{ACTIVE}{DEFAULT_FG} {}: {}{usage}",
+                "{GREEN}{ACTIVE}{GRAY} {}: {}{detail}",
                 account.provider, account.label
             )
         })
@@ -114,9 +132,13 @@ pub fn header_lines(accounts: &[RouterAccount], active: Option<&str>, cols: usiz
         let gap = width - left_width - console::measure_text_width(&right);
         format!("{left}{}{right}", " ".repeat(gap))
     };
+    let bar = context
+        .map(|(used, limit)| format!("{} ", super::dock::context_bar(used, limit)))
+        .unwrap_or_default();
+    let dashes = (cols - 1).saturating_sub(1 + console::measure_text_width(&bar));
     vec![
         format!(" {line}"),
-        format!("{WHITE}{}{DEFAULT_FG}", "─".repeat(cols - 1)),
+        format!("{GRAY} {bar}{}{DEFAULT_FG}", "─".repeat(dashes)),
     ]
 }
 
@@ -139,15 +161,12 @@ fn status_text(accounts: &[RouterAccount]) -> String {
             let count = of.iter().filter(|a| a.state == state).count();
             match count {
                 0 => {}
-                1 => parts.push(format!("{color}{icon}{DEFAULT_FG} {provider}")),
-                _ => parts.push(format!("{color}{icon}{DEFAULT_FG} {provider} x{count}")),
+                1 => parts.push(format!("{color}{icon}{GRAY} {provider}")),
+                _ => parts.push(format!("{color}{icon}{GRAY} {provider} x{count}")),
             }
         }
         for account in of.iter().filter(|a| a.state == AccountState::SignedOut) {
-            parts.push(format!(
-                "{RED}{DOWN}{DEFAULT_FG} {provider}: {}",
-                account.label
-            ));
+            parts.push(format!("{RED}{DOWN}{GRAY} {provider}: {}", account.label));
         }
     }
     parts.join(" ")
@@ -162,6 +181,7 @@ mod tests {
             id: id.into(),
             provider: id.split('@').next().unwrap().into(),
             label: label.into(),
+            plan: None,
             state,
             usage: None,
         }
@@ -206,7 +226,7 @@ mod tests {
         let text = status_text(&claude([Available, Paused, Paused, Paused]));
         assert_eq!(
             text,
-            format!("{GREEN}{UP}{DEFAULT_FG} claude {AMBER}{PAUSED}{DEFAULT_FG} claude x3")
+            format!("{GREEN}{UP}{GRAY} claude {AMBER}{PAUSED}{GRAY} claude x3")
         );
     }
 
@@ -233,7 +253,7 @@ mod tests {
 
     #[test]
     fn the_active_account_is_on_the_left_and_status_is_right_justified() {
-        let lines = header_lines(&fleet(), Some("claude@3"), 120);
+        let lines = header_lines(&fleet(), Some("claude@3"), None, 120);
         assert_eq!(lines.len(), 2, "one text row and the rule, nothing more");
         let top = console::strip_ansi_codes(&lines[0]).into_owned();
         assert!(top.starts_with(" ▶ claude: d@x.com"), "{top}");
@@ -241,13 +261,13 @@ mod tests {
         assert!(lines[0].contains(&format!("{GREEN}{ACTIVE}")));
         // Neither row reaches the last column, so the terminal never wraps it.
         assert_eq!(console::measure_text_width(&lines[0]), 119);
-        assert!(lines[1].starts_with(WHITE));
+        assert!(lines[1].starts_with(GRAY));
         assert_eq!(console::measure_text_width(&lines[1]), 119);
     }
 
     #[test]
     fn a_narrow_terminal_shortens_the_status_and_keeps_the_active_account() {
-        let lines = header_lines(&fleet(), Some("claude@3"), 40);
+        let lines = header_lines(&fleet(), Some("claude@3"), None, 40);
         let top = console::strip_ansi_codes(&lines[0]).into_owned();
         assert!(console::measure_text_width(&top) < 40, "{top}");
         assert!(
@@ -261,7 +281,7 @@ mod tests {
             AccountState::Available,
         )];
         for cols in [40, 41] {
-            let lines = header_lines(&accounts, Some("claude@1"), cols);
+            let lines = header_lines(&accounts, Some("claude@1"), None, cols);
             let top = plain(&lines[0]);
             assert!(
                 top.starts_with(" ▶ claude: alexandra.morris@company.com"),
@@ -269,7 +289,7 @@ mod tests {
             );
             assert!(console::measure_text_width(&top) < cols);
         }
-        let lines = header_lines(&accounts, Some("claude@1"), 20);
+        let lines = header_lines(&accounts, Some("claude@1"), None, 20);
         let top = plain(&lines[0]);
         assert!(top.starts_with(" ▶ claude:") && top.ends_with('…'), "{top}");
         assert!(console::measure_text_width(&top) < 20);
@@ -277,9 +297,9 @@ mod tests {
 
     #[test]
     fn an_unrouted_session_shows_only_the_fleet_status() {
-        assert!(header_lines(&[], Some("claude@1"), 80).is_empty());
+        assert!(header_lines(&[], Some("claude@1"), None, 80).is_empty());
         for active in [None, Some("claude@9")] {
-            let lines = header_lines(&fleet(), active, 80);
+            let lines = header_lines(&fleet(), active, None, 80);
             let top = console::strip_ansi_codes(&lines[0]).into_owned();
             assert!(!top.contains('▶'), "{top}");
             assert!(console::measure_text_width(&top) < 80, "{top}");
@@ -294,7 +314,7 @@ mod tests {
             {"id":"gemini@b","provider":"gemini","label":"b@x.com","routing":{"available":true}}]}"#,
         )
         .unwrap();
-        let top = plain(&header_lines(&accounts, Some("antigravity@a"), 120)[0]);
+        let top = plain(&header_lines(&accounts, Some("antigravity@a"), None, 120)[0]);
         assert!(top.starts_with(" ▶ gemini: a@x.com "), "{top}");
         assert!(top.ends_with("● gemini x2"), "{top}");
         assert!(!top.contains("antigravity"), "{top}");
@@ -326,11 +346,32 @@ mod tests {
             ("claude@c", "claude: claude@c (0%)"),
             ("grok@d", "grok: grok@d"),
         ] {
-            let lines = header_lines(&accounts, Some(id), 120);
+            let lines = header_lines(&accounts, Some(id), None, 120);
             let top = plain(&lines[0]);
             assert!(top.starts_with(&format!(" ▶ {label} ")), "{top}");
             assert!(top.ends_with("● grok"), "{top}");
             assert_eq!(console::measure_text_width(&top), 119);
         }
+    }
+
+    #[test]
+    fn the_plan_leads_the_usage_and_the_divider_carries_the_context_bar() {
+        let accounts = goose::providers::router_acp::parse_accounts(
+            br#"{"accounts":[{"id":"claude","label":"zane@chordzy.com","plan":"Personal Max",
+             "routing":{"available":true},"reserveCapacity":{"session":20,"weekly":3},
+             "usage":{"windows":[{"id":"session","percent":29,"reserveKind":"session"}]}}]}"#,
+        )
+        .unwrap();
+        let lines = header_lines(&accounts, Some("claude"), Some((49_000, 1_000_000)), 120);
+        let top = plain(&lines[0]);
+        assert!(
+            top.starts_with(" ▶ claude: zane@chordzy.com (Personal Max: 29%/80%) "),
+            "{top}"
+        );
+        let divider = plain(&lines[1]);
+        assert!(divider.starts_with(" ━"), "{divider}");
+        assert!(divider.contains(" 5% 49k/1.0M "), "{divider}");
+        assert!(divider.ends_with("─"), "{divider}");
+        assert_eq!(console::measure_text_width(&divider), 119);
     }
 }

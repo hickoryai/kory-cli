@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::Duration;
 
-use super::output::{kory_red, kory_yellow, sanitize_terminal_line, sapling_green};
+use super::output::{kory_red, kory_yellow, sanitize_terminal_line};
 use super::tool_calls::CallStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +345,7 @@ pub fn format_group_parts(
     kind: GroupKind,
     items: &[GroupItem],
     elapsed: Option<Duration>,
+    intent: Option<&str>,
 ) -> (&'static str, String, Option<String>, CallStatus) {
     let emoji = kind.emoji();
     let status = aggregate_status(items);
@@ -363,14 +364,7 @@ pub fn format_group_parts(
             (emoji, headline, preview, status)
         }
         GroupKind::Command => {
-            let n = items.len().max(1);
-            let verb = if running { "Running" } else { "Ran" };
-            let noun = if n == 1 { "1 command" } else { "" };
-            let headline = if n == 1 {
-                format!("{verb} {noun}")
-            } else {
-                format!("{verb} {n} commands")
-            };
+            let headline = command_headline(items, running, intent);
             (emoji, headline, command_group_preview(items), status)
         }
         GroupKind::Explore => {
@@ -560,7 +554,19 @@ pub fn render_group_line(
     elapsed: Option<Duration>,
     width: Option<usize>,
 ) -> String {
-    let (emoji, headline, detail, status) = format_group_parts(kind, items, elapsed);
+    render_group_line_with_intent(kind, items, elapsed, width, None)
+}
+
+/// `render_group_line`, headlining a command group with the assistant's stated intent when no
+/// command says what it is for.
+pub fn render_group_line_with_intent(
+    kind: GroupKind,
+    items: &[GroupItem],
+    elapsed: Option<Duration>,
+    width: Option<usize>,
+    intent: Option<&str>,
+) -> String {
+    let (emoji, headline, detail, status) = format_group_parts(kind, items, elapsed, intent);
     // A running command trails "...", so leave it room.
     let ellipsis = if kind == GroupKind::Command && status == CallStatus::Running {
         "..."
@@ -582,7 +588,12 @@ fn group_line_parts(
     status: CallStatus,
     max_cols: Option<usize>,
 ) -> String {
-    let prefix_plain = format!("{emoji} ");
+    let gap = if kind == GroupKind::Command {
+        "  "
+    } else {
+        " "
+    };
+    let prefix_plain = format!("{emoji}{gap}");
     let prefix_w = measure_text_width(&prefix_plain);
     let headline_shown = match max_cols {
         Some(limit) if prefix_w < limit => {
@@ -592,21 +603,18 @@ fn group_line_parts(
     };
 
     let colored_headline = match status {
-        CallStatus::Done if kind == GroupKind::Command => {
-            style(&headline_shown).white().bright().to_string()
-        }
-        CallStatus::Done => sapling_green(&headline_shown),
+        CallStatus::Done => style(&headline_shown).white().bright().to_string(),
         CallStatus::Running => kory_yellow(&headline_shown),
         CallStatus::Failed => kory_red(&headline_shown),
     };
 
     let Some(detail) = detail.filter(|d| !d.is_empty()) else {
-        return format!("{emoji} {colored_headline}");
+        return format!("{emoji}{gap}{colored_headline}");
     };
 
     let used = prefix_w + measure_text_width(&headline_shown);
     match max_cols {
-        Some(limit) if used + 4 >= limit => format!("{emoji} {colored_headline}"),
+        Some(limit) if used + 4 >= limit => format!("{emoji}{gap}{colored_headline}"),
         Some(limit) => {
             let avail_inner = limit - used - 3; // " (" + ")"
             let inner = if measure_text_width(&detail) > avail_inner {
@@ -615,14 +623,117 @@ fn group_line_parts(
                 detail
             };
             format!(
-                "{emoji} {colored_headline} {}",
+                "{emoji}{gap}{colored_headline} {}",
                 style(format!("({inner})")).dim()
             )
         }
         None => format!(
-            "{emoji} {colored_headline} {}",
+            "{emoji}{gap}{colored_headline} {}",
             style(format!("({detail})")).dim()
         ),
+    }
+}
+
+/// What a command is for, keyed by [`command_label`]: its present and past phrasing.
+const COMMAND_PURPOSES: &[(&str, &str, &str)] = &[
+    ("cargo install", "installing binary", "installed binary"),
+    ("cargo test", "running tests", "ran tests"),
+    ("cargo nextest", "running tests", "ran tests"),
+    ("cargo clippy", "linting", "linted"),
+    ("cargo fmt", "formatting", "formatted"),
+    ("cargo build", "building", "built"),
+    ("cargo check", "checking build", "checked build"),
+    ("npm test", "running tests", "ran tests"),
+    ("pnpm test", "running tests", "ran tests"),
+    ("pytest", "running tests", "ran tests"),
+    ("git push", "pushing", "pushed"),
+    ("git pull", "pulling", "pulled"),
+    ("git fetch", "fetching", "fetched"),
+    ("git commit", "committing", "committed"),
+    ("git merge", "merging", "merged"),
+    ("git rebase", "rebasing", "rebased"),
+    ("git status", "checking git status", "checked git status"),
+    ("git diff", "reviewing changes", "reviewed changes"),
+    ("git log", "reading history", "read history"),
+    ("gh pr create", "opening PR", "opened PR"),
+    ("gh pr merge", "merging PR", "merged PR"),
+    ("gh pr comment", "commenting on PR", "commented on PR"),
+    ("gh pr checks", "checking PR", "checked PR"),
+    ("gh pr view", "reading PR", "read PR"),
+    ("gh pr list", "listing PRs", "listed PRs"),
+    ("gh issue view", "reading issue", "read issue"),
+    ("brew update", "updating Homebrew", "updated Homebrew"),
+    ("brew upgrade", "updating Homebrew", "updated Homebrew"),
+    (
+        "brew install",
+        "installing with Homebrew",
+        "installed with Homebrew",
+    ),
+    ("rg", "searching code", "searched code"),
+    ("grep", "searching code", "searched code"),
+    ("find", "searching files", "searched files"),
+    ("fd", "searching files", "searched files"),
+    ("cat", "reading files", "read files"),
+    ("head", "reading files", "read files"),
+    ("tail", "reading files", "read files"),
+    ("ls", "listing files", "listed files"),
+    ("tree", "listing files", "listed files"),
+    ("curl", "fetching URL", "fetched URL"),
+    ("wget", "fetching URL", "fetched URL"),
+    ("ssh", "connecting to host", "connected to host"),
+    ("kill", "stopping process", "stopped process"),
+    ("pkill", "stopping process", "stopped process"),
+    ("mkdir", "creating directory", "created directory"),
+    ("cp", "copying files", "copied files"),
+    ("mv", "moving files", "moved files"),
+    ("rm", "deleting files", "deleted files"),
+    ("chmod", "changing permissions", "changed permissions"),
+    ("codesign", "signing binary", "signed binary"),
+];
+
+/// The phrasing of a command's purpose for a running or finished group, if the command has one.
+fn command_purpose(command: &str) -> Option<(&'static str, &'static str)> {
+    let label = command_label(command);
+    COMMAND_PURPOSES
+        .iter()
+        .find(|(known, _, _)| *known == label)
+        .map(|(_, doing, done)| (*doing, *done))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The last sentence the assistant wrote before a command group, as the group's intent.
+pub fn narration_intent(text: &str) -> Option<String> {
+    let last_line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let sentence = last_line.rsplit(". ").next()?.trim().trim_end_matches('.');
+    one_line_preview(sentence, 72)
+}
+
+/// A command group's headline: what a single command is for, else what the assistant said it
+/// was doing, else the command count.
+fn command_headline(items: &[GroupItem], running: bool, intent: Option<&str>) -> String {
+    if items.len() <= 1 {
+        if let Some((doing, done)) = items.first().and_then(|i| command_purpose(&i.detail)) {
+            return capitalized(if running { doing } else { done });
+        }
+        if let Some(intent) = intent {
+            return intent.to_string();
+        }
+    }
+    let verb = if running { "Running" } else { "Ran" };
+    match items.len() {
+        0 | 1 => format!("{verb} 1 command"),
+        n => format!("{verb} {n} commands"),
     }
 }
 
@@ -631,7 +742,7 @@ pub fn plain_group_summary(
     items: &[GroupItem],
     elapsed: Option<Duration>,
 ) -> String {
-    let (emoji, headline, detail, _) = format_group_parts(kind, items, elapsed);
+    let (emoji, headline, detail, _) = format_group_parts(kind, items, elapsed, None);
     match detail.filter(|d| !d.is_empty()) {
         Some(d) => format!("{emoji} {headline} ({d})"),
         None => format!("{emoji} {headline}"),
@@ -671,7 +782,7 @@ mod tests {
         ];
         assert_eq!(
             console::strip_ansi_codes(&render_group_line(GroupKind::Command, &running, None, None)),
-            "🖥️ Running 2 commands (`grep` and `aws s3`)..."
+            "🖥️  Running 2 commands (`grep` and `aws s3`)..."
         );
         let many: Vec<GroupItem> = ["ls", "cat a", "git log", "jq .", "rg x"]
             .into_iter()
@@ -685,8 +796,50 @@ mod tests {
         let done = render_group_line(GroupKind::Command, &many[..1], None, None);
         console::set_colors_enabled(false);
         assert!(
-            done.contains("Ran 1 command") && !done.contains("129;199;132"),
+            done.contains("Listed files") && !done.contains("129;199;132"),
             "{done:?}"
         );
+    }
+
+    #[test]
+    fn a_known_command_names_its_purpose_and_unknown_ones_fall_back_to_the_narration() {
+        let install = [command(
+            "cargo --locked install --path crates/goose-cli",
+            CallStatus::Running,
+        )];
+        assert_eq!(command_headline(&install, true, None), "Installing binary");
+        assert_eq!(
+            command_headline(&[], false, Some("I'll check the branch")),
+            "I'll check the branch"
+        );
+        let unknown = [command("./scripts/whatever.sh", CallStatus::Done)];
+        assert_eq!(
+            command_headline(&unknown, false, Some("Pulled the new commits")),
+            "Pulled the new commits"
+        );
+        assert_eq!(command_headline(&unknown, false, None), "Ran 1 command");
+        let two = [
+            command("rg foo", CallStatus::Done),
+            command("rg bar", CallStatus::Done),
+        ];
+        assert_eq!(
+            command_headline(&two, false, Some("Searching")),
+            "Ran 2 commands"
+        );
+    }
+
+    #[test]
+    fn the_narration_is_the_last_sentence_the_assistant_wrote() {
+        assert_eq!(
+            narration_intent(
+                "The pull fast-forwarded cleanly. Next I'll find the install recipe.\n"
+            ),
+            Some("Next I'll find the install recipe".to_string())
+        );
+        assert_eq!(
+            narration_intent("First line.\n\nI'll read the build recipes.\n\n"),
+            Some("I'll read the build recipes".to_string())
+        );
+        assert_eq!(narration_intent("  \n\n"), None);
     }
 }

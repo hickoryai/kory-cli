@@ -222,12 +222,13 @@ impl Dock {
             }),
         });
         let weak = Arc::downgrade(&shared);
+        let header_context = sources.router.is_some();
         let painter: relay::Painter = Arc::new(move |cols, lines| match weak.upgrade() {
             Some(shared) => {
                 let mut state = shared.state.lock().unwrap();
                 state.size = (cols, lines);
                 follow_selection(&mut state);
-                pane(&state, cols, lines)
+                pane(&state, cols, lines, header_context)
             }
             None => Vec::new(),
         });
@@ -235,10 +236,12 @@ impl Dock {
             return None;
         }
         write_raw(BRACKETED_PASTE_ON);
-        let accounts = sources
-            .router
-            .clone()
-            .map(|(source, session_id)| super::accounts::AccountBar::start(source, session_id));
+        let accounts = sources.router.clone().map(|(source, session_id)| {
+            let context_shared = shared.clone();
+            super::accounts::AccountBar::start(source, session_id, move || {
+                context_shared.state.lock().unwrap().context
+            })
+        });
         *ACTIVE.get_or_init(Mutex::default).lock().unwrap() = Arc::downgrade(&shared);
         let painter = shared.clone();
         let ticking = Arc::downgrade(&shared);
@@ -1094,9 +1097,9 @@ fn follow_selection(state: &mut State) {
 }
 
 /// Every line of the pane, top first, for a terminal `cols` wide and `lines` tall.
-fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
+fn pane(state: &State, cols: usize, lines: usize, header_context: bool) -> Vec<String> {
     let width = cols.saturating_sub(1);
-    let mut out = input_box(state, cols);
+    let mut out = input_box(state, cols, header_context);
     out.extend(suggestion_rows(state, width));
     if let Some(notice) = &state.notice {
         out.push(style(format!("  {notice}")).yellow().to_string());
@@ -1137,9 +1140,9 @@ fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
 }
 
 /// The input box between its two rules, the upper one carrying the status and context bar.
-fn input_box(state: &State, cols: usize) -> Vec<String> {
+fn input_box(state: &State, cols: usize, header_context: bool) -> Vec<String> {
     let width = cols.saturating_sub(1);
-    let mut out = vec![top_rule(state, width)];
+    let mut out = vec![top_rule(state, width, header_context)];
     if state.question {
         out.push(format!(
             "{} {}",
@@ -1186,7 +1189,7 @@ impl ChildPane {
             Some(pane) => {
                 let mut state = pane.state.lock().unwrap();
                 state.size = (cols, lines);
-                input_box(&state, cols)
+                input_box(&state, cols, false)
             }
             None => Vec::new(),
         })
@@ -1269,7 +1272,7 @@ fn goal_label(goal: &goose::providers::base::SessionGoal, selected: bool) -> Str
 
 /// The rule over the input box: what the session is doing on its left, the context window on
 /// its right.
-fn top_rule(state: &State, width: usize) -> String {
+fn top_rule(state: &State, width: usize, header_context: bool) -> String {
     let mut left = Vec::new();
     if let Some(status) = &state.status {
         left.push(style(status.clone()).yellow().to_string());
@@ -1287,7 +1290,7 @@ fn top_rule(state: &State, width: usize) -> String {
     if let Some(started) = started {
         let status = match state.paused() {
             Some(reason) => style(format!("⏸ {reason}")).yellow().to_string(),
-            None => super::super::output::sapling_green(format!(
+            None => super::super::output::kory_yellow(format!(
                 "{} working",
                 spinner_frame(started.elapsed())
             )),
@@ -1298,11 +1301,7 @@ fn top_rule(state: &State, width: usize) -> String {
         ));
     } else if let Some(finished) = finished {
         // The last turn's length and end, where `working` was.
-        left.push(format!(
-            "{} {}",
-            super::super::output::sapling_green("⏹"),
-            style(finished).dim()
-        ));
+        left.push(format!("{} {}", style("⏹").white(), style(finished).dim()));
     }
     let queued = state.queued.len() + usize::from(state.steering.is_some());
     if queued > 0 {
@@ -1317,10 +1316,10 @@ fn top_rule(state: &State, width: usize) -> String {
     } else {
         format!("{left} ")
     };
-    let right = state
-        .context
-        .map(|(used, limit)| format!(" {}", context_bar(used, limit)))
-        .unwrap_or_default();
+    let right = match state.context {
+        Some((used, limit)) if !header_context => format!(" {}", context_bar(used, limit)),
+        _ => String::new(),
+    };
     let right_width = console::measure_text_width(&right);
     // The status gives way to the bar, and always leaves a stretch of rule between them.
     let room = width.saturating_sub(right_width + MIN_RULE);
@@ -1763,7 +1762,7 @@ mod tests {
             router_activity: routed(Some("usage cap"), started),
             ..State::default()
         };
-        let line = pane(&state, 100, 20)[0].clone();
+        let line = pane(&state, 100, 20, false)[0].clone();
         let yellow = style("⏸ usage cap").yellow().to_string();
         assert!(line.contains(&yellow), "{line:?}");
         let plain_line = console::strip_ansi_codes(&line).into_owned();
@@ -1830,7 +1829,7 @@ mod tests {
     }
 
     fn painted(state: &State, cols: usize, lines: usize) -> Vec<String> {
-        plain(&pane(state, cols, lines))
+        plain(&pane(state, cols, lines, false))
     }
 
     fn input(text: &str, cursor: usize) -> InputLine {
@@ -1869,7 +1868,7 @@ mod tests {
         );
         assert!(lines[4].contains("opus 5.5") && lines[5].contains("opus 5.5"));
         assert_eq!(lines.len(), 6);
-        let styled = pane(&state, 80, 40);
+        let styled = pane(&state, 80, 40, false);
         assert!(
             styled
                 .iter()
@@ -1924,18 +1923,19 @@ mod tests {
     }
 
     #[test]
-    fn working_and_the_selected_child_are_the_saplings_green() {
+    fn working_is_yellow_and_the_selected_child_is_saplings_green() {
         let green = |text: &str| super::super::super::output::sapling_green(text);
+        let yellow = |text: &str| super::super::super::output::kory_yellow(text);
         let state = State {
             rows: vec![row("a", ChildStatus::Running)],
             selected: Some(0),
             turn_started: Some(Instant::now()),
             ..State::default()
         };
-        let lines = pane(&state, 80, 40);
+        let lines = pane(&state, 80, 40, false);
         let working = SPINNER
             .iter()
-            .any(|frame| lines[0].contains(&green(&format!("{frame} working"))));
+            .any(|frame| lines[0].contains(&yellow(&format!("{frame} working"))));
         assert!(working && !lines[0].contains('✻'), "{lines:?}");
         assert!(lines[1].contains(&green("›")), "{lines:?}");
         let selected = lines.iter().find(|line| line.contains("opus 5.5")).unwrap();

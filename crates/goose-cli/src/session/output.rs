@@ -41,6 +41,7 @@ struct LiveGroup {
     id: String,
     kind: super::history_groups::GroupKind,
     items: Vec<super::history_groups::GroupItem>,
+    intent: Option<String>,
     capture_offset: Option<usize>,
     started: std::time::Instant,
     started_at: chrono::DateTime<chrono::Local>,
@@ -49,8 +50,14 @@ struct LiveGroup {
 impl LiveGroup {
     /// The group's line; finished commands end with when they started and how long they ran.
     fn line(&self) -> String {
-        use super::history_groups::{aggregate_status, render_group_line, GroupKind};
-        let line = render_group_line(self.kind, &self.items, None, terminal_width());
+        use super::history_groups::{aggregate_status, render_group_line_with_intent, GroupKind};
+        let line = render_group_line_with_intent(
+            self.kind,
+            &self.items,
+            None,
+            terminal_width(),
+            self.intent.as_deref(),
+        );
         if self.kind == GroupKind::Command
             && aggregate_status(&self.items) != super::tool_calls::CallStatus::Running
         {
@@ -79,6 +86,23 @@ thread_local! {
     static REPLY_OPEN: RefCell<bool> = const { RefCell::new(false) };
     /// A finished command group waiting to close the reply that followed it.
     static REPLY_TRAILER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The assistant text written since the last command group started: what the next one is for.
+    static NARRATION: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Keeps the narration bounded to its last couple of kilobytes, on a character boundary.
+fn record_narration(content: &str) {
+    NARRATION.with(|narration| {
+        let mut narration = narration.borrow_mut();
+        narration.push_str(content);
+        if narration.len() > 4096 {
+            let mut cut = narration.len() - 2048;
+            while !narration.is_char_boundary(cut) {
+                cut += 1;
+            }
+            narration.drain(..cut);
+        }
+    });
 }
 
 /// Visible width of the line being written and of the last line finished, so a trailer can be
@@ -180,6 +204,7 @@ fn set_reply_open(open: bool) {
 /// Ends the open reply, so a finished command group waiting on it is written.
 pub fn end_reply() {
     set_reply_open(false);
+    NARRATION.with(|narration| narration.borrow_mut().clear());
 }
 
 /// A reply that starts right after a command group takes the group: its line is erased and
@@ -292,6 +317,7 @@ fn emit_tool_group_item(
     initial_status: super::tool_calls::CallStatus,
 ) {
     set_reply_open(false);
+    let narration = NARRATION.with(|narration| std::mem::take(&mut *narration.borrow_mut()));
     let item = super::history_groups::GroupItem {
         id: id.to_string(),
         detail,
@@ -324,6 +350,7 @@ fn emit_tool_group_item(
         id: id.to_string(),
         kind,
         items: vec![item],
+        intent: super::history_groups::narration_intent(&narration),
         capture_offset: current_capture_offset(),
         started: std::time::Instant::now(),
         started_at: chrono::Local::now(),
@@ -1064,6 +1091,7 @@ pub fn flush_markdown_buffer(buffer: &mut MarkdownBuffer, theme: Theme) {
 }
 
 fn emit_reply_markdown(content: &str, theme: Theme) {
+    record_narration(content);
     if !REPLY_OPEN.with(|r| *r.borrow()) {
         hold_command_group_for_reply();
     }
@@ -3227,14 +3255,11 @@ mod tests {
     }
 
     #[test]
-    fn closed_thinking_uses_kory_green_and_dim_preview() {
+    fn closed_thinking_is_white_with_a_dim_preview() {
         console::set_colors_enabled(true);
         let printed = thinking_output(&["first line\n\nsecond line"], None);
         console::set_colors_enabled(false);
-        assert!(
-            printed.contains("\u{1b}[38;2;129;199;132mThought"),
-            "{printed:?}"
-        );
+        assert!(printed.contains("\u{1b}[38;5;15mThought"), "{printed:?}");
         assert!(
             printed.contains("\u{1b}[2m(first line second line)"),
             "{printed:?}"
@@ -3265,7 +3290,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 First paragraph.\n\nSecond paragraph.\n🌱 Done. 🖥️ Ran 1 command (`Terminal`) [T]\n"
+            "🌱 First paragraph.\n\nSecond paragraph.\n🌱 Done. 🖥️  Second paragraph (`Terminal`) [T]\n"
         );
     }
 
@@ -3285,7 +3310,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 The shorthand test passes.\nI'll add a regression test. 🖥️ Ran 2 commands (`grep` and `aws s3`) [T]\n"
+            "🌱 The shorthand test passes.\nI'll add a regression test. 🖥️  Ran 2 commands (`grep` and `aws s3`) [T]\n"
         );
     }
 
@@ -3300,7 +3325,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n🖥️ Ran 2 commands (`Terminal`) [T]\n"
+            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n🖥️  Ran 2 commands (`Terminal`) [T]\n"
         );
     }
 
@@ -3310,7 +3335,7 @@ mod tests {
             Message::assistant().with_text("Done.\n"),
             terminal_request("t1"),
         ]);
-        assert_eq!(printed, "🌱 Done.\n🖥️ Ran 1 command (`Terminal`) [T]\n");
+        assert_eq!(printed, "🌱 Done.\n🖥️  Done (`Terminal`) [T]\n");
         let continued = capture_output_after(false, || print_tool_call_line("Edit main.rs"));
         assert_eq!(
             console::strip_ansi_codes(&continued),
@@ -3329,7 +3354,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🖥️ Ran 1 command (`Terminal`) [T]\n🔀 kory · Feature → opus\n🌱 On it."
+            "🖥️  Ran 1 command (`Terminal`) [T]\n🔀 kory · Feature → opus\n🌱 On it."
         );
     }
 
@@ -3427,7 +3452,7 @@ mod tests {
         });
         let plain = console::strip_ansi_codes(&printed);
         assert!(
-            plain.starts_with("🖥️ Ran 1 command (`cargo test`) [") && plain.ends_with("s]\n"),
+            plain.starts_with("🖥️  Ran tests (`cargo test`) [") && plain.ends_with("s]\n"),
             "{plain:?}"
         );
     }
@@ -3482,7 +3507,7 @@ mod tests {
         assert!(line.starts_with("🔀 kory"));
         assert_eq!(
             tool_call_line("Terminal", None),
-            "🖥️ Ran 1 command (`Terminal`)"
+            "🖥️  Ran 1 command (`Terminal`)"
         );
     }
 
