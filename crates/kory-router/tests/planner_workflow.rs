@@ -3115,7 +3115,7 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
             .completion_contract_version,
         Some(2)
     );
-    let (_, dispatched) = planner_workflow::begin_work(&shared, SID, "work-1")
+    let (_, dispatched, _, _) = planner_workflow::begin_work(&shared, SID, "work-1")
         .await
         .unwrap();
     assert_eq!(dispatched.lease, "stable");

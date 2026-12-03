@@ -581,6 +581,8 @@ fn watch_with(
 /// The kernel's start identity of `pid`, or `None` once it has exited or
 /// cannot be read. Together with the PID it names one process: a recycled PID
 /// has a different birth.
+// The standalone `router-resource-run` binary compiles this module without it.
+#[allow(dead_code)]
 pub fn process_birth(pid: u32) -> Option<u64> {
     native::process(i32::try_from(pid).ok()?)
         .ok()
