@@ -97,7 +97,9 @@ impl TurnProgress {
                 .pointer("/content/text")
                 .and_then(Value::as_str)
                 .filter(|_| {
-                    update.pointer("/_meta/claudeCode/kind").and_then(Value::as_str)
+                    update
+                        .pointer("/_meta/claudeCode/kind")
+                        .and_then(Value::as_str)
                         == Some("informational")
                 }),
             Some("tool_call_update" | "tool_call")
@@ -643,7 +645,10 @@ mod tests {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "real model output"}
         })));
-        assert_eq!(progress.adapter_notice, None, "model output is not a notice");
+        assert_eq!(
+            progress.adapter_notice, None,
+            "model output is not a notice"
+        );
         progress.note_adapter_notice(&notice("\n  MCP server datadog failed to start\nmore"));
         assert_eq!(
             progress.adapter_notice.as_deref(),
@@ -660,8 +665,14 @@ mod tests {
         );
 
         let startup = inactive_turns_reason(3, false, progress.adapter_notice.as_deref());
-        assert!(startup.starts_with("startup-no-task-activity:"), "{startup}");
-        assert!(startup.contains("HOOK_SOURCE_BROKEN .agents/hooks/Guard.cs"), "{startup}");
+        assert!(
+            startup.starts_with("startup-no-task-activity:"),
+            "{startup}"
+        );
+        assert!(
+            startup.contains("HOOK_SOURCE_BROKEN .agents/hooks/Guard.cs"),
+            "{startup}"
+        );
         assert!(inactive_turns_reason(3, false, None).starts_with("startup-no-task-activity:"));
         let stalled = inactive_turns_reason(3, true, Some("ignored"));
         assert!(!stalled.contains("startup-no-task-activity"), "{stalled}");

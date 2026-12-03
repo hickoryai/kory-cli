@@ -350,7 +350,10 @@ impl Drop for DownstreamPidGuard {
             }
             if let Some((name, identities)) = &self.identity {
                 let mut identities = identities.lock().unwrap();
-                if identities.get(name).is_some_and(|identity| identity.pid == pid) {
+                if identities
+                    .get(name)
+                    .is_some_and(|identity| identity.pid == pid)
+                {
                     identities.remove(name);
                 }
             }
@@ -547,7 +550,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_recycled_pid_stays_out_of_the_cleanup_set() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let pid = child.id();
         let birth = crate::resource_guard::process_birth(pid).expect("a running process");
         assert!(group_still_ours(pid, Some(birth)));
@@ -558,7 +564,10 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(crate::resource_guard::process_birth(pid), None);
-        assert!(group_still_ours(pid, Some(birth)), "an exited leader's group is ours");
+        assert!(
+            group_still_ours(pid, Some(birth)),
+            "an exited leader's group is ours"
+        );
     }
 
     #[test]

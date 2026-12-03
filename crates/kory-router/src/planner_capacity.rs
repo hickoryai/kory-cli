@@ -862,8 +862,7 @@ async fn fill_slots(
              source-conflict, dependency and disk-floor. Breadth is always permitted: \
              depth-first ordering never leaves a slot empty. This is capacity wake {} of {}; \
              after that the router admits and starts the unheld candidates itself.",
-            ordinal,
-            timing.auto_admit_after_wakes
+            ordinal, timing.auto_admit_after_wakes
         ));
         text
     } else {

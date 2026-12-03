@@ -316,7 +316,11 @@ pub fn session_state(
     let Some(work) = run.and_then(|run| run.works.get(&identity.work_id)) else {
         return SessionState::Unknown;
     };
-    match work.attempt.as_ref().filter(|a| a.id == identity.attempt_id) {
+    match work
+        .attempt
+        .as_ref()
+        .filter(|a| a.id == identity.attempt_id)
+    {
         Some(attempt) if !attempt.ended => SessionState::Live,
         // Between turns: the router may still resume this attempt, or the
         // parent send its review's corrections to the same child.
@@ -353,9 +357,12 @@ pub fn session_census(shared: &Shared, sid: &str) -> Vec<SessionCensusEntry> {
             process_key: d.process_key.0.clone(),
             downstream_sid: d.downstream_sid.clone(),
             dedicated: dedicated.contains(&d.process_key),
-            process: identities.get(&d.process_key.0).copied().filter(|identity| {
-                crate::resource_guard::process_birth(identity.pid) == Some(identity.birth)
-            }),
+            process: identities
+                .get(&d.process_key.0)
+                .copied()
+                .filter(|identity| {
+                    crate::resource_guard::process_birth(identity.pid) == Some(identity.birth)
+                }),
             state: session_state(run.as_ref(), d.planner.as_ref()),
         })
         .collect::<Vec<_>>();

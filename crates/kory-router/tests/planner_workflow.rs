@@ -180,8 +180,8 @@ fn ended_sessions_are_closed_one_at_a_time_and_the_census_names_the_rest() {
         adapter.0.clone(),
         kory_router::transport::ProcessIdentity { pid: me, birth },
     );
-    let delegate = |downstream: &str, planner: Option<(&str, &str)>| {
-        kory_router::session::LiveDelegate {
+    let delegate =
+        |downstream: &str, planner: Option<(&str, &str)>| kory_router::session::LiveDelegate {
             resume_args: None,
             parent_sid: SID.into(),
             process_key: adapter.clone(),
@@ -197,12 +197,20 @@ fn ended_sessions_are_closed_one_at_a_time_and_the_census_names_the_rest() {
             }),
             worker_token: None,
             turns: 1,
-        }
-    };
+        };
     shared.live_delegates.lock().unwrap().extend([
-        ("d-sibling".to_string(), delegate("s1", Some(("sibling", "attempt-sibling")))),
-        ("d-fenced".to_string(), delegate("s2", Some(("fenced", "attempt-old")))),
-        ("d-unknown".to_string(), delegate("s3", Some(("not-in-this-run", "a")))),
+        (
+            "d-sibling".to_string(),
+            delegate("s1", Some(("sibling", "attempt-sibling"))),
+        ),
+        (
+            "d-fenced".to_string(),
+            delegate("s2", Some(("fenced", "attempt-old"))),
+        ),
+        (
+            "d-unknown".to_string(),
+            delegate("s3", Some(("not-in-this-run", "a"))),
+        ),
         ("d-ordinary".to_string(), delegate("s4", None)),
     ]);
     let states = || {
@@ -222,14 +230,15 @@ fn ended_sessions_are_closed_one_at_a_time_and_the_census_names_the_rest() {
     );
     let census = session_census(shared, SID);
     assert!(
-        census
-            .iter()
-            .all(|entry| entry.process
-                == Some(kory_router::transport::ProcessIdentity { pid: me, birth })),
+        census.iter().all(|entry| entry.process
+            == Some(kory_router::transport::ProcessIdentity { pid: me, birth })),
         "every session names its adapter's exact process"
     );
 
-    assert_eq!(dispose_ended_sessions(shared, SID), vec!["d-fenced".to_string()]);
+    assert_eq!(
+        dispose_ended_sessions(shared, SID),
+        vec!["d-fenced".to_string()]
+    );
     assert_eq!(
         states(),
         vec![
@@ -239,15 +248,25 @@ fn ended_sessions_are_closed_one_at_a_time_and_the_census_names_the_rest() {
         ],
         "after the batch the census is exactly the live sessions plus the unattributed one"
     );
-    assert!(shared.with_session(SID, |_| ()).is_some(), "the parent stays");
+    assert!(
+        shared.with_session(SID, |_| ()).is_some(),
+        "the parent stays"
+    );
     assert!(dispose_ended_sessions(shared, SID).is_empty());
 
     // A recorded PID whose start identity changed is not reported as this adapter.
     shared.process_identities.lock().unwrap().insert(
         adapter.0.clone(),
-        kory_router::transport::ProcessIdentity { pid: me, birth: birth.wrapping_add(1) },
+        kory_router::transport::ProcessIdentity {
+            pid: me,
+            birth: birth.wrapping_add(1),
+        },
     );
-    assert!(session_census(shared, SID).iter().all(|entry| entry.process.is_none()));
+    assert!(
+        session_census(shared, SID)
+            .iter()
+            .all(|entry| entry.process.is_none())
+    );
 }
 
 fn authorize(shared: &Arc<Shared>) {
@@ -3071,32 +3090,52 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
             },
         )
     };
-    let version =
-        || planner_workflow::load(&shared, SID).unwrap().unwrap().works["work-1"]
+    let version = || {
+        planner_workflow::load(&shared, SID).unwrap().unwrap().works["work-1"]
             .spec
-            .completion_contract_version;
+            .completion_contract_version
+    };
     // The work becomes v2 on a v2 lease, as the live works did.
     write_receipt(None);
-    planner_workflow::begin_work(&shared, SID, "work-1").await.unwrap();
+    planner_workflow::begin_work(&shared, SID, "work-1")
+        .await
+        .unwrap();
     interrupt();
     write_receipt(Some(2));
-    planner_workflow::begin_work(&shared, SID, "work-1").await.unwrap();
+    planner_workflow::begin_work(&shared, SID, "work-1")
+        .await
+        .unwrap();
     interrupt();
     assert_eq!(version(), Some(2));
 
     // Negative control: without a lease that holds it, v1 is still refused.
     let error = reconcile("before-refusal", Some(1)).await.unwrap_err();
-    assert!(error.contains("cannot change the admitted completion contract version"), "{error}");
+    assert!(
+        error.contains("cannot change the admitted completion contract version"),
+        "{error}"
+    );
 
     // The same lease now holds v1: the allocator refuses and records it.
     write_receipt(Some(1));
     let error = planner_workflow::begin_work(&shared, SID, "work-1")
         .await
         .unwrap_err();
-    assert!(error.contains("cannot change an explicit completion contract"), "{error}");
+    assert!(
+        error.contains("cannot change an explicit completion contract"),
+        "{error}"
+    );
     let run = planner_workflow::load(&shared, SID).unwrap().unwrap();
-    assert_eq!(run.works["work-1"].reconciliation.lease_contract_version, Some(1));
-    assert!(run.works["work-1"].reason.as_deref().unwrap().contains("reconcile it under that version"));
+    assert_eq!(
+        run.works["work-1"].reconciliation.lease_contract_version,
+        Some(1)
+    );
+    assert!(
+        run.works["work-1"]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("reconcile it under that version")
+    );
 
     // A version-less reconcile restates the admitted v2 instead of being refused.
     reconcile("restate", None).await.unwrap();
@@ -3121,7 +3160,10 @@ async fn reconcile_restates_a_work_under_its_existing_lease_contract_and_dispatc
     assert_eq!(dispatched.lease, "stable");
     let run = planner_workflow::load(&shared, SID).unwrap().unwrap();
     assert_eq!(run.works["work-1"].status, WorkStatus::Running);
-    assert_eq!(run.works["work-1"].reconciliation.lease_contract_version, None);
+    assert_eq!(
+        run.works["work-1"].reconciliation.lease_contract_version,
+        None
+    );
 }
 
 #[tokio::test]
@@ -5435,7 +5477,14 @@ async fn a_pending_capacity_wake_follows_the_current_runnable_snapshot() {
     let f = fixture(|cfg| capacity_host(cfg, script, 100, 100_000));
     let shared = &f.shared;
     authorize(shared);
-    let ids = ["runnable", "accepted", "paused", "blocked-dep", "ci-pending", "ci-failed"];
+    let ids = [
+        "runnable",
+        "accepted",
+        "paused",
+        "blocked-dep",
+        "ci-pending",
+        "ci-failed",
+    ];
     for (i, id) in ids.iter().enumerate() {
         admit(
             shared,
@@ -5493,7 +5542,10 @@ async fn a_pending_capacity_wake_follows_the_current_runnable_snapshot() {
         vec!["ci-failed".to_string(), "runnable".to_string()],
         "accepted, paused, dependency-blocked and fresh pending-CI work are not filler"
     );
-    assert_eq!(custody_awaiting_reconciliation(&run), vec!["accepted".to_string()]);
+    assert_eq!(
+        custody_awaiting_reconciliation(&run),
+        vec!["accepted".to_string()]
+    );
     // Negative control: once the observation is stale, its wait is actionable again.
     assert!(awaiting_reconciliation(&run, last + 61 + 121).contains(&"ci-pending".to_string()));
 
@@ -5501,10 +5553,26 @@ async fn a_pending_capacity_wake_follows_the_current_runnable_snapshot() {
     let wakes = wakes_with(shared, "capacity:");
     assert_eq!(wakes.len(), 1);
     let (wake_id, first) = wakes[0].clone();
-    assert!(first.reason.contains("2 work(s) wait only"), "{}", first.reason);
-    assert!(first.reason.contains("ci-failed, runnable"), "{}", first.reason);
-    assert!(first.reason.contains("accepted work(s)"), "{}", first.reason);
-    let counted = planner_workflow::load(shared, SID).unwrap().unwrap().capacity.unfilled_wakes;
+    assert!(
+        first.reason.contains("2 work(s) wait only"),
+        "{}",
+        first.reason
+    );
+    assert!(
+        first.reason.contains("ci-failed, runnable"),
+        "{}",
+        first.reason
+    );
+    assert!(
+        first.reason.contains("accepted work(s)"),
+        "{}",
+        first.reason
+    );
+    let counted = planner_workflow::load(shared, SID)
+        .unwrap()
+        .unwrap()
+        .capacity
+        .unfilled_wakes;
 
     // An identical snapshot coalesces into the same wake.
     tick(shared, last + 70).await;
@@ -5514,7 +5582,11 @@ async fn a_pending_capacity_wake_follows_the_current_runnable_snapshot() {
 
     // Reconciling the runnable work changes the pending wake in place.
     planner_workflow::mutate(shared, SID, |run| {
-        run.works.get_mut("runnable").unwrap().reconciliation.required = false;
+        run.works
+            .get_mut("runnable")
+            .unwrap()
+            .reconciliation
+            .required = false;
         Ok(())
     })
     .unwrap();
@@ -5522,10 +5594,21 @@ async fn a_pending_capacity_wake_follows_the_current_runnable_snapshot() {
     let wakes = wakes_with(shared, "capacity:");
     assert_eq!(wakes.len(), 1, "a refresh is not a new wake");
     assert_eq!(wakes[0].0, wake_id);
-    assert!(wakes[0].1.reason.contains("1 work(s) wait only"), "{}", wakes[0].1.reason);
-    assert!(!wakes[0].1.reason.contains("runnable"), "{}", wakes[0].1.reason);
+    assert!(
+        wakes[0].1.reason.contains("1 work(s) wait only"),
+        "{}",
+        wakes[0].1.reason
+    );
+    assert!(
+        !wakes[0].1.reason.contains("runnable"),
+        "{}",
+        wakes[0].1.reason
+    );
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert_eq!(run.capacity.unfilled_wakes, counted, "a refresh does not count as another wake");
+    assert_eq!(
+        run.capacity.unfilled_wakes, counted,
+        "a refresh does not count as another wake"
+    );
 }
 
 #[tokio::test]
@@ -8787,7 +8870,13 @@ async fn reconcile_accepts_source_past_a_rejected_artifact_or_descending_from_an
         git(path, &["reset", "--quiet", "--hard", revision]);
         git(
             path,
-            &["push", "--quiet", "--force", "origin", &format!("HEAD:{branch}")],
+            &[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                &format!("HEAD:{branch}"),
+            ],
         );
     };
     let reconcile = |key: &str, source_revision: String| {
@@ -8832,8 +8921,14 @@ async fn reconcile_accepts_source_past_a_rejected_artifact_or_descending_from_an
     reconcile("accepted-carried", merged.clone()).await.unwrap();
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let work = &run.works[&spec.work_id];
-    assert_eq!(work.reconciliation.source_revision.as_deref(), Some(merged.as_str()));
-    assert!(work.artifact.is_none(), "the new head needs its own fresh artifact");
+    assert_eq!(
+        work.reconciliation.source_revision.as_deref(),
+        Some(merged.as_str())
+    );
+    assert!(
+        work.artifact.is_none(),
+        "the new head needs its own fresh artifact"
+    );
     assert_eq!(run.releases.len(), 1, "custody history is kept");
     planner_workflow::begin_work(&f.shared, SID, &spec.work_id)
         .await

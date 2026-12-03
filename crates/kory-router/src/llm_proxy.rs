@@ -2972,8 +2972,8 @@ agents:
             runtime: shared.llm_proxy.clone(),
             shared,
         };
-        let token = state.runtime.token_by_key.lock().unwrap()[&ProcessKey("claude@test".into())]
-            .clone();
+        let token =
+            state.runtime.token_by_key.lock().unwrap()[&ProcessKey("claude@test".into())].clone();
         let body = json!({"model":"opus", "messages":[{"role":"user","content":"hello"}]});
         let send = || {
             let request = Request::builder()
