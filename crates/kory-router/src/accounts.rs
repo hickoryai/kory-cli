@@ -1027,13 +1027,30 @@ pub(crate) async fn ask(
     title: &str,
     options: &[String],
 ) -> Result<Option<String>, AcpError> {
+    ask_described(shared, sid, title, options, &[]).await
+}
+
+/// `ask` with a hint per option (matched by position, empty for none), shown beside its label.
+pub(crate) async fn ask_described(
+    shared: &Arc<Shared>,
+    sid: &str,
+    title: &str,
+    options: &[String],
+    hints: &[String],
+) -> Result<Option<String>, AcpError> {
     let mut property = StringPropertySchema::new().title(title.to_string());
     if !options.is_empty() {
         property = property.one_of(
             options
                 .iter()
                 .enumerate()
-                .map(|(i, label)| EnumOption::new((i + 1).to_string(), label.clone()))
+                .map(|(i, label)| {
+                    let option = EnumOption::new((i + 1).to_string(), label.clone());
+                    match hints.get(i).filter(|hint| !hint.is_empty()) {
+                        Some(hint) => option.description(hint.clone()),
+                        None => option,
+                    }
+                })
                 .collect::<Vec<_>>(),
         );
     }

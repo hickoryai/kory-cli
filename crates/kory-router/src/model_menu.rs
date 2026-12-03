@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::Error as AcpError;
+use serde_json::Value;
 
-use crate::accounts::{ask, emit};
+use crate::accounts::{ask_described, emit};
 use crate::candidate::{CandidateId, EffortLevel, RequiredCaps, TaskClass};
 use crate::config::{AgentConfig, PlannerDifficulty, PlannerPhase};
 use crate::session::{
@@ -21,10 +22,49 @@ const CANCEL: &str = "Cancel";
 
 #[derive(Clone, Debug)]
 pub enum ModelMenu {
-    Accounts,
-    Families { agent_name: String },
-    Versions { agent_name: String, family: String },
+    Companies,
+    Models { provider: String },
+    Accounts { provider: String, family: String },
     Effort,
+}
+
+#[derive(Clone, Debug)]
+enum MenuAction {
+    Go(ModelMenu),
+    Back,
+    Cancel,
+    Automatic,
+    Apply {
+        candidate: CandidateId,
+        version_request: Option<String>,
+    },
+    Effort(EffortLevel),
+}
+
+#[derive(Clone, Debug)]
+struct MenuItem {
+    label: String,
+    name: String,
+    hint: String,
+    enabled: bool,
+    action: MenuAction,
+}
+
+impl MenuItem {
+    fn new(name: String, hint: String, enabled: bool, action: MenuAction) -> Self {
+        let label = if enabled {
+            name.clone()
+        } else {
+            format!("⏸ {name}")
+        };
+        Self {
+            label,
+            name,
+            hint,
+            enabled,
+            action,
+        }
+    }
 }
 
 pub type ModelMenus = Mutex<HashMap<String, ModelMenu>>;
@@ -124,7 +164,7 @@ async fn dispatch(
     }
 
     let mut state = if command == "/model" || command.starts_with("/model ") {
-        ModelMenu::Accounts
+        ModelMenu::Companies
     } else if command == "/effort" || command.starts_with("/effort ") {
         ModelMenu::Effort
     } else {
@@ -134,25 +174,24 @@ async fn dispatch(
             .unwrap()
             .get(sid)
             .cloned()
-            .unwrap_or(ModelMenu::Accounts)
+            .unwrap_or(ModelMenu::Companies)
     };
 
     let mut typed_choice = command.parse::<usize>().ok();
     if command == "/back" {
         state = match state {
-            ModelMenu::Versions { agent_name, .. } => ModelMenu::Families { agent_name },
-            ModelMenu::Families { .. } | ModelMenu::Accounts => ModelMenu::Accounts,
             ModelMenu::Effort => {
                 cancel(shared, sid);
                 emit(shared, sid, "Selection cancelled.");
                 return Ok(());
             }
+            other => parent(&other),
         };
     }
 
     loop {
-        let (title, options) = render_menu(shared, sid, &state);
-        if options.is_empty() {
+        let (title, items) = build_menu(shared, sid, &state);
+        if items.is_empty() {
             cancel(shared, sid);
             emit(shared, sid, &title);
             return Ok(());
@@ -161,17 +200,22 @@ async fn dispatch(
         let choice = match typed_choice.take() {
             Some(c) => c,
             None if structured => {
-                let Some(value) = ask(shared, sid, &title, &options).await? else {
+                let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
+                let hints: Vec<String> = items.iter().map(|item| item.hint.clone()).collect();
+                let Some(value) = ask_described(shared, sid, &title, &labels, &hints).await? else {
                     cancel(shared, sid);
                     return Ok(());
                 };
                 value.parse().unwrap_or(0)
             }
             None => {
-                let numbered = options
+                let numbered = items
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| format!("{}. {s}", i + 1))
+                    .map(|(i, item)| match item.hint.as_str() {
+                        "" => format!("{}. {}", i + 1, item.label),
+                        hint => format!("{}. {} {hint}", i + 1, item.label),
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 emit(
@@ -188,81 +232,74 @@ async fn dispatch(
             }
         };
 
-        match state.clone() {
-            ModelMenu::Accounts => {
-                let accounts = ordered_accounts(shared);
-                if choice >= 1 && choice <= accounts.len() {
-                    state = ModelMenu::Families {
-                        agent_name: accounts[choice - 1].name.clone(),
-                    };
-                } else if choice == accounts.len() + 1 {
-                    cancel(shared, sid);
-                    return apply_automatic_model(shared, sid);
-                } else {
-                    cancel(shared, sid);
-                    return Ok(());
-                }
-            }
-            ModelMenu::Families { agent_name } => {
-                let Some(agent) = shared
-                    .agent_configs()
-                    .into_iter()
-                    .find(|a| a.name == agent_name)
-                else {
-                    state = ModelMenu::Accounts;
-                    continue;
-                };
-                let families = families_for_agent(&agent);
-                if choice >= 1 && choice <= families.len() {
-                    state = ModelMenu::Versions {
-                        agent_name,
-                        family: families[choice - 1].clone(),
-                    };
-                } else {
-                    state = ModelMenu::Accounts;
-                }
-            }
-            ModelMenu::Versions { agent_name, family } => {
-                let Some(agent) = shared
-                    .agent_configs()
-                    .into_iter()
-                    .find(|a| a.name == agent_name)
-                else {
-                    state = ModelMenu::Accounts;
-                    continue;
-                };
-                let versions = versions_for_family(&agent, &family);
-                if choice >= 1 && choice <= versions.len() {
-                    cancel(shared, sid);
-                    let picked = &versions[choice - 1];
-                    return apply_candidate_selection(
-                        shared,
-                        sid,
-                        picked.candidate.clone(),
-                        picked.version_request.clone(),
-                        "selected via /model",
-                    );
-                } else {
-                    state = ModelMenu::Families { agent_name };
-                }
-            }
-            ModelMenu::Effort => {
-                let levels = effort_choices_for_session(shared, sid);
+        let Some(item) = choice
+            .checked_sub(1)
+            .and_then(|index| items.get(index))
+            .cloned()
+        else {
+            cancel(shared, sid);
+            return Ok(());
+        };
+        if !item.enabled {
+            emit(
+                shared,
+                sid,
+                &format!("{} is cordoned: no account has headroom for it.", item.name),
+            );
+            continue;
+        }
+        match item.action {
+            MenuAction::Go(next) => state = next,
+            MenuAction::Back => state = parent(&state),
+            MenuAction::Cancel => {
                 cancel(shared, sid);
-                if choice >= 1 && choice <= levels.len() {
-                    return apply_effort_level(shared, sid, levels[choice - 1]);
-                }
                 return Ok(());
+            }
+            MenuAction::Automatic => {
+                cancel(shared, sid);
+                return apply_automatic_model(shared, sid);
+            }
+            MenuAction::Apply {
+                candidate,
+                version_request,
+            } => {
+                cancel(shared, sid);
+                return apply_candidate_selection(
+                    shared,
+                    sid,
+                    candidate,
+                    version_request,
+                    "selected via /model",
+                );
+            }
+            MenuAction::Effort(level) => {
+                cancel(shared, sid);
+                return apply_effort_level(shared, sid, level);
             }
         }
     }
 }
 
-fn render_menu(shared: &Arc<Shared>, sid: &str, state: &ModelMenu) -> (String, Vec<String>) {
-    let (active_cand, active_ver, active_effort) = active_selection(shared, sid);
+/// The menu one level up: company → model → account.
+fn parent(state: &ModelMenu) -> ModelMenu {
     match state {
-        ModelMenu::Accounts => {
-            let accounts = ordered_accounts(shared);
+        ModelMenu::Accounts { provider, .. } => ModelMenu::Models {
+            provider: provider.clone(),
+        },
+        ModelMenu::Models { .. } | ModelMenu::Companies | ModelMenu::Effort => ModelMenu::Companies,
+    }
+}
+
+/// The title and options of a `/model` or `/effort` step. A paused option is shown with the
+/// pause icon and cannot be chosen: nothing beneath it has headroom.
+fn build_menu(shared: &Arc<Shared>, sid: &str, state: &ModelMenu) -> (String, Vec<MenuItem>) {
+    let (active_cand, active_ver, active_effort) = active_selection(shared, sid);
+    let rows = account_rows(shared);
+    let accounts = ordered_accounts(shared);
+    let available = |agent: &AgentConfig| !rows.get(&agent.name).is_some_and(|row| row.unavailable);
+    let mut items = Vec::new();
+    match state {
+        ModelMenu::Companies => {
             if accounts.is_empty() {
                 return (
                     "No provider accounts configured yet. Run `/login` or `kory configure` to add one."
@@ -270,98 +307,162 @@ fn render_menu(shared: &Arc<Shared>, sid: &str, state: &ModelMenu) -> (String, V
                     Vec::new(),
                 );
             }
-            let current_summary = match &active_cand {
-                Some(cand) => describe_candidate(shared, cand, active_ver.as_deref()),
-                None => "automatic".to_string(),
-            };
-            let mut options: Vec<String> = accounts
+            let current_company = active_cand.as_ref().and_then(|cand| {
+                accounts
+                    .iter()
+                    .find(|a| a.name == cand.agent)
+                    .map(company_of)
+            });
+            let mut companies: Vec<String> = Vec::new();
+            for agent in &accounts {
+                let company = company_of(agent);
+                if !companies.contains(&company) {
+                    companies.push(company);
+                }
+            }
+            for company in companies {
+                let members: Vec<&AgentConfig> = accounts
+                    .iter()
+                    .filter(|a| company_of(a) == company)
+                    .collect();
+                let enabled = members.iter().any(|a| available(a));
+                let label = if current_company.as_deref() == Some(company.as_str()) {
+                    format!("{company} (current)")
+                } else {
+                    company.clone()
+                };
+                items.push(MenuItem::new(
+                    label,
+                    String::new(),
+                    enabled,
+                    MenuAction::Go(ModelMenu::Models { provider: company }),
+                ));
+            }
+            items.push(MenuItem::new(
+                AUTOMATIC.to_string(),
+                String::new(),
+                true,
+                MenuAction::Automatic,
+            ));
+            items.push(MenuItem::new(
+                CANCEL.to_string(),
+                String::new(),
+                true,
+                MenuAction::Cancel,
+            ));
+            ("Select a provider".to_string(), items)
+        }
+        ModelMenu::Models { provider } => {
+            let members: Vec<&AgentConfig> = accounts
                 .iter()
-                .map(|agent| {
-                    let base = account_display(agent);
-                    if active_cand.as_ref().is_some_and(|c| c.agent == agent.name) {
-                        format!("{base} · active")
+                .filter(|a| company_of(a) == *provider)
+                .collect();
+            let mut families: Vec<String> = Vec::new();
+            for agent in &members {
+                for family in families_for_agent(agent) {
+                    if !families.iter().any(|f| f.eq_ignore_ascii_case(&family)) {
+                        families.push(family);
+                    }
+                }
+            }
+            let current_family = active_cand.as_ref().and_then(|cand| {
+                accounts
+                    .iter()
+                    .find(|a| a.name == cand.agent)
+                    .and_then(|agent| {
+                        agent
+                            .models
+                            .iter()
+                            .find(|m| m.id == cand.model)
+                            .map(|m| m.family.clone().unwrap_or_else(|| m.id.clone()))
+                    })
+            });
+            for family in families {
+                let serving: Vec<&&AgentConfig> = members
+                    .iter()
+                    .filter(|a| {
+                        families_for_agent(a)
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&family))
+                    })
+                    .collect();
+                let enabled = serving.iter().any(|a| available(a));
+                let label = if current_family
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&family))
+                {
+                    format!("{family} (current)")
+                } else {
+                    family.clone()
+                };
+                items.push(MenuItem::new(
+                    label,
+                    String::new(),
+                    enabled,
+                    MenuAction::Go(ModelMenu::Accounts {
+                        provider: provider.clone(),
+                        family,
+                    }),
+                ));
+            }
+            items.push(MenuItem::new(
+                BACK.to_string(),
+                String::new(),
+                true,
+                MenuAction::Back,
+            ));
+            (format!("Select a {provider} model"), items)
+        }
+        ModelMenu::Accounts { provider, family } => {
+            for agent in accounts.iter().filter(|a| company_of(a) == *provider) {
+                if !families_for_agent(agent)
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(family))
+                {
+                    continue;
+                }
+                let name = account_display(agent);
+                let plan = rows
+                    .get(&agent.name)
+                    .and_then(|row| row.plan.as_deref())
+                    .map(|plan| format!(" ({plan})"))
+                    .unwrap_or_default();
+                let hint = rows
+                    .get(&agent.name)
+                    .and_then(|row| row.usage.clone())
+                    .unwrap_or_default();
+                let versions = versions_for_family(agent, family);
+                for version in &versions {
+                    let base = if versions.len() > 1 {
+                        format!("{name}{plan} · {}", version.label)
+                    } else {
+                        format!("{name}{plan}")
+                    };
+                    let current = active_cand.as_ref() == Some(&version.candidate)
+                        && active_ver.as_deref() == version.version_request.as_deref();
+                    let label = if current {
+                        format!("{base} (current)")
                     } else {
                         base
-                    }
-                })
-                .collect();
-            options.push(AUTOMATIC.to_string());
-            options.push(CANCEL.to_string());
-            (
-                format!("Select an account (current: {current_summary})"),
-                options,
-            )
-        }
-        ModelMenu::Families { agent_name } => {
-            let Some(agent) = shared
-                .agent_configs()
-                .into_iter()
-                .find(|a| &a.name == agent_name)
-            else {
-                return ("Account is no longer available.".to_string(), Vec::new());
-            };
-            let families = families_for_agent(&agent);
-            if families.is_empty() {
-                return (
-                    format!("No models declared for {}.", account_display(&agent)),
-                    vec![BACK.to_string()],
-                );
+                    };
+                    items.push(MenuItem::new(
+                        label,
+                        hint.clone(),
+                        available(agent),
+                        MenuAction::Apply {
+                            candidate: version.candidate.clone(),
+                            version_request: version.version_request.clone(),
+                        },
+                    ));
+                }
             }
-            let active_family = active_cand.as_ref().and_then(|c| {
-                (c.agent == agent.name).then(|| {
-                    agent
-                        .models
-                        .iter()
-                        .find(|m| m.id == c.model)
-                        .and_then(|m| m.family.clone())
-                        .unwrap_or_else(|| c.model.clone())
-                })
-            });
-            let mut options: Vec<String> = families
-                .iter()
-                .map(|fam| {
-                    if active_family
-                        .as_deref()
-                        .is_some_and(|af| af.eq_ignore_ascii_case(fam))
-                    {
-                        format!("{fam} (current)")
-                    } else {
-                        fam.clone()
-                    }
-                })
-                .collect();
-            options.push(BACK.to_string());
-            (
-                format!("Select model family on {}", account_display(&agent)),
-                options,
-            )
-        }
-        ModelMenu::Versions { agent_name, family } => {
-            let Some(agent) = shared
-                .agent_configs()
-                .into_iter()
-                .find(|a| &a.name == agent_name)
-            else {
-                return ("Account is no longer available.".to_string(), Vec::new());
-            };
-            let versions = versions_for_family(&agent, family);
-            let mut options: Vec<String> = versions
-                .iter()
-                .map(|v| {
-                    let is_current = active_cand.as_ref() == Some(&v.candidate)
-                        && active_ver.as_deref() == v.version_request.as_deref();
-                    if is_current {
-                        format!("{} (current)", v.label)
-                    } else {
-                        v.label.clone()
-                    }
-                })
-                .collect();
-            options.push(BACK.to_string());
-            (
-                format!("Select {family} version on {}", account_display(&agent)),
-                options,
-            )
+            items.push(MenuItem::new(
+                BACK.to_string(),
+                String::new(),
+                true,
+                MenuAction::Back,
+            ));
+            (format!("Select a {provider} {family} account"), items)
         }
         ModelMenu::Effort => {
             let effective_model = effective_session_model(shared, sid);
@@ -373,28 +474,35 @@ fn render_menu(shared: &Arc<Shared>, sid: &str, state: &ModelMenu) -> (String, V
                 (None, None) => "automatic".to_string(),
             };
             let current_level = active_effort.unwrap_or(EffortLevel::Auto);
-            let levels = effort_choices_for_session(shared, sid);
-            let mut options: Vec<String> = levels
-                .iter()
-                .map(|level| {
-                    let base = match level {
-                        EffortLevel::Auto => "auto (automatic)".to_string(),
-                        other => other.as_str().to_string(),
-                    };
-                    if *level == current_level {
-                        format!("{base} · current")
-                    } else {
-                        base
-                    }
-                })
-                .collect();
-            options.push(CANCEL.to_string());
+            for level in effort_choices_for_session(shared, sid) {
+                let base = match level {
+                    EffortLevel::Auto => "auto (automatic)".to_string(),
+                    other => other.as_str().to_string(),
+                };
+                let label = if level == current_level {
+                    format!("{base} · current")
+                } else {
+                    base
+                };
+                items.push(MenuItem::new(
+                    label,
+                    String::new(),
+                    true,
+                    MenuAction::Effort(level),
+                ));
+            }
+            items.push(MenuItem::new(
+                CANCEL.to_string(),
+                String::new(),
+                true,
+                MenuAction::Cancel,
+            ));
             (
                 format!(
                     "Select effort for {model_label} (current: {})",
                     current_level.as_str()
                 ),
-                options,
+                items,
             )
         }
     }
@@ -784,6 +892,63 @@ fn account_display(agent: &AgentConfig) -> String {
     format!("{provider}: {label}")
 }
 
+/// An account's `/model` row, read from the same status the goose header draws: its plan, whether
+/// routing has cordoned it, and its usage as `(29%/97%)`.
+struct AccountRow {
+    plan: Option<String>,
+    unavailable: bool,
+    usage: Option<String>,
+}
+
+fn account_rows(shared: &Arc<Shared>) -> HashMap<String, AccountRow> {
+    let status = crate::account_usage::status(&shared.cfg);
+    status["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.to_string();
+            let routing = &entry["routing"];
+            let unavailable = routing["available"] == false;
+            let row = AccountRow {
+                plan: entry["plan"].as_str().map(str::to_string),
+                unavailable,
+                usage: usage_figures(entry).map(|figures| format!("({figures})")),
+            };
+            Some((id, row))
+        })
+        .collect()
+}
+
+fn usage_figures(entry: &Value) -> Option<String> {
+    let window = entry["usage"]["windows"]
+        .as_array()?
+        .iter()
+        .filter(|w| {
+            w["scope"].is_null()
+                && w["id"] != "weekly_scoped"
+                && w["percent"].as_i64().is_some_and(|p| p >= 0)
+                && matches!(w["reserveKind"].as_str(), Some("session" | "weekly"))
+        })
+        .max_by_key(|w| {
+            (
+                w["reserveKind"] == "session",
+                w["percent"].as_i64().unwrap_or_default(),
+            )
+        })?;
+    let percent = window["percent"].as_i64()?;
+    let reserve = match window["reserveKind"].as_str() {
+        Some("session") => entry["reserveCapacity"]["session"].as_f64(),
+        _ => entry["reserveCapacity"]["weekly"].as_f64(),
+    };
+    Some(
+        match reserve.filter(|r| r.is_finite() && *r > 0.0 && *r <= 100.0) {
+            Some(reserve) => format!("{percent}%/{}%", 100.0 - reserve),
+            None => format!("{percent}%"),
+        },
+    )
+}
+
 fn families_for_agent(agent: &AgentConfig) -> Vec<String> {
     let mut seen: Vec<(String, u32, usize)> = Vec::new();
     for (idx, model) in agent.models.iter().enumerate() {
@@ -863,4 +1028,11 @@ fn describe_candidate(
             .unwrap_or_else(|| model.id.clone())
     };
     format!("{account} · {model_part}")
+}
+
+/// The company an account belongs to, as `/model` groups it: claude, codex, gemini, and so on.
+fn company_of(agent: &AgentConfig) -> String {
+    crate::accounts::provider(agent)
+        .unwrap_or("account")
+        .to_string()
 }
