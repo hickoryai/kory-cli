@@ -185,6 +185,8 @@ struct Display {
     markdown: MarkdownBuffer,
     thinking_block: output::ThinkingBlock,
     in_burst: bool,
+    /// A 🌱 reply is open across the burst's messages, which arrive a few words at a time.
+    reply_open: bool,
     debug: bool,
 }
 
@@ -211,6 +213,7 @@ impl Display {
             markdown: MarkdownBuffer::new(),
             thinking_block: output::ThinkingBlock::default(),
             in_burst: false,
+            reply_open: false,
             debug,
         }
     }
@@ -236,7 +239,7 @@ impl Display {
             (&mut self.markdown, &mut self.thinking_block, self.debug);
         // Text after the last line end has not gone out yet: a tool-call line must end it.
         let line_start = self.partial.is_empty();
-        let text = output::capture_output_after(line_start, || {
+        let text = output::capture_output_continuing(line_start, &mut self.reply_open, || {
             output::render_message_streaming(message, markdown, thinking_block, debug)
         });
         self.emit(text, false);
@@ -247,12 +250,14 @@ impl Display {
             return;
         }
         let (markdown, thinking_block) = (&mut self.markdown, &mut self.thinking_block);
-        let tail = output::capture_output(|| {
+        let line_start = self.partial.is_empty();
+        let tail = output::capture_output_continuing(line_start, &mut self.reply_open, || {
             thinking_block.close();
             output::flush_markdown_buffer_current_theme(markdown);
         });
         self.emit(tail, true);
         self.in_burst = false;
+        self.reply_open = false;
         self.thinking_block = output::ThinkingBlock::default();
     }
 
@@ -328,6 +333,31 @@ mod tests {
         assert_eq!(
             printed_text(&mut display, &printed),
             "held line\npartial line\ntail"
+        );
+    }
+
+    #[test]
+    fn a_burst_streamed_word_by_word_is_one_reply_entry() {
+        let (mut display, printed) = display();
+        display.resume();
+        for word in [
+            "I",
+            "'ll",
+            " use",
+            " the",
+            " integrate",
+            "-plan",
+            " workflow",
+            ".",
+        ] {
+            display.render(&Message::assistant().with_text(word));
+        }
+        display.finish();
+        let text = printed_text(&mut display, &printed);
+        assert_eq!(text.matches('🌱').count(), 1, "{text:?}");
+        assert!(
+            text.contains("I'll use the integrate-plan workflow."),
+            "{text:?}"
         );
     }
 

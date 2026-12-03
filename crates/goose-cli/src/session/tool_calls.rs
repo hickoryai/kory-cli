@@ -882,28 +882,6 @@ impl ToolCallsView {
         Self::open_on(calls, OlderCalls::default(), Some(id))
     }
 
-    pub fn open_custom_detail(
-        summary: String,
-        status: CallStatus,
-        body: Vec<String>,
-    ) -> Option<Self> {
-        let call = ToolCall {
-            id: "task-detail".to_string(),
-            name: "task".to_string(),
-            summary,
-            kind: Some("task".to_string()),
-            arguments: None,
-            output: body,
-            error: None,
-            status,
-            notice: false,
-            group_kind: Some(GroupKind::Reply),
-            children: Vec::new(),
-            match_ids: Vec::new(),
-        };
-        Self::open_on(vec![call], OlderCalls::default(), Some("task-detail"))
-    }
-
     pub fn open_history(history: &History, older: Option<Older>, id: Option<&str>) -> Option<Self> {
         let (calls, unmatched) = collect_groups_page(history.messages(), Vec::new());
         let older = OlderCalls {

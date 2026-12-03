@@ -87,6 +87,10 @@ fn routing_status(
     if matches!(auth, AuthAvailability::Unauthenticated { .. }) {
         return serde_json::json!({"available":false,"reason":"authentication","resetsAt":null});
     }
+    if cordon_enabled && let Some(saved) = crate::usage_cache::saved_cordon(agent, now) {
+        return serde_json::json!({"available":false,"reason":"capacity",
+            "resetsAt":epoch_to_timestamp(saved.resets_at)});
+    }
     if !cordon_enabled {
         return serde_json::json!({"available":true,"reason":null,"resetsAt":null});
     }
@@ -1307,6 +1311,48 @@ mod tests {
             "numeric usage unavailable; Gemini exposes no usage meter"
         );
         assert!(provider_order("kimi") < provider_order("gemini"));
+    }
+
+    #[test]
+    fn a_saved_usage_limit_pauses_a_meterless_account_until_it_resets() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("gemini");
+        let login = |email: &str| {
+            std::fs::create_dir_all(dir.join("antigravity-cli")).unwrap();
+            std::fs::write(
+                dir.join("antigravity-cli/antigravity-oauth-token"),
+                format!(r#"{{"token":{{"access_token":"a","refresh_token":"r"}},"id_token_email":"{email}"}}"#),
+            )
+            .unwrap();
+        };
+        login("person@example.test");
+        let agent: AgentConfig = serde_yaml::from_str(&format!(
+            "name: antigravity@one\ncommand: {{type: stdio, command: /opt/bin/agy, env: [{{name: ANTIGRAVITY_GEMINI_DIR, value: {}}}]}}\nmodel_selection: {{type: config-option}}\nmodels: [{{id: gemini-4-neon, cost_rank: 3}}]\n",
+            dir.display()
+        ))
+        .unwrap();
+        let now = SystemTime::now();
+        let status =
+            |now| routing_status(&agent, None, &AuthAvailability::Authenticated, true, now);
+        assert_eq!(status(now)["available"], true);
+
+        let resets = now + std::time::Duration::from_secs(113 * 3600);
+        crate::usage_cache::save_cordon(&agent, resets, "token/usage limit").unwrap();
+        // A shorter reading never shortens it.
+        crate::usage_cache::save_cordon(&agent, now + std::time::Duration::from_secs(60), "x")
+            .unwrap();
+        let paused = status(now);
+        assert_eq!(paused["available"], false, "{paused}");
+        assert_eq!(paused["reason"], "capacity");
+        assert!(paused["resetsAt"].is_string(), "{paused}");
+
+        assert_eq!(
+            status(resets + std::time::Duration::from_secs(1))["available"],
+            true
+        );
+        // Another sign-in in the same directory is another account's quota.
+        login("someone-else@example.test");
+        assert_eq!(status(now)["available"], true);
     }
 
     #[test]

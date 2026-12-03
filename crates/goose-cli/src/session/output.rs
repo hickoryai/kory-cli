@@ -36,17 +36,66 @@ struct Capture {
     line_start: bool,
 }
 
+#[derive(Clone)]
 struct LiveGroup {
     id: String,
     kind: super::history_groups::GroupKind,
     items: Vec<super::history_groups::GroupItem>,
     capture_offset: Option<usize>,
+    started: std::time::Instant,
+    started_at: chrono::DateTime<chrono::Local>,
+}
+
+impl LiveGroup {
+    /// The group's line; finished commands end with when they started and how long they ran.
+    fn line(&self) -> String {
+        use super::history_groups::{aggregate_status, render_group_line, GroupKind};
+        let line = render_group_line(self.kind, &self.items, None, terminal_width());
+        if self.kind == GroupKind::Command
+            && aggregate_status(&self.items) != super::tool_calls::CallStatus::Running
+        {
+            let stamp = command_stamp(self.started_at, self.started.elapsed());
+            format!("{line} {}", style(stamp).dim())
+        } else {
+            line
+        }
+    }
+}
+
+/// `[8:12am, 1m 06s]`: when a command group started, and how long it ran.
+fn command_stamp(started_at: chrono::DateTime<chrono::Local>, ran: Duration) -> String {
+    let secs = ran.as_secs();
+    let ran = match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+    };
+    format!("[{}, {ran}]", started_at.format("%-I:%M%P"))
 }
 
 thread_local! {
     static CAPTURED: RefCell<Option<Capture>> = const { RefCell::new(None) };
     static LIVE_GROUP: RefCell<Option<LiveGroup>> = const { RefCell::new(None) };
     static REPLY_OPEN: RefCell<bool> = const { RefCell::new(false) };
+    /// A finished command group waiting to close the reply that followed it.
+    static REPLY_TRAILER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Visible width of the line being written and of the last line finished, so a trailer can be
+/// set at the end of a reply's last line after it has gone out.
+static LINE_WIDTHS: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+
+fn track_line_widths(text: &str) {
+    let mut widths = LINE_WIDTHS.lock().unwrap();
+    let mut segments = text.split('\n').peekable();
+    while let Some(segment) = segments.next() {
+        let segment = segment.rsplit('\r').next().unwrap_or(segment);
+        widths.0 += measure_text_width(segment);
+        if segments.peek().is_some() {
+            widths.1 = widths.0;
+            widths.0 = 0;
+        }
+    }
 }
 
 /// Whether what this module last wrote to stdout ended its line, so a tool-call line can
@@ -72,6 +121,17 @@ pub fn capture_output(render: impl FnOnce()) -> String {
 /// `capture_output` for output that continues text which `line_start` says ended its line
 /// (or not).
 pub fn capture_output_after(line_start: bool, render: impl FnOnce()) -> String {
+    capture_output_continuing(line_start, &mut false, render)
+}
+
+/// `capture_output_after` for one piece of a stream rendered in several captures:
+/// `reply_open` carries whether a 🌱 reply is already open from one piece to the next, so
+/// a reply streamed word by word stays one entry.
+pub fn capture_output_continuing(
+    line_start: bool,
+    reply_open: &mut bool,
+    render: impl FnOnce(),
+) -> String {
     let outer = CAPTURED.with(|captured| {
         captured.replace(Some(Capture {
             text: String::new(),
@@ -79,10 +139,16 @@ pub fn capture_output_after(line_start: bool, render: impl FnOnce()) -> String {
         }))
     });
     let outer_group = LIVE_GROUP.with(|g| g.replace(None));
-    let outer_reply = REPLY_OPEN.with(|r| r.replace(false));
+    let outer_reply = REPLY_OPEN.with(|r| r.replace(*reply_open));
+    let outer_trailer = REPLY_TRAILER.with(|t| t.replace(None));
     render();
+    // A trailer cannot wait for a later capture: what this one wrote is gone by then.
+    if REPLY_TRAILER.with(|t| t.borrow().is_some()) {
+        set_reply_open(false);
+    }
     finish_live_history_group();
-    REPLY_OPEN.with(|r| *r.borrow_mut() = outer_reply);
+    REPLY_TRAILER.with(|t| *t.borrow_mut() = outer_trailer);
+    *reply_open = REPLY_OPEN.with(|r| r.replace(outer_reply));
     LIVE_GROUP.with(|g| *g.borrow_mut() = outer_group);
     CAPTURED
         .with(|captured| captured.replace(outer))
@@ -105,7 +171,80 @@ fn truncate_capture_to(offset: usize) {
 }
 
 fn set_reply_open(open: bool) {
+    if !open {
+        attach_reply_trailer();
+    }
     REPLY_OPEN.with(|r| *r.borrow_mut() = open);
+}
+
+/// Ends the open reply, so a finished command group waiting on it is written.
+pub fn end_reply() {
+    set_reply_open(false);
+}
+
+/// A reply that starts right after a command group takes the group: its line is erased and
+/// written again, finished, at the end of the reply.
+fn hold_command_group_for_reply() {
+    let group = LIVE_GROUP.with(|g| {
+        let mut borrow = g.borrow_mut();
+        let erasable = borrow.as_ref().is_some_and(|group| {
+            group.kind == super::history_groups::GroupKind::Command
+                && at_line_start()
+                && if is_capturing() {
+                    group.capture_offset.is_some()
+                } else {
+                    std::io::stdout().is_terminal()
+                }
+        });
+        erasable.then(|| borrow.take()).flatten()
+    });
+    let Some(mut group) = group else {
+        return;
+    };
+    for item in &mut group.items {
+        if item.status == super::tool_calls::CallStatus::Running {
+            item.status = super::tool_calls::CallStatus::Done;
+        }
+    }
+    match group.capture_offset.filter(|_| is_capturing()) {
+        Some(offset) => truncate_capture_to(offset),
+        None => {
+            out!("\x1b[1A\r\x1b[2K");
+            LINE_START.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let line = group.line();
+    REPLY_TRAILER.with(|t| *t.borrow_mut() = Some(line));
+}
+
+fn attach_reply_trailer() {
+    let Some(trailer) = REPLY_TRAILER.with(|t| t.borrow_mut().take()) else {
+        return;
+    };
+    if is_capturing() {
+        CAPTURED.with(|captured| {
+            if let Some(capture) = captured.borrow_mut().as_mut() {
+                if capture.text.ends_with('\n') {
+                    capture.text.pop();
+                }
+                capture.text.push_str(&format!(" {trailer}\n"));
+            }
+        });
+        return;
+    }
+    if !at_line_start() {
+        outln!(" {trailer}");
+        return;
+    }
+    let last = LINE_WIDTHS.lock().unwrap().1;
+    let cols = terminal_width().unwrap_or(80).max(1);
+    let col = last % cols;
+    let fits = last > 0 && col + 1 + measure_text_width(&trailer) < cols;
+    if fits {
+        out!("\x1b[1A\r\x1b[{col}C {trailer}\n");
+    } else {
+        outln!("{trailer}");
+    }
 }
 
 fn take_or_set_reply_open() -> bool {
@@ -131,8 +270,7 @@ pub fn finish_live_history_group() {
 
 fn redraw_group_in_place(group: &LiveGroup) {
     let mark = super::child_sessions::tool_call_mark(&group.id);
-    let line =
-        super::history_groups::render_group_line(group.kind, &group.items, None, terminal_width());
+    let line = group.line();
     if is_capturing() {
         if let Some(offset) = group.capture_offset {
             truncate_capture_to(offset);
@@ -162,31 +300,19 @@ fn emit_tool_group_item(
 
     let coalesced = LIVE_GROUP.with(|g| {
         let mut borrow = g.borrow_mut();
-        if let Some(existing) = borrow.as_mut() {
-            if existing.kind == kind
-                && kind.coalesces_consecutive()
-                && (is_capturing() || std::io::stdout().is_terminal())
-            {
-                existing.items.push(item.clone());
-                return Some((
-                    existing.id.clone(),
-                    existing.kind,
-                    existing.items.clone(),
-                    existing.capture_offset,
-                ));
-            }
+        let existing = borrow.as_mut()?;
+        if existing.kind == kind
+            && kind.coalesces_consecutive()
+            && (is_capturing() || std::io::stdout().is_terminal())
+        {
+            existing.items.push(item.clone());
+            return Some(existing.clone());
         }
         None
     });
 
-    if let Some((gid, gkind, items, capture_offset)) = coalesced {
-        let temp = LiveGroup {
-            id: gid,
-            kind: gkind,
-            items,
-            capture_offset,
-        };
-        redraw_group_in_place(&temp);
+    if let Some(group) = coalesced {
+        redraw_group_in_place(&group);
         return;
     }
 
@@ -194,19 +320,17 @@ fn emit_tool_group_item(
     if !at_line_start() {
         outln!();
     }
-    let capture_offset = current_capture_offset();
-    let items = vec![item];
+    let group = LiveGroup {
+        id: id.to_string(),
+        kind,
+        items: vec![item],
+        capture_offset: current_capture_offset(),
+        started: std::time::Instant::now(),
+        started_at: chrono::Local::now(),
+    };
     let mark = super::child_sessions::tool_call_mark(id);
-    let line = super::history_groups::render_group_line(kind, &items, None, terminal_width());
-    outln!("{mark}{line}");
-    LIVE_GROUP.with(|g| {
-        *g.borrow_mut() = Some(LiveGroup {
-            id: id.to_string(),
-            kind,
-            items,
-            capture_offset,
-        });
-    });
+    outln!("{mark}{}", group.line());
+    LIVE_GROUP.with(|g| *g.borrow_mut() = Some(group));
 }
 
 fn update_live_group_status(id: &str, status: super::tool_calls::CallStatus) {
@@ -218,21 +342,10 @@ fn update_live_group_status(id: &str, status: super::tool_calls::CallStatus) {
             return None;
         }
         found.status = status;
-        Some((
-            existing.id.clone(),
-            existing.kind,
-            existing.items.clone(),
-            existing.capture_offset,
-        ))
+        Some(existing.clone())
     });
-    if let Some((gid, gkind, items, capture_offset)) = updated {
-        let temp = LiveGroup {
-            id: gid,
-            kind: gkind,
-            items,
-            capture_offset,
-        };
-        redraw_group_in_place(&temp);
+    if let Some(group) = updated {
+        redraw_group_in_place(&group);
     }
 }
 
@@ -275,6 +388,7 @@ fn emit(args: std::fmt::Arguments<'_>) {
     if printed {
         anstream::print!("{text}");
         note_written(&text);
+        track_line_widths(&text);
     }
 }
 
@@ -700,6 +814,8 @@ pub fn render_message_streaming(
             content,
             MessageContent::Text(_) | MessageContent::SystemNotification(_)
         ) {
+            // The reply's buffered tail goes out before the reply closes behind it.
+            flush_markdown_buffer(buffer, theme);
             thinking.in_reply = false;
             set_reply_open(false);
         }
@@ -948,6 +1064,9 @@ pub fn flush_markdown_buffer(buffer: &mut MarkdownBuffer, theme: Theme) {
 }
 
 fn emit_reply_markdown(content: &str, theme: Theme) {
+    if !REPLY_OPEN.with(|r| *r.borrow()) {
+        hold_command_group_for_reply();
+    }
     finish_live_history_group();
     if !take_or_set_reply_open() {
         if !at_line_start() {
@@ -1888,6 +2007,7 @@ fn print_markdown_raw(content: &str, theme: Theme) {
         } else {
             printer.print().unwrap();
             note_written(content);
+            track_line_widths(content);
         }
     });
 }
@@ -3058,7 +3178,11 @@ mod tests {
             }
             flush_markdown_buffer(&mut buffer, Theme::Dark);
         });
-        console::strip_ansi_codes(&printed).into_owned()
+        let plain = console::strip_ansi_codes(&printed).into_owned();
+        regex::Regex::new(r"\[\d{1,2}:\d{2}[ap]m, [^\]]+\]")
+            .unwrap()
+            .replace_all(&plain, "[T]")
+            .into_owned()
     }
 
     fn thinking_output(chunks: &[&str], width: Option<usize>) -> String {
@@ -3141,7 +3265,27 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 First paragraph.\n\nSecond paragraph.\n🖥️ Ran 1 command (Terminal)\n🌱 Done.\n"
+            "🌱 First paragraph.\n\nSecond paragraph.\n🌱 Done. 🖥️ Ran 1 command (`Terminal`) [T]\n"
+        );
+    }
+
+    #[test]
+    fn finished_commands_close_the_reply_that_follows_them() {
+        let command = |id: &str, cmd: &str| {
+            Message::assistant().with_tool_request(
+                id,
+                Ok(tool_call("shell", serde_json::json!({ "command": cmd }))),
+            )
+        };
+        let printed = stream(&[
+            command("c1", "cd repo && grep -rn foo src"),
+            command("c2", "AWS_PROFILE=dev aws s3 ls bucket"),
+            Message::assistant().with_text("The shorthand test passes.\n"),
+            Message::assistant().with_text("I'll add a regression test."),
+        ]);
+        assert_eq!(
+            printed,
+            "🌱 The shorthand test passes.\nI'll add a regression test. 🖥️ Ran 2 commands (`grep` and `aws s3`) [T]\n"
         );
     }
 
@@ -3156,7 +3300,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n🖥️ Ran 2 commands (Terminal · Terminal)\n"
+            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n🖥️ Ran 2 commands (`Terminal`) [T]\n"
         );
     }
 
@@ -3166,7 +3310,7 @@ mod tests {
             Message::assistant().with_text("Done.\n"),
             terminal_request("t1"),
         ]);
-        assert_eq!(printed, "🌱 Done.\n🖥️ Ran 1 command (Terminal)\n");
+        assert_eq!(printed, "🌱 Done.\n🖥️ Ran 1 command (`Terminal`) [T]\n");
         let continued = capture_output_after(false, || print_tool_call_line("Edit main.rs"));
         assert_eq!(
             console::strip_ansi_codes(&continued),
@@ -3185,7 +3329,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🖥️ Ran 1 command (Terminal)\n🔀 kory · Feature → opus\n🌱 On it."
+            "🖥️ Ran 1 command (`Terminal`) [T]\n🔀 kory · Feature → opus\n🌱 On it."
         );
     }
 
@@ -3281,9 +3425,10 @@ mod tests {
                 false,
             )
         });
-        assert_eq!(
-            console::strip_ansi_codes(&printed),
-            "🖥️ Ran 1 command (cargo test)\n"
+        let plain = console::strip_ansi_codes(&printed);
+        assert!(
+            plain.starts_with("🖥️ Ran 1 command (`cargo test`) [") && plain.ends_with("s]\n"),
+            "{plain:?}"
         );
     }
 
@@ -3337,7 +3482,7 @@ mod tests {
         assert!(line.starts_with("🔀 kory"));
         assert_eq!(
             tool_call_line("Terminal", None),
-            "🖥️ Ran 1 command (Terminal)"
+            "🖥️ Ran 1 command (`Terminal`)"
         );
     }
 

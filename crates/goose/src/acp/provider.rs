@@ -939,21 +939,22 @@ fn convert_acp_plan(plan: &Plan) -> Vec<PlanTask> {
         .collect()
 }
 
-fn extract_plan_tasks_from_tool_input(
+/// The task list a model's own todo tool call (`title`, `raw_input`) publishes, if it is one.
+pub fn plan_tasks_from_tool_input(
     title: &str,
     raw_input: &serde_json::Value,
 ) -> Option<Vec<PlanTask>> {
     let obj = raw_input.as_object()?;
     let lower_title = title.to_ascii_lowercase();
-    let arr = obj
-        .get("todos")
-        .or_else(|| obj.get("steps"))
-        .or_else(|| {
-            (lower_title.contains("plan") || lower_title.contains("todo"))
-                .then(|| obj.get("plan"))
-                .flatten()
-        })?
-        .as_array()?;
+    // Only the model's own todo tools (Claude's TodoWrite `todos`, Codex's `update_plan`
+    // `plan`) are its task list; other tools' `steps` or `plan` arguments are not.
+    let is_todo_tool = lower_title.contains("todo")
+        || lower_title.contains("update plan")
+        || lower_title.contains("update_plan");
+    if !is_todo_tool {
+        return None;
+    }
+    let arr = obj.get("todos").or_else(|| obj.get("plan"))?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let item_obj = item.as_object()?;
@@ -1821,10 +1822,7 @@ impl AcpClientLoop {
                                 SessionUpdate::ToolCall(tool_call) => {
                                     if let Some(tasks) =
                                         tool_call.raw_input.as_ref().and_then(|raw_input| {
-                                            extract_plan_tasks_from_tool_input(
-                                                &tool_call.title,
-                                                raw_input,
-                                            )
+                                            plan_tasks_from_tool_input(&tool_call.title, raw_input)
                                         })
                                     {
                                         if let Ok(mut guard) = session_plan.lock() {

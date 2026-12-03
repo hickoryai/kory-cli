@@ -363,6 +363,67 @@ pub fn write_snapshot(path: &Path, snap: &Snapshot) -> std::io::Result<()> {
 }
 
 // ----------------------------------------------------------------------
+// Saved usage-limit cordons
+// ----------------------------------------------------------------------
+
+/// A usage limit the provider reported with its reset time. Saved beside the
+/// account's usage snapshot, so `account-status` and every later router process
+/// honour it: a provider without a usage meter (Antigravity) otherwise looks
+/// available to them until it is tried, and fails, again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCordon {
+    /// The login the limit belongs to; a different sign-in in the directory clears it.
+    pub login: String,
+    pub resets_at: u64,
+    pub reason: String,
+}
+
+fn saved_cordon_path(agent: &crate::config::AgentConfig) -> Option<PathBuf> {
+    Some(account_usage_dir(&crate::credentials::directory(agent)?)?.join("cordon.json"))
+}
+
+/// Saves `agent`'s limit until `resets_at`, never shortening one already saved.
+/// An agent with no account directory or readable login has nowhere to keep it.
+pub fn save_cordon(
+    agent: &crate::config::AgentConfig,
+    resets_at: SystemTime,
+    reason: &str,
+) -> std::io::Result<()> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let (Some(path), Some(login)) = (saved_cordon_path(agent), crate::accounts::login_key(agent))
+    else {
+        return Ok(());
+    };
+    let resets_at = resets_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| invalid())?
+        .as_secs();
+    if saved_cordon(agent, SystemTime::now()).is_some_and(|saved| saved.resets_at >= resets_at) {
+        return Ok(());
+    }
+    let cordon = SavedCordon {
+        login,
+        resets_at,
+        reason: reason.to_string(),
+    };
+    let dir = path.parent().ok_or_else(invalid)?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".cordon.json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&cordon)?)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// `agent`'s saved limit while it lasts and its login is still the one signed in.
+pub fn saved_cordon(agent: &crate::config::AgentConfig, now: SystemTime) -> Option<SavedCordon> {
+    let text = std::fs::read_to_string(saved_cordon_path(agent)?).ok()?;
+    let cordon: SavedCordon = serde_json::from_str(&text).ok()?;
+    let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    (cordon.resets_at > now
+        && crate::accounts::login_key(agent).as_deref() == Some(cordon.login.as_str()))
+    .then_some(cordon)
+}
+
+// ----------------------------------------------------------------------
 // Cross-process stampede guard
 // ----------------------------------------------------------------------
 

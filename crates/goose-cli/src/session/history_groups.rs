@@ -436,50 +436,86 @@ pub fn format_group_parts(
     }
 }
 
-fn command_group_preview(items: &[GroupItem]) -> Option<String> {
-    if items.is_empty() {
-        return None;
-    }
-    let fmt = |item: &GroupItem| {
-        if item.status == CallStatus::Failed {
-            format!("{}: failed", item.detail)
-        } else {
-            item.detail.clone()
+/// CLIs whose subcommand says what ran (`git status`, `aws s3`), not just the program.
+const SUBCOMMAND_CLIS: &[&str] = &[
+    "aws", "brew", "cargo", "docker", "gcloud", "gh", "git", "go", "just", "kory", "kubectl",
+    "npm", "pnpm", "yarn",
+];
+
+/// What a command line runs, in a word or two: `cd x && FOO=1 git -C y status` is `git`
+/// with its subcommand where one is given.
+pub fn command_label(command: &str) -> String {
+    let segments = command.split(['|', ';', '&']).map(str::trim);
+    for segment in segments {
+        let mut words = segment
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'', '(', ')']))
+            .filter(|w| !w.is_empty())
+            .skip_while(|w| {
+                let program = w.rsplit('/').next().unwrap_or(w);
+                w.contains('=') && !w.starts_with('-')
+                    || matches!(
+                        program,
+                        "sudo" | "env" | "time" | "nohup" | "exec" | "command"
+                    )
+            });
+        let Some(first) = words.next() else {
+            continue;
+        };
+        if matches!(
+            first,
+            "cd" | "export" | "source" | "." | "set" | "pushd" | "popd"
+        ) {
+            continue;
         }
-    };
-    if items.len() == 1 {
-        return Some(fmt(&items[0]));
+        let program = first.rsplit('/').next().unwrap_or(first).to_string();
+        if SUBCOMMAND_CLIS.contains(&program.as_str()) {
+            let mut rest = words.peekable();
+            while let Some(word) = rest.next() {
+                if word.starts_with('-') {
+                    // `git -C dir status`: a flag's value is not the subcommand.
+                    if matches!(word, "-C" | "-c" | "--profile" | "--region" | "-p" | "-R") {
+                        rest.next();
+                    }
+                    continue;
+                }
+                return format!("{program} {word}");
+            }
+        }
+        return program;
     }
-    if items.len() == 2 {
-        return Some(format!("{} · {}", fmt(&items[0]), fmt(&items[1])));
+    command.trim().to_string()
+}
+
+fn command_group_preview(items: &[GroupItem]) -> Option<String> {
+    let mut labels: Vec<(String, bool)> = Vec::new();
+    for item in items {
+        let label = command_label(&item.detail);
+        let failed = item.status == CallStatus::Failed;
+        match labels.iter_mut().find(|(l, _)| *l == label) {
+            Some(existing) => existing.1 |= failed,
+            None => labels.push((label, failed)),
+        }
     }
-    let mut chosen_indices: Vec<usize> = items
+    let shown: Vec<String> = labels
         .iter()
-        .enumerate()
-        .filter(|(_, item)| item.status == CallStatus::Failed)
-        .map(|(i, _)| i)
+        .map(|(label, failed)| {
+            if *failed {
+                format!("`{label}` failed")
+            } else {
+                format!("`{label}`")
+            }
+        })
         .collect();
-    let last_idx = items.len() - 1;
-    if !chosen_indices.contains(&last_idx) {
-        chosen_indices.push(last_idx);
-    }
-    if chosen_indices.len() == 1 && items.len() >= 2 {
-        chosen_indices.insert(0, items.len() - 2);
-    }
-    if chosen_indices.len() > 2 {
-        let len = chosen_indices.len();
-        chosen_indices.drain(0..len - 2);
-    }
-    let hidden = items.len().saturating_sub(chosen_indices.len());
-    let shown = chosen_indices
-        .into_iter()
-        .map(|idx| fmt(&items[idx]))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if hidden > 0 {
-        Some(format!("+{hidden} · {shown}"))
-    } else {
-        Some(shown)
+    match shown.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        [init @ .., last] if shown.len() <= 3 => Some(format!("{} and {last}", init.join(", "))),
+        _ => Some(format!(
+            "{} and {} more",
+            shown[..3].join(", "),
+            shown.len() - 3
+        )),
     }
 }
 
@@ -525,18 +561,40 @@ pub fn render_group_line(
     width: Option<usize>,
 ) -> String {
     let (emoji, headline, detail, status) = format_group_parts(kind, items, elapsed);
-    let max_cols = width.and_then(|w| (w > 2).then_some(w - 1));
+    // A running command trails "...", so leave it room.
+    let ellipsis = if kind == GroupKind::Command && status == CallStatus::Running {
+        "..."
+    } else {
+        ""
+    };
+    let max_cols = width
+        .and_then(|w| (w > 2).then_some(w - 1))
+        .map(|limit| limit.saturating_sub(ellipsis.len()).max(1));
+    let line = group_line_parts(emoji, &headline, detail, kind, status, max_cols);
+    format!("{line}{ellipsis}")
+}
 
+fn group_line_parts(
+    emoji: &str,
+    headline: &str,
+    detail: Option<String>,
+    kind: GroupKind,
+    status: CallStatus,
+    max_cols: Option<usize>,
+) -> String {
     let prefix_plain = format!("{emoji} ");
     let prefix_w = measure_text_width(&prefix_plain);
     let headline_shown = match max_cols {
         Some(limit) if prefix_w < limit => {
-            console::truncate_str(&headline, limit - prefix_w, "…").into_owned()
+            console::truncate_str(headline, limit - prefix_w, "…").into_owned()
         }
-        _ => headline.clone(),
+        _ => headline.to_string(),
     };
 
     let colored_headline = match status {
+        CallStatus::Done if kind == GroupKind::Command => {
+            style(&headline_shown).white().bright().to_string()
+        }
         CallStatus::Done => sapling_green(&headline_shown),
         CallStatus::Running => kory_yellow(&headline_shown),
         CallStatus::Failed => kory_red(&headline_shown),
@@ -577,5 +635,58 @@ pub fn plain_group_summary(
     match detail.filter(|d| !d.is_empty()) {
         Some(d) => format!("{emoji} {headline} ({d})"),
         None => format!("{emoji} {headline}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(detail: &str, status: CallStatus) -> GroupItem {
+        GroupItem {
+            id: detail.to_string(),
+            detail: detail.to_string(),
+            status,
+        }
+    }
+
+    #[test]
+    fn command_labels_name_the_program_and_its_subcommand() {
+        assert_eq!(command_label("grep -rn foo src"), "grep");
+        assert_eq!(
+            command_label("cd repo && FOO=1 git -C x status"),
+            "git status"
+        );
+        assert_eq!(command_label("AWS_PROFILE=dev aws s3 ls"), "aws s3");
+        assert_eq!(command_label("/usr/bin/env python3 -I x.py"), "python3");
+        assert_eq!(command_label("sudo cargo --locked test -p x"), "cargo test");
+        assert_eq!(command_label("rg foo | head -5"), "rg");
+    }
+
+    #[test]
+    fn running_commands_say_what_runs_and_finished_ones_are_white() {
+        let running = [
+            command("grep -rn foo", CallStatus::Done),
+            command("aws s3 ls", CallStatus::Running),
+        ];
+        assert_eq!(
+            console::strip_ansi_codes(&render_group_line(GroupKind::Command, &running, None, None)),
+            "🖥️ Running 2 commands (`grep` and `aws s3`)..."
+        );
+        let many: Vec<GroupItem> = ["ls", "cat a", "git log", "jq .", "rg x"]
+            .into_iter()
+            .map(|c| command(c, CallStatus::Done))
+            .collect();
+        assert_eq!(
+            plain_group_summary(GroupKind::Command, &many, None),
+            "🖥️ Ran 5 commands (`ls`, `cat`, `git log` and 2 more)"
+        );
+        console::set_colors_enabled(true);
+        let done = render_group_line(GroupKind::Command, &many[..1], None, None);
+        console::set_colors_enabled(false);
+        assert!(
+            done.contains("Ran 1 command") && !done.contains("129;199;132"),
+            "{done:?}"
+        );
     }
 }

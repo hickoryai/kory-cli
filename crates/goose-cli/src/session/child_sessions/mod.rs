@@ -16,6 +16,7 @@ pub(crate) mod relay;
 #[path = "relay_unsupported.rs"]
 pub(crate) mod relay;
 pub mod router;
+mod task_panel;
 #[cfg(unix)]
 mod terminal;
 #[cfg(not(unix))]
@@ -195,7 +196,12 @@ impl ChildScreen {
             return;
         }
         if let Some((_, text)) = &self.rendered {
-            relay::show_child(text, self.pane.painter());
+            let running = self
+                .row
+                .as_ref()
+                .is_some_and(|row| row.status == ChildStatus::Running);
+            let tasks = task_panel::panel_lines(&task_panel::latest_tasks(&self.calls), running);
+            relay::show_child(text, self.pane.painter(), tasks);
         }
     }
 

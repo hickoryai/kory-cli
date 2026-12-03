@@ -844,6 +844,13 @@ impl Shared {
         for agent in &cfg.agents {
             headroom.set_login(&agent.name, crate::accounts::login_key(agent));
         }
+        let now = std::time::SystemTime::now();
+        for agent in &cfg.agents {
+            if let Some(saved) = crate::usage_cache::saved_cordon(agent, now) {
+                let left = std::time::UNIX_EPOCH + std::time::Duration::from_secs(saved.resets_at);
+                headroom.cordon(&agent.name, left.duration_since(now).ok(), saved.reason);
+            }
+        }
         let state = StateStore::try_load(&cfg.state_file, cfg.retention()).map_err(|e| {
             AcpError::internal_error().data(format!(
                 "cannot open durable router state at {}: {e}",
@@ -4937,6 +4944,21 @@ pub(crate) fn apply_failure(
                     cordon_secs = effective.as_secs(),
                     "agent cordoned by token/usage limit"
                 );
+                // A reported reset outlives this process: save it for status
+                // readers and later routers. A guessed default does not.
+                if retry_after.is_some()
+                    && let Some(agent) = shared
+                        .agent_configs()
+                        .into_iter()
+                        .find(|agent| agent.name == candidate.agent)
+                    && let Err(error) = crate::usage_cache::save_cordon(
+                        &agent,
+                        std::time::SystemTime::now() + effective,
+                        &reason,
+                    )
+                {
+                    tracing::error!(agent = candidate.agent, %error, "cannot save usage-limit cordon");
+                }
             }
             shared.publish_config_options();
             reason

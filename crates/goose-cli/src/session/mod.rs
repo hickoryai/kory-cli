@@ -1879,9 +1879,8 @@ impl CliSession {
                                     }
                                     None
                                 }
-                                // A click on a child row or a tool-call line.
+                                // Enter on a tool-call line chosen from the keyboard.
                                 Key::Activate => match child_sessions::take_activation() {
-                                    Some(child_sessions::Target::Child(index)) => dock.row(index),
                                     Some(child_sessions::Target::ToolCall(id)) => {
                                         output::hide_thinking();
                                         let _ = progress_bars.hide();
@@ -1929,10 +1928,7 @@ impl CliSession {
                             if let Some(child) = chosen {
                                 output::hide_thinking();
                                 let _ = progress_bars.hide();
-                                if let Some(task) = dock.plan_task_for_row(&child) {
-                                    tool_view = open_plan_task_view(&task);
-                                    tools_stale = false;
-                                } else if background_view::task_id(&child).is_some() {
+                                if background_view::task_id(&child).is_some() {
                                     if let Ok(provider) = self.agent.provider(&self.session_id).await {
                                         background = background_view::BackgroundView::open(provider, &child);
                                     }
@@ -2306,6 +2302,7 @@ impl CliSession {
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
             output::finish_live_history_group();
+            output::end_reply();
         }
 
         if is_json_mode {
@@ -2977,22 +2974,9 @@ impl CliSession {
         self.browse_tool_calls_at(None).await;
     }
 
-    /// A click at the prompt: the child row or tool-call line it landed on opens, as the
-    /// arrow keys and Enter would open it.
+    /// Enter on a tool-call line chosen from the keyboard opens that call.
     async fn open_clicked(&mut self) {
         match child_sessions::take_activation() {
-            Some(child_sessions::Target::Child(index)) => {
-                let Some(row) = self.dock().and_then(|dock| dock.row(index)) else {
-                    return;
-                };
-                if let Some(task) = self.dock().and_then(|dock| dock.plan_task_for_row(&row)) {
-                    self.view_plan_task(&task).await;
-                } else if background_view::task_id(&row).is_some() {
-                    self.view_background(&row).await;
-                } else {
-                    self.child_navigator(true).await.browse_at(&row).await;
-                }
-            }
             Some(child_sessions::Target::ToolCall(id)) => {
                 self.browse_tool_calls_at(Some(&id)).await
             }
@@ -3016,20 +3000,6 @@ impl CliSession {
                     _ => break,
                 },
                 _ = refresh.tick() => view.show_older(),
-            }
-        }
-    }
-
-    async fn view_plan_task(&self, task: &goose::providers::base::PlanTask) {
-        let Ok(mut keys) = child_sessions::KeyReader::start() else {
-            return;
-        };
-        let Some(mut view) = open_plan_task_view(task) else {
-            return;
-        };
-        while let Some(key) = keys.next().await {
-            if !view.key(key) {
-                break;
             }
         }
     }
@@ -3264,9 +3234,7 @@ impl CliSession {
             };
             if let Some(child) = chosen {
                 drop(keys);
-                if let Some(task) = self.dock().and_then(|dock| dock.plan_task_for_row(&child)) {
-                    self.view_plan_task(&task).await;
-                } else if background_view::task_id(&child).is_some() {
+                if background_view::task_id(&child).is_some() {
                     self.view_background(&child).await;
                 } else {
                     navigator.browse_at(&child).await;
@@ -3855,34 +3823,6 @@ fn find_tool_confirmation(message: &Message) -> Option<ToolConfirmationRequest> 
 }
 
 /// Extract elicitation request from a message
-fn open_plan_task_view(
-    task: &goose::providers::base::PlanTask,
-) -> Option<tool_calls::ToolCallsView> {
-    use goose::providers::base::PlanTaskStatus;
-    let (icon, status_label, call_status) = match task.status {
-        PlanTaskStatus::Completed => ("●", "completed", tool_calls::CallStatus::Done),
-        PlanTaskStatus::InProgress => ("◐", "in progress", tool_calls::CallStatus::Running),
-        PlanTaskStatus::Failed => ("✗", "failed", tool_calls::CallStatus::Failed),
-        PlanTaskStatus::Pending => ("○", "pending", tool_calls::CallStatus::Running),
-    };
-    let summary = format!("{icon} {}", task.title);
-    let mut body = vec![
-        format!("status   {status_label}"),
-        format!("id       {}", task.id),
-        String::new(),
-        "task".to_string(),
-        format!("  {}", task.title),
-    ];
-    if let Some(details) = task.details.as_deref().filter(|d| !d.trim().is_empty()) {
-        body.push(String::new());
-        body.push("details".to_string());
-        for line in details.lines() {
-            body.push(format!("  {line}"));
-        }
-    }
-    tool_calls::ToolCallsView::open_custom_detail(summary, call_status, body)
-}
-
 fn find_elicitation_request(message: &Message) -> Option<(String, String, Value)> {
     message.content.iter().find_map(|content| {
         if let MessageContent::ActionRequired(action) = content {
