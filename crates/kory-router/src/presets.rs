@@ -243,8 +243,22 @@ fn implied_directory(agent: &Mapping, provider: &str) -> Option<(&'static str, S
         return None;
     }
     let home = std::env::var("HOME").ok()?;
-    let path = format!("{home}/.config/router-acp/accounts/{name}");
-    Some((crate::accounts::directory_variable(provider), path))
+    let home_path = Path::new(&home);
+    let kory = home_path.join(".config/kory/accounts").join(name);
+    let legacy = home_path.join(".config/router-acp/accounts").join(name);
+    let selected = if kory.exists() {
+        kory
+    } else if legacy.exists() {
+        legacy
+    } else {
+        crate::project_config::user_config_dir_for_home(home_path)
+            .join("accounts")
+            .join(name)
+    };
+    Some((
+        crate::accounts::directory_variable(provider),
+        selected.display().to_string(),
+    ))
 }
 
 fn env_list(agent: &mut Mapping) -> Option<&mut Vec<Value>> {
@@ -631,7 +645,11 @@ mod tests {
             env["value"]
                 .as_str()
                 .unwrap()
-                .ends_with("/.config/router-acp/accounts/claude@abc")
+                .ends_with("/.config/kory/accounts/claude@abc")
+                || env["value"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/.config/router-acp/accounts/claude@abc")
         );
     }
 

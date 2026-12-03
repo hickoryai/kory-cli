@@ -284,7 +284,7 @@ async fn wait_for_ambient_observations(
 }
 
 fn runtime_prefix(account_dir: &Path) -> String {
-    router_acp::local_state::root()
+    kory_router::local_state::root()
         .unwrap()
         .join("runtimes")
         .join(format!(
@@ -362,7 +362,7 @@ async fn wait_for_only_base_seat(path: &Path, base: &str) {
 fn login_fixture(provider: &str, existing: Option<&str>) -> LoginFixture {
     let dir = canonical_tempdir();
     let home = dir.path().join("home");
-    let account_root = home.join(".config/router-acp/accounts");
+    let account_root = home.join(".config/kory/accounts");
     let login_state = dir.path().join("login-state");
     let probe_log = dir.path().join("probe.log");
     let ambient_log = dir.path().join("ambient.log");
@@ -661,7 +661,7 @@ agents:
     )
     .unwrap();
 
-    let cfg = router_acp::config::Config::from_file(&config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&config).unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -674,10 +674,10 @@ agents:
             .unwrap();
         let access = format!("{credential_name}-access");
         let refresh = format!("{credential_name}-refresh");
-        let snapshot = router_acp::usage_cache::Snapshot {
+        let snapshot = kory_router::usage_cache::Snapshot {
             source: "anthropic-oauth".into(),
-            account: router_acp::usage_cache::fingerprint(&refresh),
-            access_generation: Some(router_acp::usage_cache::fingerprint(&access)),
+            account: kory_router::usage_cache::fingerprint(&refresh),
+            access_generation: Some(kory_router::usage_cache::fingerprint(&access)),
             fetched_at: now,
             attempted_at: now,
             consecutive_failures: 0,
@@ -685,10 +685,10 @@ agents:
             payload: Some(json!({"limits":[{"kind":"weekly","percent":percent}]})),
         };
         // Each account's usage lives in its own directory.
-        let path = router_acp::usage_cache::account_usage_dir(&config_dir)
+        let path = kory_router::usage_cache::account_usage_dir(&config_dir)
             .unwrap()
             .join("anthropic-oauth.json");
-        router_acp::usage_cache::write_snapshot(&path, &snapshot).unwrap();
+        kory_router::usage_cache::write_snapshot(&path, &snapshot).unwrap();
     }
     (dir, config, home, bin, provider_marker, curl_marker)
 }
@@ -696,7 +696,7 @@ agents:
 #[test]
 fn account_status_reports_router_owned_capacity_outcomes() {
     let (_dir, config, home, _bin, _provider_marker, _curl_marker) = cache_usage_fixture();
-    let cfg = router_acp::config::Config::from_file(&config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&config).unwrap();
     let agent = cfg
         .agents
         .iter()
@@ -709,10 +709,10 @@ fn account_status_reports_router_owned_capacity_outcomes() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let snapshot = router_acp::usage_cache::Snapshot {
+    let snapshot = kory_router::usage_cache::Snapshot {
         source: "anthropic-oauth".into(),
-        account: router_acp::usage_cache::fingerprint("work-refresh"),
-        access_generation: Some(router_acp::usage_cache::fingerprint("work-access")),
+        account: kory_router::usage_cache::fingerprint("work-refresh"),
+        access_generation: Some(kory_router::usage_cache::fingerprint("work-access")),
         fetched_at: now,
         attempted_at: now,
         consecutive_failures: 0,
@@ -723,10 +723,10 @@ fn account_status_reports_router_owned_capacity_outcomes() {
             "resets_at":chrono::DateTime::from_timestamp((now + 3600) as i64, 0).unwrap().to_rfc3339()
         }]})),
     };
-    let snapshot_path = router_acp::usage_cache::account_usage_dir(&config_dir)
+    let snapshot_path = kory_router::usage_cache::account_usage_dir(&config_dir)
         .unwrap()
         .join("anthropic-oauth.json");
-    router_acp::usage_cache::write_snapshot(&snapshot_path, &snapshot).unwrap();
+    kory_router::usage_cache::write_snapshot(&snapshot_path, &snapshot).unwrap();
 
     let output = support::router_command()
         .args(["account-status", "--config"])
@@ -734,7 +734,7 @@ fn account_status_reports_router_owned_capacity_outcomes() {
         .env("HOME", &home)
         .env(
             "XDG_STATE_HOME",
-            router_acp::local_state::root().unwrap().parent().unwrap(),
+            kory_router::local_state::root().unwrap().parent().unwrap(),
         )
         .output()
         .unwrap();
@@ -768,7 +768,7 @@ fn account_status_reports_router_owned_capacity_outcomes() {
     assert_eq!(personal["priority"], 2);
     assert_eq!(
         status["revision"],
-        router_acp::config_admin::revision(&std::fs::read(&config).unwrap())
+        kory_router::config_admin::revision(&std::fs::read(&config).unwrap())
     );
 }
 
@@ -930,7 +930,7 @@ async fn standalone_grok_delete_preserves_a_shared_symlinked_store() {
         client.text()
     );
     assert_eq!(std::fs::read(&credential).unwrap(), before);
-    let saved = router_acp::config::Config::from_file(&config).unwrap();
+    let saved = kory_router::config::Config::from_file(&config).unwrap();
     assert_eq!(
         saved
             .agents
@@ -965,7 +965,7 @@ async fn standalone_usage_reads_two_account_snapshots_without_spawning_provider_
     let home = home.to_string_lossy().to_string();
     // The fixture wrote snapshots in this process's local state. Changing
     // only the child's HOME would select a different cache and poll instead.
-    let state_home = router_acp::local_state::root()
+    let state_home = kory_router::local_state::root()
         .unwrap()
         .parent()
         .unwrap()
@@ -1015,7 +1015,7 @@ async fn standalone_add_uses_isolated_login_and_routes_current_and_restarted() {
         )
         .await;
     // The router's start already made the original seat an account.
-    let original: Vec<String> = router_acp::config::Config::from_file(&fixture.config)
+    let original: Vec<String> = kory_router::config::Config::from_file(&fixture.config)
         .unwrap()
         .agents
         .iter()
@@ -1045,8 +1045,8 @@ async fn standalone_add_uses_isolated_login_and_routes_current_and_restarted() {
     assert_eq!(prompt_count(&fixture.original_log), 0);
     assert_eq!(prompt_count(&fixture.added_log), 0);
 
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
-    let is_added = |a: &&router_acp::config::AgentConfig| {
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
+    let is_added = |a: &&kory_router::config::AgentConfig| {
         a.name.starts_with("codex@") && !original.contains(&a.name)
     };
     let added = cfg.agents.iter().find(is_added).unwrap();
@@ -1177,7 +1177,7 @@ async fn standalone_delete_isolated_claude_account_preserves_sibling_and_mcp_cre
         .extend(["1".into(), "2".into(), "1".into(), "AUTH-CODE".into()]);
     client.prompt(&sid, "/login").await;
 
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     let added = cfg
         .agents
         .iter()
@@ -1275,7 +1275,7 @@ async fn standalone_delete_isolated_claude_account_preserves_sibling_and_mcp_cre
     let text = client.text();
     assert!(text.contains("Account removed"), "{text}");
 
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     let deleted = cfg
         .agents
         .iter()
@@ -1339,7 +1339,7 @@ async fn standalone_relogin_reuses_codex_directory_name_reserve_and_priority() {
         !updates.contains("downstream connection failed"),
         "planned account replacement must not publish a downstream failure: {updates}"
     );
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     assert_eq!(cfg.agents.len(), 1);
     let account = &cfg.agents[0];
     assert_eq!(account.name, "codex@old");
@@ -1421,7 +1421,7 @@ async fn standalone_menu_sets_listed_account_priority_and_reserve() {
     assert!(text.contains("Account moved to position 1."), "{text}");
     assert!(text.contains("weekly reserve set to 10%."), "{text}");
     assert!(text.contains("session reserve set to 0%."), "{text}");
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     let account = cfg.agents.iter().find(|a| a.name == "codex@old").unwrap();
     assert_eq!(account.account_priority, Some(1));
     assert_eq!(account.reserve_capacity.weekly, 10.0);
@@ -1470,7 +1470,7 @@ async fn standalone_relogin_cancel_keeps_membership_and_kills_login() {
         std::fs::read(existing_dir.join(".credentials.json")).unwrap(),
         before
     );
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     assert_eq!(cfg.agents[0].name, "claude@old");
     wait_for_ambient_observations(&fixture.ambient_log, "downstream", &existing_dir, 2).await;
     wait_for_event_count(&fixture.original_log, "session_new", 3).await;
@@ -1578,7 +1578,7 @@ async fn standalone_failed_relogin_preserves_credentials_and_hands_off_pinned_se
             .unwrap()
             .contains("context before failed re-login")
     );
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     assert_eq!(cfg.agents[0].name, "claude@old");
     client.close().await;
 }
@@ -1595,7 +1595,7 @@ async fn standalone_session_cancel_removes_pending_add_but_keeps_existing_member
         )
         .await;
     // The router's start already made the original seat an account.
-    let original: Vec<String> = router_acp::config::Config::from_file(&fixture.config)
+    let original: Vec<String> = kory_router::config::Config::from_file(&fixture.config)
         .unwrap()
         .agents
         .iter()
@@ -1621,7 +1621,7 @@ async fn standalone_session_cancel_removes_pending_add_but_keeps_existing_member
     client.prompt(&sid, "/login").await;
     wait_for_only_base_seat(&fixture.account_root, &base).await;
 
-    let cfg = router_acp::config::Config::from_file(&fixture.config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&fixture.config).unwrap();
     let names: Vec<String> = cfg.agents.iter().map(|a| a.name.clone()).collect();
     assert_eq!(names, original, "the cancelled add left no membership");
     assert_eq!(
@@ -1704,7 +1704,7 @@ async fn standalone_structured_reserve_uses_bounded_integer_input() {
         client.text()
     );
     assert_eq!(
-        router_acp::config::Config::from_file(&config)
+        kory_router::config::Config::from_file(&config)
             .unwrap()
             .agents
             .iter()
@@ -1720,11 +1720,11 @@ async fn standalone_structured_reserve_uses_bounded_integer_input() {
 #[tokio::test]
 async fn project_add_account_keeps_membership_local_and_credentials_in_the_user_store() {
     let fixture = login_fixture("claude", Some("old"));
-    let user = fixture.home.join(".config/router-acp/router.yaml");
+    let user = fixture.home.join(".config/kory/router.yaml");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::copy(&fixture.config, &user).unwrap();
     let global = std::fs::read(&user).unwrap();
-    let project = fixture.home.join("project/.router-acp/router.yaml");
+    let project = fixture.home.join("project/.kory/router.yaml");
     std::fs::create_dir_all(project.parent().unwrap()).unwrap();
     std::fs::write(&project, "{}\n").unwrap();
     let mut client = spawn_with_env(&project, &[("HOME", fixture.home.to_str().unwrap())]);
@@ -1766,10 +1766,10 @@ async fn project_add_account_keeps_membership_local_and_credentials_in_the_user_
 #[tokio::test]
 async fn system_reserves_for_a_project_only_account_preserve_project_membership() {
     let fixture = login_fixture("codex", Some("old"));
-    let project = fixture.home.join("project/.router-acp/router.yaml");
+    let project = fixture.home.join("project/.kory/router.yaml");
     std::fs::create_dir_all(project.parent().unwrap()).unwrap();
     std::fs::copy(&fixture.config, &project).unwrap();
-    let user = fixture.home.join(".config/router-acp/router.yaml");
+    let user = fixture.home.join(".config/kory/router.yaml");
     let mut client = spawn_with_env(&project, &[("HOME", fixture.home.to_str().unwrap())]);
     client
         .request(
@@ -1792,7 +1792,7 @@ async fn system_reserves_for_a_project_only_account_preserve_project_membership(
         "{}",
         client.text()
     );
-    let system = router_acp::config::Config::from_file(&user).unwrap();
+    let system = kory_router::config::Config::from_file(&user).unwrap();
     assert!(system.agents[0].account_disabled);
     assert_eq!(system.agents[0].reserve_capacity.weekly, 15.0);
     let output = support::router_command()
@@ -1811,10 +1811,10 @@ async fn system_reserves_for_a_project_only_account_preserve_project_membership(
 #[tokio::test]
 async fn account_scope_moves_and_independent_reserves_round_trip_through_native_menus() {
     let fixture = login_fixture("codex", Some("old"));
-    let user = fixture.home.join(".config/router-acp/router.yaml");
+    let user = fixture.home.join(".config/kory/router.yaml");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::copy(&fixture.config, &user).unwrap();
-    let project = fixture.home.join("project/.router-acp/router.yaml");
+    let project = fixture.home.join("project/.kory/router.yaml");
     std::fs::create_dir_all(project.parent().unwrap()).unwrap();
     std::fs::write(&project, "{}\n").unwrap();
     let credential = fixture.existing_dir.as_ref().unwrap().join("auth.json");
@@ -1841,7 +1841,12 @@ async fn account_scope_moves_and_independent_reserves_round_trip_through_native_
         "{}",
         client.text()
     );
-    assert!(router_acp::config::Config::from_file(&user).unwrap().agents[0].account_disabled);
+    assert!(
+        kory_router::config::Config::from_file(&user)
+            .unwrap()
+            .agents[0]
+            .account_disabled
+    );
     // Set system weekly to 15%, then project weekly to 100% (disabled).
     for choice in ["4", "1", "15", "3", "5", "1", "100"] {
         client.prompt(&sid, choice).await;
@@ -1867,7 +1872,9 @@ async fn account_scope_moves_and_independent_reserves_round_trip_through_native_
     );
     assert_eq!(account["routing"]["reason"], "disabled");
     assert_eq!(
-        router_acp::config::Config::from_file(&user).unwrap().agents[0]
+        kory_router::config::Config::from_file(&user)
+            .unwrap()
+            .agents[0]
             .reserve_capacity
             .weekly,
         15.0
@@ -1894,11 +1901,11 @@ async fn account_scope_moves_and_independent_reserves_round_trip_through_native_
 #[tokio::test]
 async fn project_delete_retains_inherited_account_credentials_and_user_membership() {
     let fixture = login_fixture("claude", Some("old"));
-    let user = fixture.home.join(".config/router-acp/router.yaml");
+    let user = fixture.home.join(".config/kory/router.yaml");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::copy(&fixture.config, &user).unwrap();
     let global = std::fs::read(&user).unwrap();
-    let project = fixture.home.join("project/.router-acp/router.yaml");
+    let project = fixture.home.join("project/.kory/router.yaml");
     std::fs::create_dir_all(project.parent().unwrap()).unwrap();
     std::fs::write(&project, "{}\n").unwrap();
     let credential = fixture
@@ -1966,7 +1973,7 @@ async fn standalone_login_retains_expired_membership_and_deletes_persistently() 
     assert!(text.contains("Account removed"));
     assert!(text.contains("claude (0 accounts)"));
     assert!(!text.contains("echo:"));
-    let cfg = router_acp::config::Config::from_file(&config).unwrap();
+    let cfg = kory_router::config::Config::from_file(&config).unwrap();
     assert!(cfg.agents[0].account_disabled);
     client.close().await;
     let mut client = spawn(&config);
@@ -2005,10 +2012,10 @@ fn mcp_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
 async fn mcp_scope_moves_keep_generated_server_definitions_and_credentials_intact() {
     let (dir, config, project, root) = mcp_fixture();
     let original = std::fs::read(project.join(".mcp.json")).unwrap();
-    let system = router_acp::mcp_oauth::RemoteServer::new("kory", "https://kory.example/mcp");
+    let system = kory_router::mcp_oauth::RemoteServer::new("kory", "https://kory.example/mcp");
     let store = system.store(Path::new(&root));
     store
-        .write_tokens(&router_acp::mcp_oauth::Tokens {
+        .write_tokens(&kory_router::mcp_oauth::Tokens {
             access_token: "fixture-scope-access".into(),
             refresh_token: Some("fixture-scope-refresh".into()),
             expires_at: Some(4070908800000),
@@ -2042,10 +2049,9 @@ async fn mcp_scope_moves_keep_generated_server_definitions_and_credentials_intac
         client.text()
     );
     assert!(!store.dir().join("tokens.json").exists());
-    let selection: Value = serde_yaml::from_str(
-        &std::fs::read_to_string(project.join(".router-acp/router.yaml")).unwrap(),
-    )
-    .unwrap();
+    let selection: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(project.join(".kory/router.yaml")).unwrap())
+            .unwrap();
     let mut scoped = system.clone();
     scoped.account = Some(
         selection["mcp_accounts"]["https://kory.example/mcp"]["account"]
@@ -2089,10 +2095,9 @@ async fn mcp_scope_moves_keep_generated_server_definitions_and_credentials_intac
     for choice in ["3", "2"] {
         client.prompt(&sid, choice).await;
     }
-    let selection: Value = serde_yaml::from_str(
-        &std::fs::read_to_string(project.join(".router-acp/router.yaml")).unwrap(),
-    )
-    .unwrap();
+    let selection: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(project.join(".kory/router.yaml")).unwrap())
+            .unwrap();
     scoped.account = Some(
         selection["mcp_accounts"]["https://kory.example/mcp"]["account"]
             .as_str()
@@ -2100,7 +2105,7 @@ async fn mcp_scope_moves_keep_generated_server_definitions_and_credentials_intac
             .into(),
     );
     store
-        .write_tokens(&router_acp::mcp_oauth::Tokens {
+        .write_tokens(&kory_router::mcp_oauth::Tokens {
             access_token: "other-system-login".into(),
             refresh_token: None,
             expires_at: Some(4070908800000),

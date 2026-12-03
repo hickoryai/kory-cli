@@ -1,8 +1,6 @@
-# AGENTS.md — context for coding agents working on router-acp
+# AGENTS.md — context for coding agents working on `crates/kory-router`
 
-router-acp is an ACP (Agent Client Protocol) session router: one terminal
-ACP **agent** upstream (the client — goose, Zed — connects to it over stdio)
-plus N ACP **client** connections downstream to seat-authenticated adapters
+`kory-router` (formerly `router-acp`) is Kory's built-in ACP (Agent Client Protocol) session router: run in-process by `kory` (`crates/goose/src/providers/router_acp.rs`), and also exposed over stdio via `kory router serve` for external ACP hosts such as Kory Code desktop. It connects downstream to seat-authenticated adapters
 (`claude-agent-acp`, `codex-acp`, xAI's `@xai-official/grok`, and Moonshot's
 `kimi-cli` — the last two are CLIs that are themselves ACP agents via `grok
 agent stdio` / `kimi acp`, both wired as `spawn-config` agents with
@@ -15,13 +13,12 @@ best `(agent, model)` candidate, pins it, relays everything, and offers a
 (HAI-6345) was completed and deleted. User-facing docs: `README.md`,
 `ROUTERS.md`, `GOOSE.md`.
 
-## Build / test / install
+## Build / test
 
 ```sh
-cargo test                    # 113 tests: unit + tests/protocol.rs E2E
-cargo clippy --all-targets    # keep at zero warnings
+cargo test -p kory-router             # unit + protocol + planner + CLI tests
+cargo clippy -p kory-router --all-targets -- -D warnings
 cargo fmt
-cargo install --path . --force --locked   # install the dependencies tested from Cargo.lock
 ```
 
 The protocol tests spawn real `mock-agent` subprocesses and complete in a

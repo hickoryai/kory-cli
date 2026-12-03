@@ -635,7 +635,7 @@ pub async fn tick(shared: &Arc<Shared>, sid: &str, now: i64) {
             true
         });
         if notify {
-            crate::session::notify_user(shared, sid, format!("router-acp · {}", wake.reason));
+            crate::session::notify_user(shared, sid, format!("kory · {}", wake.reason));
         }
     }
     let timing = timing(shared);
@@ -1006,7 +1006,7 @@ async fn auto_admit(
         tracing::warn!(session = sid, %error, "auto-admission not recorded");
     }
     tracing::warn!(session = sid, admitted = ?admitted, held = ?held, "router auto-admitted planner work to fill free worker slots");
-    crate::session::notify_user(shared, sid, format!("router-acp · {reason}"));
+    crate::session::notify_user(shared, sid, format!("kory · {reason}"));
 }
 
 /// The hold reason for a worker start the router's own auto-admission was
@@ -1317,7 +1317,10 @@ async fn resume_workers(shared: &Arc<Shared>, sid: &str, run: &PlannerRun, now: 
                     shared,
                     sid,
                     id,
-                    format!("{CONTINUE_PROMPT}\n\nStay within the assigned scope: {}", work.spec.scope),
+                    format!(
+                        "{CONTINUE_PROMPT}\n\nStay within the assigned scope: {}",
+                        work.spec.scope
+                    ),
                 )
                 .await
             }

@@ -52,7 +52,8 @@ re-issue it if it is still needed.";
 /// when tools are still running, so the delivery must carry
 /// `INTERRUPTED_TOOLS_NOTE`.
 pub async fn settle_tools(shared: &Shared, sid: &str) -> bool {
-    let bound = std::env::var("ROUTER_ACP_OPERATOR_TOOL_WAIT_MS")
+    let bound = std::env::var("KORY_OPERATOR_TOOL_WAIT_MS")
+        .or_else(|_| std::env::var("ROUTER_ACP_OPERATOR_TOOL_WAIT_MS"))
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(OPERATOR_TOOL_WAIT, Duration::from_millis);
@@ -344,7 +345,13 @@ mod tests {
         // Chordzy 2026-11-29: agy declines `_session/steering`; an interrupt inside the
         // operator's `/implement` turn must still cancel it rather than wait in the queue.
         assert!(interruptible_turn(true, false), "router-owned turn");
-        assert!(interruptible_turn(false, true), "the /implement command turn");
-        assert!(!interruptible_turn(false, false), "no parent turn in flight: deliver at the boundary");
+        assert!(
+            interruptible_turn(false, true),
+            "the /implement command turn"
+        );
+        assert!(
+            !interruptible_turn(false, false),
+            "no parent turn in flight: deliver at the boundary"
+        );
     }
 }

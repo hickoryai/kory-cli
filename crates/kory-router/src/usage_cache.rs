@@ -274,8 +274,8 @@ pub fn fingerprint(secret: &str) -> String {
 fn snapshot_path(file_name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
-        Path::new(&home)
-            .join(".local/state/router-acp/usage")
+        crate::local_state::state_dir_for_home(Path::new(&home))
+            .join("usage")
             .join(file_name),
     )
 }

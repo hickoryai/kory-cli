@@ -16,10 +16,10 @@
 //! tests treat router-acp as its own source of truth.
 
 use agent_client_protocol::schema::v1::ContentBlock;
-use router_acp::candidate::{CandidateId, EffortLevel, RequiredCaps, ScoreTable, TaskClass};
-use router_acp::classifier::{ClassifierRules, ClassifyInput, classify_heuristic};
-use router_acp::config::AutoRouterConfig;
-use router_acp::strategies::{AutoStrategy, CandidateView, RouteContext, RouterStrategy};
+use kory_router::candidate::{CandidateId, EffortLevel, RequiredCaps, ScoreTable, TaskClass};
+use kory_router::classifier::{ClassifierRules, ClassifyInput, classify_heuristic};
+use kory_router::config::AutoRouterConfig;
+use kory_router::strategies::{AutoStrategy, CandidateView, RouteContext, RouterStrategy};
 
 /// The candidate lineup used for every golden case, mirroring the user's live
 /// deployment: claude (preference 0.05, the bigger plan) + codex. Tuple is

@@ -6,7 +6,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 fn status(home: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    let output = Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["account-status", "--config"])
         .arg(home.join(".config/router-acp/router.yaml"))
         .env_clear()

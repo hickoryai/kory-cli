@@ -196,7 +196,7 @@ pub async fn enrich_prompt(
                     notify_user(
                         shared,
                         router_sid,
-                        format!("router-acp · could not load ticket {id} ({err}); continuing"),
+                        format!("kory · could not load ticket {id} ({err}); continuing"),
                     );
                     // Allow a later prompt to retry.
                     shared.with_session(router_sid, |s| s.injected_tickets.remove(&id));
@@ -208,7 +208,7 @@ pub async fn enrich_prompt(
             shared,
             router_sid,
             format!(
-                "router-acp · loaded ticket {id} into context ({} chars)",
+                "kory · loaded ticket {id} into context ({} chars)",
                 body.len()
             ),
         );

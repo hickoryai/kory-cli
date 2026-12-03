@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use router_acp::state_layout::{SessionHome, StateLayout, home_of, tag_for_cwd};
+use kory_router::state_layout::{SessionHome, StateLayout, home_of, tag_for_cwd};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -233,7 +233,7 @@ agents:
 }
 
 fn spawn(fixture: &Fixture) -> Client {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_router-acp"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"));
     command
         .args([
             "serve",
@@ -266,8 +266,8 @@ fn session_id(frame: &Value) -> String {
         .to_string()
 }
 
-fn state(fixture: &Fixture) -> router_acp::state::StateStore {
-    router_acp::state::StateStore::load(&fixture.state, router_acp::state::Retention::default())
+fn state(fixture: &Fixture) -> kory_router::state::StateStore {
+    kory_router::state::StateStore::load(&fixture.state, kory_router::state::Retention::default())
 }
 
 fn mock_prompts(path: &Path) -> Vec<String> {
@@ -753,7 +753,7 @@ async fn continue_from_a_shipped_session_plans_the_new_request_first() {
         .rfind(|e| e["event"] == "prompt" && contains_string(&e["text"], "new bug report"))
         .expect("child prompt reached an adapter");
     assert!(
-        contains_string(&delivered["text"], "[router-acp planner protocol]"),
+        contains_string(&delivered["text"], "[kory planner protocol]"),
         "a continued shipped session must enter planning: {delivered}"
     );
 
@@ -931,7 +931,7 @@ async fn tool_only_load_deduplicates_notifications_and_restores_typed_tool_conte
     for kind in ["session_update", "tool_call"] {
         db.log_checked(
             &sid,
-            &router_acp::state::LogEntry {
+            &kory_router::state::LogEntry {
                 kind: kind.into(),
                 detail: Some(update.clone()),
                 ..Default::default()

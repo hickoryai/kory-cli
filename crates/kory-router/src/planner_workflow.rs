@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest};
+use agent_client_protocol::schema::v1::{
+    ContentBlock, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptRequest,
+    SessionNotification, SessionUpdate,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -739,7 +742,67 @@ pub fn save(shared: &Shared, sid: &str, run: &mut PlannerRun) -> Result<(), Stri
     compact_settled_wakes(&mut run.wakes);
     run.revision = state.save_planner_run_with_wakes(sid, run.revision, run, &events)?;
     state.cache_planner_run(sid, Arc::new(run.clone()));
+    drop(state);
+    publish_planner_plan(shared, sid, run);
     Ok(())
+}
+
+fn publish_planner_plan(shared: &Shared, sid: &str, run: &PlannerRun) {
+    let Some(cx) = shared.upstream() else {
+        return;
+    };
+    let entries: Vec<PlanEntry> = run
+        .works
+        .iter()
+        .filter(|(_, w)| w.status != WorkStatus::Retired)
+        .map(|(work_id, work)| {
+            let (status, failed) = match work.status {
+                WorkStatus::Integrated | WorkStatus::Finished | WorkStatus::Accepted => {
+                    (PlanEntryStatus::Completed, false)
+                }
+                WorkStatus::Running
+                | WorkStatus::Allocating
+                | WorkStatus::ReviewPending
+                | WorkStatus::Corrections
+                | WorkStatus::Watching => (PlanEntryStatus::InProgress, false),
+                WorkStatus::Blocked | WorkStatus::Interrupted => (PlanEntryStatus::Pending, true),
+                WorkStatus::Admitted | WorkStatus::Retired => (PlanEntryStatus::Pending, false),
+            };
+            let title = work
+                .spec
+                .scope
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|scope| format!("{work_id}: {scope}"))
+                .unwrap_or_else(|| work_id.clone());
+            let mut detail_lines = vec![
+                format!("work_id: {work_id}"),
+                format!("status: {:?}", work.status),
+                format!("scope:\n{}", work.spec.scope),
+            ];
+            if let Some(reason) = &work.reason {
+                detail_lines.push(format!("reason: {reason}"));
+            }
+            if let Some(last) = &work.last_output {
+                detail_lines.push(format!("latest output:\n{last}"));
+            }
+            let mut meta = serde_json::Map::new();
+            meta.insert("id".to_string(), json!(work_id));
+            meta.insert("details".to_string(), json!(detail_lines.join("\n\n")));
+            if failed {
+                meta.insert("status".to_string(), json!("failed"));
+            }
+            PlanEntry::new(title, PlanEntryPriority::Medium, status).meta(meta)
+        })
+        .collect();
+    if !entries.is_empty() {
+        let _ = cx.send_notification(SessionNotification::new(
+            sid.to_string(),
+            SessionUpdate::Plan(Plan::new(entries)),
+        ));
+    }
 }
 
 /// Longest reason kept on a wake that was acknowledged: enough to say why it

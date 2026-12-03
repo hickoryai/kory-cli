@@ -283,7 +283,7 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
 /// coordinator must continue in the adopting session.
 fn superseded_notice(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::PlannerRun) {
     let notice = format!(
-        "router-acp · this planner run was resumed by session {}; it is coordinated there now",
+        "kory · this planner run was resumed by session {}; it is coordinated there now",
         run.superseded_by.as_deref().unwrap_or("(unknown)")
     );
     let fresh = crate::planner_guard::with_runtime(shared, sid, |rt| {
@@ -1147,7 +1147,7 @@ pub fn parked_notice(
     crate::session::notify_user(
         shared,
         sid,
-        format!("router-acp · planner run parked for {minutes} min on {reason}"),
+        format!("kory · planner run parked for {minutes} min on {reason}"),
     );
     crate::session::flush_pending_disclosure(shared, sid);
 }
@@ -1567,7 +1567,7 @@ async fn deliver_queued_input(
             shared,
             sid,
             format!(
-                "router-acp · original queued input {} remains pending: {error}",
+                "kory · original queued input {} remains pending: {error}",
                 input.input_id
             ),
         );

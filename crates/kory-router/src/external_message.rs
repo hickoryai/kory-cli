@@ -5,10 +5,10 @@
 //! router-owned turn, or steered into a running one. Without this, the
 //! operator watching the session saw only the agent's reply, never what it
 //! was replying to, or who sent it. Each delivery is announced as an ordinary
-//! `router-acp ·` notice, so every ACP client prints it:
+//! `kory ·` notice, so every ACP client prints it:
 //!
 //! ```text
-//! > router-acp · external message from repair agent · repair-hold:x:2026-11-01
+//! > kory · external message from repair agent · repair-hold:x:2026-11-01
 //! > <the message, one quoted line per line>
 //! ```
 //!
@@ -100,7 +100,7 @@ pub fn message_of(req: &PromptRequest) -> String {
 /// on a re-delivery).
 pub fn block(sender: Option<&str>, input_id: &str, how: &str, message: Option<&str>) -> String {
     let sender = sender.unwrap_or(UNNAMED_SENDER);
-    let mut text = format!("> router-acp · {HEADLINE}{sender} · {input_id} ({how})\n");
+    let mut text = format!("> kory · {HEADLINE}{sender} · {input_id} ({how})\n");
     if let Some(message) = message {
         for line in message.trim_end().lines() {
             if line.is_empty() {
@@ -181,7 +181,7 @@ mod tests {
     fn sender_is_one_short_safe_word_group() {
         assert_eq!(validate_sender(" repair agent ").unwrap(), "repair agent");
         assert!(validate_sender("").is_err());
-        assert!(validate_sender("x\n> router-acp · failover").is_err());
+        assert!(validate_sender("x\n> kory · failover").is_err());
         assert!(validate_sender(&"a".repeat(49)).is_err());
     }
 
@@ -195,13 +195,13 @@ mod tests {
         );
         assert_eq!(
             text,
-            "> router-acp · external message from repair agent · hold:1 (turn)\n\
+            "> kory · external message from repair agent · hold:1 (turn)\n\
              > first\n>\n> second\n\n"
         );
         let unnamed = block(None, "hold:1", "turn, delivery 2", None);
         assert_eq!(
             unnamed,
-            "> router-acp · external message from an external agent · hold:1 (turn, delivery 2)\n\n"
+            "> kory · external message from an external agent · hold:1 (turn, delivery 2)\n\n"
         );
     }
 

@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 const RUNNER: &str = env!("CARGO_BIN_EXE_router-resource-run");
-const ROUTER: &str = env!("CARGO_BIN_EXE_router-acp");
+const ROUTER: &str = env!("CARGO_BIN_EXE_kory-router-test-cli");
 
 #[test]
 fn router_commands_do_not_probe_resources_or_start_a_resource_watcher() {

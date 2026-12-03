@@ -44,12 +44,12 @@ release-intel:
 
 copy-binary BUILD_MODE="release":
     @rm -f ./ui/desktop/src/bin/goosed
-    @if [ -f ./target/{{BUILD_MODE}}/goose ]; then \
-        echo "Copying goose CLI binary from target/{{BUILD_MODE}}..."; \
+    @if [ -f ./target/{{BUILD_MODE}}/kory ]; then \
+        echo "Copying kory CLI binary from target/{{BUILD_MODE}}..."; \
         rm -f ./ui/desktop/src/bin/kory; \
-        cp -p ./target/{{BUILD_MODE}}/goose ./ui/desktop/src/bin/; \
+        cp -p ./target/{{BUILD_MODE}}/kory ./ui/desktop/src/bin/; \
     else \
-        echo "goose CLI binary not found in target/{{BUILD_MODE}}"; \
+        echo "kory CLI binary not found in target/{{BUILD_MODE}}"; \
         exit 1; \
     fi
 
@@ -498,3 +498,6 @@ build-test-tools:
 record-mcp-tests: build-test-tools
   GOOSE_RECORD_MCP=1 cargo test --package goose --test mcp_integration_test
   git add crates/goose/tests/mcp_replays/
+
+update-models *ARGS:
+  ./crates/kory-router/scripts/update_models.py {{ARGS}}

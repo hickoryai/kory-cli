@@ -75,7 +75,7 @@ pub async fn run(cfg: Config, opts: PromptOptions) -> Result<StopReason, String>
     let print_updates = printing.clone();
     let result = ClientPeer
         .builder()
-        .name("router-acp-prompt")
+        .name("kory-prompt")
         .on_receive_notification(
             move |n: SessionNotification, _cx| {
                 let printing = print_updates.clone();
@@ -143,14 +143,14 @@ pub async fn run(cfg: Config, opts: PromptOptions) -> Result<StopReason, String>
                     .0
                     .to_string(),
             };
-            eprintln!("router-acp session: {sid}");
+            eprintln!("kory session: {sid}");
             if let Some(mode) = &opts.mode
                 && let Err(err) = cx
                     .send_request(SetSessionModeRequest::new(sid.clone(), mode.clone()))
                     .block_task()
                     .await
             {
-                eprintln!("router-acp: mode `{mode}` not applied: {err}");
+                eprintln!("kory: mode `{mode}` not applied: {err}");
             }
             printing.store(true, Ordering::Relaxed);
             let response = cx

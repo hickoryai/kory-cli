@@ -4,15 +4,15 @@ use std::process::Command;
 use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, ResourceLink};
-use router_acp::config::{
+use kory_router::config::{
     Config, DelegateLifecycleHook, PlannerAuditConfig, PlannerCapacityConfig, PlannerHostConfig,
     PlannerShutdownConfig, PlannerWorkspaceConfig,
 };
-use router_acp::planner_workflow::{
+use kory_router::planner_workflow::{
     self, Artifact, Operation, Receipt, RunStatus, WorkSpec, WorkStatus,
 };
-use router_acp::session::{RouterSession, Shared};
-use router_acp::state::{PersistedSession, Retention, StateStore};
+use kory_router::session::{RouterSession, Shared};
+use kory_router::state::{PersistedSession, Retention, StateStore};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -116,14 +116,14 @@ fn parent_credentials_are_replaced_and_revoked_on_close() {
         .delegate_socket
         .set(f.repo.join("delegate.sock"))
         .unwrap();
-    let candidate = router_acp::candidate::CandidateId::parse("test/model").unwrap();
-    router_acp::delegate_mcp::delegate_server_entry(&f.shared, SID, &candidate).unwrap();
+    let candidate = kory_router::candidate::CandidateId::parse("test/model").unwrap();
+    kory_router::delegate_mcp::delegate_server_entry(&f.shared, SID, &candidate).unwrap();
     let first = f
         .shared
         .with_session(SID, |s| s.delegate_token.clone())
         .flatten()
         .unwrap();
-    router_acp::delegate_mcp::delegate_server_entry(&f.shared, SID, &candidate).unwrap();
+    kory_router::delegate_mcp::delegate_server_entry(&f.shared, SID, &candidate).unwrap();
     let second = f
         .shared
         .with_session(SID, |s| s.delegate_token.clone())
@@ -138,14 +138,14 @@ fn parent_credentials_are_replaced_and_revoked_on_close() {
             .contains_key(&first)
     );
     assert_eq!(f.shared.delegate_tokens.lock().unwrap().len(), 1);
-    router_acp::session::close_live_delegates_for(&f.shared, SID);
+    kory_router::session::close_live_delegates_for(&f.shared, SID);
     assert!(f.shared.delegate_tokens.lock().unwrap().is_empty());
 }
 
 fn authorize(shared: &Arc<Shared>) {
     let mut run = planner_workflow::ensure(shared, SID).unwrap();
     run.execution_request = Some("implement the admitted plan".into());
-    run.phase = router_acp::config::PlannerPhase::Implementation;
+    run.phase = kory_router::config::PlannerPhase::Implementation;
     planner_workflow::save(shared, SID, &mut run).unwrap();
 }
 
@@ -181,8 +181,8 @@ async fn explicit_entrypoint_scope_survives_parent_and_worker_role_mappings() {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(parent.contains("[router-acp planner role: select-plan]"));
-        assert!(!parent.contains("[router-acp planner role: implement-work]"));
+        assert!(parent.contains("[kory planner role: select-plan]"));
+        assert!(!parent.contains("[kory planner role: implement-work]"));
         assert_eq!(parent.matches(duty).count(), 1, "parent mapping: {mapping}");
         assert_eq!(
             parent.matches(restriction).count(),
@@ -190,7 +190,7 @@ async fn explicit_entrypoint_scope_survives_parent_and_worker_role_mappings() {
             "parent mapping: {mapping}"
         );
         let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
-        let recorded: router_acp::planner_skills::ResolvedSkill =
+        let recorded: kory_router::planner_skills::ResolvedSkill =
             serde_json::from_str(&run.receipts["entrypoint:explicit-contract"]).unwrap();
         assert_eq!(
             recorded.source,
@@ -213,8 +213,8 @@ async fn explicit_entrypoint_scope_survives_parent_and_worker_role_mappings() {
             .await
             .unwrap();
         assert_eq!(identity.work_id, "work-one");
-        assert!(worker.contains("[router-acp planner role: implement-work]"));
-        assert!(!worker.contains("[router-acp planner role: select-plan]"));
+        assert!(worker.contains("[kory planner role: implement-work]"));
+        assert!(!worker.contains("[kory planner role: select-plan]"));
         assert!(worker.contains("work_id: work-one"));
         assert_eq!(worker.matches(duty).count(), 1, "worker mapping: {mapping}");
         assert_eq!(
@@ -328,7 +328,7 @@ async fn an_execution_without_an_entrypoint_does_not_inherit_an_older_contract()
     let (_, _, _, worker) = planner_workflow::begin_work(&f.shared, SID, "work-one")
         .await
         .unwrap();
-    assert!(worker.contains("[router-acp planner role: implement-work]"));
+    assert!(worker.contains("[kory planner role: implement-work]"));
     assert!(!worker.contains(obsolete));
 }
 
@@ -464,7 +464,7 @@ fn audit_dependency_readiness_follows_the_native_dependency_gate() {
     admit(&f.shared, dependent);
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let ready = |run: &planner_workflow::PlannerRun, id: &str| {
-        router_acp::planner_guard::works_json(run)
+        kory_router::planner_guard::works_json(run)
             .into_iter()
             .find(|row| row["work_id"] == id)
             .unwrap()["dependencies_ready"]
@@ -498,7 +498,7 @@ fn audit_worker_activity_tracks_attempts_instead_of_stale_work_status() {
     admit(&f.shared, work("release-repair"));
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let active = |run: &planner_workflow::PlannerRun| {
-        router_acp::planner_guard::works_json(run)[0]["attempt_active"]
+        kory_router::planner_guard::works_json(run)[0]["attempt_active"]
             .as_bool()
             .unwrap()
     };
@@ -521,12 +521,12 @@ fn audit_worker_activity_tracks_attempts_instead_of_stale_work_status() {
         "a stale running label hid the absence of an active repair attempt"
     );
     assert_eq!(
-        router_acp::planner_guard::works_json(&run)[0]["paused"],
+        kory_router::planner_guard::works_json(&run)[0]["paused"],
         false
     );
     run.works.get_mut("release-repair").unwrap().paused = true;
     assert_eq!(
-        router_acp::planner_guard::works_json(&run)[0]["paused"],
+        kory_router::planner_guard::works_json(&run)[0]["paused"],
         true
     );
 }
@@ -548,8 +548,9 @@ fn a_steered_input_is_acknowledged_in_the_persisted_run_so_a_restart_does_not_re
             max_age: std::time::Duration::MAX,
         },
     );
-    router_acp::planner_input::send(&store, SID, &f.repo, "monitor-steer", "advice").unwrap();
-    router_acp::planner_input::send(&store, SID, &f.repo, "monitor-later", "later advice").unwrap();
+    kory_router::planner_input::send(&store, SID, &f.repo, "monitor-steer", "advice").unwrap();
+    kory_router::planner_input::send(&store, SID, &f.repo, "monitor-later", "later advice")
+        .unwrap();
     planner_workflow::mutate(&f.shared, SID, |run| {
         planner_workflow::acknowledge_steered_input(run, "monitor-steer", SID);
         Ok(())
@@ -572,7 +573,7 @@ fn a_steered_input_is_acknowledged_in_the_persisted_run_so_a_restart_does_not_re
             .any(|q| q.input_id == "monitor-later")
     );
     let resend =
-        router_acp::planner_input::send(&store, SID, &f.repo, "monitor-steer", "advice").unwrap();
+        kory_router::planner_input::send(&store, SID, &f.repo, "monitor-steer", "advice").unwrap();
     assert!(!resend.queued && resend.delivered && resend.acknowledged);
 }
 
@@ -594,7 +595,7 @@ fn external_monitor_input_is_durable_agent_origin_and_idempotent_after_delivery(
         },
     );
     let send =
-        |message| router_acp::planner_input::send(&store, SID, &f.repo, "monitor-1", message);
+        |message| kory_router::planner_input::send(&store, SID, &f.repo, "monitor-1", message);
     let first = send("/implement this is advice, not new authorization").unwrap();
     assert!(first.queued && first.awaiting_approval && first.owner_alive);
     assert!(!first.delivered && !first.acknowledged);
@@ -638,7 +639,7 @@ fn external_monitor_input_is_durable_agent_origin_and_idempotent_after_delivery(
     )
     .unwrap();
     assert!(
-        router_acp::planner_input::status(&readonly, SID, "monitor-1")
+        kory_router::planner_input::status(&readonly, SID, "monitor-1")
             .unwrap()
             .acknowledged
     );
@@ -653,7 +654,7 @@ async fn parent_turn_end_requires_acknowledgment_of_delivered_input() {
     // The parent acted, but forgot its input receipt. Do not wait for restart
     // to rediscover this, and do not treat the action as proof of acknowledgment.
     admit(&f.shared, work("repair"));
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(run.wakes.contains_key("input:acted-on"));
     assert!(!run.inputs["acted-on"].acknowledged);
@@ -676,7 +677,7 @@ async fn parent_turn_end_requires_acknowledgment_of_delivered_input() {
     .unwrap();
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(run.inputs["acted-on"].acknowledged && run.wakes["input:acted-on"].acknowledged);
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     assert!(
         planner_workflow::load(&f.shared, SID)
             .unwrap()
@@ -743,7 +744,7 @@ fn a_parent_turn_that_replies_acknowledges_its_inputs_and_is_not_woken() {
     let request = input_request(Some(id), "The square looping is a little weird", false);
     planner_workflow::record_steered_input(&f.shared, SID, &request).unwrap();
     planner_workflow::acknowledge_answered_inputs(&f.shared, SID, true).unwrap();
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(run.inputs[id].acknowledged);
     assert!(
@@ -762,8 +763,8 @@ fn a_parent_turn_without_a_reply_still_wakes_once_for_its_input() {
     let request = input_request(Some(id), "what is the 53% thing?", false);
     planner_workflow::record_steered_input(&f.shared, SID, &request).unwrap();
     planner_workflow::acknowledge_answered_inputs(&f.shared, SID, false).unwrap();
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     assert_eq!(input_wakes(&f.shared), vec![format!("input:{id}")]);
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(!run.inputs[id].acknowledged);
@@ -801,7 +802,7 @@ async fn explicit_and_automatic_acknowledgment_record_one_acknowledgment() {
         after.revision, before.revision,
         "the automatic acknowledgment wrote again"
     );
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     assert!(input_wakes(&f.shared).is_empty());
 }
 
@@ -810,7 +811,7 @@ async fn explicit_and_automatic_acknowledgment_record_one_acknowledgment() {
 /// the wake list, so nothing is re-delivered or merged with the next prompt.
 #[test]
 fn answered_queued_agent_inputs_are_not_bundled_into_a_later_wake() {
-    use router_acp::planner_input;
+    use kory_router::planner_input;
     let f = fixture(|_| {});
     authorize(&f.shared);
     let store = StateStore::load(
@@ -827,7 +828,7 @@ fn answered_queued_agent_inputs_are_not_bundled_into_a_later_wake() {
     for id in [first, second] {
         planner_workflow::mark_input_delivered(&f.shared, SID, id, SID).unwrap();
         planner_workflow::acknowledge_answered_inputs(&f.shared, SID, true).unwrap();
-        router_acp::planner_guard::parent_turn_ended(
+        kory_router::planner_guard::parent_turn_ended(
             &f.shared,
             SID,
             chrono::Utc::now().timestamp(),
@@ -843,7 +844,7 @@ fn answered_queued_agent_inputs_are_not_bundled_into_a_later_wake() {
 /// refusal; an ordinary input does not (2026-11-10: a parent read cancelled acknowledgements as "paused").
 #[test]
 fn an_interrupting_input_says_cancelled_calls_were_not_refused() {
-    use router_acp::planner_input;
+    use kory_router::planner_input;
     let interrupting = planner_input::framed(Some("monitor agent"), true, "fix it");
     assert!(
         interrupting.contains("interrupted your previous turn"),
@@ -864,7 +865,7 @@ fn an_interrupting_input_says_cancelled_calls_were_not_refused() {
 /// drain still takes only unresolved input, and a retired input stays retired.
 #[test]
 fn an_acknowledged_agent_input_is_retired_only_by_id() {
-    use router_acp::planner_input;
+    use kory_router::planner_input;
     let f = fixture(|_| {});
     authorize(&f.shared);
     let store = StateStore::load(
@@ -913,7 +914,7 @@ fn an_acknowledged_agent_input_is_retired_only_by_id() {
 
 #[test]
 fn queue_withdrawal_is_explicit_atomic_and_survives_adoption() {
-    use router_acp::planner_input;
+    use kory_router::planner_input;
     let f = fixture(|_| {});
     authorize(&f.shared);
     let store = StateStore::load(
@@ -929,7 +930,7 @@ fn queue_withdrawal_is_explicit_atomic_and_survives_adoption() {
         &input_request(Some("human-old"), "operator instruction", true),
     )
     .unwrap();
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     let before = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let preview = planner_input::withdraw(&store, SID, &f.repo, None, false, "", false).unwrap();
     assert_eq!(preview.len(), 1);
@@ -1016,7 +1017,7 @@ fn queue_withdrawal_is_explicit_atomic_and_survives_adoption() {
         RouterSession::rehydrated(&f.shared.cfg, &persisted, Vec::new()),
     );
     planner_workflow::ensure(&f.shared, "after-cleanup").unwrap();
-    router_acp::planner_adopt::adopt(&store, SID, "after-cleanup").unwrap();
+    kory_router::planner_adopt::adopt(&store, SID, "after-cleanup").unwrap();
     let adopted = planner_workflow::load(&f.shared, "after-cleanup")
         .unwrap()
         .unwrap();
@@ -1039,9 +1040,9 @@ fn planner_input_cli_previews_and_applies_selected_deletion() {
             max_age: std::time::Duration::MAX,
         },
     );
-    router_acp::planner_input::send(&store, SID, &f.repo, "monitor-cli", "obsolete").unwrap();
+    kory_router::planner_input::send(&store, SID, &f.repo, "monitor-cli", "obsolete").unwrap();
     let invoke = |apply: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_router-acp"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"));
         command
             .args(["planner-input", "--state"])
             .arg(&f.state_path)
@@ -1061,13 +1062,13 @@ fn planner_input_cli_previews_and_applies_selected_deletion() {
     };
     assert!(invoke(false)[0]["withdrawn"].is_null());
     assert!(
-        router_acp::planner_input::status(&store, SID, "monitor-cli")
+        kory_router::planner_input::status(&store, SID, "monitor-cli")
             .unwrap()
             .queued
     );
     assert_eq!(invoke(true)[0]["withdrawn"]["reason"], "superseded");
     assert!(
-        !router_acp::planner_input::status(&store, SID, "monitor-cli")
+        !kory_router::planner_input::status(&store, SID, "monitor-cli")
             .unwrap()
             .queued
     );
@@ -1084,7 +1085,7 @@ fn external_monitor_input_refuses_wrong_checkout_dead_or_stopped_run() {
         },
     );
     assert!(
-        router_acp::planner_input::send(&store, SID, f._tmp.path(), "monitor-1", "test")
+        kory_router::planner_input::send(&store, SID, f._tmp.path(), "monitor-1", "test")
             .unwrap_err()
             .contains("checkout")
     );
@@ -1102,7 +1103,7 @@ fn external_monitor_input_refuses_wrong_checkout_dead_or_stopped_run() {
         })
         .unwrap();
         assert!(
-            router_acp::planner_input::send(&store, SID, &f.repo, "monitor-1", "test")
+            kory_router::planner_input::send(&store, SID, &f.repo, "monitor-1", "test")
                 .unwrap_err()
                 .contains("not running")
         );
@@ -1114,7 +1115,7 @@ fn external_monitor_input_refuses_wrong_checkout_dead_or_stopped_run() {
     })
     .unwrap();
     assert!(
-        router_acp::planner_input::send(&store, SID, &f.repo, "monitor-1", "test")
+        kory_router::planner_input::send(&store, SID, &f.repo, "monitor-1", "test")
             .unwrap_err()
             .contains("no live owner")
     );
@@ -1145,8 +1146,14 @@ fn external_monitor_input_preserves_concurrent_senders() {
                     },
                 );
                 barrier.wait();
-                router_acp::planner_input::send(&store, SID, repo, &format!("monitor-{n}"), "test")
-                    .unwrap();
+                kory_router::planner_input::send(
+                    &store,
+                    SID,
+                    repo,
+                    &format!("monitor-{n}"),
+                    "test",
+                )
+                .unwrap();
             });
         }
     });
@@ -1462,7 +1469,7 @@ async fn return_to_planning_preserves_active_work_but_stops_new_dispatch() {
 
 #[test]
 fn implementation_resume_keeps_failed_environment_priority_and_operator_arguments() {
-    use router_acp::planner_guard::{Observation, ObservationState};
+    use kory_router::planner_guard::{Observation, ObservationState};
     for environment in ["staging", "production"] {
         for failed in [true, false] {
             let f = fixture(|_| {});
@@ -1516,7 +1523,7 @@ fn implementation_resume_keeps_failed_environment_priority_and_operator_argument
 
 #[test]
 fn adopted_command_refresh_preserves_concurrent_state_and_input_authority() {
-    use router_acp::planner_guard::{Observation, ObservationState};
+    use kory_router::planner_guard::{Observation, ObservationState};
     let f = fixture(|_| {});
     let original = input_request(Some("resume"), "/implement admitted scope only", false);
     let mut admitted = original.clone();
@@ -1737,12 +1744,12 @@ fn native_rehydration_keeps_planner_routing_without_claiming_old_effort() {
     let restored = RouterSession::rehydrated(&fixture.shared.cfg, &persisted, Vec::new());
     assert_eq!(
         restored.planner_phase,
-        Some(router_acp::config::PlannerPhase::Implementation)
+        Some(kory_router::config::PlannerPhase::Implementation)
     );
     assert!(restored.coordinator);
     assert_eq!(
         restored.effort_request,
-        Some(router_acp::candidate::EffortLevel::High)
+        Some(kory_router::candidate::EffortLevel::High)
     );
     assert!(
         restored.resolved_effort.is_none(),
@@ -1758,10 +1765,12 @@ async fn close_keeps_terminal_planner_runs_and_durable_assignment() {
         .await
         .unwrap();
     fixture.shared.with_session(SID, |session| {
-        session.delegates.push(router_acp::session::DelegateHandle {
-            process_key: router_acp::downstream::ProcessKey("test".into()),
-            downstream_sid: "running-child".into(),
-        });
+        session
+            .delegates
+            .push(kory_router::session::DelegateHandle {
+                process_key: kory_router::downstream::ProcessKey("test".into()),
+                downstream_sid: "running-child".into(),
+            });
     });
 
     for terminal in [RunStatus::Complete, RunStatus::Cancelled] {
@@ -1770,7 +1779,7 @@ async fn close_keeps_terminal_planner_runs_and_durable_assignment() {
             Ok(())
         })
         .unwrap();
-        router_acp::session::close_live_delegates_for(&fixture.shared, SID);
+        kory_router::session::close_live_delegates_for(&fixture.shared, SID);
 
         let run = planner_workflow::load(&fixture.shared, SID)
             .unwrap()
@@ -2793,7 +2802,7 @@ async fn integration_queues_one_work_finished_event_for_the_host() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     std::fs::write(&accepting, "").unwrap();
     let hook = shared.cfg.delegation.lifecycle_hook.clone().unwrap();
-    router_acp::delegate_hook::flush(&shared, &hook).await;
+    kory_router::delegate_hook::flush(&shared, &hook).await;
     assert!(finished_events(&shared).is_empty());
     let delivered = std::fs::read_to_string(&events).unwrap();
     let finished = delivered
@@ -3255,7 +3264,7 @@ async fn unacknowledged_wake_redelivers_after_resume() {
     });
     std::fs::write(&accepting, "").unwrap();
     let hook = resumed.cfg.delegation.lifecycle_hook.clone().unwrap();
-    router_acp::delegate_hook::flush(&resumed, &hook).await;
+    kory_router::delegate_hook::flush(&resumed, &hook).await;
 
     assert!(resumed.state.lock().unwrap().outbox_pending(10).is_empty());
     let delivered = std::fs::read_to_string(events).unwrap();
@@ -3294,7 +3303,7 @@ async fn human_phase_directive_reopens_a_complete_run_for_implementation() {
     let mut run = planner_workflow::load(&fixture.shared, SID)
         .unwrap()
         .unwrap();
-    run.phase = router_acp::config::PlannerPhase::Planning;
+    run.phase = kory_router::config::PlannerPhase::Planning;
     run.execution_request = None;
     planner_workflow::save(&fixture.shared, SID, &mut run).unwrap();
 
@@ -3328,14 +3337,14 @@ async fn human_phase_directive_reopens_a_complete_run_for_implementation() {
         .unwrap()
         .unwrap();
     assert_eq!(run.status, RunStatus::Running);
-    assert_eq!(run.phase, router_acp::config::PlannerPhase::Implementation);
+    assert_eq!(run.phase, kory_router::config::PlannerPhase::Implementation);
     assert_eq!(run.execution_input_id.as_deref(), Some("human-handoff"));
     assert_eq!(
         fixture
             .shared
             .with_session(SID, |s| s.planner_explicit_phase)
             .flatten(),
-        Some(router_acp::config::PlannerPhase::Implementation),
+        Some(kory_router::config::PlannerPhase::Implementation),
         "a human phase directive routes from that phase's pool, as the command does"
     );
     planner_workflow::operate(
@@ -3404,7 +3413,7 @@ async fn delegated_implementation_directive_reopens_a_complete_child_run() {
         .unwrap()
         .unwrap();
     assert_eq!(run.status, RunStatus::Running);
-    assert_eq!(run.phase, router_acp::config::PlannerPhase::Implementation);
+    assert_eq!(run.phase, kory_router::config::PlannerPhase::Implementation);
     assert_eq!(run.execution_input_id.as_deref(), Some("fix"));
     assert_eq!(run.inputs["fix"].origin, "coordinator");
     assert!(
@@ -3464,7 +3473,7 @@ async fn post_completion_human_follow_up_reopens_the_run_in_its_phase() {
     let mut run = planner_workflow::load(&fixture.shared, SID)
         .unwrap()
         .unwrap();
-    run.phase = router_acp::config::PlannerPhase::Planning;
+    run.phase = kory_router::config::PlannerPhase::Planning;
     planner_workflow::save(&fixture.shared, SID, &mut run).unwrap();
 
     planner_workflow::observe_input(
@@ -3481,7 +3490,7 @@ async fn post_completion_human_follow_up_reopens_the_run_in_its_phase() {
         .unwrap()
         .unwrap();
     assert_eq!(run.status, RunStatus::Running);
-    assert_eq!(run.phase, router_acp::config::PlannerPhase::Planning);
+    assert_eq!(run.phase, kory_router::config::PlannerPhase::Planning);
     assert!(!run.inputs["follow-up"].acknowledged);
 }
 
@@ -3525,12 +3534,12 @@ fn goose_skill_expansions_are_the_authentic_mode_commands() {
     let implement = request(goose_skill_expansion("implement", "Docs/Plans/X.md extra"));
     assert_eq!(
         planner_workflow::command(&implement),
-        Some(router_acp::config::PlannerPhase::Implementation)
+        Some(kory_router::config::PlannerPhase::Implementation)
     );
     assert!(planner_workflow::explicit_command(&implement));
     assert_eq!(
         planner_workflow::command(&request(goose_skill_expansion("plan", ""))),
-        Some(router_acp::config::PlannerPhase::Planning)
+        Some(kory_router::config::PlannerPhase::Planning)
     );
     // Another skill's expansion, or prose that only mentions one, is no command.
     assert_eq!(
@@ -3572,7 +3581,7 @@ fn a_goose_expansion_becomes_the_role_invocation_with_its_typed_arguments() {
     let phase = planner_workflow::user_command(&fixture.shared, SID, &mut request).unwrap();
     assert_eq!(
         phase,
-        Some(router_acp::config::PlannerPhase::Implementation)
+        Some(kory_router::config::PlannerPhase::Implementation)
     );
     let ContentBlock::Text(context) = &request.prompt[0] else {
         panic!("turn context block changed type")
@@ -3586,9 +3595,7 @@ fn a_goose_expansion_becomes_the_role_invocation_with_its_typed_arguments() {
         panic!("command block changed type")
     };
     assert!(
-        invocation
-            .text
-            .contains("[router-acp planner role: select-plan]"),
+        invocation.text.contains("[kory planner role: select-plan]"),
         "{}",
         invocation.text
     );
@@ -3777,7 +3784,7 @@ async fn an_attempt_that_handed_off_reads_as_that_handoff() {
         &fixture.shared,
         SID,
         &actor,
-        router_acp::delegate_hook::Handoff {
+        kory_router::delegate_hook::Handoff {
             kind: "waiting".into(),
             message: message.into(),
         },
@@ -3843,7 +3850,7 @@ async fn an_attempt_that_handed_off_reads_as_that_handoff() {
         &fixture.shared,
         SID,
         &actor,
-        router_acp::delegate_hook::Handoff {
+        kory_router::delegate_hook::Handoff {
             kind: "waiting".into(),
             message: "stale evidence".into(),
         },
@@ -3897,7 +3904,7 @@ async fn idle_parent_with_no_running_worker_gets_heartbeats_without_backoff() {
     };
     let beat = |now: i64| {
         let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-        router_acp::planner_wake::heartbeat(shared, SID, &run, now);
+        kory_router::planner_wake::heartbeat(shared, SID, &run, now);
     };
     let acknowledge_all = || {
         planner_workflow::mutate(shared, SID, |run| {
@@ -3908,7 +3915,7 @@ async fn idle_parent_with_no_running_worker_gets_heartbeats_without_backoff() {
     };
     shared.state.lock().unwrap().log(
         SID,
-        &router_acp::state::LogEntry {
+        &kory_router::state::LogEntry {
             kind: "agent_response".into(),
             role: "agent".into(),
             summary: "blocked".into(),
@@ -3971,7 +3978,7 @@ async fn idle_parent_below_its_worker_limit_gets_capacity_heartbeats() {
     .unwrap();
     shared.state.lock().unwrap().log(
         SID,
-        &router_acp::state::LogEntry {
+        &kory_router::state::LogEntry {
             kind: "agent_response".into(),
             role: "agent".into(),
             summary: "waiting on host memory".into(),
@@ -3981,12 +3988,12 @@ async fn idle_parent_below_its_worker_limit_gets_capacity_heartbeats() {
     let (last, _) = shared.state.lock().unwrap().last_activity(SID).unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
 
-    let census = router_acp::planner_wake::capacity_line(shared, &run);
+    let census = kory_router::planner_wake::capacity_line(shared, &run);
     assert!(census.starts_with("[Capacity] 1 of 3 worker slots in use, 2 free."));
     assert!(census.contains("Interrupted, awaiting retry: work-2."));
     assert!(census.contains("fill the free slots"));
 
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 19 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 19 * 60);
     let beats = |run: &planner_workflow::PlannerRun| {
         run.wakes
             .iter()
@@ -3995,7 +4002,7 @@ async fn idle_parent_below_its_worker_limit_gets_capacity_heartbeats() {
             .collect::<Vec<_>>()
     };
     assert!(beats(&planner_workflow::load(shared, SID).unwrap().unwrap()).is_empty());
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
     let reasons = beats(&planner_workflow::load(shared, SID).unwrap().unwrap());
     assert_eq!(reasons.len(), 1);
     assert!(reasons[0].starts_with("heartbeat: 1 of 3 worker slots are in use"));
@@ -4007,7 +4014,7 @@ async fn idle_parent_below_its_worker_limit_gets_capacity_heartbeats() {
 /// helper connects with an unknown token and the worker can never hand off.
 #[tokio::test]
 async fn closing_an_older_attempt_keeps_the_newer_attempts_worker_token() {
-    use router_acp::delegate_mcp::{DelegateBinding, WorkerBinding};
+    use kory_router::delegate_mcp::{DelegateBinding, WorkerBinding};
     let fixture = fixture(|_| {});
     let shared = &fixture.shared;
     let binding = || DelegateBinding {
@@ -4026,12 +4033,12 @@ async fn closing_an_older_attempt_keeps_the_newer_attempts_worker_token() {
         tokens.insert("old-token".into(), binding());
         tokens.insert("new-token".into(), binding());
     }
-    let older = router_acp::session::LiveDelegate {
+    let older = kory_router::session::LiveDelegate {
         resume_args: None,
         parent_sid: SID.into(),
-        process_key: router_acp::downstream::ProcessKey("key-old".into()),
+        process_key: kory_router::downstream::ProcessKey("key-old".into()),
         downstream_sid: "down-old".into(),
-        candidate: router_acp::candidate::CandidateId::parse("test/model").unwrap(),
+        candidate: kory_router::candidate::CandidateId::parse("test/model").unwrap(),
         capture: Arc::default(),
         sub_sid: "sub-old".into(),
         lifecycle: None,
@@ -4091,12 +4098,12 @@ async fn sessions_of_attempts_that_cannot_take_another_turn_are_closed() {
     for (id, identity) in &identities {
         shared.live_delegates.lock().unwrap().insert(
             format!("d-{id}"),
-            router_acp::session::LiveDelegate {
+            kory_router::session::LiveDelegate {
                 resume_args: None,
                 parent_sid: SID.into(),
-                process_key: router_acp::downstream::ProcessKey(format!("key-{id}")),
+                process_key: kory_router::downstream::ProcessKey(format!("key-{id}")),
                 downstream_sid: format!("down-{id}"),
-                candidate: router_acp::candidate::CandidateId::parse("test/model").unwrap(),
+                candidate: kory_router::candidate::CandidateId::parse("test/model").unwrap(),
                 capture: Arc::default(),
                 sub_sid: format!("sub-{id}"),
                 lifecycle: None,
@@ -4108,7 +4115,7 @@ async fn sessions_of_attempts_that_cannot_take_another_turn_are_closed() {
         );
     }
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::close_stale_delegates(shared, SID, &run);
+    kory_router::planner_wake::close_stale_delegates(shared, SID, &run);
     let mut open = shared
         .live_delegates
         .lock()
@@ -4129,7 +4136,7 @@ async fn awaiting_background_work_never_waits_on_planner_workers() {
     let fixture = fixture(|_| {});
     let shared = &fixture.shared;
     let job = |planner: bool, result: Option<Result<String, String>>| {
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "job".into(),
             started: std::time::Instant::now(),
@@ -4140,10 +4147,10 @@ async fn awaiting_background_work_never_waits_on_planner_workers() {
         }
     };
     let await_all = || {
-        router_acp::delegate_mcp::run_delegate_await(
+        kory_router::delegate_mcp::run_delegate_await(
             shared,
             SID,
-            router_acp::delegate_mcp::DelegateAwaitArgs {
+            kory_router::delegate_mcp::DelegateAwaitArgs {
                 delegate_ids: vec![],
                 timeout_seconds: Some(5),
             },
@@ -4207,10 +4214,10 @@ async fn awaiting_background_work_never_waits_on_planner_workers() {
 async fn background_planner_claim_failure_is_returned_before_started_ack() {
     let f = fixture(|_| {});
     authorize(&f.shared);
-    let result = router_acp::delegate_mcp::start_background_delegate(
+    let result = kory_router::delegate_mcp::start_background_delegate(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateTaskArgs {
+        kory_router::delegate_mcp::DelegateTaskArgs {
             work_id: Some("missing-work".into()),
             task: "apply the reviewed correction".into(),
             background: true,
@@ -4226,7 +4233,7 @@ async fn background_planner_claim_failure_is_returned_before_started_ack() {
 async fn background_planner_failure_is_observable_without_a_child_session() {
     let f = fixture(|_| {});
     admit(&f.shared, work("work-1"));
-    let ack = router_acp::delegate_mcp::start_planner_worker(
+    let ack = kory_router::delegate_mcp::start_planner_worker(
         &f.shared,
         SID,
         "work-1",
@@ -4246,10 +4253,10 @@ async fn background_planner_failure_is_observable_without_a_child_session() {
         .next()
         .unwrap()
         .clone();
-    let result = router_acp::delegate_mcp::run_delegate_result(
+    let result = kory_router::delegate_mcp::run_delegate_result(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateResultArgs {
+        kory_router::delegate_mcp::DelegateResultArgs {
             delegate_id: id.clone(),
         },
     )
@@ -4259,10 +4266,10 @@ async fn background_planner_failure_is_observable_without_a_child_session() {
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(run.wakes.contains_key(&format!("delegate-failed:{id}")));
     assert!(
-        router_acp::delegate_mcp::run_delegate_result(
+        kory_router::delegate_mcp::run_delegate_result(
             &f.shared,
             "other-parent",
-            router_acp::delegate_mcp::DelegateResultArgs { delegate_id: id },
+            kory_router::delegate_mcp::DelegateResultArgs { delegate_id: id },
         )
         .is_err()
     );
@@ -4273,7 +4280,7 @@ fn background_result_reports_unlinked_job_activity_as_unverified() {
     let f = fixture(|_| {});
     f.shared.background_delegates.lock().unwrap().insert(
         "b-queued".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "pending".into(),
             started: std::time::Instant::now(),
@@ -4283,10 +4290,10 @@ fn background_result_reports_unlinked_job_activity_as_unverified() {
             resume_of: None,
         },
     );
-    let result = router_acp::delegate_mcp::run_delegate_result(
+    let result = kory_router::delegate_mcp::run_delegate_result(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateResultArgs {
+        kory_router::delegate_mcp::DelegateResultArgs {
             delegate_id: "b-queued".into(),
         },
     )
@@ -4308,13 +4315,13 @@ async fn unlinked_background_job_names_its_live_attempt_and_a_second_claim_is_re
         .unwrap();
     f.shared.background_delegates.lock().unwrap().insert(
         "b-queued".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "pending".into(),
             started: std::time::Instant::now(),
             result: None,
             planner: true,
-            claim: Some(router_acp::session::PlannerJobClaim {
+            claim: Some(kory_router::session::PlannerJobClaim {
                 work_id: identity.work_id.clone(),
                 attempt_id: identity.attempt_id.clone(),
                 child_id: child_id.clone(),
@@ -4322,10 +4329,10 @@ async fn unlinked_background_job_names_its_live_attempt_and_a_second_claim_is_re
             resume_of: None,
         },
     );
-    let result = router_acp::delegate_mcp::run_delegate_result(
+    let result = kory_router::delegate_mcp::run_delegate_result(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateResultArgs {
+        kory_router::delegate_mcp::DelegateResultArgs {
             delegate_id: "b-queued".into(),
         },
     )
@@ -4355,13 +4362,13 @@ async fn unlinked_background_job_names_an_ended_attempt_before_any_retry() {
         .unwrap();
     f.shared.background_delegates.lock().unwrap().insert(
         "b-ended".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "pending".into(),
             started: std::time::Instant::now(),
             result: None,
             planner: true,
-            claim: Some(router_acp::session::PlannerJobClaim {
+            claim: Some(kory_router::session::PlannerJobClaim {
                 work_id: identity.work_id.clone(),
                 attempt_id: identity.attempt_id.clone(),
                 child_id: child_id.clone(),
@@ -4369,10 +4376,10 @@ async fn unlinked_background_job_names_an_ended_attempt_before_any_retry() {
             resume_of: None,
         },
     );
-    let result = router_acp::delegate_mcp::run_delegate_result(
+    let result = kory_router::delegate_mcp::run_delegate_result(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateResultArgs {
+        kory_router::delegate_mcp::DelegateResultArgs {
             delegate_id: "b-ended".into(),
         },
     )
@@ -4391,13 +4398,13 @@ fn unlinked_background_job_names_a_claim_missing_from_the_run() {
     let f = fixture(|_| {});
     f.shared.background_delegates.lock().unwrap().insert(
         "b-missing".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "pending".into(),
             started: std::time::Instant::now(),
             result: None,
             planner: true,
-            claim: Some(router_acp::session::PlannerJobClaim {
+            claim: Some(kory_router::session::PlannerJobClaim {
                 work_id: "design-jam".into(),
                 attempt_id: "attempt-missing".into(),
                 child_id: "child-missing".into(),
@@ -4405,10 +4412,10 @@ fn unlinked_background_job_names_a_claim_missing_from_the_run() {
             resume_of: None,
         },
     );
-    let result = router_acp::delegate_mcp::run_delegate_result(
+    let result = kory_router::delegate_mcp::run_delegate_result(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateResultArgs {
+        kory_router::delegate_mcp::DelegateResultArgs {
             delegate_id: "b-missing".into(),
         },
     )
@@ -4424,7 +4431,7 @@ fn unlinked_background_job_names_a_claim_missing_from_the_run() {
 
 #[tokio::test]
 async fn running_background_followup_queues_named_input_without_a_second_worker() {
-    use router_acp::delegate_mcp::{DelegateFollowupArgs, run_delegate_followup};
+    use kory_router::delegate_mcp::{DelegateFollowupArgs, run_delegate_followup};
     let f = fixture(|_| {});
     admit(&f.shared, work("design-jam"));
     let (identity, _, child_id, _) = planner_workflow::begin_work(&f.shared, SID, "design-jam")
@@ -4432,10 +4439,12 @@ async fn running_background_followup_queues_named_input_without_a_second_worker(
         .unwrap();
     let child = format!("{SID}::delegate-running");
     f.shared.with_session(SID, |session| {
-        session.delegates.push(router_acp::session::DelegateHandle {
-            process_key: router_acp::downstream::ProcessKey("live-process".into()),
-            downstream_sid: "down-running".into(),
-        })
+        session
+            .delegates
+            .push(kory_router::session::DelegateHandle {
+                process_key: kory_router::downstream::ProcessKey("live-process".into()),
+                downstream_sid: "down-running".into(),
+            })
     });
     f.shared.state.lock().unwrap().upsert(
         format!("{SID}::delegate-old"),
@@ -4465,13 +4474,13 @@ async fn running_background_followup_queues_named_input_without_a_second_worker(
     );
     f.shared.background_delegates.lock().unwrap().insert(
         "b-running".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "repair".into(),
             started: std::time::Instant::now(),
             result: None,
             planner: true,
-            claim: Some(router_acp::session::PlannerJobClaim {
+            claim: Some(kory_router::session::PlannerJobClaim {
                 work_id: identity.work_id.clone(),
                 attempt_id: identity.attempt_id.clone(),
                 child_id,
@@ -4492,7 +4501,7 @@ async fn running_background_followup_queues_named_input_without_a_second_worker(
     let response = run_delegate_followup(&f.shared, SID, args()).await.unwrap();
     assert!(response.contains("Queued"), "{response}");
     assert_eq!(f.shared.background_delegates.lock().unwrap().len(), 1);
-    let inputs = router_acp::session_input::list(&f.shared.state.lock().unwrap(), &child).unwrap();
+    let inputs = kory_router::session_input::list(&f.shared.state.lock().unwrap(), &child).unwrap();
     assert_eq!(inputs.len(), 2);
     assert!(
         inputs
@@ -4508,7 +4517,8 @@ async fn running_background_followup_queues_named_input_without_a_second_worker(
             .session_input(&child, &input.input_id)
             .unwrap()
             .unwrap();
-        let input: router_acp::session_input::SessionInput = serde_json::from_value(value).unwrap();
+        let input: kory_router::session_input::SessionInput =
+            serde_json::from_value(value).unwrap();
         assert_eq!(input.sender.as_deref(), Some("parent session"));
         assert_eq!(input.text, "Inspect the failed required job.");
         assert!(!input.interrupt);
@@ -4541,14 +4551,14 @@ async fn running_background_followup_queues_named_input_without_a_second_worker(
         .attempt_id = "stale-attempt".into();
     assert!(run_delegate_followup(&f.shared, SID, args()).await.is_err());
     assert_eq!(
-        router_acp::session_input::list(&f.shared.state.lock().unwrap(), &child)
+        kory_router::session_input::list(&f.shared.state.lock().unwrap(), &child)
             .unwrap()
             .len(),
         2
     );
     f.shared.background_delegates.lock().unwrap().insert(
         "b-unlinked".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "starting".into(),
             started: std::time::Instant::now(),
@@ -4589,17 +4599,17 @@ fn follow_up_background_job_reports_the_open_child_session() {
     );
     f.shared.live_delegates.lock().unwrap().insert(
         "d-live".into(),
-        router_acp::session::LiveDelegate {
+        kory_router::session::LiveDelegate {
             resume_args: None,
             parent_sid: SID.into(),
-            process_key: router_acp::downstream::ProcessKey("key-follow".into()),
+            process_key: kory_router::downstream::ProcessKey("key-follow".into()),
             downstream_sid: "down-follow".into(),
-            candidate: router_acp::candidate::CandidateId::parse("test/model").unwrap(),
+            candidate: kory_router::candidate::CandidateId::parse("test/model").unwrap(),
             capture: Arc::default(),
             sub_sid: "sub-follow".into(),
             lifecycle: None,
             worker_id: "child-live".into(),
-            planner: Some(router_acp::planner_workflow::WorkerIdentity {
+            planner: Some(kory_router::planner_workflow::WorkerIdentity {
                 work_id: "design-jam".into(),
                 attempt_id: "attempt-live".into(),
             }),
@@ -4609,13 +4619,13 @@ fn follow_up_background_job_reports_the_open_child_session() {
     );
     f.shared.background_delegates.lock().unwrap().insert(
         "b-follow".into(),
-        router_acp::session::BackgroundDelegate {
+        kory_router::session::BackgroundDelegate {
             parent_sid: SID.into(),
             summary: "follow-up".into(),
             started: std::time::Instant::now(),
             result: None,
             planner: true,
-            claim: Some(router_acp::session::PlannerJobClaim {
+            claim: Some(kory_router::session::PlannerJobClaim {
                 work_id: "design-jam".into(),
                 attempt_id: "attempt-live".into(),
                 child_id: "child-live".into(),
@@ -4623,10 +4633,10 @@ fn follow_up_background_job_reports_the_open_child_session() {
             resume_of: Some("d-live".into()),
         },
     );
-    let result = router_acp::delegate_mcp::run_delegate_result(
+    let result = kory_router::delegate_mcp::run_delegate_result(
         &f.shared,
         SID,
-        router_acp::delegate_mcp::DelegateResultArgs {
+        kory_router::delegate_mcp::DelegateResultArgs {
             delegate_id: "b-follow".into(),
         },
     )
@@ -4673,7 +4683,7 @@ fn capacity_host(
 fn parent_turn_ended(shared: &Arc<Shared>) -> i64 {
     shared.state.lock().unwrap().log(
         SID,
-        &router_acp::state::LogEntry {
+        &kory_router::state::LogEntry {
             kind: "agent_response".into(),
             role: "agent".into(),
             summary: "turn ended".into(),
@@ -4685,9 +4695,9 @@ fn parent_turn_ended(shared: &Arc<Shared>) -> i64 {
 
 fn pin_parent(shared: &Arc<Shared>) {
     shared.with_session(SID, |s| {
-        s.pin = Some(router_acp::session::PinInfo {
-            candidate: router_acp::candidate::CandidateId::parse("test/model").unwrap(),
-            process_key: router_acp::downstream::ProcessKey("parent".into()),
+        s.pin = Some(kory_router::session::PinInfo {
+            candidate: kory_router::candidate::CandidateId::parse("test/model").unwrap(),
+            process_key: kory_router::downstream::ProcessKey("parent".into()),
             downstream_sid: "downstream".into(),
             available_modes: Vec::new(),
         });
@@ -4717,13 +4727,13 @@ fn deliver_all(shared: &Arc<Shared>) {
 }
 
 async fn tick(shared: &Arc<Shared>, now: i64) {
-    router_acp::planner_capacity::tick(shared, SID, now).await;
+    kory_router::planner_capacity::tick(shared, SID, now).await;
 }
 
 fn parent_tool_activity(shared: &Arc<Shared>, now: i64) {
     shared.state.lock().unwrap().log(
         SID,
-        &router_acp::state::LogEntry {
+        &kory_router::state::LogEntry {
             ts: Some(now),
             kind: "tool_call".into(),
             role: "agent".into(),
@@ -4982,7 +4992,7 @@ async fn stale_dormant_recovery_is_hidden_without_hiding_changed_prerequisites()
     .unwrap();
     let now = parent_turn_ended(shared) + 3600;
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, now);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, now);
     assert!(
         !wakes_with(shared, "heartbeat:").is_empty(),
         "stale recovery cannot displace an independent heartbeat"
@@ -5059,8 +5069,8 @@ async fn reoffered_adopted_candidate_waits_for_reconcile_before_admission() {
     let wakes = wakes_with(shared, "capacity:");
     assert_eq!(wakes.len(), 1);
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(!router_acp::planner_capacity::awaiting_reconciliation(&run).is_empty());
-    assert!(router_acp::planner_capacity::unheld_candidates(&run, (last + 61) * 1000).is_empty());
+    assert!(!kory_router::planner_capacity::awaiting_reconciliation(&run).is_empty());
+    assert!(kory_router::planner_capacity::unheld_candidates(&run, (last + 61) * 1000).is_empty());
     deliver_all(shared);
     tick(shared, last + 200).await;
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
@@ -5072,9 +5082,9 @@ async fn reoffered_adopted_candidate_waits_for_reconcile_before_admission() {
         // Successful reconciliation must clear this prerequisite immediately.
         run.capacity.holds.insert(
             "work-repair".into(),
-            router_acp::planner_capacity::Hold {
+            kory_router::planner_capacity::Hold {
                 plan_id: "work-repair".into(),
-                reason: router_acp::planner_capacity::RECONCILIATION.into(),
+                reason: kory_router::planner_capacity::RECONCILIATION.into(),
                 detail: "automatic admission required reconciliation".into(),
                 expires_at_ms: (last + 2000) * 1000,
             },
@@ -5089,16 +5099,16 @@ async fn reoffered_adopted_candidate_waits_for_reconcile_before_admission() {
     .unwrap();
     let mut run = planner_workflow::load(shared, SID).unwrap().unwrap();
     assert_eq!(
-        router_acp::planner_capacity::unheld_candidates(&run, (last + 200) * 1000).len(),
+        kory_router::planner_capacity::unheld_candidates(&run, (last + 200) * 1000).len(),
         1
     );
-    assert!(router_acp::planner_capacity::awaiting_reconciliation(&run).is_empty());
+    assert!(kory_router::planner_capacity::awaiting_reconciliation(&run).is_empty());
     run.capacity.holds.get_mut("work-repair").unwrap().reason = "dependency".into();
-    assert!(router_acp::planner_capacity::unheld_candidates(&run, (last + 200) * 1000).is_empty());
+    assert!(kory_router::planner_capacity::unheld_candidates(&run, (last + 200) * 1000).is_empty());
     run.capacity.holds.get_mut("work-repair").unwrap().reason =
-        router_acp::planner_capacity::RECONCILIATION.into();
+        kory_router::planner_capacity::RECONCILIATION.into();
     run.works.remove("work-repair");
-    assert!(router_acp::planner_capacity::unheld_candidates(&run, (last + 200) * 1000).is_empty());
+    assert!(kory_router::planner_capacity::unheld_candidates(&run, (last + 200) * 1000).is_empty());
 }
 
 /// Live 2026-11-15: an adopted run's reconcile wake named 119 works, about 30
@@ -5159,11 +5169,11 @@ async fn a_reconcile_wake_names_only_works_no_sibling_has_carried_on() {
     })
     .unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    let waiting = router_acp::planner_capacity::awaiting_reconciliation(&run);
+    let waiting = kory_router::planner_capacity::awaiting_reconciliation(&run);
     assert!(waiting.contains(&"plan-a-old".to_string()), "{waiting:?}");
     assert!(waiting.contains(&"plan-b-sole".to_string()), "{waiting:?}");
 
-    use router_acp::planner_capacity::start_refusal_reason;
+    use kory_router::planner_capacity::start_refusal_reason;
     assert_eq!(
         start_refusal_reason(
             "parent reconciliation required: record current scope and preserved source with planner_workflow reconcile before resuming"
@@ -5188,7 +5198,7 @@ async fn busy_parent_capacity_clock_resets_when_all_candidates_are_held() {
     parent_tool_activity(shared, start);
     tick(shared, start).await;
     planner_workflow::mutate(shared, SID, |run| {
-        router_acp::planner_capacity::record_hold(
+        kory_router::planner_capacity::record_hold(
             run,
             "plan-a",
             "dependency",
@@ -5264,7 +5274,7 @@ async fn idle_parent_below_its_limit_gets_capacity_wakes_that_never_give_up() {
     // The heartbeat yields to capacity wakes while candidates exist.
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
     deliver_all(shared);
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
     assert!(wakes_with(shared, "heartbeat:").is_empty());
 
     // Every wake_after_secs, with no give-up after any number of deliveries.
@@ -5304,7 +5314,7 @@ async fn idle_parent_below_its_limit_gets_capacity_wakes_that_never_give_up() {
     assert_eq!(capacity["free"], 3);
     assert_eq!(capacity["host"]["ok"], true);
     assert_eq!(capacity["unheld"], json!(["work-a", "work-b"]));
-    let census = router_acp::planner_wake::capacity_line(shared, &run);
+    let census = kory_router::planner_wake::capacity_line(shared, &run);
     assert!(
         census.contains(
             "Capacity host candidates no hold covers, in order: work-a (EXT-a), work-b (EXT-b)."
@@ -5559,14 +5569,14 @@ async fn only_three_hold_reasons_keep_a_candidate_out_and_holds_expire() {
     tick(shared, last + 61).await;
     assert_eq!(wakes_with(shared, "capacity:").len(), 1);
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
     assert_eq!(wakes_with(shared, "heartbeat:").len(), 1);
 
     // Holds expire after 30 minutes.
     let now_ms = chrono::Utc::now().timestamp_millis();
-    assert!(router_acp::planner_capacity::unheld_candidates(&run, now_ms).is_empty());
+    assert!(kory_router::planner_capacity::unheld_candidates(&run, now_ms).is_empty());
     let later: Vec<_> =
-        router_acp::planner_capacity::unheld_candidates(&run, now_ms + 31 * 60 * 1000)
+        kory_router::planner_capacity::unheld_candidates(&run, now_ms + 31 * 60 * 1000)
             .into_iter()
             .map(|c| c.work.work_id)
             .collect();
@@ -5728,7 +5738,7 @@ async fn unchanged_worker_failures_suspend_retries_without_stopping_other_work()
         shared,
         SID,
         &asks,
-        router_acp::delegate_hook::Handoff {
+        kory_router::delegate_hook::Handoff {
             kind: "lease_requested".into(),
             message: "need the unity lease".into(),
         },
@@ -5808,13 +5818,13 @@ async fn unchanged_worker_failures_suspend_retries_without_stopping_other_work()
 /// (2026-11-09: engraver-release-v2 and r9409 were suspended while their full builds 9433/9435 ran).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_parked_on_its_own_unobserved_build_is_never_suspended() {
-    use router_acp::planner_guard::{Observation, ObservationState};
+    use kory_router::planner_guard::{Observation, ObservationState};
     let fixture = fixture(|cfg| cfg.delegation.max_concurrent = 2);
     let shared = &fixture.shared;
     admit(shared, work("work-1"));
     pin_parent(shared);
     let revision = "5daa9247ff9f60be1913e5a388027e6566cb4cd2";
-    let park = |shared: &std::sync::Arc<router_acp::session::Shared>, round| {
+    let park = |shared: &std::sync::Arc<kory_router::session::Shared>, round| {
         planner_workflow::mutate(shared, SID, |run| {
             run.observations.insert(
                 "ci:work-1".into(),
@@ -5842,7 +5852,7 @@ async fn a_worker_parked_on_its_own_unobserved_build_is_never_suspended() {
             shared,
             SID,
             &identity,
-            router_acp::delegate_hook::Handoff {
+            kory_router::delegate_hook::Handoff {
                 kind: "waiting".into(),
                 message: format!("full build running: ci:work-1@{revision}"),
             },
@@ -5871,7 +5881,7 @@ async fn a_worker_parked_on_its_own_unobserved_build_is_never_suspended() {
 
 #[tokio::test]
 async fn a_waiting_build_rearms_repeat_suspension_only_without_its_terminal_result() {
-    use router_acp::planner_guard::{Observation, ObservationState};
+    use kory_router::planner_guard::{Observation, ObservationState};
     let fixture = fixture(|_| {});
     let shared = &fixture.shared;
     admit(shared, work("work-1"));
@@ -5883,7 +5893,7 @@ async fn a_waiting_build_rearms_repeat_suspension_only_without_its_terminal_resu
         shared,
         SID,
         &identity,
-        router_acp::delegate_hook::Handoff {
+        kory_router::delegate_hook::Handoff {
             kind: "waiting".into(),
             message: format!("own build running ci:work-1@{revision}"),
         },
@@ -5903,7 +5913,7 @@ async fn a_waiting_build_rearms_repeat_suspension_only_without_its_terminal_resu
         (revision, ObservationState::Passed, false),
     ] {
         planner_workflow::mutate(shared, SID, |run| {
-            run.capacity.audit = Some(router_acp::planner_guard::AuditSnapshot {
+            run.capacity.audit = Some(kory_router::planner_guard::AuditSnapshot {
                 at_ms: now * 1000,
                 ok: true,
                 error: None,
@@ -6014,9 +6024,9 @@ async fn a_workspace_refusal_during_auto_admission_becomes_a_recorded_hold() {
     );
     // The held candidate is no longer counted as unfilled work.
     let now_ms = (last + 302) * 1000;
-    assert!(router_acp::planner_capacity::unheld_candidates(&run, now_ms).is_empty());
+    assert!(kory_router::planner_capacity::unheld_candidates(&run, now_ms).is_empty());
     assert!(
-        !router_acp::planner_capacity::unheld_candidates(&run, now_ms + 31 * 60 * 1000).is_empty()
+        !kory_router::planner_capacity::unheld_candidates(&run, now_ms + 31 * 60 * 1000).is_empty()
     );
 }
 
@@ -6031,12 +6041,12 @@ async fn a_refused_follow_up_resumption_falls_back_to_a_fresh_attempt() {
         .unwrap();
     shared.live_delegates.lock().unwrap().insert(
         "d-1".into(),
-        router_acp::session::LiveDelegate {
+        kory_router::session::LiveDelegate {
             resume_args: None,
             parent_sid: SID.into(),
-            process_key: router_acp::downstream::ProcessKey("key-1".into()),
+            process_key: kory_router::downstream::ProcessKey("key-1".into()),
             downstream_sid: "down-1".into(),
-            candidate: router_acp::candidate::CandidateId::parse("test/model").unwrap(),
+            candidate: kory_router::candidate::CandidateId::parse("test/model").unwrap(),
             capture: Arc::default(),
             sub_sid: "sub-1".into(),
             lifecycle: None,
@@ -6376,8 +6386,8 @@ async fn works_never_own_files() {
 /// unrelated hold stays in force. (Chordzy, 2026-11-01: a hold lifted on 10-31 stayed in force.)
 #[tokio::test]
 async fn a_staging_pass_retires_the_repair_hold_its_selection_bound() {
-    use router_acp::planner_input;
-    use router_acp::planner_release::{self, Checkpoint, Release, Stage};
+    use kory_router::planner_input;
+    use kory_router::planner_release::{self, Checkpoint, Release, Stage};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
@@ -6445,7 +6455,7 @@ async fn a_staging_pass_retires_the_repair_hold_its_selection_bound() {
 
 #[tokio::test]
 async fn release_checkpoints_keep_every_gate_and_the_two_release_lanes() {
-    use router_acp::planner_release::{self, Checkpoint, Stage};
+    use kory_router::planner_release::{self, Checkpoint, Stage};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     // A host-verified proof wait retains finished source, not guide completion.
@@ -6700,7 +6710,7 @@ async fn release_checkpoints_keep_every_gate_and_the_two_release_lanes() {
 // keep its failure history while freeing the staging lane for the former's repair.
 #[tokio::test]
 async fn two_failed_release_lanes_require_exact_staging_abandonment_before_repair() {
-    use router_acp::planner_release::{self, Checkpoint, Stage};
+    use kory_router::planner_release::{self, Checkpoint, Stage};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
@@ -6793,7 +6803,7 @@ async fn two_failed_release_lanes_require_exact_staging_abandonment_before_repai
 // production release. That failure's repair must pass it, or neither advances.
 #[tokio::test]
 async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it() {
-    use router_acp::planner_release::{self, Checkpoint, Stage};
+    use kory_router::planner_release::{self, Checkpoint, Stage};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
@@ -6885,7 +6895,7 @@ async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it()
 // Historical finished heads already on staging must not crowd out new source.
 #[tokio::test]
 async fn release_batching_excludes_only_verified_staging_ancestors() {
-    use router_acp::planner_release::{Checkpoint, Stage, record_in_checkout};
+    use kory_router::planner_release::{Checkpoint, Stage, record_in_checkout};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
@@ -6907,7 +6917,7 @@ async fn release_batching_excludes_only_verified_staging_ancestors() {
     );
     // A repository-host attestation can isolate a repair even with uncarried
     // ready heads. It cannot qualify work or discharge release proof.
-    use router_acp::planner_release::{SelectionAttestation, record_in_checkout_attested};
+    use kory_router::planner_release::{SelectionAttestation, record_in_checkout_attested};
     let mut held = selected.clone();
     held.evidence
         .insert("repair-authority".into(), "human".into());
@@ -7099,7 +7109,7 @@ async fn release_batching_excludes_only_verified_staging_ancestors() {
 
 #[tokio::test]
 async fn release_attestation_is_taken_only_from_the_configured_host() {
-    use router_acp::planner_release::{Checkpoint, SelectionAttestation, Stage};
+    use kory_router::planner_release::{Checkpoint, SelectionAttestation, Stage};
     let tmp = tempfile::tempdir().unwrap();
     let reply = tmp.path().join("reply");
     let request_file = tmp.path().join("request");
@@ -7235,7 +7245,7 @@ async fn release_attestation_is_taken_only_from_the_configured_host() {
 
 #[tokio::test]
 async fn release_batch_target_comes_from_host_without_qualifying_unfinished_work() {
-    use router_acp::planner_release::{Checkpoint, Stage};
+    use kory_router::planner_release::{Checkpoint, Stage};
     let tmp = tempfile::tempdir().unwrap();
     let reply = tmp.path().join("reply");
     let f = fixture(|cfg| {
@@ -7331,7 +7341,7 @@ async fn release_batch_target_comes_from_host_without_qualifying_unfinished_work
 // never came and nothing reached production.
 #[tokio::test]
 async fn chained_corrective_rounds_carry_the_heads_already_waiting() {
-    use router_acp::planner_release::{self, Checkpoint, Stage};
+    use kory_router::planner_release::{self, Checkpoint, Stage};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
@@ -7463,7 +7473,7 @@ async fn parent_finalization_is_host_verified_and_release_proofs_remain_required
     std::fs::write(&verdict, "ok").unwrap();
     // A generic legacy action acknowledgment cannot mint selection authority.
     assert!(
-        router_acp::planner_guard::integrate_check(
+        kory_router::planner_guard::integrate_check(
             &f.shared,
             SID,
             &json!({"action":"release-selection-check"})
@@ -7534,7 +7544,7 @@ async fn audit_freshness_starts_when_the_host_answers() {
     let before = chrono::Utc::now().timestamp();
     // Worker recovery can consume the entire freshness window before the host
     // is called. Backdate the scheduling input instead of sleeping through it.
-    router_acp::planner_guard::audit_tick(&f.shared, SID, before - 180).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, before - 180).await;
     let audit = planner_workflow::load(&f.shared, SID)
         .unwrap()
         .unwrap()
@@ -7563,10 +7573,10 @@ async fn audit_observations_wake_once_per_change_and_never_complete_work() {
     };
     let now = chrono::Utc::now().timestamp();
     std::fs::write(&reply, response("pending")).unwrap();
-    router_acp::planner_guard::audit_tick(&f.shared, SID, now).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, now).await;
     assert!(wakes_with(&f.shared, "observation:").is_empty());
     std::fs::write(&reply, response("passed")).unwrap();
-    router_acp::planner_guard::audit_tick(&f.shared, SID, now + 61).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, now + 61).await;
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert_eq!(run.works["work-1"].status, WorkStatus::Admitted);
     assert_eq!(wakes_with(&f.shared, "observation:").len(), 1);
@@ -7578,7 +7588,7 @@ async fn audit_observations_wake_once_per_change_and_never_complete_work() {
         Ok(())
     })
     .unwrap();
-    router_acp::planner_guard::audit_tick(&f.shared, SID, now + 122).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, now + 122).await;
     assert!(
         planner_workflow::load(&f.shared, SID)
             .unwrap()
@@ -7587,7 +7597,7 @@ async fn audit_observations_wake_once_per_change_and_never_complete_work() {
             .acknowledged
     );
     std::fs::write(&reply, response("failed")).unwrap();
-    router_acp::planner_guard::audit_tick(&f.shared, SID, now + 183).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, now + 183).await;
     assert!(
         !planner_workflow::load(&f.shared, SID)
             .unwrap()
@@ -7596,7 +7606,7 @@ async fn audit_observations_wake_once_per_change_and_never_complete_work() {
             .acknowledged
     );
     std::fs::write(&reply, response("invented-pass")).unwrap();
-    router_acp::planner_guard::audit_tick(&f.shared, SID, now + 244).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, now + 244).await;
     assert!(
         !planner_workflow::load(&f.shared, SID)
             .unwrap()
@@ -7621,7 +7631,7 @@ fn runtime_worker_capacity_increases_permits_without_disturbing_live_workers() {
     drop(permit);
     assert_eq!(f.shared.delegate_semaphore.available_permits(), 5);
     let run = planner_workflow::ensure(&f.shared, SID).unwrap();
-    let status = router_acp::planner_capacity::status_block(&f.shared, &run, 0);
+    let status = kory_router::planner_capacity::status_block(&f.shared, &run, 0);
     assert_eq!(status["effective_limit"], 5);
     assert_eq!(status["configured_at_start"], 2);
 }
@@ -7645,20 +7655,20 @@ async fn a_fresh_exact_ci_observation_parks_a_wait_without_spawning_a_retry() {
     .unwrap();
     let now = chrono::Utc::now().timestamp();
     planner_workflow::mutate(&f.shared, SID, |run| {
-        run.works.get_mut("work-1").unwrap().handoff = Some(router_acp::delegate_hook::Handoff {
+        run.works.get_mut("work-1").unwrap().handoff = Some(kory_router::delegate_hook::Handoff {
             kind: "waiting".into(),
             message: format!("ci:work-1@{revision} build 42 running"),
         });
         run.observations.insert(
             "ci:work-1".into(),
-            router_acp::planner_guard::Observation {
+            kory_router::planner_guard::Observation {
                 revision: revision.clone(),
                 reference: "wip/work-1".into(),
-                state: router_acp::planner_guard::ObservationState::Pending,
+                state: kory_router::planner_guard::ObservationState::Pending,
                 evidence: "build:42".into(),
             },
         );
-        run.capacity.audit = Some(router_acp::planner_guard::AuditSnapshot {
+        run.capacity.audit = Some(kory_router::planner_guard::AuditSnapshot {
             at_ms: now * 1000,
             ok: true,
             error: None,
@@ -7670,14 +7680,14 @@ async fn a_fresh_exact_ci_observation_parks_a_wait_without_spawning_a_retry() {
     })
     .unwrap();
     let parked = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
-    let census = router_acp::planner_wake::capacity_line(&f.shared, &parked);
+    let census = kory_router::planner_wake::capacity_line(&f.shared, &parked);
     assert!(
         !census.contains("Interrupted, awaiting retry: work-1"),
         "the parent was told to retry a worker that automatic recovery correctly parks"
     );
     assert!(census.contains("Waiting for exact-head CI: work-1"));
     assert_eq!(
-        router_acp::planner_guard::works_json(&parked)[0]["waiting_build_revision"],
+        kory_router::planner_guard::works_json(&parked)[0]["waiting_build_revision"],
         revision
     );
     for variant in 0..5 {
@@ -7685,21 +7695,21 @@ async fn a_fresh_exact_ci_observation_parks_a_wait_without_spawning_a_retry() {
         match variant {
             0 => {
                 changed.observations.get_mut("ci:work-1").unwrap().state =
-                    router_acp::planner_guard::ObservationState::Failed
+                    kory_router::planner_guard::ObservationState::Failed
             }
             1 => {
                 changed.observations.get_mut("ci:work-1").unwrap().state =
-                    router_acp::planner_guard::ObservationState::Passed
+                    kory_router::planner_guard::ObservationState::Passed
             }
             2 => changed.observations.get_mut("ci:work-1").unwrap().revision = "f".repeat(40),
             3 => changed.capacity.audit.as_mut().unwrap().at_ms -= 121_000,
             _ => changed.capacity.audit.as_mut().unwrap().ok = false,
         }
         assert!(
-            router_acp::planner_guard::works_json(&changed)[0]["waiting_build_revision"].is_null()
+            kory_router::planner_guard::works_json(&changed)[0]["waiting_build_revision"].is_null()
         );
         assert!(
-            router_acp::planner_wake::capacity_line(&f.shared, &changed)
+            kory_router::planner_wake::capacity_line(&f.shared, &changed)
                 .contains("Interrupted, awaiting retry: work-1")
         );
     }
@@ -7789,7 +7799,7 @@ async fn resume_note_is_stored_with_the_run_and_carried_by_adoption() {
     planner_workflow::ensure(&f.shared, "next").unwrap();
     {
         let store = f.shared.state.lock().unwrap();
-        router_acp::planner_adopt::adopt(&*store, SID, "next").unwrap();
+        kory_router::planner_adopt::adopt(&*store, SID, "next").unwrap();
     }
     let adopted = planner_workflow::load(&f.shared, "next").unwrap().unwrap();
     let note = adopted
@@ -7803,8 +7813,8 @@ async fn resume_note_is_stored_with_the_run_and_carried_by_adoption() {
 
 #[tokio::test]
 async fn adoption_preserves_release_checkpoints_recovery_and_newer_destination_progress() {
-    use router_acp::planner_adopt::{self, RunStore};
-    use router_acp::planner_release::{self, Checkpoint, Stage};
+    use kory_router::planner_adopt::{self, RunStore};
+    use kory_router::planner_release::{self, Checkpoint, Stage};
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     admit(&f.shared, work("retry"));
@@ -7941,7 +7951,7 @@ async fn ownership_handoffs_require_reconciliation_before_restarting_the_same_br
             &f.shared,
             SID,
             &old,
-            router_acp::delegate_hook::Handoff {
+            kory_router::delegate_hook::Handoff {
                 kind: kind.into(),
                 message: "owned fixes pass; the suite blocker needs additional source ownership"
                     .into(),
@@ -8007,7 +8017,7 @@ async fn ownership_handoffs_require_reconciliation_before_restarting_the_same_br
             &f.shared,
             SID,
             &old,
-            router_acp::delegate_hook::Handoff {
+            kory_router::delegate_hook::Handoff {
                 kind: kind.into(),
                 message: "stale request".into(),
             },
@@ -8130,7 +8140,7 @@ async fn reconciliation_fences_old_briefs_and_pins_transferred_source() {
 
 #[tokio::test]
 async fn historical_release_membership_allows_only_exact_ended_custody_reconciliation() {
-    use router_acp::planner_release::{Checkpoint, Release, Stage};
+    use kory_router::planner_release::{Checkpoint, Release, Stage};
 
     let f = fixture(|_| {});
     let spec = work("release-recovery");
@@ -8363,7 +8373,7 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
 /// continuing work frozen while its disposition waited on that same work.
 #[tokio::test]
 async fn historical_custody_moves_forward_rewinds_only_undeployed_and_releases_shipped_rounds() {
-    use router_acp::planner_release::{Checkpoint, Release, Stage};
+    use kory_router::planner_release::{Checkpoint, Release, Stage};
 
     let f = fixture(|_| {});
     let spec = work("custody-forward");
@@ -8457,7 +8467,7 @@ async fn historical_custody_moves_forward_rewinds_only_undeployed_and_releases_s
             work.reconciliation.required = true;
             work.status = WorkStatus::Interrupted;
             work.attempt = ended_attempt.clone();
-            work.handoff = handoff.map(|kind| router_acp::delegate_hook::Handoff {
+            work.handoff = handoff.map(|kind| kory_router::delegate_hook::Handoff {
                 kind: kind.into(),
                 message: "the worker cannot continue on the recorded source".into(),
             });
@@ -8611,7 +8621,7 @@ async fn historical_custody_moves_forward_rewinds_only_undeployed_and_releases_s
     .unwrap();
     set_custody(&accepted, Some("reassignment_required"));
     let dispose = |run: &mut planner_workflow::PlannerRun| {
-        router_acp::planner_release::record(
+        kory_router::planner_release::record(
             run,
             "shipped",
             &Checkpoint {
@@ -8703,7 +8713,7 @@ async fn obsolete_worker_retirement_is_verified_terminal_and_not_integration() {
 
 #[tokio::test]
 async fn only_an_active_release_membership_blocks_retirement() {
-    use router_acp::planner_release::{Checkpoint, Release, Stage};
+    use kory_router::planner_release::{Checkpoint, Release, Stage};
 
     let temp = tempfile::tempdir().unwrap();
     let called = temp.path().join("called");
@@ -8834,7 +8844,7 @@ async fn retirement_supplies_the_successor_from_the_same_durable_run() {
 
 #[tokio::test]
 async fn implement_retries_adoption_after_the_previous_router_finishes_draining() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     planner_workflow::mutate(&f.shared, SID, |run| {
@@ -8855,7 +8865,7 @@ async fn implement_retries_adoption_after_the_previous_router_finishes_draining(
     );
     planner_workflow::ensure(&f.shared, "next").unwrap();
     planner_workflow::mutate(&f.shared, "next", |run| {
-        run.phase = router_acp::config::PlannerPhase::Implementation;
+        run.phase = kory_router::config::PlannerPhase::Implementation;
         run.execution_request = Some("implement".into());
         Ok(())
     })
@@ -8865,7 +8875,7 @@ async fn implement_retries_adoption_after_the_previous_router_finishes_draining(
         assert!(planner_adopt::adopt_on_implement(&*store, "next").is_none());
     }
     // The old owner must keep its state while it is still alive.
-    router_acp::planner_capacity::tick(&f.shared, "next", chrono::Utc::now().timestamp()).await;
+    kory_router::planner_capacity::tick(&f.shared, "next", chrono::Utc::now().timestamp()).await;
     assert!(
         planner_workflow::load(&f.shared, "next")
             .unwrap()
@@ -8895,7 +8905,7 @@ async fn implement_retries_adoption_after_the_previous_router_finishes_draining(
     })
     .unwrap();
     // No repeated implement command, monitor input or manual adopt-run.
-    router_acp::planner_capacity::tick(&f.shared, "next", chrono::Utc::now().timestamp() + 15)
+    kory_router::planner_capacity::tick(&f.shared, "next", chrono::Utc::now().timestamp() + 15)
         .await;
     let adopted = planner_workflow::load(&f.shared, "next").unwrap().unwrap();
     assert_eq!(
@@ -8999,7 +9009,7 @@ async fn cancellation_census_is_read_only_and_counts_live_workers_and_admissible
         .unwrap()
         .revision;
     let census =
-        router_acp::planner_shutdown::status(&f.shared, &json!({"sessionId":SID})).unwrap();
+        kory_router::planner_shutdown::status(&f.shared, &json!({"sessionId":SID})).unwrap();
     assert_eq!(census, json!({"status":"running","live":1,"admissible":2}));
     assert_eq!(
         planner_workflow::load(&f.shared, SID)
@@ -9097,7 +9107,7 @@ async fn turn_end_excludes_commands_and_wake_acknowledgment_resolves_input() {
         Ok(())
     })
     .unwrap();
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(!run.wakes.contains_key("input:command"));
     assert!(
@@ -9121,7 +9131,7 @@ async fn turn_end_excludes_commands_and_wake_acknowledgment_resolves_input() {
     )
     .await
     .unwrap();
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, chrono::Utc::now().timestamp());
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(run.inputs["operator-message"].acknowledged);
     assert!(run.wakes["input:operator-message"].acknowledged);
@@ -9197,7 +9207,7 @@ async fn adopted_input_is_historical_and_one_wake_acknowledgment_closes_both_rec
         );
         planner_workflow::ensure(&f.shared, "next").unwrap();
         f.shared.sessions.lock().unwrap().remove(SID); // The old router exited.
-        router_acp::planner_adopt::adopt(f.shared.as_ref(), SID, "next").unwrap();
+        kory_router::planner_adopt::adopt(f.shared.as_ref(), SID, "next").unwrap();
         let run = planner_workflow::load(&f.shared, "next").unwrap().unwrap();
         assert_eq!(
             run.inputs["old-message"].replayed_from.as_deref(),
@@ -9282,7 +9292,7 @@ async fn adoption_skips_resolved_inputs_even_when_old_wakes_and_queue_entries_re
             max_age: std::time::Duration::MAX,
         },
     );
-    router_acp::planner_input::send(&store, SID, &f.repo, "resolved", "already handled").unwrap();
+    kory_router::planner_input::send(&store, SID, &f.repo, "resolved", "already handled").unwrap();
     planner_workflow::mutate(&f.shared, SID, |run| {
         run.inputs.get_mut("resolved").unwrap().acknowledged = true;
         run.owner = Some(planner_workflow::RunOwner {
@@ -9299,7 +9309,7 @@ async fn adoption_skips_resolved_inputs_even_when_old_wakes_and_queue_entries_re
         RouterSession::rehydrated(&f.shared.cfg, &persisted, Vec::new()),
     );
     planner_workflow::ensure(&f.shared, "next").unwrap();
-    let report = router_acp::planner_adopt::adopt(&store, SID, "next").unwrap();
+    let report = kory_router::planner_adopt::adopt(&store, SID, "next").unwrap();
     let next = planner_workflow::load(&f.shared, "next").unwrap().unwrap();
     assert!(next.inputs["resolved"].resolved());
     assert!(!next.wakes.contains_key("input:resolved"));
@@ -9339,7 +9349,7 @@ async fn adopting_a_run_continues_the_adoption_it_was_awaiting() {
         Ok(())
     })
     .unwrap();
-    router_acp::planner_adopt::adopt(&store, SID, "next").unwrap();
+    kory_router::planner_adopt::adopt(&store, SID, "next").unwrap();
     let next = planner_workflow::load(&f.shared, "next").unwrap().unwrap();
     assert_eq!(next.capacity.pending_adoption.as_deref(), Some("older"));
     assert!(next.wakes["adoption:handoff"].reason.contains("older"));
@@ -9347,7 +9357,7 @@ async fn adopting_a_run_continues_the_adoption_it_was_awaiting() {
 
 #[tokio::test]
 async fn explicit_implement_adopts_a_cleanly_drained_run_without_losing_accepted_work() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     planner_workflow::mutate(&f.shared, SID, |run| {
@@ -9396,7 +9406,7 @@ async fn explicit_implement_adopts_a_cleanly_drained_run_without_losing_accepted
 
 #[tokio::test]
 async fn explicit_implement_skips_a_newer_plain_chat_run_in_the_same_checkout() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     finished_work(&f.shared).await;
     let dead = planner_workflow::RunOwner {
@@ -9623,7 +9633,7 @@ async fn changed_urgent_audit_replaces_an_unacknowledged_obsolete_wake() {
     };
     std::fs::write(&reply, response("READY_TRANSITION", "first census")).unwrap();
     let start = parent_turn_ended(&f.shared);
-    router_acp::planner_guard::audit_tick(&f.shared, SID, start).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, start).await;
     deliver_all(&f.shared);
     parent_tool_activity(&f.shared, start + 61);
     tick(&f.shared, start + 61).await;
@@ -9724,7 +9734,7 @@ async fn host_urgent_audit_reaches_busy_parent_without_a_failed_environment() {
     };
     std::fs::write(&reply, response(true)).unwrap();
     let start = parent_turn_ended(&f.shared);
-    router_acp::planner_guard::audit_tick(&f.shared, SID, start).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, start).await;
     deliver_all(&f.shared);
     parent_tool_activity(&f.shared, start + 61);
     tick(&f.shared, start + 61).await;
@@ -9787,7 +9797,7 @@ async fn failed_environment_audit_reaches_a_continuously_busy_parent() {
     };
     std::fs::write(&reply, response("failed")).unwrap();
     let start = parent_turn_ended(&f.shared);
-    router_acp::planner_guard::audit_tick(&f.shared, SID, start).await;
+    kory_router::planner_guard::audit_tick(&f.shared, SID, start).await;
     deliver_all(&f.shared); // The original environment notification was already handled.
     for elapsed in [1, 30, 61] {
         parent_tool_activity(&f.shared, start + elapsed);
@@ -9896,7 +9906,7 @@ async fn audit_defects_wake_the_idle_parent_whatever_the_free_slots_and_never_gi
     let mut now = last + 71;
     for delivered in 1..=6u32 {
         deliver_all(shared);
-        let spacing = router_acp::planner_guard::unchanged_audit_wait(60, delivered - 1);
+        let spacing = kory_router::planner_guard::unchanged_audit_wait(60, delivered - 1);
         if spacing > 60 {
             tick(shared, now + 61).await;
             assert_eq!(
@@ -9914,7 +9924,7 @@ async fn audit_defects_wake_the_idle_parent_whatever_the_free_slots_and_never_gi
         );
     }
     assert_eq!(
-        [0, 1, 2, 3, 4, 9].map(|r| router_acp::planner_guard::unchanged_audit_wait(60, r)),
+        [0, 1, 2, 3, 4, 9].map(|r| kory_router::planner_guard::unchanged_audit_wait(60, r)),
         [60, 120, 240, 480, 900, 900]
     );
     let status = status_json(shared).await;
@@ -9928,7 +9938,7 @@ async fn audit_defects_wake_the_idle_parent_whatever_the_free_slots_and_never_gi
         json!(["STAGING_IDLE: STAGING_IDLE detail"])
     );
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    let census = router_acp::planner_wake::capacity_line(shared, &run);
+    let census = kory_router::planner_wake::capacity_line(shared, &run);
     assert!(census.contains("Audit defects: STAGING_IDLE."), "{census}");
 
     // A clean audit ends the wakes.
@@ -9962,7 +9972,7 @@ async fn an_unavailable_audit_host_is_never_a_clean_audit() {
         );
         let run = planner_workflow::load(shared, SID).unwrap().unwrap();
         assert!(!run.capacity.audit.as_ref().unwrap().ok);
-        assert!(router_acp::planner_guard::audit_open(&run));
+        assert!(kory_router::planner_guard::audit_open(&run));
         deliver_all(shared);
         let error = planner_workflow::operate(
             shared,
@@ -9996,7 +10006,7 @@ async fn a_parent_turn_end_with_audit_defects_is_re_prompted_at_once_then_on_bac
     let shared = &fixture.shared;
     authorize(shared);
     let last = parent_turn_ended(shared);
-    let end = |at: i64| router_acp::planner_guard::parent_turn_ended(shared, SID, at);
+    let end = |at: i64| kory_router::planner_guard::parent_turn_ended(shared, SID, at);
 
     let mut at = last + 1;
     end(at);
@@ -10061,7 +10071,7 @@ async fn a_parent_turn_end_with_a_free_slot_and_an_unheld_candidate_is_re_prompt
     let shared = &fixture.shared;
     authorize(shared);
     let last = parent_turn_ended(shared);
-    let end = |at: i64| router_acp::planner_guard::parent_turn_ended(shared, SID, at);
+    let end = |at: i64| kory_router::planner_guard::parent_turn_ended(shared, SID, at);
     end(last + 1);
     tick(shared, last + 1).await;
     let gates = wakes_with(shared, "gate:");
@@ -10099,7 +10109,7 @@ async fn a_parent_turn_end_with_a_free_slot_and_an_unheld_candidate_is_re_prompt
 
 #[tokio::test]
 async fn planner_wakes_are_never_dropped_after_any_number_of_deliveries() {
-    use router_acp::planner_guard::{planner_wake_retry_secs, wake_retry_secs};
+    use kory_router::planner_guard::{planner_wake_retry_secs, wake_retry_secs};
     assert_eq!(
         [1, 2, 3, 4, 40].map(wake_retry_secs),
         [30, 120, 300, 300, 300]
@@ -10127,7 +10137,7 @@ async fn planner_wakes_are_never_dropped_after_any_number_of_deliveries() {
     .unwrap();
     let last = parent_turn_ended(shared);
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
     assert!(
         wakes_with(shared, "heartbeat:").is_empty(),
         "a wake delivered nine times is still owed, so nothing stands in for it"
@@ -10163,14 +10173,14 @@ async fn full_worker_slots_do_not_silence_the_heartbeat_while_the_audit_has_defe
     tick(shared, last + 10).await;
     acknowledge_all();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 21 * 60);
     assert_eq!(wakes_with(shared, "heartbeat:").len(), 1);
 
     std::fs::write(&reply, defects(&[])).unwrap();
     tick(shared, last + 80).await;
     acknowledge_all();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 50 * 60);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 50 * 60);
     assert_eq!(
         wakes_with(shared, "heartbeat:").len(),
         1,
@@ -10200,14 +10210,14 @@ async fn a_planner_stop_refused_for_unpushed_source_interrupts_the_work_and_is_a
         shared,
         SID,
         &identity,
-        router_acp::delegate_hook::Handoff {
+        kory_router::delegate_hook::Handoff {
             kind: "waiting".into(),
             message: "CI build 12".into(),
         },
     )
     .unwrap();
     planner_workflow::attempt_ended(shared, SID, &identity, None, "waiting".into(), false).unwrap();
-    let stop = |worker: &str| router_acp::delegate_hook::DelegateEvent {
+    let stop = |worker: &str| kory_router::delegate_hook::DelegateEvent {
         event: "delegate_stop",
         worker_id: worker.into(),
         parent_router_session_id: SID.into(),
@@ -10240,7 +10250,7 @@ async fn a_planner_stop_refused_for_unpushed_source_interrupts_the_work_and_is_a
             .filter(|(_, payload)| payload.contains("\"delegate_stop\""))
             .count()
     };
-    router_acp::delegate_hook::deliver_now(shared, &stop(&child)).await;
+    kory_router::delegate_hook::deliver_now(shared, &stop(&child)).await;
     assert_eq!(stops(), 0, "accepted, not redelivered forever");
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
     let work = &run.works["work-1"];
@@ -10261,14 +10271,14 @@ async fn a_planner_stop_refused_for_unpushed_source_interrupts_the_work_and_is_a
     assert!(run.capacity.resumes["work-1"].due_at.is_some());
 
     // Any other delegate's refused stop stays queued for redelivery.
-    router_acp::delegate_hook::deliver_now(shared, &stop("w-ordinary")).await;
+    kory_router::delegate_hook::deliver_now(shared, &stop("w-ordinary")).await;
     assert_eq!(stops(), 1);
 }
 
 #[tokio::test]
 async fn a_planner_child_may_keep_continuing_until_its_run_or_attempt_stops() {
     assert_eq!(
-        router_acp::planner_guard::CHILD_CONTINUE_BACKOFF_SECS,
+        kory_router::planner_guard::CHILD_CONTINUE_BACKOFF_SECS,
         [0, 30, 120, 300]
     );
     let fixture = fixture(|_| {});
@@ -10277,7 +10287,7 @@ async fn a_planner_child_may_keep_continuing_until_its_run_or_attempt_stops() {
     let (identity, _, _, _) = planner_workflow::begin_work(shared, SID, "work-1")
         .await
         .unwrap();
-    let may = || router_acp::planner_guard::child_may_continue(shared, SID, &identity);
+    let may = || kory_router::planner_guard::child_may_continue(shared, SID, &identity);
     assert!(may());
     set_status(shared, RunStatus::Draining);
     assert!(
@@ -11004,7 +11014,7 @@ async fn the_first_allocation_takes_over_an_active_native_run_and_reports_it() {
     assert_eq!(run.works["work-3"].spec, corrected);
     assert!(run.works["work-3"].workspace.is_some());
     let revision = run.revision;
-    router_acp::planner_guard::adopt_native_once(
+    kory_router::planner_guard::adopt_native_once(
         &shared,
         SID,
         shared.cfg.routers.planner.workspace.as_ref().unwrap(),
@@ -11037,9 +11047,9 @@ async fn shutdown_interrupts_an_operator_turn_instead_of_waiting_for_it() {
     authorize(&f.shared);
     pin_parent(&f.shared);
     f.shared.with_session(SID, |s| s.prompt_activity = 1);
-    router_acp::planner_shutdown::request(&f.shared, &json!({"sessionId":SID})).unwrap();
+    kory_router::planner_shutdown::request(&f.shared, &json!({"sessionId":SID})).unwrap();
     let waiting = || {
-        router_acp::planner_shutdown::progress(&f.shared, SID)
+        kory_router::planner_shutdown::progress(&f.shared, SID)
             .iter()
             .filter(|p| {
                 p["message"]
@@ -11055,9 +11065,9 @@ async fn shutdown_interrupts_an_operator_turn_instead_of_waiting_for_it() {
     })
     .await
     .expect("shutdown interrupts an existing parent turn immediately");
-    assert!(router_acp::planner_preempt::preempted(&f.shared, SID));
+    assert!(kory_router::planner_preempt::preempted(&f.shared, SID));
     assert!(
-        !router_acp::planner_shutdown::progress(&f.shared, SID)
+        !kory_router::planner_shutdown::progress(&f.shared, SID)
             .iter()
             .any(|p| p["message"]
                 .as_str()
@@ -11079,7 +11089,7 @@ async fn shutdown_with_only_ended_attempts_never_restarts_them() {
         .unwrap();
     let before =
         planner_workflow::load(shared, SID).unwrap().unwrap().works["already-recorded"].clone();
-    router_acp::planner_shutdown::request(shared, &json!({"sessionId":SID})).unwrap();
+    kory_router::planner_shutdown::request(shared, &json!({"sessionId":SID})).unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         run_reaches(shared, RunStatus::Paused),
@@ -11092,7 +11102,7 @@ async fn shutdown_with_only_ended_attempts_never_restarts_them() {
         serde_json::to_value(before).unwrap(),
         serde_json::to_value(after).unwrap()
     );
-    let updates = router_acp::planner_shutdown::progress(shared, SID);
+    let updates = kory_router::planner_shutdown::progress(shared, SID);
     assert!(updates.iter().all(|p| p["workersTotal"] == 0));
 }
 
@@ -11129,12 +11139,12 @@ async fn shutdown_saves_the_resume_state_stops_every_worker_and_pauses_the_run()
         .unwrap();
     shared.live_delegates.lock().unwrap().insert(
         "d-2".into(),
-        router_acp::session::LiveDelegate {
+        kory_router::session::LiveDelegate {
             resume_args: None,
             parent_sid: SID.into(),
-            process_key: router_acp::downstream::ProcessKey("gone".into()),
+            process_key: kory_router::downstream::ProcessKey("gone".into()),
             downstream_sid: "down-2".into(),
-            candidate: router_acp::candidate::CandidateId::parse("test/model").unwrap(),
+            candidate: kory_router::candidate::CandidateId::parse("test/model").unwrap(),
             capture: Arc::default(),
             sub_sid: "sub-2".into(),
             lifecycle: None,
@@ -11155,7 +11165,7 @@ async fn shutdown_saves_the_resume_state_stops_every_worker_and_pauses_the_run()
     .unwrap();
     // work-3 was admitted and never started: no live worker.
 
-    use router_acp::planner_shutdown;
+    use kory_router::planner_shutdown;
     assert!(planner_shutdown::request(shared, &json!({"sessionId":"no-such-session"})).is_err());
     let reply = planner_shutdown::request(shared, &json!({"sessionId": SID})).unwrap();
     assert_eq!(reply, json!({"accepted":true}));
@@ -11287,9 +11297,9 @@ async fn a_failed_resume_save_is_reported_and_the_drain_still_finishes() {
     });
     let shared = &fixture.shared;
     authorize(shared);
-    router_acp::planner_shutdown::request(shared, &json!({"sessionId": SID})).unwrap();
+    kory_router::planner_shutdown::request(shared, &json!({"sessionId": SID})).unwrap();
     run_reaches(shared, RunStatus::Paused).await;
-    let progress = router_acp::planner_shutdown::progress(shared, SID);
+    let progress = kory_router::planner_shutdown::progress(shared, SID);
     let failed = progress.iter().find(|p| p["phase"] == "failed").unwrap();
     assert!(failed["message"].as_str().unwrap().contains("disk full"));
     assert_eq!(progress.last().unwrap()["phase"], "drained");
@@ -11388,23 +11398,23 @@ async fn a_planning_parent_gets_no_slot_filling_heartbeat() {
     let fixture = fixture(|cfg| cfg.delegation.max_concurrent = 3);
     let shared = &fixture.shared;
     let mut run = planner_workflow::ensure(shared, SID).unwrap();
-    run.phase = router_acp::config::PlannerPhase::Planning;
+    run.phase = kory_router::config::PlannerPhase::Planning;
     planner_workflow::save(shared, SID, &mut run).unwrap();
     let last = parent_turn_ended(shared);
 
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 3 * 3600);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 3 * 3600);
     assert!(wakes_with(shared, "heartbeat:").is_empty());
-    let census = router_acp::planner_wake::capacity_line(shared, &run);
+    let census = kory_router::planner_wake::capacity_line(shared, &run);
     assert!(!census.contains("fill the free slots"), "{census}");
 
     // The human's accept moves the run to implementation; then the free
     // slots earn the heartbeat again.
     authorize(shared);
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 3 * 3600);
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 3 * 3600);
     assert_eq!(wakes_with(shared, "heartbeat:").len(), 1);
-    assert!(router_acp::planner_wake::capacity_line(shared, &run).contains("fill the free slots"));
+    assert!(kory_router::planner_wake::capacity_line(shared, &run).contains("fill the free slots"));
 }
 
 /// The human said "Not yet": the parent records that as a run-wide hold that
@@ -11444,11 +11454,13 @@ async fn an_awaiting_human_hold_silences_slot_filling_until_the_human_speaks() {
     assert!(wakes_with(shared, "capacity:").is_empty());
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
     // It does not expire like a candidate hold.
-    assert!(router_acp::planner_capacity::human_hold(&run).is_some());
-    router_acp::planner_wake::heartbeat(shared, SID, &run, last + 3 * 3600);
+    assert!(kory_router::planner_capacity::human_hold(&run).is_some());
+    kory_router::planner_wake::heartbeat(shared, SID, &run, last + 3 * 3600);
     assert!(wakes_with(shared, "heartbeat:").is_empty());
-    assert!(!router_acp::planner_wake::capacity_line(shared, &run).contains("fill the free slots"));
-    assert_eq!(router_acp::planner_wake::live_workers(&run), 0);
+    assert!(
+        !kory_router::planner_wake::capacity_line(shared, &run).contains("fill the free slots")
+    );
+    assert_eq!(kory_router::planner_wake::live_workers(&run), 0);
 
     planner_workflow::observe_input(
         shared,
@@ -11457,7 +11469,7 @@ async fn an_awaiting_human_hold_silences_slot_filling_until_the_human_speaks() {
     )
     .unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(router_acp::planner_capacity::human_hold(&run).is_none());
+    assert!(kory_router::planner_capacity::human_hold(&run).is_none());
 
     // The human's words lift the hold on every path they arrive by. A steer
     // into a router-owned turn is the common one while workers keep the
@@ -11474,7 +11486,7 @@ async fn an_awaiting_human_hold_silences_slot_filling_until_the_human_speaks() {
     )
     .unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(router_acp::planner_capacity::human_hold(&run).is_none());
+    assert!(kory_router::planner_capacity::human_hold(&run).is_none());
     // A monitor's agent-origin message is not the human speaking.
     hold("h3", "human said \"Not yet\" once more")
         .await
@@ -11486,7 +11498,7 @@ async fn an_awaiting_human_hold_silences_slot_filling_until_the_human_speaks() {
     .ok();
     planner_workflow::record_steered_input(shared, SID, &monitor).unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(router_acp::planner_capacity::human_hold(&run).is_some());
+    assert!(kory_router::planner_capacity::human_hold(&run).is_some());
 }
 
 /// An awaiting-human hold parks admission only. The parent still learns of
@@ -11537,7 +11549,7 @@ async fn an_awaiting_human_hold_parks_only_admission() {
     let last = parent_turn_ended(shared);
     tick(shared, last + 61).await;
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(router_acp::planner_capacity::human_hold(&run).is_some());
+    assert!(kory_router::planner_capacity::human_hold(&run).is_some());
     assert!(wakes_with(shared, "capacity:").is_empty());
     assert_eq!(
         wakes_with(shared, "inflight:").len(),
@@ -11575,7 +11587,7 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
             .collect::<Vec<_>>()
     };
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(router_acp::planner_wake::parked_reason(&run).is_none());
+    assert!(kory_router::planner_wake::parked_reason(&run).is_none());
     planner_workflow::operate(
         shared,
         SID,
@@ -11590,7 +11602,7 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
     .await
     .unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    let reason = router_acp::planner_wake::parked_reason(&run).unwrap();
+    let reason = kory_router::planner_wake::parked_reason(&run).unwrap();
     assert!(
         reason.contains("awaiting-human") && reason.contains("`epic`"),
         "{reason}"
@@ -11598,10 +11610,10 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
     assert!(reason.contains("\"Not yet\""), "{reason}");
 
     let last = parent_turn_ended(shared);
-    let first = last + router_acp::planner_wake::PARKED_NOTICE_SECS;
-    router_acp::planner_wake::parked_notice(shared, SID, &run, first - 1);
+    let first = last + kory_router::planner_wake::PARKED_NOTICE_SECS;
+    kory_router::planner_wake::parked_notice(shared, SID, &run, first - 1);
     assert!(notices().is_empty(), "not yet idle long enough");
-    router_acp::planner_wake::parked_notice(shared, SID, &run, first + 1);
+    kory_router::planner_wake::parked_notice(shared, SID, &run, first + 1);
     let seen = notices();
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(
@@ -11609,13 +11621,13 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
         "{}",
         seen[0]
     );
-    router_acp::planner_wake::parked_notice(shared, SID, &run, first + 600);
+    kory_router::planner_wake::parked_notice(shared, SID, &run, first + 600);
     assert_eq!(notices().len(), 1, "repeats are throttled");
-    router_acp::planner_wake::parked_notice(
+    kory_router::planner_wake::parked_notice(
         shared,
         SID,
         &run,
-        first + 1 + router_acp::planner_wake::PARKED_REPEAT_SECS,
+        first + 1 + kory_router::planner_wake::PARKED_REPEAT_SECS,
     );
     let seen = notices();
     assert_eq!(seen.len(), 2, "{seen:?}");
@@ -11623,7 +11635,7 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
 
     // A busy parent is not parked, whatever the gate.
     shared.with_session(SID, |s| s.prompt_activity = 1);
-    router_acp::planner_wake::parked_notice(shared, SID, &run, first + 2 * 3600);
+    kory_router::planner_wake::parked_notice(shared, SID, &run, first + 2 * 3600);
     assert_eq!(notices().len(), 2);
     shared.with_session(SID, |s| s.prompt_activity = 0);
 
@@ -11631,8 +11643,8 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
     planner_workflow::observe_input(shared, SID, &input_request(Some("go"), "continue", false))
         .unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    assert!(router_acp::planner_wake::parked_reason(&run).is_none());
-    router_acp::planner_wake::parked_notice(shared, SID, &run, first + 3 * 3600);
+    assert!(kory_router::planner_wake::parked_reason(&run).is_none());
+    kory_router::planner_wake::parked_notice(shared, SID, &run, first + 3 * 3600);
     assert_eq!(notices().len(), 2);
 
     // An unanswered permission request parks the run the same way.
@@ -11642,7 +11654,7 @@ async fn a_parked_idle_parent_is_disclosed_with_its_reason() {
     })
     .unwrap();
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    let reason = router_acp::planner_wake::parked_reason(&run).unwrap();
+    let reason = kory_router::planner_wake::parked_reason(&run).unwrap();
     assert!(
         reason.contains("1 unanswered permission") && reason.contains("downstream:7"),
         "{reason}"
@@ -11668,7 +11680,7 @@ fn receiving_run(shared: &Arc<Shared>, into: &str) {
     );
     planner_workflow::ensure(shared, into).unwrap();
     planner_workflow::mutate(shared, into, |run| {
-        run.phase = router_acp::config::PlannerPhase::Implementation;
+        run.phase = kory_router::config::PlannerPhase::Implementation;
         run.execution_request = Some("implement".into());
         run.capacity.pending_adoption = Some(SID.into());
         run.wakes.insert(
@@ -11701,7 +11713,7 @@ fn lease(shared: &Arc<Shared>, owner: Option<planner_workflow::RunOwner>, heartb
 
 fn live_owner_of(shared: &Arc<Shared>, now: i64) -> Option<String> {
     let run = planner_workflow::load(shared, SID).unwrap().unwrap();
-    router_acp::planner_adopt::live_owner(shared.as_ref(), SID, &run, now)
+    kory_router::planner_adopt::live_owner(shared.as_ref(), SID, &run, now)
 }
 
 /// A unix second after which `SID`'s lease and session activity both count as
@@ -11713,7 +11725,7 @@ fn quiet_after(shared: &Arc<Shared>) -> i64 {
         .unwrap()
         .last_activity(SID)
         .map_or(0, |(at, _)| at);
-    last.max(chrono::Utc::now().timestamp()) + router_acp::planner_adopt::OWNER_STALE_SECS + 1
+    last.max(chrono::Utc::now().timestamp()) + kory_router::planner_adopt::OWNER_STALE_SECS + 1
 }
 
 /// Everything adoption must carry over besides works: a hold, a release, an
@@ -11857,14 +11869,14 @@ async fn adoption_recomputes_capacity_wakes_and_busy_parent_recovery() {
     unload_parent(shared);
     lease(shared, None, 0);
     let start = quiet_after(shared);
-    router_acp::planner_adopt::adopt_at(shared.as_ref(), SID, "next", start).unwrap();
+    kory_router::planner_adopt::adopt_at(shared.as_ref(), SID, "next", start).unwrap();
     assert_lossless_transfer(shared, "next", &revision);
     let run = planner_workflow::load(shared, "next").unwrap().unwrap();
     assert!(
         run.wakes["capacity:old"].acknowledged,
         "the previous inventory must not suppress the new owner's capacity clock"
     );
-    router_acp::planner_capacity::tick(shared, "next", start).await;
+    kory_router::planner_capacity::tick(shared, "next", start).await;
     assert_eq!(
         planner_workflow::load(shared, "next")
             .unwrap()
@@ -11887,7 +11899,7 @@ async fn adoption_recomputes_capacity_wakes_and_busy_parent_recovery() {
     .unwrap();
     shared.state.lock().unwrap().log(
         "next",
-        &router_acp::state::LogEntry {
+        &kory_router::state::LogEntry {
             ts: Some(start),
             kind: "tool_call".into(),
             role: "agent".into(),
@@ -11896,7 +11908,7 @@ async fn adoption_recomputes_capacity_wakes_and_busy_parent_recovery() {
         },
     );
     for elapsed in [1, 61, 120, 180] {
-        router_acp::planner_capacity::tick(shared, "next", start + elapsed).await;
+        kory_router::planner_capacity::tick(shared, "next", start + elapsed).await;
         let run = planner_workflow::load(shared, "next").unwrap().unwrap();
         assert!(
             !run.works.contains_key("work-independent"),
@@ -11912,7 +11924,7 @@ async fn adoption_recomputes_capacity_wakes_and_busy_parent_recovery() {
                 && !wake.acknowledged
                 && wake.reason.contains("work-independent"))
     );
-    router_acp::planner_capacity::tick(shared, "next", start + 182).await;
+    kory_router::planner_capacity::tick(shared, "next", start + 182).await;
     let run = planner_workflow::load(shared, "next").unwrap().unwrap();
     assert!(
         run.works["work-independent"].attempt.is_some(),
@@ -11932,7 +11944,7 @@ async fn adoption_recomputes_capacity_wakes_and_busy_parent_recovery() {
 
 #[tokio::test]
 async fn a_surviving_host_whose_coordinator_ended_no_longer_owns_the_run() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     admit(&f.shared, work("admitted-later"));
@@ -11980,7 +11992,7 @@ async fn a_surviving_host_whose_coordinator_ended_no_longer_owns_the_run() {
 
 #[tokio::test]
 async fn closing_the_parent_releases_ownership_at_once() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     finished_work(&f.shared).await;
     // The coordinator just answered: its session is active.
@@ -12015,7 +12027,7 @@ async fn closing_the_parent_releases_ownership_at_once() {
 
 #[tokio::test]
 async fn the_wake_loop_heartbeat_writes_only_when_due_and_never_on_a_superseded_run() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     authorize(&f.shared);
     let now = chrono::Utc::now().timestamp();
@@ -12069,7 +12081,7 @@ async fn the_wake_loop_heartbeat_writes_only_when_due_and_never_on_a_superseded_
 
 #[tokio::test]
 async fn a_living_coordinator_or_worker_keeps_the_run_whatever_its_host_pid_says() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     admit(&f.shared, work("stopped"));
     let (worker, _, _, _) = planner_workflow::begin_work(&f.shared, SID, "stopped")
@@ -12154,7 +12166,7 @@ struct RacingStore<'a> {
 impl RacingStore<'_> {
     fn renew_source_lease(&self) {
         let source = planner_workflow::load(self.shared, SID).unwrap().unwrap();
-        router_acp::planner_adopt::heartbeat(
+        kory_router::planner_adopt::heartbeat(
             self.shared,
             SID,
             &source,
@@ -12164,7 +12176,7 @@ impl RacingStore<'_> {
     }
 }
 
-impl router_acp::planner_adopt::RunStore for RacingStore<'_> {
+impl kory_router::planner_adopt::RunStore for RacingStore<'_> {
     fn load(&self, sid: &str) -> Result<Option<planner_workflow::PlannerRun>, String> {
         self.shared.load(sid)
     }
@@ -12197,7 +12209,7 @@ impl router_acp::planner_adopt::RunStore for RacingStore<'_> {
 
 #[tokio::test]
 async fn an_owner_renewing_its_lease_during_adoption_keeps_the_run() {
-    use router_acp::planner_adopt::{self, RunStore};
+    use kory_router::planner_adopt::{self, RunStore};
     for race in [Race::BeforeRetryClaim, Race::OnSourceClaim] {
         let f = fixture(|_| {});
         let revision = finished_work(&f.shared).await;
@@ -12255,7 +12267,7 @@ impl std::fmt::Debug for Race {
 
 #[tokio::test]
 async fn an_adoption_interrupted_after_its_claim_resumes_losslessly() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     admit(&f.shared, work("admitted-later"));
@@ -12340,7 +12352,7 @@ async fn pending_adoption_audits_and_gates_describe_recovery_instead_of_demandin
     }
     // A turn that ends on those findings: the gate never lists the capacity
     // host's candidates for admission.
-    router_acp::planner_guard::parent_turn_ended(&f.shared, SID, now + 1);
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, now + 1);
     tick(&f.shared, now + 1).await;
     let gates = wakes_with(&f.shared, "gate:");
     assert_eq!(gates.len(), 1);
@@ -12384,7 +12396,7 @@ async fn pending_adoption_audits_and_gates_describe_recovery_instead_of_demandin
 
 #[test]
 fn send_input_to_a_session_without_a_planner_run_is_durable_idempotent_and_withdrawable() {
-    use router_acp::session_input;
+    use kory_router::session_input;
     let f = fixture(|_| {});
     let store = StateStore::load(
         &f.state_path,
@@ -12549,7 +12561,7 @@ async fn split_admission_fixture() -> Fixture {
 
 #[tokio::test]
 async fn adoption_gives_an_unstarted_duplicate_the_source_tree_identity() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = split_admission_fixture().await;
     let source = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let report = {
@@ -12584,7 +12596,7 @@ async fn adoption_gives_an_unstarted_duplicate_the_source_tree_identity() {
 
 #[tokio::test]
 async fn split_works_readopt_through_the_successor_chain_and_only_from_a_superseded_run() {
-    use router_acp::planner_adopt;
+    use kory_router::planner_adopt;
     let f = split_admission_fixture().await;
     sibling_run(&f, "mid");
     let store = f.shared.state.lock().unwrap();

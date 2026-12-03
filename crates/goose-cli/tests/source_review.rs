@@ -214,7 +214,7 @@ impl FakeSeat {
 
 impl SeatCompleter for FakeSeat {
     fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.available, "router-acp: not found in PATH");
+        anyhow::ensure!(self.available, "no routable Kory seats configured");
         Ok(())
     }
 
@@ -481,7 +481,7 @@ async fn a_service_that_is_down_shows_unreachable() {
 }
 
 #[tokio::test]
-async fn a_workstation_without_router_acp_submits_nothing() {
+async fn a_workstation_without_seats_submits_nothing() {
     let stub = Stub::start(|_| {}).await;
     let base = stub.lock().unwrap().base.clone();
     let seat = Arc::new(FakeSeat {
@@ -501,7 +501,7 @@ async fn a_workstation_without_router_acp_submits_nothing() {
 
     assert!(stub.lock().unwrap().submits.is_empty());
     assert!(out.contains("Workstation unreachable"), "{out}");
-    assert!(out.contains("router-acp: not found in PATH"), "{out}");
+    assert!(out.contains("no routable Kory seats configured"), "{out}");
 }
 
 #[tokio::test]

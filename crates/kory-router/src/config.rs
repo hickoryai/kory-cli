@@ -686,7 +686,7 @@ pub struct PreClassifierConfig {
     /// disable, which restores the unbounded-hang behavior.
     #[serde(default = "default_preclass_stall_timeout_ms")]
     pub stall_timeout_ms: u64,
-    /// Emit `router-acp · pre-class …` disclosure lines.
+    /// Emit `kory · pre-class …` disclosure lines.
     #[serde(default = "default_true")]
     pub disclose: bool,
     /// Host extensions (e.g. `ui_planning`). One evaluator call covers all.
@@ -2027,7 +2027,7 @@ pub struct DemotionConfig {
 }
 
 fn default_state_file() -> PathBuf {
-    PathBuf::from("~/.local/state/router-acp/sessions.db")
+    crate::local_state::default_state_file()
 }
 
 fn default_probe_timeout_ms() -> u64 {
@@ -2483,7 +2483,24 @@ impl Config {
             .ok_or_else(|| {
                 ConfigError(format!("Configuration does not exist: {}", path.display()))
             })?;
-        let mut cfg = Self::from_yaml(&yaml)?;
+        Self::load_raw(path, &yaml)
+    }
+
+    /// Load `path`, or built-in preset defaults when `path` is the implicit
+    /// default user configuration and has not been written to disk yet.
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        match crate::project_config::read(path).map_err(ConfigError)? {
+            Some(yaml) => Self::load_raw(path, &yaml),
+            None if crate::project_config::is_default_user_path(path) => Self::load_raw(path, "{}"),
+            None => Err(ConfigError(format!(
+                "Configuration does not exist: {}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn load_raw(path: &Path, yaml: &str) -> Result<Self, ConfigError> {
+        let mut cfg = Self::from_yaml(yaml)?;
         cfg.source_path = Some(if crate::project_config::is_project(path) {
             std::path::absolute(path).map_err(|e| ConfigError(e.to_string()))?
         } else {

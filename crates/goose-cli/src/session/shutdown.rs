@@ -45,11 +45,11 @@ pub async fn census(provider: &dyn Provider) -> Census {
     }
 }
 
-pub const REFUSED: &str = "  /shutdown only works in an /implement (router-acp planner) session.";
+pub const REFUSED: &str = "  /shutdown only works in an /implement (Kory planner) session.";
 pub const BLOCKED: &str =
     "◼ shutdown in progress · new prompts are blocked until the workers drain (Ctrl-C quits)";
 pub const UNANSWERED: &str =
-    "◼ shutdown · router-acp has not answered yet, and may already be draining; its progress appears here";
+    "◼ shutdown · Kory's router has not answered yet, and may already be draining; its progress appears here";
 pub const SHUT_DOWN: &str =
     "◼ shutdown · this session has shut down; /exit, then /implement in a new session resumes";
 pub const CLOSE_HINT: &str = "  The session can be closed now (/exit).";
@@ -237,7 +237,7 @@ pub fn accepted(answer: &Value) -> Result<(), String> {
         .get("error")
         .or_else(|| answer.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or("router-acp did not accept the shutdown")
+        .unwrap_or("kory did not accept the shutdown")
         .to_string())
 }
 
@@ -604,7 +604,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Provider for Router {
         fn get_name(&self) -> &str {
-            "router-acp"
+            "kory"
         }
 
         async fn stream(

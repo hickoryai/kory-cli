@@ -38,7 +38,7 @@ use crate::session::{
 
 /// Marker embedded in the evaluator prompt so mock agents (and logs) can
 /// recognize a pre-class turn.
-pub const PRECLASS_MARKER: &str = "[router-acp pre-classifier]";
+pub const PRECLASS_MARKER: &str = "[kory pre-classifier]";
 
 /// Overall cap (chars) on the prompt text handed to the evaluator.
 const PROMPT_TRUNCATE: usize = 8000;
@@ -473,7 +473,7 @@ pub fn apply_thresholds(
     }
     let mut log = String::new();
     log.push_str(&format!(
-        "router-acp · pre-class · evaluator={} · {}ms\n",
+        "kory · pre-class · evaluator={} · {}ms\n",
         evaluator.unwrap_or("(none)"),
         latency_ms
     ));
@@ -629,9 +629,7 @@ pub fn apply_thresholds(
     } else {
         acted_modes.join(",")
     };
-    log.push_str(&format!(
-        "router-acp · pre-class done · modes={modes_line}\n"
-    ));
+    log.push_str(&format!("kory · pre-class done · modes={modes_line}\n"));
 
     let summary_modes: Vec<String> = if acted_modes.is_empty() {
         vec!["none".into()]
@@ -690,7 +688,7 @@ fn fail_open(
 ) -> PreClassResult {
     let reason = reason.into();
     let mut log = format!(
-        "router-acp · pre-class · skip · {reason} · evaluator={} · {}ms\n",
+        "kory · pre-class · skip · {reason} · evaluator={} · {}ms\n",
         evaluator.as_deref().unwrap_or("(none)"),
         latency_ms
     );
@@ -700,7 +698,7 @@ fn fail_open(
             log.push('\n');
         }
     }
-    log.push_str("router-acp · pre-class done · modes=none\n");
+    log.push_str("kory · pre-class done · modes=none\n");
     PreClassResult {
         ok: false,
         skip_reason: Some(reason.clone()),
@@ -981,7 +979,7 @@ async fn static_fallback(
         log.push_str(&format!("tried evaluators: {}\n", attempts.join(", ")));
     }
     log.push_str(&format!(
-        "router-acp · pre-class · static fallback · class={} complexity={:.2} · {skip_reason}\n",
+        "kory · pre-class · static fallback · class={} complexity={:.2} · {skip_reason}\n",
         routing.task_class.as_str(),
         routing.complexity
     ));
@@ -1350,10 +1348,7 @@ pub fn disclose(shared: &Arc<Shared>, router_sid: &str, result: &PreClassResult)
     if !block.is_empty() && !block.ends_with('\n') {
         block.push('\n');
     }
-    block.push_str(&format!(
-        "router-acp · pre-class summary · {}",
-        result.summary
-    ));
+    block.push_str(&format!("kory · pre-class summary · {}", result.summary));
     crate::session::notify_user(shared, router_sid, block);
 }
 
@@ -1362,8 +1357,7 @@ pub fn disclose(shared: &Arc<Shared>, router_sid: &str, result: &PreClassResult)
 /// into a tool card and never reach the model.
 pub fn agent_decision_note(cfg: &Config, result: &PreClassResult) -> String {
     let planner = cfg.router == crate::config::StrategyKind::Planner;
-    let mut lines =
-        vec!["[router-acp pre-class decision — AUTHORITATIVE for this turn]".to_string()];
+    let mut lines = vec!["[kory pre-class decision — AUTHORITATIVE for this turn]".to_string()];
     if planner {
         lines.push("Planner phase is authoritative for this session.".to_string());
     } else {

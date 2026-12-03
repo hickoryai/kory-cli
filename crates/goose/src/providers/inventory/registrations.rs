@@ -20,7 +20,7 @@ use crate::providers::muse_code_def;
 use crate::providers::ollama::OLLAMA_PROVIDER_NAME;
 use crate::providers::openai::{OPEN_AI_DEFAULT_BASE_PATH, OPEN_AI_PROVIDER_NAME};
 use crate::providers::pi_acp::{PI_ACP_BINARY, PI_ACP_PROVIDER_NAME};
-use crate::providers::router_acp::{ROUTER_ACP_BINARY, ROUTER_ACP_PROVIDER_NAME};
+use crate::providers::router_acp::{KORY_PROVIDER_NAME, ROUTER_ACP_PROVIDER_NAME};
 use crate::providers::xai_oauth::TokenCache as XaiOAuthTokenCache;
 use goose_providers::azure_foundry::{endpoint_kind, EndpointKind, AZURE_FOUNDRY_PROVIDER_NAME};
 
@@ -265,8 +265,24 @@ pub fn pi_acp_inventory() -> InventoryRegistration {
     acp_inventory(PI_ACP_PROVIDER_NAME, PI_ACP_BINARY, true)
 }
 
+pub fn kory_inventory() -> InventoryRegistration {
+    InventoryRegistration::new(true, || {
+        Ok(InventoryIdentityInput::new(
+            KORY_PROVIDER_NAME,
+            KORY_PROVIDER_NAME,
+        ))
+    })
+    .with_configured(|| true)
+}
+
 pub fn router_acp_inventory() -> InventoryRegistration {
-    acp_inventory(ROUTER_ACP_PROVIDER_NAME, ROUTER_ACP_BINARY, true)
+    InventoryRegistration::new(true, || {
+        Ok(InventoryIdentityInput::new(
+            ROUTER_ACP_PROVIDER_NAME,
+            KORY_PROVIDER_NAME,
+        ))
+    })
+    .with_configured(|| true)
 }
 
 #[cfg(test)]

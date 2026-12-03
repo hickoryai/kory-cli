@@ -1,20 +1,22 @@
 use anyhow::{anyhow, Result};
 use console::style;
+use goose::acp::ACP_CURRENT_MODEL;
+use goose::config::base::CONFIG_YAML_NAME;
 use goose::config::paths::Paths;
 use goose::config::Config;
 use goose::conversation::message::Message;
+use goose::providers::router_acp::{
+    parse_accounts, resolve_router_config, AccountState, KORY_PROVIDER_NAME,
+};
 use goose::session::session_manager::{DB_NAME, SESSIONS_FOLDER};
 use goose_providers::errors::ProviderError;
-use serde_yaml;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn print_aligned(label: &str, value: &str, width: usize) {
     println!("  {:<width$} {}", label, value, width = width);
 }
-
-use goose::config::base::CONFIG_YAML_NAME;
-use std::fs;
-use std::path::Path;
 
 fn check_path_status(path: &Path) -> String {
     if path.exists() {
@@ -36,55 +38,22 @@ fn check_path_status(path: &Path) -> String {
 }
 
 struct ProviderCheckSuccess {
-    provider: String,
-    model: String,
     elapsed: Duration,
 }
 
 enum ProviderCheckError {
-    NotConfigured {
-        label: &'static str,
-        error: String,
-    },
-    InvalidModel(String),
-    ProviderCreate {
-        error: String,
-        show_api_key_hint: bool,
-    },
+    ProviderCreate(String),
     ProviderRequest(ProviderError),
 }
 
-async fn check_provider(
-    config: &Config,
-) -> std::result::Result<ProviderCheckSuccess, ProviderCheckError> {
-    let (provider, model) = match (config.get_goose_provider(), config.get_goose_model()) {
-        (Ok(provider), Ok(model)) => (provider, model),
-        (Err(e), _) => {
-            return Err(ProviderCheckError::NotConfigured {
-                label: "Provider:",
-                error: e.to_string(),
-            });
-        }
-        (_, Err(e)) => {
-            return Err(ProviderCheckError::NotConfigured {
-                label: "Model:",
-                error: e.to_string(),
-            });
-        }
-    };
+async fn check_router() -> std::result::Result<ProviderCheckSuccess, ProviderCheckError> {
+    let model_config =
+        goose::model_config::model_config_from_user_config(KORY_PROVIDER_NAME, ACP_CURRENT_MODEL)
+            .map_err(|e| ProviderCheckError::ProviderCreate(e.to_string()))?;
 
-    let model_config = goose::model_config::model_config_from_user_config(&provider, &model)
-        .map_err(|e| ProviderCheckError::InvalidModel(e.to_string()))?;
-
-    let provider_client = goose::providers::create(&provider, Vec::new())
+    let provider_client = goose::providers::create(KORY_PROVIDER_NAME, Vec::new())
         .await
-        .map_err(|e| {
-            let error = e.to_string();
-            ProviderCheckError::ProviderCreate {
-                show_api_key_hint: error.contains("not found") || error.contains("API_KEY"),
-                error,
-            }
-        })?;
+        .map_err(|e| ProviderCheckError::ProviderCreate(e.to_string()))?;
 
     let test_msg = Message::user().with_text("Say 'ok'");
     let start = std::time::Instant::now();
@@ -96,8 +65,6 @@ async fn check_provider(
     .map_err(ProviderCheckError::ProviderRequest)?;
 
     Ok(ProviderCheckSuccess {
-        provider,
-        model,
         elapsed: start.elapsed(),
     })
 }
@@ -109,10 +76,29 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
     let config = Config::global();
     let config_dir = Paths::config_dir();
     let config_yaml_file = config_dir.join(CONFIG_YAML_NAME);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (router_config_path, router_explicit) =
+        resolve_router_config(config, &cwd).unwrap_or_else(|_| {
+            (
+                kory_router::project_config::user_path()
+                    .unwrap_or_else(|_| PathBuf::from("~/.config/kory/router.yaml")),
+                false,
+            )
+        });
+    let router_cfg = if router_explicit {
+        kory_router::config::Config::from_file(&router_config_path).ok()
+    } else {
+        kory_router::config::Config::load_or_default(&router_config_path).ok()
+    };
+    let router_state_db = router_cfg
+        .as_ref()
+        .map(|c| c.state_file.clone())
+        .unwrap_or_else(kory_router::local_state::default_state_file);
 
     let paths = [
-        ("Config dir:", &config_dir),
-        ("Config yaml:", &config_yaml_file),
+        ("Router config:", &router_config_path),
+        ("Router state DB:", &router_state_db),
+        ("CLI config yaml:", &config_yaml_file),
         ("Sessions DB (sqlite):", &sessions_db),
         ("Logs dir:", &logs_dir),
     ];
@@ -125,7 +111,7 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
         .unwrap_or(0)
         + 4;
 
-    println!("{}", style("goose Version:").cyan().bold());
+    println!("{}", style("Kory Version:").cyan().bold());
     print_aligned("Version:", env!("CARGO_PKG_VERSION"), label_padding);
     println!();
 
@@ -139,15 +125,39 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
         );
     }
 
+    if let Some(cfg) = &router_cfg {
+        println!("\n{}", style("Router Accounts:").cyan().bold());
+        let status_bytes =
+            serde_json::to_vec(&kory_router::account_usage::status(cfg)).unwrap_or_default();
+        match parse_accounts(&status_bytes) {
+            Ok(accounts) if !accounts.is_empty() => {
+                for account in accounts {
+                    let badge = match account.state {
+                        AccountState::Available => style("available").green(),
+                        AccountState::Paused => style("paused").yellow(),
+                        AccountState::SignedOut => style("signed out").red(),
+                    };
+                    print_aligned(
+                        &format!("{}:", account.id),
+                        &format!("{} ({badge})", account.label),
+                        label_padding,
+                    );
+                }
+            }
+            _ => {
+                println!(
+                    "  No connected accounts found. Run '{}' to sign in.",
+                    style("kory configure").cyan()
+                );
+            }
+        }
+    }
+
     if verbose {
-        println!("\n{}", style("goose Configuration:").cyan().bold());
+        println!("\n{}", style("Kory CLI Configuration:").cyan().bold());
         let values = config.all_values()?;
         if values.is_empty() {
-            println!("  No configuration values set");
-            println!(
-                "  Run '{}' to configure goose",
-                style("kory configure").cyan()
-            );
+            println!("  Using defaults");
         } else {
             let sorted_values: std::collections::BTreeMap<_, _> =
                 values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -161,14 +171,12 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
     }
 
     if check {
-        println!("\n{}", style("Provider Check:").cyan().bold());
+        println!("\n{}", style("Router Check:").cyan().bold());
 
-        let result = check_provider(config).await;
+        let result = check_router().await;
         match &result {
             Ok(success) => {
-                print_aligned("Provider:", &success.provider, label_padding);
-                print_aligned("Model:", &success.model, label_padding);
-                print_aligned("Auth:", &style("ok").green().to_string(), label_padding);
+                print_aligned("Router:", KORY_PROVIDER_NAME, label_padding);
                 print_aligned(
                     "Connection:",
                     &format!(
@@ -179,94 +187,41 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
                     label_padding,
                 );
             }
-            Err(ProviderCheckError::NotConfigured { label, error }) => {
+            Err(ProviderCheckError::ProviderCreate(error)) => {
                 print_aligned(
-                    label,
-                    &format!("{} {}", style("not configured:").red(), error),
+                    "Router:",
+                    &format!("{} {}", style("FAILED").red().bold(), error),
                     label_padding,
                 );
                 print_aligned(
                     "Hint:",
-                    &format!("Run '{}'", style("kory configure").cyan()),
+                    &format!(
+                        "Connect at least one account with '{}'",
+                        style("kory configure").cyan()
+                    ),
                     label_padding,
                 );
             }
-            Err(ProviderCheckError::InvalidModel(error)) => {
+            Err(ProviderCheckError::ProviderRequest(error)) => {
                 print_aligned(
-                    "Model:",
-                    &format!("{} {}", style("invalid:").red(), error),
+                    "Check:",
+                    &format!("{} {}", style("FAILED").red().bold(), error),
+                    label_padding,
+                );
+                print_aligned(
+                    "Hint:",
+                    &format!(
+                        "Check account status with '{}' or run '{}'",
+                        style("kory account-status").cyan(),
+                        style("kory configure").cyan()
+                    ),
                     label_padding,
                 );
             }
-            Err(ProviderCheckError::ProviderCreate {
-                error,
-                show_api_key_hint,
-            }) => {
-                // Split auth failures (missing/invalid credential) from provider
-                // construction failures (unknown provider, malformed provider
-                // config). Labeling the latter as "Auth: FAILED" misdirects
-                // troubleshooting toward rotating API keys.
-                if *show_api_key_hint {
-                    print_aligned(
-                        "Auth:",
-                        &format!("{} {}", style("FAILED").red().bold(), error),
-                        label_padding,
-                    );
-                    print_aligned(
-                        "Hint:",
-                        &format!(
-                            "Set the API key in your environment or run '{}'",
-                            style("kory configure").cyan()
-                        ),
-                        label_padding,
-                    );
-                } else {
-                    print_aligned(
-                        "Provider:",
-                        &format!("{} {}", style("FAILED").red().bold(), error),
-                        label_padding,
-                    );
-                    print_aligned(
-                        "Hint:",
-                        &format!(
-                            "Check the provider name and config, or run '{}'",
-                            style("kory configure").cyan()
-                        ),
-                        label_padding,
-                    );
-                }
-            }
-            Err(ProviderCheckError::ProviderRequest(error)) => match error {
-                ProviderError::Authentication(_) => {
-                    print_aligned(
-                        "Auth:",
-                        &format!("{} {}", style("FAILED").red().bold(), error),
-                        label_padding,
-                    );
-                    print_aligned(
-                        "Hint:",
-                        &format!(
-                            "Check your API key or run '{}'",
-                            style("kory configure").cyan()
-                        ),
-                        label_padding,
-                    );
-                }
-                _ => {
-                    print_aligned(
-                        "Check:",
-                        &format!("{} {}", style("FAILED").red().bold(), error),
-                        label_padding,
-                    );
-                }
-            },
         }
 
-        // Propagate non-zero exit status so automation (CI scripts, install
-        // checks, health probes) can rely on `kory info --check` as a
-        // pre-flight verifier.
         if result.is_err() {
-            return Err(anyhow!("provider check failed"));
+            return Err(anyhow!("router check failed"));
         }
     }
 

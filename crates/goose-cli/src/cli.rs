@@ -42,7 +42,7 @@ use crate::session::{build_session, SessionBuilderConfig};
 use goose::agents::Container;
 use goose::session::session_manager::SessionType;
 use goose::session::SessionManager;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 #[cfg(feature = "acp-http")]
 const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
@@ -74,8 +74,26 @@ impl From<ServePlatform> for GoosePlatform {
 }
 
 #[derive(Parser)]
-#[command(name = "kory", author, version, display_name = "", about, long_about = None)]
+#[command(
+    name = "kory",
+    author,
+    version,
+    display_name = "",
+    about,
+    long_about = None,
+    args_conflicts_with_subcommands = true
+)]
 pub struct Cli {
+    #[arg(
+        short = 'r',
+        long = "resume",
+        value_name = "SESSION_ID",
+        num_args = 0..=1,
+        default_missing_value = "",
+        help = "Resume a recent session in this directory, or pass a specific session ID"
+    )]
+    resume: Option<String>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -141,7 +159,7 @@ pub struct SessionOptions {
         long = "container",
         value_name = "CONTAINER_ID",
         help = "Docker container ID to run extensions inside",
-        long_help = "Run extensions (stdio and built-in) inside the specified container. The extension must exist in the container. For built-in extensions, goose must be installed inside the container."
+        long_help = "Run extensions (stdio and built-in) inside the specified container. The extension must exist in the container. For built-in extensions, kory must be installed inside the container."
     )]
     pub container: Option<String>,
 }
@@ -204,7 +222,7 @@ pub struct ExtensionOptions {
         long = "with-builtin",
         value_name = "NAME",
         help = "Add builtin extensions by name (e.g., 'developer' or multiple: 'developer,github')",
-        long_help = "Add one or more builtin extensions that are bundled with goose by specifying their names, comma-separated",
+        long_help = "Add one or more builtin extensions that are bundled with kory by specifying their names, comma-separated",
         value_delimiter = ','
     )]
     pub builtins: Vec<String>,
@@ -235,8 +253,8 @@ pub struct InputOptions {
         short = 't',
         long = "text",
         value_name = "TEXT",
-        help = "Input text to provide to goose directly",
-        long_help = "Input text containing commands for goose. Use this in lieu of the instructions argument.",
+        help = "Input text to provide to kory directly",
+        long_help = "Input text containing commands for kory. Use this in lieu of the instructions argument.",
         conflicts_with = "instructions",
         conflicts_with = "recipe"
     )]
@@ -267,7 +285,7 @@ pub struct InputOptions {
     #[arg(
         long,
         value_name = "KEY=VALUE",
-        help = "Dynamic parameters (e.g., --params username=alice --params channel_name=goose-channel)",
+        help = "Dynamic parameters (e.g., --params username=alice --params channel_name=kory-channel)",
         long_help = "Key-value parameters to pass to the recipe file. Can be specified multiple times.",
         action = clap::ArgAction::Append,
         value_parser = parse_key_val,
@@ -330,24 +348,15 @@ impl Default for OutputOptions {
     }
 }
 
-/// Model/provider override options
+/// Model override options
 #[derive(Args, Debug, Clone, Default)]
 pub struct ModelOptions {
-    /// Provider to use for this run (overrides environment variable)
-    #[arg(
-        long = "provider",
-        value_name = "PROVIDER",
-        help = "Specify the LLM provider to use (e.g., 'openai', 'anthropic')",
-        long_help = "Override the GOOSE_PROVIDER environment variable for this run. Available providers include openai, anthropic, ollama, databricks, gemini-cli, claude-code, and others."
-    )]
-    pub provider: Option<String>,
-
-    /// Model to use for this run (overrides environment variable)
+    /// Model or router candidate to use for this run (overrides environment variable)
     #[arg(
         long = "model",
         value_name = "MODEL",
-        help = "Specify the model to use (e.g., 'gpt-4o', 'claude-sonnet-4-20250514')",
-        long_help = "Override the GOOSE_MODEL environment variable for this run. The model must be supported by the specified provider."
+        help = "Specify the Kory model or candidate selector (e.g., 'claude/opus[1m]', 'auto')",
+        long_help = "Override the KORY_MODEL environment variable for this run with a Kory router candidate selector or routing strategy."
     )]
     pub model: Option<String>,
 }
@@ -374,13 +383,15 @@ pub struct RunBehavior {
 
     /// Resume a previous run
     #[arg(
-        short,
-        long,
-        action = clap::ArgAction::SetTrue,
-        help = "Resume from a previous run",
-        long_help = "Continue from a previous run, maintaining the execution state and context."
+        short = 'r',
+        long = "resume",
+        value_name = "SESSION_ID",
+        num_args = 0..=1,
+        default_missing_value = "",
+        help = "Resume a recent session in this directory, or pass a specific session ID",
+        long_help = "Continue from a previous run. Pass '--resume <SESSION_ID>' to resume a specific session, or bare '--resume' to resume from the current directory."
     )]
-    pub resume: bool,
+    pub resume: Option<String>,
 
     /// Print generation statistics after completion
     #[arg(
@@ -400,11 +411,27 @@ pub struct RunBehavior {
     pub scheduled_job_id: Option<String>,
 }
 
+async fn resolve_explicit_session_id(
+    session_manager: &SessionManager,
+    target: &str,
+) -> Result<String> {
+    if session_manager.get_session(target, false).await.is_ok() {
+        return Ok(target.to_string());
+    }
+    let sessions = session_manager.list_sessions().await?;
+    sessions
+        .into_iter()
+        .find(|s| s.id == target || s.name == target)
+        .map(|s| s.id)
+        .ok_or_else(|| anyhow::anyhow!("No session found with ID '{}'", target))
+}
+
 async fn get_or_create_session_id(
     identifier: Option<Identifier>,
-    resume: bool,
+    resume: Option<String>,
     no_session: bool,
     goose_mode: GooseMode,
+    interactive: bool,
 ) -> Result<Option<String>> {
     if no_session {
         return Ok(None);
@@ -412,20 +439,42 @@ async fn get_or_create_session_id(
 
     let session_manager = SessionManager::instance();
 
-    let resolved_id = if resume {
+    let resolved_id = if let Some(resume_target) = resume {
+        let explicit_resume = resume_target.trim();
+        if !explicit_resume.is_empty() {
+            if identifier
+                .as_ref()
+                .is_some_and(|id| id.session_id.is_some() || id.name.is_some() || id.path.is_some())
+            {
+                return Err(anyhow::anyhow!(
+                    "Cannot combine '--resume <SESSION_ID>' with --session-id, --name, or --path"
+                ));
+            }
+            return Ok(Some(
+                resolve_explicit_session_id(&session_manager, explicit_resume).await?,
+            ));
+        }
+
         let Some(id) = identifier else {
-            let sessions = session_manager
-                .list_sessions_by_types(&[SessionType::User])
-                .await?;
-            let session_id = sessions
-                .first()
-                .map(|s| s.id.clone())
-                .ok_or_else(|| anyhow::anyhow!("No session found to resume"))?;
-            return Ok(Some(session_id));
+            let cwd = std::env::current_dir()?;
+            let sessions =
+                crate::commands::session::recent_sessions_in_dir(&session_manager, &cwd).await?;
+            if sessions.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "No recent sessions found in {}",
+                    cwd.display()
+                ));
+            }
+            if interactive && std::io::stdin().is_terminal() {
+                let chosen =
+                    crate::commands::session::prompt_resume_session_in_dir(&sessions, &cwd)?;
+                return Ok(Some(chosen));
+            }
+            return Ok(Some(sessions[0].id.clone()));
         };
 
         if let Some(session_id) = id.session_id {
-            session_id
+            resolve_explicit_session_id(&session_manager, &session_id).await?
         } else if let Some(name) = id.name {
             let sessions = session_manager.list_sessions().await?;
             sessions
@@ -434,12 +483,14 @@ async fn get_or_create_session_id(
                 .map(|s| s.id)
                 .ok_or_else(|| anyhow::anyhow!("No session found with name '{}'", name))?
         } else if let Some(path) = id.path {
-            path.file_stem()
+            let extracted = path
+                .file_stem()
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_string())
                 .ok_or_else(|| {
                     anyhow::anyhow!("Could not extract session ID from path: {:?}", path)
-                })?
+                })?;
+            resolve_explicit_session_id(&session_manager, &extracted).await?
         } else {
             return Err(anyhow::anyhow!("Invalid identifier"));
         }
@@ -579,7 +630,7 @@ enum SessionCommand {
     #[command(about = "Import a session from JSON or a Claude Code / Codex / Pi .jsonl")]
     Import {
         #[arg(
-            help = "Path to a goose session export, or a Claude Code, Codex, or Pi .jsonl transcript"
+            help = "Path to a kory session export, or a Claude Code, Codex, or Pi .jsonl transcript"
         )]
         input: String,
     },
@@ -730,8 +781,8 @@ enum PluginCommand {
 
 #[derive(Subcommand)]
 enum SkillsCommand {
-    /// List all skills available to the goose agent
-    #[command(about = "List all skills available to the goose agent")]
+    /// List all skills available to the kory agent
+    #[command(about = "List all skills available to the kory agent")]
     List,
 }
 
@@ -763,8 +814,8 @@ enum RecipeCommand {
         params: Vec<String>,
     },
 
-    /// Open a recipe in Goose Desktop
-    #[command(about = "Open a recipe in Goose Desktop")]
+    /// Open a recipe in Kory Desktop
+    #[command(about = "Open a recipe in Kory Desktop")]
     Open {
         /// Recipe name to get recipe file to open
         #[arg(help = "recipe name or full path to the recipe file")]
@@ -803,40 +854,63 @@ enum RecipeCommand {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Configure goose settings
-    #[command(about = "Configure goose settings")]
+    /// Configure Kory accounts, routing settings, and extensions
+    #[command(about = "Configure Kory accounts, routing settings, and extensions")]
     Configure {},
 
-    /// Display goose configuration information
-    #[command(about = "Display goose information")]
+    /// Display Kory configuration information
+    #[command(about = "Display Kory information")]
     Info {
         /// Show verbose information including current configuration
         #[arg(short, long, help = "Show verbose information including config.yaml")]
         verbose: bool,
-        #[arg(long, help = "Test provider connection and show status")]
+        #[arg(long, help = "Test router connection and show status")]
         check: bool,
     },
 
-    #[command(about = "Check that your Goose setup is working")]
+    #[command(about = "Check that your Kory setup is working")]
     Doctor {},
+
+    #[command(about = "Manage and serve Kory's built-in ACP session router")]
+    Router {
+        #[command(subcommand)]
+        command: kory_router::cli::RouterCommand,
+    },
+
+    #[command(flatten)]
+    RouterDirect(kory_router::cli::RouterSubcommand),
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[command(
+        name = "resource-run",
+        about = "Run a worker command under Kory's native resource watchdog",
+        hide = true
+    )]
+    ResourceRun {
+        #[arg(long)]
+        inherit_group: bool,
+
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 
     /// Manage system prompts and behaviors
     #[cfg(feature = "bundled-mcp")]
-    #[command(about = "Run one of the mcp servers bundled with goose")]
+    #[command(about = "Run one of the mcp servers bundled with kory")]
     Mcp {
         #[arg(value_parser = clap::value_parser!(McpCommand))]
         server: McpCommand,
     },
 
-    /// Run goose as an ACP (Agent Client Protocol) agent
-    #[command(about = "Run goose as an ACP agent server on stdio")]
+    /// Run kory as an ACP (Agent Client Protocol) agent
+    #[command(about = "Run kory as an ACP agent server on stdio")]
     Acp {
         /// Add builtin extensions by name
         #[arg(
             long = "with-builtin",
             value_name = "NAME",
             help = "Add builtin extensions by name (e.g., 'developer' or multiple: 'developer,github')",
-            long_help = "Add one or more builtin extensions that are bundled with goose by specifying their names, comma-separated",
+            long_help = "Add one or more builtin extensions that are bundled with kory by specifying their names, comma-separated",
             value_delimiter = ','
         )]
         builtins: Vec<String>,
@@ -879,7 +953,7 @@ enum Command {
             long = "with-builtin",
             value_name = "NAME",
             help = "Add builtin extensions by name (e.g., 'developer' or multiple: 'developer,github')",
-            long_help = "Add one or more builtin extensions that are bundled with goose by specifying their names, comma-separated",
+            long_help = "Add one or more builtin extensions that are bundled with kory by specifying their names, comma-separated",
             value_delimiter = ',',
             action = clap::ArgAction::Append
         )]
@@ -925,12 +999,15 @@ enum Command {
 
         /// Resume a previous session
         #[arg(
-            short,
-            long,
-            help = "Resume a previous session (last used or specified by --name/--session-id)",
-            long_help = "Continue from a previous session. If --name or --session-id is provided, resumes that specific session. Otherwise, resumes the most recently used session."
+            short = 'r',
+            long = "resume",
+            value_name = "SESSION_ID",
+            num_args = 0..=1,
+            default_missing_value = "",
+            help = "Resume a recent session in this directory, or pass a specific session ID",
+            long_help = "Continue from a previous session. Pass '--resume <SESSION_ID>' (or --name/--session-id) to resume a specific session, or bare '--resume' to pick from recent sessions in the current directory."
         )]
-        resume: bool,
+        resume: Option<String>,
 
         /// Fork a previous session (creates new session with copied history)
         #[arg(
@@ -1041,35 +1118,35 @@ enum Command {
         command: GatewayCommand,
     },
 
-    /// Update the goose CLI version
+    /// Update the kory CLI version
     #[cfg(feature = "update")]
-    #[command(about = "Update the goose CLI version")]
+    #[command(about = "Update the kory CLI version")]
     Update {
         /// Update to canary version
         #[arg(
             short,
             long,
             help = "Update to canary version",
-            long_help = "Update to the latest canary version of the goose CLI, otherwise updates to the latest stable version."
+            long_help = "Update to the latest canary version of the kory CLI, otherwise updates to the latest stable version."
         )]
         canary: bool,
 
-        /// Enforce to re-configure goose during update
-        #[arg(short, long, help = "Enforce to re-configure goose during update")]
+        /// Enforce to re-configure kory during update
+        #[arg(short, long, help = "Enforce to re-configure kory during update")]
         reconfigure: bool,
     },
 
     /// Terminal-integrated session (one session per terminal)
     #[command(
-        about = "Terminal-integrated goose session",
-        long_about = "Runs a goose session tied to your terminal window.\n\
+        about = "Terminal-integrated kory session",
+        long_about = "Runs a kory session tied to your terminal window.\n\
                       Each terminal maintains its own persistent session that resumes automatically.\n\n\
                       Setup:\n  \
                         eval \"$(kory term init zsh)\"  # zsh/bash\n  \
-                        let init = ($nu.cache-dir | path join \"goose-term-init.nu\"); ^kory term init nu | save --force $init; source $init\n\n\
+                        let init = ($nu.cache-dir | path join \"kory-term-init.nu\"); ^kory term init nu | save --force $init; source $init\n\n\
                       Usage:\n  \
                         kory term run \"list files in this directory\"\n  \
-                        @goose \"create a python script\"  # using alias\n  \
+                        @kory \"create a python script\"  # using alias\n  \
                         @g \"quick question\"  # short alias"
     )]
     Term {
@@ -1102,8 +1179,8 @@ enum Command {
     /// Discovers `**/.agents/checks/*.md` subagent reviewers and
     /// `**/.agents/REVIEW.md` scoped prompt overrides, builds a review
     /// request from the working tree (or an explicit diff range), and
-    /// runs the review through goose.
-    #[command(about = "Review the current diff using goose")]
+    /// runs the review through kory.
+    #[command(about = "Review the current diff using kory")]
     Review {
         /// Diff range to review (e.g. "main...HEAD"). Defaults to the working
         /// tree vs HEAD.
@@ -1119,10 +1196,6 @@ enum Command {
         /// that does not declare its own `model:` in frontmatter.
         #[arg(long = "model", value_name = "MODEL")]
         model: Option<String>,
-
-        /// Provider for the main review agent.
-        #[arg(long = "provider", value_name = "PROVIDER")]
-        provider: Option<String>,
 
         /// Force every discovered check to use this model, regardless of
         /// the check's own `model:` field.
@@ -1208,7 +1281,7 @@ enum Command {
 
     #[command(
         name = "mcp-probe",
-        about = "Start a Goose MCP session without an LLM and inspect a stdio MCP server",
+        about = "Start a Kory MCP session without an LLM and inspect a stdio MCP server",
         hide = true
     )]
     McpProbe {
@@ -1283,15 +1356,15 @@ enum TermCommand {
     #[command(
         about = "Print shell initialization script",
         long_about = "Prints shell configuration to set up terminal-integrated sessions.\n\
-                      Each terminal gets a persistent goose session that automatically resumes.\n\n\
+                      Each terminal gets a persistent kory session that automatically resumes.\n\n\
                       Setup:\n  \
                         echo 'eval \"$(kory term init zsh)\"' >> ~/.zshrc\n  \
                         source ~/.zshrc\n\n\
                         Nushell:\n  \
-                        let init = ($nu.cache-dir | path join \"goose-term-init.nu\")\n  \
+                        let init = ($nu.cache-dir | path join \"kory-term-init.nu\")\n  \
                         ^kory term init nu | save --force $init\n  \
                         source $init\n\n\
-                      With --default (anything typed that isn't a command goes to goose):\n  \
+                      With --default (anything typed that isn't a command goes to kory):\n  \
                         echo 'eval \"$(kory term init zsh --default)\"' >> ~/.zshrc\n  \
                         ^kory term init nu --default | save --force $init"
     )]
@@ -1303,11 +1376,11 @@ enum TermCommand {
         #[arg(short, long, help = "Name for the terminal session")]
         name: Option<String>,
 
-        /// Make goose the default handler for unknown commands
+        /// Make kory the default handler for unknown commands
         #[arg(
             long = "default",
-            help = "Make goose the default handler for unknown commands",
-            long_help = "When enabled, anything you type that isn't a valid command will be sent to goose. Supported for zsh, bash, and nu."
+            help = "Make kory the default handler for unknown commands",
+            long_help = "When enabled, anything you type that isn't a valid command will be sent to kory. Supported for zsh, bash, and nu."
         )]
         default: bool,
     },
@@ -1325,11 +1398,11 @@ enum TermCommand {
         long_about = "Run a prompt in the terminal-integrated session.\n\n\
                       Examples:\n  \
                         kory term run list files in this directory\n  \
-                        @goose list files  # using alias\n  \
+                        @kory list files  # using alias\n  \
                         @g why did that fail  # short alias"
     )]
     Run {
-        /// The prompt to send to goose (multiple words allowed without quotes)
+        /// The prompt to send to kory (multiple words allowed without quotes)
         #[arg(required = true, num_args = 1..)]
         prompt: Vec<String>,
     },
@@ -1341,13 +1414,6 @@ enum TermCommand {
                       Example output: ●○○○○ sonnet"
     )]
     Info,
-}
-
-#[derive(clap::ValueEnum, Clone, Debug)]
-enum CliProviderVariant {
-    OpenAi,
-    Databricks,
-    Ollama,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1386,6 +1452,10 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Configure {}) => "configure",
         Some(Command::Doctor {}) => "doctor",
         Some(Command::Info { .. }) => "info",
+        Some(Command::Router { .. }) => "router",
+        Some(Command::RouterDirect(_)) => "router-direct",
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(Command::ResourceRun { .. }) => "resource-run",
         #[cfg(feature = "bundled-mcp")]
         Some(Command::Mcp { .. }) => "mcp",
         Some(Command::Acp { .. }) => "acp",
@@ -1672,7 +1742,7 @@ fn spawn_roam_share(
                     if !standing_by {
                         standing_by = true;
                         eprintln!(
-                            "another goose process owns the roaming endpoint; standing by to take over if it exits"
+                            "another kory process owns the roaming endpoint; standing by to take over if it exits"
                         );
                     }
                 }
@@ -2004,7 +2074,7 @@ async fn handle_session_subcommand(command: SessionCommand) -> Result<()> {
 
 struct InteractiveSessionArgs {
     identifier: Option<Identifier>,
-    resume: bool,
+    resume: Option<String>,
     fork: bool,
     edit: bool,
     history: bool,
@@ -2031,10 +2101,11 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         configure_telemetry_consent_dialog()?;
     }
 
+    let is_resume = resume.is_some();
     let session_start = std::time::Instant::now();
     let session_type = if fork {
         "forked"
-    } else if resume {
+    } else if is_resume {
         "resumed"
     } else {
         "new"
@@ -2052,14 +2123,15 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         ..
     }) = &identifier
     {
-        if !resume {
+        if !is_resume {
             eprintln!("Error: --session-id can only be used with --resume flag");
             std::process::exit(1);
         }
     }
 
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
-    let mut session_id = get_or_create_session_id(identifier, resume, false, goose_mode).await?;
+    let mut session_id =
+        get_or_create_session_id(identifier, resume, false, goose_mode, true).await?;
 
     if edit || fork {
         if let Some(ref id) = session_id {
@@ -2091,7 +2163,7 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
 
     let mut session: crate::CliSession = build_session(SessionBuilderConfig {
         session_id,
-        resume,
+        resume: is_resume,
         fork,
         no_session: false,
         extensions: extension_opts.extensions,
@@ -2100,7 +2172,6 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         no_profile: extension_opts.no_profile,
         recipe: None,
         additional_system_prompt: system,
-        provider: model_opts.provider,
         model: model_opts.model,
         debug: session_opts.debug,
         max_tool_repetitions: session_opts.max_tool_repetitions,
@@ -2114,7 +2185,7 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
     })
     .await;
 
-    if (resume || fork) && history {
+    if (is_resume || fork) && history {
         session.render_message_history().await;
     }
 
@@ -2284,12 +2355,13 @@ async fn handle_run_command(
         return Ok(());
     };
 
+    let is_resume = run_behavior.resume.is_some();
     if let Some(Identifier {
         session_id: Some(_),
         ..
     }) = &identifier
     {
-        if !run_behavior.resume {
+        if !is_resume {
             eprintln!("Error: --session-id can only be used with --resume flag");
             std::process::exit(1);
         }
@@ -2301,6 +2373,7 @@ async fn handle_run_command(
         run_behavior.resume,
         run_behavior.no_session,
         goose_mode,
+        run_behavior.interactive,
     )
     .await?;
 
@@ -2328,7 +2401,7 @@ async fn handle_run_command(
 
     let mut session = build_session(SessionBuilderConfig {
         session_id,
-        resume: run_behavior.resume,
+        resume: is_resume,
         fork: false,
         no_session: run_behavior.no_session,
         extensions: extension_opts.extensions,
@@ -2337,7 +2410,6 @@ async fn handle_run_command(
         no_profile: extension_opts.no_profile,
         recipe: recipe.clone(),
         additional_system_prompt: input_config.additional_system_prompt,
-        provider: model_opts.provider,
         model: model_opts.model,
         debug: session_opts.debug,
         max_tool_repetitions: session_opts.max_tool_repetitions,
@@ -2789,9 +2861,20 @@ async fn handle_local_models_command(command: LocalModelsCommand) -> Result<()> 
     Ok(())
 }
 
-async fn handle_default_session() -> Result<()> {
-    if !Config::global().exists() {
-        return handle_configure().await;
+async fn handle_default_session(resume: Option<String>) -> Result<()> {
+    if resume.is_some() {
+        return handle_interactive_session(InteractiveSessionArgs {
+            identifier: None,
+            resume,
+            fork: false,
+            edit: false,
+            history: false,
+            system: None,
+            session_opts: SessionOptions::default(),
+            extension_opts: ExtensionOptions::default(),
+            model_opts: ModelOptions::default(),
+        })
+        .await;
     }
 
     #[cfg(feature = "telemetry")]
@@ -2800,7 +2883,7 @@ async fn handle_default_session() -> Result<()> {
     }
 
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
-    let session_id = get_or_create_session_id(None, false, false, goose_mode).await?;
+    let session_id = get_or_create_session_id(None, None, false, goose_mode, true).await?;
 
     let mut session = build_session(SessionBuilderConfig {
         session_id,
@@ -2813,7 +2896,6 @@ async fn handle_default_session() -> Result<()> {
         no_profile: false,
         recipe: None,
         additional_system_prompt: None,
-        provider: None,
         model: None,
         debug: false,
         max_tool_repetitions: None,
@@ -2830,10 +2912,40 @@ async fn handle_default_session() -> Result<()> {
 }
 
 pub async fn cli() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Some(Command::Completion { shell, bin_name }) => {
+            let mut cmd = Cli::command();
+            shell.generate(&mut cmd, &bin_name, &mut std::io::stdout());
+            return Ok(());
+        }
+        Some(Command::Router { command }) => {
+            return kory_router::cli::execute(command).await;
+        }
+        Some(Command::RouterDirect(command)) => {
+            return kory_router::cli::execute_subcommand(command).await;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(Command::ResourceRun {
+            inherit_group,
+            command,
+        }) => {
+            return kory_router::resource_guard::run_subcommand(inherit_group, &command)
+                .map_err(Into::into);
+        }
+        _ => {}
+    }
+
+    if let Err(e) = crate::logging::setup_logging(None) {
+        eprintln!("Warning: Failed to initialize logging: {}", e);
+    }
+
+    #[cfg(feature = "online-model-meta")]
+    goose::model_catalog::initialize();
+
     #[cfg(feature = "bundled-mcp")]
     register_builtin_extensions(goose_mcp::BUILTIN_EXTENSIONS.clone());
-
-    let cli = Cli::parse();
 
     let command_name = get_command_name(&cli.command);
     tracing::info!(
@@ -2843,11 +2955,11 @@ pub async fn cli() -> anyhow::Result<()> {
     );
 
     match cli.command {
-        Some(Command::Completion { shell, bin_name }) => {
-            let mut cmd = Cli::command();
-            shell.generate(&mut cmd, &bin_name, &mut std::io::stdout());
-            Ok(())
-        }
+        Some(Command::Completion { .. })
+        | Some(Command::Router { .. })
+        | Some(Command::RouterDirect(_)) => unreachable!("handled before logging setup"),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(Command::ResourceRun { .. }) => unreachable!("handled before logging setup"),
         Some(Command::Configure {}) => handle_configure().await,
         Some(Command::Doctor {}) => crate::commands::doctor::handle_doctor().await,
         Some(Command::Info { verbose, check }) => handle_info(verbose, check).await,
@@ -2959,7 +3071,6 @@ pub async fn cli() -> anyhow::Result<()> {
             range,
             prompt,
             model,
-            provider,
             override_model,
             turn_limit,
             dry_run,
@@ -2978,7 +3089,6 @@ pub async fn cli() -> anyhow::Result<()> {
                 range,
                 prompt_file: prompt,
                 default_model: model,
-                provider,
                 override_model,
                 default_turn_limit: turn_limit,
                 dry_run,
@@ -3008,7 +3118,7 @@ pub async fn cli() -> anyhow::Result<()> {
             }
         }
         Some(Command::McpProbe { extension, script }) => handle_mcp_probe(extension, script).await,
-        None => handle_default_session().await,
+        None => handle_default_session(cli.resume).await,
     }
 }
 
@@ -3030,41 +3140,111 @@ mod tests {
     }
 
     #[test]
-    fn session_resume_accepts_provider_and_model_overrides() {
-        let cli = Cli::try_parse_from([
-            "kory",
-            "session",
-            "--resume",
-            "--provider",
-            "openai",
-            "--model",
-            "gpt-5.4",
-        ])
-        .expect("parse failed");
+    fn session_resume_accepts_model_override() {
+        let cli = Cli::try_parse_from(["kory", "session", "--resume", "--model", "claude/opus"])
+            .expect("parse failed");
 
         match cli.command {
             Some(Command::Session {
                 resume, model_opts, ..
             }) => {
-                assert!(resume);
-                assert_eq!(model_opts.provider.as_deref(), Some("openai"));
-                assert_eq!(model_opts.model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(resume.as_deref(), Some(""));
+                assert_eq!(model_opts.model.as_deref(), Some("claude/opus"));
             }
             _ => panic!("expected session command"),
         }
     }
 
     #[test]
-    fn session_accepts_provider_override_without_resume() {
-        let cli = Cli::try_parse_from(["kory", "session", "--provider", "openai"])
-            .expect("provider override should work for a new session");
+    fn session_and_run_reject_legacy_provider_flag() {
+        assert!(Cli::try_parse_from(["kory", "session", "--provider", "openai"]).is_err());
+        assert!(Cli::try_parse_from(["kory", "run", "--provider", "openai", "-t", "hi"]).is_err());
+        assert!(Cli::try_parse_from(["kory", "review", "--provider", "openai"]).is_err());
+    }
 
-        match cli.command {
+    #[test]
+    fn top_level_and_grouped_router_subcommands_parse() {
+        let direct = Cli::try_parse_from(["kory", "account-status"]).expect("account-status");
+        assert!(matches!(
+            direct.command,
+            Some(Command::RouterDirect(
+                kory_router::cli::RouterSubcommand::AccountStatus { .. }
+            ))
+        ));
+
+        let grouped = Cli::try_parse_from(["kory", "router", "serve"]).expect("router serve");
+        assert!(matches!(
+            grouped.command,
+            Some(Command::Router {
+                command: kory_router::cli::RouterCommand::Serve { .. }
+            })
+        ));
+
+        let alias = Cli::try_parse_from([
+            "kory",
+            "planner-input",
+            "--session",
+            "rtr-1",
+            "--id",
+            "in-1",
+            "--status",
+        ])
+        .expect("planner-input alias");
+        assert!(matches!(
+            alias.command,
+            Some(Command::RouterDirect(
+                kory_router::cli::RouterSubcommand::SendInput { status: true, .. }
+            ))
+        ));
+
+        let state_query =
+            Cli::try_parse_from(["kory", "state-query", "v1", "health"]).expect("state-query");
+        assert!(matches!(
+            state_query.command,
+            Some(Command::RouterDirect(
+                kory_router::cli::RouterSubcommand::StateQuery { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn top_level_and_session_resume_accept_optional_session_id() {
+        let bare = Cli::try_parse_from(["kory", "--resume"]).expect("bare top-level resume");
+        assert!(bare.command.is_none());
+        assert_eq!(bare.resume.as_deref(), Some(""));
+
+        let top_with_id =
+            Cli::try_parse_from(["kory", "--resume", "20261202_150000"]).expect("top-level id");
+        assert!(top_with_id.command.is_none());
+        assert_eq!(top_with_id.resume.as_deref(), Some("20261202_150000"));
+
+        let session_with_id =
+            Cli::try_parse_from(["kory", "session", "--resume", "20261202_150000"])
+                .expect("session resume id");
+        match session_with_id.command {
+            Some(Command::Session { resume, .. }) => {
+                assert_eq!(resume.as_deref(), Some("20261202_150000"));
+            }
+            _ => panic!("expected session command"),
+        }
+
+        let session_legacy = Cli::try_parse_from([
+            "kory",
+            "session",
+            "--resume",
+            "--session-id",
+            "20261202_150000",
+        ])
+        .expect("legacy --session-id with --resume");
+        match session_legacy.command {
             Some(Command::Session {
-                resume, model_opts, ..
+                resume, identifier, ..
             }) => {
-                assert!(!resume);
-                assert_eq!(model_opts.provider.as_deref(), Some("openai"));
+                assert_eq!(resume.as_deref(), Some(""));
+                assert_eq!(
+                    identifier.and_then(|id| id.session_id).as_deref(),
+                    Some("20261202_150000")
+                );
             }
             _ => panic!("expected session command"),
         }
@@ -3079,7 +3259,7 @@ mod tests {
             Some(Command::Session {
                 resume, model_opts, ..
             }) => {
-                assert!(!resume);
+                assert!(resume.is_none());
                 assert_eq!(model_opts.model.as_deref(), Some("gpt-5.4"));
             }
             _ => panic!("expected session command"),
@@ -3192,8 +3372,6 @@ mod tests {
             "REVIEW.md",
             "--model",
             "test-model",
-            "--provider",
-            "openai",
             "--override-model",
             "check-model",
             "--turn-limit",
@@ -3221,7 +3399,6 @@ mod tests {
                 range,
                 prompt,
                 model,
-                provider,
                 override_model,
                 turn_limit,
                 dry_run,
@@ -3238,7 +3415,6 @@ mod tests {
                 assert_eq!(range.as_deref(), Some("origin/main...HEAD"));
                 assert_eq!(prompt.as_deref(), Some(std::path::Path::new("REVIEW.md")));
                 assert_eq!(model.as_deref(), Some("test-model"));
-                assert_eq!(provider.as_deref(), Some("openai"));
                 assert_eq!(override_model.as_deref(), Some("check-model"));
                 assert_eq!(turn_limit, Some(4));
                 assert!(dry_run);

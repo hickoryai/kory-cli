@@ -55,12 +55,12 @@ done
     .unwrap();
 
     let spawn_monitor = || {
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_router-acp"))
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
             .args(["usage-monitor", "--config", config.to_str().unwrap()])
             .env("HOME", home)
             .env(
                 "XDG_STATE_HOME",
-                router_acp::local_state::root().unwrap().parent().unwrap(),
+                kory_router::local_state::root().unwrap().parent().unwrap(),
             )
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .stdin(std::process::Stdio::null())
@@ -75,7 +75,7 @@ done
     // Each account publishes into its own directory.
     let usage: Vec<_> = ["first", "second"]
         .iter()
-        .map(|name| router_acp::usage_cache::account_usage_dir(&home.join(name)).unwrap())
+        .map(|name| kory_router::usage_cache::account_usage_dir(&home.join(name)).unwrap())
         .collect();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -107,7 +107,7 @@ done
     let reads = std::fs::read_to_string(home.join("usage-reads")).unwrap();
     assert_eq!(reads.lines().count(), 2);
     for name in ["first", "second"] {
-        let prefix = router_acp::local_state::root()
+        let prefix = kory_router::local_state::root()
             .unwrap()
             .join("runtimes")
             .join(format!("{name}-"));

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 fn bench(processes: usize, checkouts: usize) -> Value {
     let dir = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["state-bench", "--seconds", "3"])
         .args(["--processes", &processes.to_string()])
         .args(["--checkouts", &checkouts.to_string()])

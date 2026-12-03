@@ -23,8 +23,8 @@ async fn process_lines<R: Role>(
     reader: impl AsyncRead + Unpin + Send + 'static,
     client: impl ConnectTo<R::Counterpart>,
 ) -> Result<(), agent_client_protocol::Error> {
-    use agent_client_protocol::RawJsonRpcMessage;
     use agent_client_protocol::schema::v1::Response;
+    use agent_client_protocol::{RawJsonRpcMessage, TransportFrame};
 
     let (channel, protocol) = client.into_channel_and_future();
     let marker = format!("{DISCONNECT_MARKER}: {}", uuid::Uuid::new_v4());
@@ -36,35 +36,50 @@ async fn process_lines<R: Role>(
             .await
             .map_err(agent_client_protocol::Error::into_internal_error)?
         {
-            let message = serde_json::from_str::<RawJsonRpcMessage>(&line).map_err(|_| {
-                agent_client_protocol::Error::parse_error().data(serde_json::json!({"line": line}))
-            });
+            let frame = match serde_json::from_str::<RawJsonRpcMessage>(&line) {
+                Ok(message) => TransportFrame::Single(message),
+                Err(_) => TransportFrame::Malformed {
+                    raw: line.clone(),
+                    error: agent_client_protocol::Error::parse_error()
+                        .data(serde_json::json!({"line": line})),
+                },
+            };
             channel
                 .tx
-                .unbounded_send(message)
+                .unbounded_send(frame)
                 .map_err(agent_client_protocol::Error::into_internal_error)?;
         }
-        // The SDK acknowledges a queued error through its outgoing channel.
+        // The SDK acknowledges a queued malformed frame through its outgoing channel.
         // Consume this private acknowledgement here, never on the child's wire.
         channel
             .tx
-            .unbounded_send(Err(
-                agent_client_protocol::Error::internal_error().data(incoming_marker)
-            ))
+            .unbounded_send(TransportFrame::Malformed {
+                raw: String::new(),
+                error: agent_client_protocol::Error::internal_error().data(incoming_marker),
+            })
             .map_err(agent_client_protocol::Error::into_internal_error)?;
         std::future::pending::<Result<(), agent_client_protocol::Error>>().await
     };
     let outgoing = async move {
         let mut messages = channel.rx;
-        while let Some(message) = messages.next().await {
-            let message = message?;
-            if let RawJsonRpcMessage::Response(Response::Error { error, .. }) = &message
-                && error.data.as_ref().and_then(serde_json::Value::as_str) == Some(marker.as_str())
-            {
-                return Err(agent_client_protocol::Error::internal_error().data(DISCONNECT_MARKER));
-            }
-            let mut line = serde_json::to_vec(&message)
-                .map_err(agent_client_protocol::Error::into_internal_error)?;
+        while let Some(frame) = messages.next().await {
+            let mut line = match frame {
+                TransportFrame::Single(message) => {
+                    if let RawJsonRpcMessage::Response(Response::Error { error, .. }) = &message
+                        && error.data.as_ref().and_then(serde_json::Value::as_str)
+                            == Some(marker.as_str())
+                    {
+                        return Err(
+                            agent_client_protocol::Error::internal_error().data(DISCONNECT_MARKER)
+                        );
+                    }
+                    serde_json::to_vec(&message)
+                        .map_err(agent_client_protocol::Error::into_internal_error)?
+                }
+                TransportFrame::Malformed { raw, .. } => raw.into_bytes(),
+                TransportFrame::Batch(batch) => serde_json::to_vec(&batch)
+                    .map_err(agent_client_protocol::Error::into_internal_error)?,
+            };
             line.push(b'\n');
             writer
                 .write_all(&line)
@@ -155,11 +170,7 @@ fn downstream_pids() -> &'static Mutex<HashSet<u32>> {
     PIDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// SIGKILL every live downstream process group — the agent AND anything it
-/// spawned (e.g. a Bash mid-`git commit`). Idempotent; call on shutdown
-/// (disconnect) and from the signal handler. No-op on non-unix.
-pub fn kill_all_downstreams() {
-    let pids: Vec<u32> = downstream_pids().lock().unwrap().drain().collect();
+fn kill_pid_list(pids: Vec<u32>) {
     for pid in pids {
         #[cfg(unix)]
         {
@@ -175,23 +186,112 @@ pub fn kill_all_downstreams() {
     }
 }
 
+/// SIGKILL every live downstream process group across the whole OS process.
+pub fn kill_all_downstreams() {
+    let pids: Vec<u32> = downstream_pids().lock().unwrap().drain().collect();
+    kill_pid_list(pids);
+}
+
+/// SIGKILL every live downstream process group belonging to a single router instance.
+pub fn kill_instance_downstreams(instance: &Mutex<HashSet<u32>>) {
+    let pids: Vec<u32> = instance.lock().unwrap().drain().collect();
+    if !pids.is_empty() {
+        let mut global = downstream_pids().lock().unwrap();
+        for pid in &pids {
+            global.remove(pid);
+        }
+    }
+    kill_pid_list(pids);
+}
+
+/// Raise the soft open-file limit to the hard one (idempotent across in-process starts).
+pub fn raise_open_file_limit() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        #[cfg(unix)]
+        unsafe {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return;
+            }
+            let mut target = limit.rlim_max;
+            #[cfg(target_os = "macos")]
+            {
+                let mut per_process: libc::c_int = 0;
+                let mut size = std::mem::size_of::<libc::c_int>();
+                let name = c"kern.maxfilesperproc";
+                if libc::sysctlbyname(
+                    name.as_ptr(),
+                    (&mut per_process as *mut libc::c_int).cast(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                ) == 0
+                    && per_process > 0
+                {
+                    target = target.min(per_process as libc::rlim_t);
+                }
+            }
+            if target > limit.rlim_cur {
+                limit.rlim_cur = target;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    });
+}
+
+/// Build the environment pairs (`KORY_ROUTER_CONFIG`, `KORY_BIN` + legacy `ROUTER_ACP_*`)
+/// inherited by downstream adapters of a router instance.
+pub fn build_router_env(config: Option<&std::path::Path>) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(config) = config
+        && let Ok(path) = std::path::absolute(config)
+    {
+        let display = path.display().to_string();
+        env.push(("KORY_ROUTER_CONFIG".to_string(), display.clone()));
+        env.push(("ROUTER_ACP_CONFIG".to_string(), display));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let display = exe.display().to_string();
+        env.push(("KORY_BIN".to_string(), display.clone()));
+        env.push(("ROUTER_ACP_BIN".to_string(), display));
+    }
+    env
+}
+
 /// Unregisters a downstream PID when its connection future is dropped (any
 /// exit path), so the registry never holds stale PIDs that could later be
 /// reused by an unrelated process.
-pub(crate) struct DownstreamPidGuard(Option<u32>);
+pub(crate) struct DownstreamPidGuard {
+    pid: Option<u32>,
+    instance: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
+}
 
 impl DownstreamPidGuard {
     pub(crate) fn new(pid: Option<u32>) -> Self {
+        Self::with_instance(pid, None)
+    }
+
+    pub(crate) fn with_instance(
+        pid: Option<u32>,
+        instance: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
+    ) -> Self {
         if let Some(pid) = pid {
             downstream_pids().lock().unwrap().insert(pid);
+            if let Some(instance) = &instance {
+                instance.lock().unwrap().insert(pid);
+            }
         }
-        Self(pid)
+        Self { pid, instance }
     }
 }
 
 impl Drop for DownstreamPidGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
+        if let Some(pid) = self.pid {
             // Account re-login cancels this connection. Retire its children
             // before a new credential writer can start in the same directory.
             #[cfg(unix)]
@@ -201,19 +301,24 @@ impl Drop for DownstreamPidGuard {
                 .stderr(std::process::Stdio::null())
                 .status();
             downstream_pids().lock().unwrap().remove(&pid);
+            if let Some(instance) = &self.instance {
+                instance.lock().unwrap().remove(&pid);
+            }
         }
     }
 }
 
 /// A downstream ACP agent process spawned with piped stdio, connected over a
-/// flushing line transport. The child is killed when the connection future
-/// is dropped (`kill_on_drop`) and, as a backstop for signal/shutdown paths,
-/// tracked in [`downstream_pids`] for [`kill_all_downstreams`].
+/// flushing line transport.
+#[derive(Default)]
 pub struct ProcessTransport {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub router_env: Vec<(String, String)>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub instance_pids: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
     pub scrub_auth_env: bool,
 }
 
@@ -298,6 +403,9 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         // the agent and its subprocesses as a unit.
         #[cfg(unix)]
         isolate_downstream(&mut cmd);
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
         if self.scrub_auth_env
             || self.name.contains('@')
             || crate::accounts::isolated_environment(&self.env)
@@ -306,7 +414,12 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
                 cmd.env_remove(key);
             }
         }
-        for (k, v) in router_env() {
+        let inherited_router_env = if self.router_env.is_empty() {
+            router_env()
+        } else {
+            self.router_env.as_slice()
+        };
+        for (k, v) in inherited_router_env {
             cmd.env(k, v);
         }
         for (k, v) in &self.env {
@@ -318,7 +431,7 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         })?;
         // Track the PID and unregister when this connection future is dropped.
         let pid = child.id();
-        let _pid_guard = DownstreamPidGuard::new(pid);
+        let _pid_guard = DownstreamPidGuard::with_instance(pid, self.instance_pids.clone());
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -381,9 +494,8 @@ mod tests {
         let transport = |command: &str, env: Vec<(String, String)>| ProcessTransport {
             name: "x".into(),
             command: command.into(),
-            args: Vec::new(),
             env,
-            scrub_auth_env: false,
+            ..Default::default()
         };
         assert_eq!(transport("/bin/sh", Vec::new()).missing_program(), None);
         assert_eq!(transport("sh", Vec::new()).missing_program(), None);
@@ -391,16 +503,32 @@ mod tests {
             transport("router-acp-test-absent-cli", Vec::new()).missing_program(),
             Some("`router-acp-test-absent-cli` is not installed on this machine".into())
         );
-        assert!(transport("/nonexistent/agy", Vec::new()).missing_program().is_some());
+        assert!(
+            transport("/nonexistent/agy", Vec::new())
+                .missing_program()
+                .is_some()
+        );
         // A directory or a non-executable file is not a program.
         let dir = tempfile::tempdir().unwrap();
         let plain = dir.path().join("agy");
         std::fs::write(&plain, "").unwrap();
-        assert!(transport(plain.to_str().unwrap(), Vec::new()).missing_program().is_some());
-        assert!(transport(dir.path().to_str().unwrap(), Vec::new()).missing_program().is_some());
+        assert!(
+            transport(plain.to_str().unwrap(), Vec::new())
+                .missing_program()
+                .is_some()
+        );
+        assert!(
+            transport(dir.path().to_str().unwrap(), Vec::new())
+                .missing_program()
+                .is_some()
+        );
         // The adapter's own PATH, when set, is the one searched.
         let only_dir = vec![("PATH".to_string(), dir.path().display().to_string())];
-        assert!(transport("sh", only_dir.clone()).missing_program().is_some());
+        assert!(
+            transport("sh", only_dir.clone())
+                .missing_program()
+                .is_some()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -579,8 +707,7 @@ mod tests {
             command: "/bin/sh".into(),
             args: vec!["-c".into(),
                 "i=0; while [ $i -lt 20 ]; do printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"final\",\"params\":{}}'; i=$((i+1)); done; exit 1".into()],
-            env: vec![],
-            scrub_auth_env: false,
+            ..Default::default()
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(3),
             UntypedRole.builder().on_receive_dispatch(move |message: Dispatch, _cx| {
@@ -636,8 +763,7 @@ mod tests {
             command: "/bin/sh".into(),
             args: vec!["-c".into(),
                 "echo ' INFO codex: chatter' >&2; echo ' ERROR codex_state: failed to flush logs to SQLite error=database is locked' >&2; sleep 0.2; exit 1".into()],
-            env: vec![],
-            scrub_auth_env: false,
+            ..Default::default()
         };
         let _ = UntypedRole
             .builder()
@@ -661,9 +787,7 @@ mod tests {
         let transport = ProcessTransport {
             name: "false".into(),
             command: "false".into(),
-            args: vec![],
-            env: vec![],
-            scrub_auth_env: false,
+            ..Default::default()
         };
         let result = UntypedRole
             .builder()

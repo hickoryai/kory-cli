@@ -19,7 +19,7 @@ use crate::providers::base::Provider;
 use crate::session::Session;
 use goose_providers::model::ModelConfig;
 
-const COMPACTION_THINKING_TEXT: &str = "goose is compacting the conversation...";
+const COMPACTION_THINKING_TEXT: &str = "kory is compacting the conversation...";
 
 pub(super) const MAX_CONTEXT_ERROR_COMPACTIONS: usize = 2;
 
@@ -140,6 +140,9 @@ impl Operation<Session, GooseEffect> for CompactionOperation {
     ) -> Result<OperationResult<GooseEffect>> {
         match command.command {
             "clear" => return Self::clear(conversation, emit),
+            "compact" if crate::providers::router_acp::is_kory_router(self.provider.get_name()) => {
+                return not_applicable();
+            }
             "compact" => {}
             _ => return not_applicable(),
         }

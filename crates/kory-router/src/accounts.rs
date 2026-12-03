@@ -24,12 +24,20 @@ use crate::session::{CandidateRuntime, CandidateStatus, Shared, TargetRuntime};
 use crate::strategies::CandidateView;
 
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "kimi", "gemini"];
+pub const SUPPORTED_PROVIDERS: [&str; 5] = PROVIDERS;
+
+pub fn is_registered(agent: &AgentConfig) -> bool {
+    registered(agent)
+}
+
 pub fn advertise(shared: &Arc<Shared>, sid: &str) {
     if let Some(cx) = shared.upstream() {
         let commands = vec![
             AvailableCommand::new("login", "Manage provider accounts"),
             AvailableCommand::new("usage", "Show cached usage for every account"),
             AvailableCommand::new("mcp", "Manage the router's MCP server sign-ins"),
+            AvailableCommand::new("model", "Select or switch the session model"),
+            AvailableCommand::new("effort", "Select reasoning effort for the session model"),
         ];
         let _ = cx.send_notification(SessionNotification::new(
             sid.to_string(),
@@ -58,13 +66,15 @@ pub(crate) fn merge_commands(
         commands.retain(|c| {
             !matches!(
                 c.get("name").and_then(Value::as_str),
-                Some("login" | "usage" | "mcp")
+                Some("login" | "usage" | "mcp" | "model" | "effort")
             )
         });
         commands.extend([
             serde_json::json!({"name":"login", "description":"Manage provider accounts"}),
             serde_json::json!({"name":"usage", "description":"Show cached usage for every account"}),
             serde_json::json!({"name":"mcp", "description":"Manage the router's MCP server sign-ins"}),
+            serde_json::json!({"name":"model", "description":"Select or switch the session model"}),
+            serde_json::json!({"name":"effort", "description":"Select reasoning effort for the session model"}),
         ]);
     }
     agent_client_protocol::UntypedMessage::new(message.method(), params)
@@ -409,7 +419,12 @@ pub fn merge_same_login_accounts(config_path: &Path) -> Result<Vec<String>, Stri
             "same-login accounts: configuration busy; retried at the next start".into(),
         ]);
     };
-    let raw = crate::project_config::read(config_path)?.ok_or("Missing router configuration")?;
+    let Some(raw) = crate::project_config::read(config_path)? else {
+        if crate::project_config::is_default_user_path(config_path) {
+            return Ok(Vec::new());
+        }
+        return Err("Missing router configuration".into());
+    };
     let inherited = crate::project_config::inherited_names(config_path)?;
     let cfg = Config::from_yaml(&raw).map_err(|e| e.to_string())?;
     let mut document: Value = serde_yaml::from_str(&raw).map_err(|e| e.to_string())?;
@@ -445,13 +460,17 @@ pub fn merge_same_login_accounts(config_path: &Path) -> Result<Vec<String>, Stri
         }
         entries.remove(index);
         // Only a directory the router created for this account is removed.
-        let owned = old.env_var("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(".config/router-acp/accounts")
-                .join(&duplicate)
-        });
-        if let Some(owned) = owned.filter(|o| o.canonicalize().ok().as_ref() == Some(&from)) {
-            retired.push(owned);
+        if let Some(home) = old.env_var("HOME") {
+            let home = PathBuf::from(&home);
+            for candidate in [
+                home.join(".config/kory/accounts").join(&duplicate),
+                home.join(".config/router-acp/accounts").join(&duplicate),
+            ] {
+                if candidate.canonicalize().ok().as_ref() == Some(&from) {
+                    retired.push(candidate);
+                    break;
+                }
+            }
         }
         report.push(format!(
             "{duplicate}: same login as {survivor}; merged into {survivor}"
@@ -568,7 +587,7 @@ pub fn prioritize(
     let included: Vec<_> = views
         .iter()
         .filter(|v| v.plan_headroom.is_some_and(|p| p > 0.0))
-        .filter_map(|v| agents.iter().find(|a| a.name == v.id.agent).map(&group))
+        .filter_map(|v| agents.iter().find(|a| a.name == v.id.agent).map(group))
         .collect();
     views.retain(|v| {
         admit == Some(&v.id)
@@ -705,7 +724,7 @@ fn account_options(_agent: &AgentConfig) -> Vec<String> {
     options
 }
 
-fn account_label(agent: &AgentConfig) -> String {
+pub(crate) fn account_label(agent: &AgentConfig) -> String {
     let (label, plan) = identity(agent);
     plan.map(|p| format!("{label} ({p})")).unwrap_or(label)
 }
@@ -775,7 +794,7 @@ pub(crate) fn without_turn_context(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    out.replace(crate::planner_preempt::INTERRUPTED_TOOLS_NOTE, "")
 }
 
 pub fn intercepts(shared: &Arc<Shared>, sid: &str, prompt: &[ContentBlock]) -> bool {
@@ -784,10 +803,17 @@ pub fn intercepts(shared: &Arc<Shared>, sid: &str, prompt: &[ContentBlock]) -> b
     };
     if text == "/usage" || text == "/login" || text.starts_with("/login ") {
         shared.mcp_menus.lock().unwrap().remove(sid);
+        crate::model_menu::cancel(shared, sid);
+        return true;
+    }
+    if crate::model_menu::intercepts(shared, sid, &text) {
+        shared.account_menus.lock().unwrap().remove(sid);
+        shared.mcp_menus.lock().unwrap().remove(sid);
         return true;
     }
     if crate::mcp_menu::intercepts(shared, sid, &text) {
         shared.account_menus.lock().unwrap().remove(sid);
+        crate::model_menu::cancel(shared, sid);
         return true;
     }
     let mut menus = shared.account_menus.lock().unwrap();
@@ -806,6 +832,7 @@ pub fn intercepts(shared: &Arc<Shared>, sid: &str, prompt: &[ContentBlock]) -> b
 
 pub fn cancel_login(shared: &Arc<Shared>, sid: &str) {
     crate::mcp_menu::cancel(shared, sid);
+    crate::model_menu::cancel(shared, sid);
     if let Some(cancel) = shared.account_cancellations.lock().unwrap().get(sid) {
         cancel.cancel();
     }
@@ -830,6 +857,7 @@ pub fn cancel_all(shared: &Arc<Shared>) {
     }
     shared.account_menus.lock().unwrap().clear();
     shared.mcp_menus.lock().unwrap().clear();
+    shared.model_menus.lock().unwrap().clear();
     for (_, pending) in shared.mcp_logins.lock().unwrap().drain() {
         pending.cancel();
     }
@@ -1129,7 +1157,7 @@ pub async fn handle_prompt(
     };
     shared.account_cancellations.lock().unwrap().remove(&sid);
     if let Err(err) = result {
-        emit(&shared, &sid, &format!("router-acp: {err}"));
+        emit(&shared, &sid, &format!("kory: {err}"));
     }
     let _ = responder.respond(PromptResponse::new(
         if cancel.is_cancelled() || menu_cancel.is_cancelled() {
@@ -1142,6 +1170,19 @@ pub async fn handle_prompt(
 }
 
 async fn handle(shared: &Arc<Shared>, sid: &str, command: &str) -> Result<(), AcpError> {
+    if command == "/model"
+        || command.starts_with("/model ")
+        || command == "/effort"
+        || command.starts_with("/effort ")
+        || shared.model_menus.lock().unwrap().contains_key(sid)
+    {
+        let structured = shared
+            .upstream_client_capabilities()
+            .elicitation
+            .as_ref()
+            .is_some_and(|c| c.form.is_some());
+        return crate::model_menu::handle(shared, sid, command, structured).await;
+    }
     // `/mcp`, or a reply to an open `/mcp` menu (intercepts routed it here).
     if command == "/mcp"
         || command.starts_with("/mcp ")
@@ -1155,7 +1196,7 @@ async fn handle(shared: &Arc<Shared>, sid: &str, command: &str) -> Result<(), Ac
         return crate::mcp_menu::handle(shared, sid, command, structured).await;
     }
     if command == "/usage" {
-        emit(shared, sid, &crate::account_usage::summarize(shared));
+        emit(shared, sid, &crate::account_usage::pretty_summarize(shared));
         return Ok(());
     }
     if command == "/login cancel" || command == "/cancel" {
@@ -1279,7 +1320,7 @@ async fn handle(shared: &Arc<Shared>, sid: &str, command: &str) -> Result<(), Ac
                     }
                     emit(shared, sid, &message)
                 }
-                Err(e) => emit(shared, sid, &format!("router-acp: {e}")),
+                Err(e) => emit(shared, sid, &format!("kory: {e}")),
             }
             state = Menu::Reserve(name, scope);
             continue;
@@ -1411,7 +1452,7 @@ async fn handle(shared: &Arc<Shared>, sid: &str, command: &str) -> Result<(), Ac
                         Ok(()) => {
                             emit(shared, sid, &format!("Account moved to position {choice}."))
                         }
-                        Err(e) => emit(shared, sid, &format!("router-acp: {e}")),
+                        Err(e) => emit(shared, sid, &format!("kory: {e}")),
                     }
                     state = Menu::Account(name);
                 } else if choice == group.len() + 1 {
@@ -1511,8 +1552,8 @@ fn new_account(shared: &Arc<Shared>, p: &str) -> Result<(AgentConfig, String), A
     let home = agent
         .env_var("HOME")
         .ok_or_else(|| AcpError::invalid_params().data("HOME is unavailable"))?;
-    let dir = Path::new(&home)
-        .join(".config/router-acp/accounts")
+    let dir = crate::project_config::user_config_dir_for_home(Path::new(&home))
+        .join("accounts")
         .join(&agent.name);
     std::fs::create_dir_all(&dir).map_err(|e| AcpError::internal_error().data(e.to_string()))?;
     #[cfg(unix)]
@@ -1592,6 +1633,16 @@ fn start_login(
     sid: &str,
     agent: AgentConfig,
     source: Option<(String, PathBuf)>,
+) -> Result<LoginFlow, AcpError> {
+    start_login_with(shared, sid, agent, source, true)
+}
+
+fn start_login_with(
+    shared: &Arc<Shared>,
+    sid: &str,
+    agent: AgentConfig,
+    source: Option<(String, PathBuf)>,
+    warm_targets: bool,
 ) -> Result<LoginFlow, AcpError> {
     let adding = source.is_some();
     let p = provider(&agent).ok_or_else(AcpError::invalid_params)?;
@@ -1708,12 +1759,14 @@ fn start_login(
                     .set_login(&agent.name, login_key(&agent));
                 crate::credentials::record_success(&agent);
                 crate::auth::note_authenticated(&shared.auth, &agent.name);
-                for key in shared.target_keys_for_agent(&agent.name) {
-                    if crate::downstream::start_downstream(&shared, &key)
-                        .await
-                        .is_ok()
-                    {
-                        crate::downstream::probe_target(&shared, &key).await;
+                if warm_targets {
+                    for key in shared.target_keys_for_agent(&agent.name) {
+                        if crate::downstream::start_downstream(&shared, &key)
+                            .await
+                            .is_ok()
+                        {
+                            crate::downstream::probe_target(&shared, &key).await;
+                        }
                     }
                 }
                 runner.set(LoginStatus::Success(format!(
@@ -1725,7 +1778,7 @@ fn start_login(
                 if adding && let Some(dir) = directory(&agent) {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                if !adding {
+                if !adding && warm_targets {
                     // A failed sign-in need not invalidate the old credentials.
                     // Restore availability and let stale pins reopen with handoff.
                     for key in shared.target_keys_for_agent(&agent.name) {
@@ -2210,7 +2263,12 @@ pub fn adopt_seat_directories(config_path: &Path) -> Result<Vec<String>, String>
             "seat directories: configuration busy; retried at the next start".into(),
         ]);
     };
-    let raw = crate::project_config::read(config_path)?.ok_or("Missing router configuration")?;
+    let Some(raw) = crate::project_config::read(config_path)? else {
+        if crate::project_config::is_default_user_path(config_path) {
+            return Ok(Vec::new());
+        }
+        return Err("Missing router configuration".into());
+    };
     let inherited = crate::project_config::inherited_names(config_path)?;
     let cfg = Config::from_yaml(&raw).map_err(|e| e.to_string())?;
     let mut document: Value = serde_yaml::from_str(&raw).map_err(|e| e.to_string())?;
@@ -2255,8 +2313,8 @@ pub fn adopt_seat_directories(config_path: &Path) -> Result<Vec<String>, String>
             continue;
         };
         let account = format!("{name}@{}", uuid::Uuid::new_v4().simple());
-        let seat = PathBuf::from(home)
-            .join(".config/router-acp/accounts")
+        let seat = crate::project_config::user_config_dir_for_home(Path::new(&home))
+            .join("accounts")
             .join(&account);
         match adopt_seat(p, &shared_dir, &seat) {
             Ok(()) => {
@@ -2548,7 +2606,7 @@ async fn publish_added_at(
         Ok(())
     })
     .await?;
-    let cfg = Config::from_file(&active).map_err(|e| e.to_string())?;
+    let cfg = Config::load_or_default(&active).map_err(|e| e.to_string())?;
     let saved = cfg
         .agents
         .iter()
@@ -2858,6 +2916,371 @@ fn remove_json_field(path: &Path, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn acp_error_message(error: AcpError) -> String {
+    error
+        .data
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or(&error.message)
+        .to_string()
+}
+
+async fn finish_cli_login<B, C>(
+    shared: &Arc<Shared>,
+    sid: &str,
+    flow: LoginFlow,
+    mut on_browser: B,
+    mut prompt_code: C,
+) -> Result<String, String>
+where
+    B: FnMut(&str),
+    C: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let mut code_sent = false;
+    let mut shown: Option<String> = None;
+    loop {
+        let status = flow.status.lock().unwrap().clone();
+        match status {
+            LoginStatus::Success(message) => {
+                shared.account_flows.lock().unwrap().remove(sid);
+                return Ok(message);
+            }
+            LoginStatus::Error(message) => {
+                shared.account_flows.lock().unwrap().remove(sid);
+                return Err(message);
+            }
+            LoginStatus::Browser(message) if shown.as_ref() != Some(&message) => {
+                on_browser(&message);
+                shown = Some(message);
+                if matches!(flow.provider, "claude" | "gemini") && !code_sent {
+                    let finished = || async {
+                        loop {
+                            let changed = flow.changed.notified();
+                            if login_done(&flow) {
+                                break;
+                            }
+                            changed.await;
+                        }
+                    };
+                    let base = code_prompt(flow.provider);
+                    let mut prompt = base.to_string();
+                    loop {
+                        let answer = prompt_code(&prompt)?;
+                        let Some(code) = answer else {
+                            flow.cancel.cancel();
+                            shared.account_flows.lock().unwrap().remove(sid);
+                            return Err("Login cancelled.".to_string());
+                        };
+                        let code = code.trim().to_string();
+                        if code.is_empty() {
+                            let _ = tokio::time::timeout(BLANK_CODE_SETTLE, finished()).await;
+                            if login_done(&flow) {
+                                break;
+                            }
+                            prompt = format!("Not signed in yet. {base}");
+                            continue;
+                        }
+                        if !valid_code(&code, flow.provider) {
+                            prompt = format!("That is not an authorization code. {base}");
+                            continue;
+                        }
+                        flow.input
+                            .send(code)
+                            .await
+                            .map_err(|_| "Login ended".to_string())?;
+                        code_sent = true;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        flow.changed.notified().await;
+    }
+}
+
+pub async fn cli_add_account<B, C>(
+    shared: &Arc<Shared>,
+    provider_name: &str,
+    scope: Scope,
+    on_browser: B,
+    prompt_code: C,
+) -> Result<String, String>
+where
+    B: FnMut(&str),
+    C: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let sid = "cli-configure";
+    let paths = Paths::for_session(shared, sid)?;
+    if scope == Scope::Project {
+        paths.prepare_project(shared)?;
+    }
+    let (agent, source) = new_account(shared, provider_name).map_err(acp_error_message)?;
+    let flow = start_login_with(
+        shared,
+        sid,
+        agent,
+        Some((source, paths.path(scope).to_path_buf())),
+        false,
+    )
+    .map_err(acp_error_message)?;
+    finish_cli_login(shared, sid, flow, on_browser, prompt_code).await
+}
+
+pub async fn cli_relogin_account<B, C>(
+    shared: &Arc<Shared>,
+    account_name: &str,
+    on_browser: B,
+    prompt_code: C,
+) -> Result<String, String>
+where
+    B: FnMut(&str),
+    C: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let sid = "cli-configure";
+    let agent = shared
+        .agent_configs()
+        .into_iter()
+        .find(|a| a.name == account_name)
+        .ok_or_else(|| format!("Account '{account_name}' no longer exists"))?;
+    let flow = start_login_with(shared, sid, agent, None, false).map_err(acp_error_message)?;
+    finish_cli_login(shared, sid, flow, on_browser, prompt_code).await
+}
+
+pub async fn cli_delete_account(
+    shared: &Arc<Shared>,
+    account_name: &str,
+) -> Result<String, String> {
+    delete_account(shared, account_name)
+        .await
+        .map_err(acp_error_message)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliReserveInput {
+    Percent(u32),
+    UseSystem,
+    Cancel,
+}
+
+pub trait CliMenuUi {
+    fn info(&mut self, message: &str);
+    fn success(&mut self, message: &str);
+    fn error(&mut self, message: &str);
+    fn select(&mut self, title: &str, options: &[String]) -> Option<usize>;
+    fn prompt_code(&mut self, prompt: &str) -> Result<Option<String>, String>;
+    fn prompt_reserve(
+        &mut self,
+        title: &str,
+        current: f64,
+        allow_system_reset: bool,
+    ) -> CliReserveInput;
+}
+
+pub async fn cli_run_login_menu<U: CliMenuUi>(
+    shared: &Arc<Shared>,
+    cwd: &Path,
+    ui: &mut U,
+) -> Result<(), String> {
+    let sid = "cli-configure";
+    let mut state = Menu::Providers;
+    loop {
+        let (body, mut options) = menu(shared, sid, &state);
+        if matches!(state, Menu::Providers) {
+            options.push("Close".into());
+        }
+        if let Menu::ReserveWindow(name, scope, window) = state.clone() {
+            let current = Paths::for_session(shared, sid)
+                .and_then(|p| p.reserve(&name, scope))
+                .ok()
+                .map(|reserve| match window {
+                    ReserveWindow::Weekly => reserve.weekly,
+                    ReserveWindow::Session => reserve.session,
+                })
+                .unwrap_or_default();
+            match ui.prompt_reserve(&body, current, scope == Scope::Project) {
+                CliReserveInput::Cancel => {}
+                CliReserveInput::UseSystem if scope == Scope::Project => {
+                    match crate::account_scope::set_reserve(shared, sid, &name, scope, window, None)
+                        .await
+                    {
+                        Ok(()) => {
+                            ui.success("Project override removed; using system reserve.");
+                        }
+                        Err(err) => ui.error(&err),
+                    }
+                }
+                CliReserveInput::UseSystem => {}
+                CliReserveInput::Percent(value) => {
+                    match crate::account_scope::set_reserve(
+                        shared,
+                        sid,
+                        &name,
+                        scope,
+                        window,
+                        Some(value),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let mut message =
+                                format!("{} reserve set to {value}%.", window.label());
+                            if let Some(note) = shadowed_system_reserve(
+                                shared,
+                                &name,
+                                scope,
+                                window,
+                                i64::from(value),
+                            ) {
+                                message.push(' ');
+                                message.push_str(&note);
+                            }
+                            ui.success(&message);
+                        }
+                        Err(err) => ui.error(&err),
+                    }
+                }
+            }
+            state = Menu::Reserve(name, scope);
+            continue;
+        }
+
+        let Some(choice) = ui.select(&body, &options) else {
+            return Ok(());
+        };
+        match state.clone() {
+            Menu::Providers if choice == PROVIDERS.len() + 1 => {
+                crate::mcp_menu::cli_run_mcp_menu(shared, cwd, ui).await?;
+            }
+            Menu::Providers if (1..=PROVIDERS.len()).contains(&choice) => {
+                state = provider_menu(shared, PROVIDERS[choice - 1]);
+            }
+            Menu::Providers => return Ok(()),
+            Menu::Provider(p, names) => {
+                if choice > 0 && choice <= names.len() {
+                    state = Menu::Account(names[choice - 1].clone());
+                } else if choice == names.len() + 1 {
+                    state = Menu::AddScope(p);
+                } else {
+                    state = Menu::Providers;
+                }
+            }
+            Menu::AddScope(p) => {
+                if choice == 1 || choice == 2 {
+                    let scope = if choice == 1 {
+                        Scope::System
+                    } else {
+                        Scope::Project
+                    };
+                    let outcome = {
+                        let ui_cell = std::cell::RefCell::new(&mut *ui);
+                        cli_add_account(
+                            shared,
+                            &p,
+                            scope,
+                            |msg| {
+                                ui_cell
+                                    .borrow_mut()
+                                    .info(&format!("{msg}\nComplete sign-in in your browser."));
+                            },
+                            |prompt| ui_cell.borrow_mut().prompt_code(prompt),
+                        )
+                        .await
+                    };
+                    match outcome {
+                        Ok(msg) => ui.success(&msg),
+                        Err(err) => ui.error(&err),
+                    }
+                }
+                state = provider_menu(shared, &p);
+            }
+            Menu::Scope(name) => {
+                if choice == 1 || choice == 2 {
+                    let scope = if choice == 1 {
+                        Scope::System
+                    } else {
+                        Scope::Project
+                    };
+                    match crate::account_scope::move_account(shared, sid, &name, scope).await {
+                        Ok(()) => ui.success(&format!(
+                            "Account moved to {} scope. Login retained.",
+                            scope.label()
+                        )),
+                        Err(error) => ui.error(&format!("Scope change failed: {error}")),
+                    }
+                }
+                state = Menu::Account(name);
+            }
+            Menu::Account(name) => {
+                let Some(agent) = shared.agent_configs().into_iter().find(|a| a.name == name)
+                else {
+                    ui.error("Account no longer exists");
+                    state = Menu::Providers;
+                    continue;
+                };
+                let options = account_options(&agent);
+                match choice.checked_sub(1).and_then(|i| options.get(i)) {
+                    Some(o) if o == RELOGIN => {
+                        let outcome = {
+                            let ui_cell = std::cell::RefCell::new(&mut *ui);
+                            cli_relogin_account(
+                                shared,
+                                &name,
+                                |msg| {
+                                    ui_cell
+                                        .borrow_mut()
+                                        .info(&format!("{msg}\nComplete sign-in in your browser."));
+                                },
+                                |prompt| ui_cell.borrow_mut().prompt_code(prompt),
+                            )
+                            .await
+                        };
+                        match outcome {
+                            Ok(msg) => ui.success(&msg),
+                            Err(err) => ui.error(&err),
+                        }
+                    }
+                    Some(o) if o == SET_PRIORITY => state = Menu::Priority(name),
+                    Some(o) if o == SYSTEM_RESERVE => state = Menu::Reserve(name, Scope::System),
+                    Some(o) if o == PROJECT_RESERVE => state = Menu::Reserve(name, Scope::Project),
+                    Some(o) if o == SET_SCOPE => state = Menu::Scope(name),
+                    Some(o) if o == DELETE => state = Menu::Delete(name),
+                    _ => {
+                        state = match provider(&agent) {
+                            Some(p) => provider_menu(shared, p),
+                            None => Menu::Providers,
+                        };
+                    }
+                }
+            }
+            Menu::Priority(name) => {
+                let group = account_group(shared, &name);
+                if choice > 0 && choice <= group.len() {
+                    match set_priority(shared, &name, choice - 1).await {
+                        Ok(()) => ui.success(&format!("Account moved to position {choice}.")),
+                        Err(err) => ui.error(&err),
+                    }
+                }
+                state = Menu::Account(name);
+            }
+            Menu::Reserve(name, scope) => match choice {
+                1 => state = Menu::ReserveWindow(name, scope, ReserveWindow::Weekly),
+                2 => state = Menu::ReserveWindow(name, scope, ReserveWindow::Session),
+                _ => state = Menu::Account(name),
+            },
+            Menu::Delete(name) if choice == 2 => {
+                match cli_delete_account(shared, &name).await {
+                    Ok(msg) => ui.success(&msg),
+                    Err(err) => ui.error(&err),
+                }
+                state = Menu::Providers;
+            }
+            Menu::Delete(name) => state = Menu::Account(name),
+            Menu::ReserveWindow(..) => unreachable!(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2906,7 +3329,7 @@ mod tests {
         .unwrap();
         // The seat's own HOME decides where its directory goes, never the
         // HOME of the process running the router.
-        let accounts = home.join(".config/router-acp/accounts");
+        let accounts = home.join(".config/kory/accounts");
         (root, config, shared, accounts)
     }
 
@@ -3225,7 +3648,7 @@ mod tests {
                 .iter()
                 .map(|c| c["name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["help", "login", "usage", "mcp"]
+            ["help", "login", "usage", "mcp", "model", "effort"]
         );
         assert_eq!(commands[1]["description"], "Manage provider accounts");
         assert_eq!(
@@ -3384,10 +3807,7 @@ agents:
         assert_eq!(source, "gemini");
         assert!(agent.name.starts_with("gemini@"));
         assert_eq!(provider(&agent), Some("gemini"));
-        let account_dir = dir
-            .path()
-            .join(".config/router-acp/accounts")
-            .join(&agent.name);
+        let account_dir = dir.path().join(".config/kory/accounts").join(&agent.name);
         assert!(account_dir.is_dir());
         assert_eq!(
             agent.env_var("ANTIGRAVITY_GEMINI_DIR").as_deref(),
@@ -3528,7 +3948,7 @@ agents:
     fn same_login_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().to_path_buf();
-        let accounts = home.join(".config/router-acp/accounts");
+        let accounts = home.join(".config/kory/accounts");
         let (keep, dup, other) = (
             accounts.join("grok@752d"),
             accounts.join("grok@7cc4"),
@@ -3614,7 +4034,7 @@ agents:
     async fn signing_in_to_a_connected_login_updates_that_account() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path();
-        let accounts = home.join(".config/router-acp/accounts");
+        let accounts = home.join(".config/kory/accounts");
         let connected = accounts.join("grok@752d");
         grok_login(&connected, "principal-1", "person@example.test", "old");
         let config = home.join("router.yaml");

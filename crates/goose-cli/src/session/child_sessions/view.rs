@@ -447,10 +447,10 @@ mod tests {
                 ChildStatus::Running,
             )],
             transcript: None,
-            notice: Some("router-acp delegates unavailable: timed out".to_string()),
+            notice: Some("Kory delegates unavailable: timed out".to_string()),
         };
         let lines = plain(&Navigator::default().render(&snapshot, 80, 8));
-        assert_eq!(lines[2], "router-acp delegates unavailable: timed out");
+        assert_eq!(lines[2], "Kory delegates unavailable: timed out");
         assert!(lines[3].contains("  3485c19f  "));
     }
 

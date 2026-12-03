@@ -4,7 +4,6 @@
 mod resource_guard;
 
 fn main() -> std::io::Result<()> {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
     let mut args: Vec<String> = std::env::args().collect();
     if let Some(result) = resource_guard::internal_entry(&args) {
         return result;
@@ -18,25 +17,5 @@ fn main() -> std::io::Result<()> {
             "usage: router-resource-run -- <command> [arguments]",
         ));
     }
-    let mut command = std::process::Command::new(&args[2]);
-    command.args(&args[3..]);
-    if !resource_guard::enabled() {
-        return Err(command.exec());
-    }
-    // The runner is the durable group anchor, including when a very short command
-    // leaves grandchildren before the watcher's first sample.
-    if !inherit_group
-        && unsafe { libc::getpgrp() } != std::process::id() as i32
-        && unsafe { libc::setsid() } < 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    let guard = resource_guard::start()?;
-    let result = command.status()?;
-    drop(guard);
-    std::process::exit(
-        result
-            .code()
-            .unwrap_or_else(|| 128 + result.signal().unwrap_or(1)),
-    );
+    resource_guard::run_subcommand(inherit_group, &args[2..])
 }

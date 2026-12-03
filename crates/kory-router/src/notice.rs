@@ -1,7 +1,7 @@
 //! Typed router notices: the labeled failover, switch and retry lines a client
 //! renders as dividers.
 //!
-//! Every notice is also ordinary text: its `headline` leads the `router-acp ·`
+//! Every notice is also ordinary text: its `headline` leads the `kory ·`
 //! blockquote a plain ACP client prints. The structured copy rides
 //! `_meta.router_acp.notices[]` on the chunk that carries that text, and the
 //! delivered block is logged as a `router_notice` row so `session/load`
@@ -111,6 +111,6 @@ impl Notice {
 
     /// The text line a plain client prints for this notice.
     pub fn line(&self) -> String {
-        format!("router-acp · {}", self.headline)
+        format!("kory · {}", self.headline)
     }
 }

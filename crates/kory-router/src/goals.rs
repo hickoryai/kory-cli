@@ -168,7 +168,7 @@ fn affirmation(line: &str) -> Option<bool> {
 /// What every goal turn ends with: how the agent says it is done.
 pub fn protocol(objective: &str) -> String {
     format!(
-        "[router-acp goal]\nThe session's goal: {objective}\n\
+        "[kory goal]\nThe session's goal: {objective}\n\
          Keep working until this goal is fully met. Do not end your turn with the goal \
          unmet: take the next step yourself instead of reporting what remains or asking \
          whether to continue. End your turn only when one of these is true, and then end \
@@ -198,7 +198,7 @@ pub fn kickoff_text(objective: &str, family: Family) -> String {
 /// goal's terms (`protocol`) as it does to every goal turn.
 pub fn continuation_text(objective: &str, continuation: u32) -> String {
     format!(
-        "[router-acp goal · continuation {continuation} of {MAX_CONTINUATIONS}]\n\
+        "[kory goal · continuation {continuation} of {MAX_CONTINUATIONS}]\n\
          Your turn ended, but you did not affirm that the goal is met or cannot be met. \
          The goal is: {objective}\n\
          Continue the work now. If it is already met, verify that and reply with the \
@@ -409,16 +409,16 @@ pub fn after_turn(shared: &Arc<Shared>, router_sid: &str, ended_normally: bool) 
         return Followup::Done;
     }
     let (status, notice, next) = match verdict(&output) {
-        Verdict::Met(_) => (Status::Met, "router-acp · goal met".to_string(), None),
+        Verdict::Met(_) => (Status::Met, "kory · goal met".to_string(), None),
         Verdict::Unmeetable(_) => (
             Status::Unmeetable,
-            "router-acp · goal reported unmeetable".to_string(),
+            "kory · goal reported unmeetable".to_string(),
             None,
         ),
         Verdict::Open if goal.continuations >= MAX_CONTINUATIONS => (
             Status::Stalled,
             format!(
-                "router-acp · goal not affirmed after {MAX_CONTINUATIONS} continuations; \
+                "kory · goal not affirmed after {MAX_CONTINUATIONS} continuations; \
                  stopping so you can decide (`/goal` to see it, `/goal clear` to drop it)"
             ),
             None,
@@ -428,7 +428,7 @@ pub fn after_turn(shared: &Arc<Shared>, router_sid: &str, ended_normally: bool) 
             (
                 Status::Active,
                 format!(
-                    "router-acp · goal not yet affirmed — continuing ({continuation}/{MAX_CONTINUATIONS})"
+                    "kory · goal not yet affirmed — continuing ({continuation}/{MAX_CONTINUATIONS})"
                 ),
                 Some(continuation_text(&goal.objective, continuation)),
             )

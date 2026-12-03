@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use router_acp::state::{LogEntry, PersistedSession, Retention, StateStore};
-use router_acp::state_layout::{StateLayout, tag_for_cwd};
+use kory_router::state::{LogEntry, PersistedSession, Retention, StateStore};
+use kory_router::state_layout::{StateLayout, tag_for_cwd};
 use serde_json::{Value, json};
 
 const DAY_START: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
@@ -36,7 +36,7 @@ fn session(parent: Option<&str>, kind: &str, title: &str, created_at: i64) -> Pe
 }
 
 fn query(config: &Path, args: &[&str]) -> Value {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["state-query", "--config", config.to_str().unwrap(), "v1"])
         .args(args)
         .output()
@@ -566,7 +566,7 @@ fn v1_session_resolves_a_provider_session_id_in_any_state_file() {
 }
 
 fn run(config: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["state-query", "--config", config.to_str().unwrap(), "v1"])
         .args(args)
         .output()
@@ -633,7 +633,7 @@ fn v1_health_still_fails_when_the_state_directory_is_unreadable() {
 }
 
 fn transcript(state: &Path, session: &str) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["transcript", "--state", state.to_str().unwrap()])
         .args(["--session", session, "--limit", "5"])
         .output()

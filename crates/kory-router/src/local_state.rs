@@ -2,14 +2,35 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+pub fn state_dir_for_base(base: &Path) -> PathBuf {
+    let kory = base.join("kory");
+    let legacy = base.join("router-acp");
+    if kory.exists() || !legacy.exists() {
+        kory
+    } else {
+        legacy
+    }
+}
+
+pub fn state_dir_for_home(home: &Path) -> PathBuf {
+    state_dir_for_base(&home.join(".local/state"))
+}
+
+pub fn default_state_file() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) => state_dir_for_home(Path::new(&home)).join("sessions.db"),
+        None => PathBuf::from("~/.local/state/kory/sessions.db"),
+    }
+}
+
 pub fn root() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
         && dir.is_absolute()
     {
-        return identity(&dir.join("router-acp"));
+        return identity(&state_dir_for_base(&dir));
     }
     let home = std::env::var_os("HOME").ok_or("Local state directory unavailable")?;
-    identity(&PathBuf::from(home).join(".local/state/router-acp"))
+    identity(&state_dir_for_home(Path::new(&home)))
 }
 
 // Resolve existing ancestors too: a lock identity must not change after its

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 /// A fresh `serve` that reads EOF: it starts, migrates, and exits cleanly.
 fn serve(home: &Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    let output = Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["serve", "--config"])
         .arg(home.join(".config/router-acp/router.yaml"))
         .current_dir(home)
@@ -25,7 +25,7 @@ fn serve(home: &Path) {
 }
 
 fn status(home: &Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_router-acp"))
+    let output = Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"))
         .args(["account-status", "--config"])
         .arg(home.join(".config/router-acp/router.yaml"))
         .env_clear()

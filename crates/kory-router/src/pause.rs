@@ -568,7 +568,7 @@ pub fn transport_error_reply(text: &str) -> Option<usize> {
 }
 
 /// How a resumed turn is told what happened.
-pub const CONTINUE: &str = "[router-acp: the network connection was lost during this task and is back. Continue the interrupted task using the request above as context. Verify uncertain tool effects and do not repeat completed actions.]";
+pub const CONTINUE: &str = "[kory: the network connection was lost during this task and is back. Continue the interrupted task using the request above as context. Verify uncertain tool effects and do not repeat completed actions.]";
 
 #[cfg(test)]
 mod tests {

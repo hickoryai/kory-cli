@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub const CLIENT_NAME: &str = "router-acp";
+pub const CLIENT_NAME: &str = "kory";
 /// A started sign-in is usable for ten minutes.
 pub const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
 /// Refresh an access token this close to its expiry.
@@ -53,14 +53,31 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub const STORE_ENV: &str = "ROUTER_ACP_MCP_DIR";
+pub const STORE_ENV: &str = "KORY_MCP_DIR";
+pub const LEGACY_STORE_ENV: &str = "ROUTER_ACP_MCP_DIR";
 
-/// `ROUTER_ACP_MCP_DIR`, else `~/.config/router-acp/mcp`.
+/// `KORY_MCP_DIR` (or `ROUTER_ACP_MCP_DIR`), else `~/.config/kory/mcp` (falling back to `~/.config/router-acp/mcp`).
 pub fn store_root() -> PathBuf {
-    match std::env::var_os(STORE_ENV) {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => crate::config::expand_tilde(Path::new("~/.config/router-acp/mcp")),
+    for env_name in [STORE_ENV, LEGACY_STORE_ENV] {
+        if let Some(dir) = std::env::var_os(env_name)
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = Path::new(&home);
+        let kory = home.join(".config/kory/mcp");
+        let legacy = home.join(".config/router-acp/mcp");
+        if kory.exists() {
+            return kory;
+        }
+        if legacy.exists() {
+            return legacy;
+        }
+        return crate::project_config::user_config_dir_for_home(home).join("mcp");
+    }
+    crate::config::expand_tilde(Path::new("~/.config/kory/mcp"))
 }
 
 /// A remote MCP server the router can sign in to.
@@ -1595,7 +1612,7 @@ fn open_browser(url: &str) {
 }
 
 const CALLBACK_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<title>router-acp</title></head><body style=\"font:16px system-ui;padding:2em\">\
+<title>kory</title></head><body style=\"font:16px system-ui;padding:2em\">\
 <p>MESSAGE</p></body></html>";
 
 /// Verify a fresh sign-in with an MCP `tools/list`. Tokens are kept either
@@ -2391,7 +2408,7 @@ pub(crate) mod tests {
         assert_eq!(q["state"], flow.state);
         assert_eq!(q["resource"], format!("{base}/mcp"));
         let registration: Value = serde_json::from_str(&seen.lock().unwrap()[0].1).unwrap();
-        assert_eq!(registration["client_name"], "router-acp");
+        assert_eq!(registration["client_name"], "kory");
         assert_eq!(registration["token_endpoint_auth_method"], "none");
         assert_eq!(registration["redirect_uris"], json!([redirect]));
         assert!(

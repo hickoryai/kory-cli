@@ -39,7 +39,7 @@ goose is part of the [Agentic AI Foundation (AAIF)](https://aaif.io/) at the Lin
 Or install the CLI:
 
 ```bash
-curl -fsSL https://github.com/hickoryai/goose/releases/download/stable/download_cli.sh | bash
+curl -fsSL https://github.com/hickoryai/kory-cli/releases/download/stable/download_cli.sh | bash
 ```
 
 # Quick links
@@ -59,7 +59,7 @@ reserve adds the consumption ceiling: `(45%/80%)` means a 20% session reserve.
 Fleet status groups available and paused accounts separately per provider:
 `● claude ⏸ claude x3` shows one available account in green and three paused accounts
 in amber. Signed-out accounts remain individually named in red.
-The header reads router-acp's normalized account usage; model-scoped and spend caps
+The header reads Kory's normalized account usage; model-scoped and spend caps
 are excluded, and multiple pools use the highest consumption for the selected window
 kind. Missing usage stays blank. Account data refreshes every ten seconds, with the
 last successful reading retained if a query fails. Narrow terminals prioritize the

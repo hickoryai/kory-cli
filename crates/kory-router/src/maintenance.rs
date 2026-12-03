@@ -495,7 +495,7 @@ fn incremental_vacuum(
             *warned = true;
             tracing::info!(
                 "state DB auto_vacuum is not incremental; freed pages stay in the file \
-                 until `router-acp state-compact` runs"
+                 until `kory state-compact` runs"
             );
         }
         return Ok(0);

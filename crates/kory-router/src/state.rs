@@ -1911,17 +1911,19 @@ impl StateFile {
                  FROM selected s LEFT JOIN events e ON e.call_id=s.tool_call_id
                    LEFT JOIN session_log o ON o.id=e.output_event
                  ORDER BY s.completed_at IS NULL DESC,s.updated_at DESC,s.tool_call_id")?;
-            let operations = statement.query_map(params![sid, since / 1000], |row| {
-                Ok(serde_json::json!({
-                    "call_id": row.get::<_, String>(0)?, "transport_status": row.get::<_, String>(1)?,
-                    "started_at": row.get::<_, i64>(2)?, "updated_at": row.get::<_, i64>(3)?,
-                    "completed_at": row.get::<_, Option<i64>>(4)?,
-                    "last_event": row.get::<_, Option<i64>>(5)?,
-                    "input_event": row.get::<_, Option<i64>>(6)?,
-                    "output_event": row.get::<_, Option<i64>>(7)?,
-                    "exit_code": row.get::<_, Option<i64>>(8)?,
-                }))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let operations = statement
+                .query_map(params![sid, since / 1000], |row| {
+                    Ok(serde_json::json!({
+                        "call_id": row.get::<_, String>(0)?, "transport_status": row.get::<_, String>(1)?,
+                        "started_at": row.get::<_, i64>(2)?, "updated_at": row.get::<_, i64>(3)?,
+                        "completed_at": row.get::<_, Option<i64>>(4)?,
+                        "last_event": row.get::<_, Option<i64>>(5)?,
+                        "input_event": row.get::<_, Option<i64>>(6)?,
+                        "output_event": row.get::<_, Option<i64>>(7)?,
+                        "exit_code": row.get::<_, Option<i64>>(8)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             anyhow::ensure!(
                 operations
                     .iter()
@@ -1936,26 +1938,46 @@ impl StateFile {
             // Runs retain many historical releases and verbose audit evidence. The
             // handoff needs their identities and current states, not another copy of
             // every guide, checkpoint evidence body and advisory explanation.
-            let releases = document.get("releases").and_then(serde_json::Value::as_object)
+            let releases = document
+                .get("releases")
+                .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| anyhow::anyhow!("release records are unavailable"))?
-                .iter().map(|(id, release)| {
-                    let checkpoints = release.get("checkpoints").and_then(serde_json::Value::as_array);
+                .iter()
+                .map(|(id, release)| {
+                    let checkpoints = release
+                        .get("checkpoints")
+                        .and_then(serde_json::Value::as_array);
                     let latest = checkpoints.and_then(|items| items.last());
-                    let build = latest.and_then(|item| item.pointer("/evidence/ci-build"))
-                        .and_then(serde_json::Value::as_str).and_then(|value| value.parse::<u64>().ok());
-                    (id.clone(), serde_json::json!({
-                        "candidate": release.get("candidate"), "superseded_by": release.get("superseded_by"),
-                        "stage": latest.and_then(|item| item.get("stage")),
-                        "revision": latest.and_then(|item| item.get("revision")), "ci_build": build,
-                        "checkpoint_count": checkpoints.map(Vec::len),
-                    }))
-                }).collect::<serde_json::Map<_, _>>();
-            let observations = document.get("observations").and_then(serde_json::Value::as_object)
+                    let build = latest
+                        .and_then(|item| item.pointer("/evidence/ci-build"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| value.parse::<u64>().ok());
+                    (
+                        id.clone(),
+                        serde_json::json!({
+                            "candidate": release.get("candidate"), "superseded_by": release.get("superseded_by"),
+                            "stage": latest.and_then(|item| item.get("stage")),
+                            "revision": latest.and_then(|item| item.get("revision")), "ci_build": build,
+                            "checkpoint_count": checkpoints.map(Vec::len),
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            let observations = document
+                .get("observations")
+                .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| anyhow::anyhow!("observation records are unavailable"))?
-                .iter().map(|(id, observation)| (id.clone(), serde_json::json!({
-                    "revision": observation.get("revision"), "reference": observation.get("reference"),
-                    "state": observation.get("state"),
-                }))).collect::<serde_json::Map<_, _>>();
+                .iter()
+                .map(|(id, observation)| {
+                    (
+                        id.clone(),
+                        serde_json::json!({
+                            "revision": observation.get("revision"), "reference": observation.get("reference"),
+                            "state": observation.get("state"),
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
             let value = serde_json::json!({
                 "session_id": sid, "run_revision": revision, "continuation_saved_at_ms": since,
                 "observed_at_ms": chrono::Utc::now().timestamp_millis(),
@@ -4863,7 +4885,7 @@ mod tests {
                 &LogEntry {
                     kind: "delegate_task".into(),
                     role: "user".into(),
-                    summary: "[router-acp planner role: implement-work]".into(),
+                    summary: "[kory planner role: implement-work]".into(),
                     detail: Some(serde_json::json!({"work_id": work, "attempt_id": "a"})),
                     ..Default::default()
                 },
@@ -4941,7 +4963,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, (_, _, Vec<String>)>>()
         };
-        let task = "[router-acp planner role: implement-work]".to_string();
+        let task = "[kory planner role: implement-work]".to_string();
         let polled = read(&DelegateLogs {
             recent: Some(2),
             ..Default::default()

@@ -44,6 +44,8 @@ pub fn is_active() -> bool {
     false
 }
 
+pub fn clear_transcript() {}
+
 pub fn repaint() {}
 
 pub fn suspend() {}

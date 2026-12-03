@@ -4,18 +4,65 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+pub const CONFIG_ENV: &str = "KORY_ROUTER_CONFIG";
+pub const LEGACY_CONFIG_ENV: &str = "ROUTER_ACP_CONFIG";
+
+pub fn user_config_dir_for_home(home: &Path) -> PathBuf {
+    let kory = home.join(".config/kory");
+    let legacy = home.join(".config/router-acp");
+    if kory.join("router.yaml").exists() || kory.exists() || !legacy.exists() {
+        kory
+    } else {
+        legacy
+    }
+}
+
+pub fn user_path_for_home(home: &Path) -> PathBuf {
+    let kory = home.join(".config/kory/router.yaml");
+    let legacy = home.join(".config/router-acp/router.yaml");
+    if kory.exists() {
+        kory
+    } else if legacy.exists() {
+        legacy
+    } else {
+        user_config_dir_for_home(home).join("router.yaml")
+    }
+}
+
+pub fn is_default_user_path(path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let home = Path::new(&home);
+    [
+        home.join(".config/kory/router.yaml"),
+        home.join(".config/router-acp/router.yaml"),
+    ]
+    .into_iter()
+    .any(|candidate| {
+        path == candidate
+            || path
+                .canonicalize()
+                .ok()
+                .zip(candidate.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+    })
+}
+
 pub fn user_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is unavailable")?;
-    Ok(PathBuf::from(home).join(".config/router-acp/router.yaml"))
+    Ok(user_path_for_home(Path::new(&home)))
 }
 
 pub fn select(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf, String> {
-    let environment = std::env::var_os("ROUTER_ACP_CONFIG").map(PathBuf::from);
+    let environment = std::env::var_os(CONFIG_ENV)
+        .or_else(|| std::env::var_os(LEGACY_CONFIG_ENV))
+        .map(PathBuf::from);
     let selected = explicit.or(environment.as_deref());
     if let Some(path) = selected {
         let text = path.to_str().ok_or("Configuration path is not UTF-8")?;
         if text.trim().is_empty() {
-            return Err("ROUTER_ACP_CONFIG must name a configuration file".into());
+            return Err("KORY_ROUTER_CONFIG must name a configuration file".into());
         }
         let expanded = PathBuf::from(crate::config::expand_tilde_str(
             &crate::config::interpolate_env(text),
@@ -27,12 +74,14 @@ pub fn select(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf, String> {
         });
     }
     for dir in cwd.ancestors() {
-        let path = dir.join(".router-acp/router.yaml");
-        if path
-            .try_exists()
-            .map_err(|_| "Could not inspect project configuration")?
-        {
-            return Ok(path);
+        for folder in [".kory", ".router-acp"] {
+            let path = dir.join(folder).join("router.yaml");
+            if path
+                .try_exists()
+                .map_err(|_| "Could not inspect project configuration")?
+            {
+                return Ok(path);
+            }
         }
         // A nested repository must not inherit its containing repository's policy.
         if dir.join(".git").exists() {
@@ -47,15 +96,8 @@ pub fn is_project(path: &Path) -> bool {
         && path
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|n| n == ".router-acp")
-        && user_path().is_ok_and(|user| {
-            path != user
-                && path
-                    .canonicalize()
-                    .ok()
-                    .zip(user.canonicalize().ok())
-                    .is_none_or(|(a, b)| a != b)
-        })
+            .is_some_and(|n| n == ".kory" || n == ".router-acp")
+        && !is_default_user_path(path)
 }
 
 pub(crate) fn raw(path: &Path) -> Result<Option<String>, String> {
@@ -331,5 +373,34 @@ mod tests {
             base["agents"][0]["accounts"][0]["reserve_capacity"]["session"],
             5
         );
+    }
+
+    #[test]
+    fn user_paths_default_to_kory_and_fall_back_to_router_acp() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        assert_eq!(
+            user_path_for_home(home),
+            home.join(".config/kory/router.yaml")
+        );
+
+        let legacy_dir = home.join(".config/router-acp");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        assert_eq!(user_dir_and_path(home).0, legacy_dir);
+        assert_eq!(user_dir_and_path(home).1, legacy_dir.join("router.yaml"));
+
+        std::fs::write(legacy_dir.join("router.yaml"), "{}\n").unwrap();
+        assert_eq!(user_path_for_home(home), legacy_dir.join("router.yaml"));
+
+        let kory_dir = home.join(".config/kory");
+        std::fs::create_dir_all(&kory_dir).unwrap();
+        std::fs::write(kory_dir.join("router.yaml"), "{}\n").unwrap();
+        assert_eq!(user_path_for_home(home), kory_dir.join("router.yaml"));
+        assert_eq!(user_config_dir_for_home(home), kory_dir);
+    }
+
+    fn user_dir_and_path(home: &Path) -> (PathBuf, PathBuf) {
+        (user_config_dir_for_home(home), user_path_for_home(home))
     }
 }

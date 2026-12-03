@@ -7,11 +7,15 @@
 
 use super::child_sessions::{Key, Screen};
 use super::history::{History, Older};
-use super::output::{sanitize_terminal_line, tool_call_line, tool_call_summary};
+use super::history_groups::{
+    self, aggregate_status, classify_tool_call, plain_group_summary, reply_id_from_text,
+    reply_prefix_key, thought_hash_id, GroupItem, GroupKind,
+};
+use super::output::{external_message_lines, sanitize_terminal_line, tool_call_summary};
 use super::router_notices::{self, Segment};
 use console::style;
 use goose::conversation::message::{Message, MessageContent, ToolResponse};
-use rmcp::model::JsonObject;
+use rmcp::model::{JsonObject, Role};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::task::AbortOnDropHandle;
@@ -20,14 +24,10 @@ use tokio_util::task::AbortOnDropHandle;
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Rows PageUp/PageDown move the list by.
-const PAGE: usize = 10;
-/// Stored messages read at once when the list is moved to its oldest call.
+/// Stored messages read at once when searching older history for a clicked call.
 const OLDER_MESSAGES: usize = 2_000;
 /// Pages of them read looking for a clicked call.
 const OLDER_PAGES: usize = 10;
-/// Reads the older calls when the selection is this close to the oldest.
-const OLDER_AHEAD: usize = 50;
 
 pub fn set_available(available: bool) {
     AVAILABLE.store(available, Ordering::Relaxed);
@@ -74,18 +74,37 @@ pub struct ToolCall {
     pub output: Vec<String>,
     pub error: Option<String>,
     pub status: CallStatus,
-    /// A router-acp notice from the reply text rather than a tool call; `output` holds its
+    /// A router notice from the reply text rather than a tool call; `output` holds its
     /// full text.
     pub notice: bool,
+    pub group_kind: Option<GroupKind>,
+    pub children: Vec<ToolCall>,
+    pub match_ids: Vec<String>,
+}
+
+impl ToolCall {
+    pub fn matches_id(&self, target: &str) -> bool {
+        self.id == target
+            || self.match_ids.iter().any(|id| id == target)
+            || self.children.iter().any(|child| child.id == target)
+    }
 }
 
 pub fn has_tool_calls(messages: &[Message]) -> bool {
     messages.iter().rev().any(|message| {
+        if !message.is_user_visible() {
+            return false;
+        }
         message.content.iter().any(|content| match content {
-            MessageContent::ToolRequest(_) => true,
-            MessageContent::Text(text) => router_notices::split(&text.text)
-                .iter()
-                .any(|segment| matches!(segment, Segment::Notice(_))),
+            MessageContent::ToolRequest(_)
+            | MessageContent::Thinking(_)
+            | MessageContent::RedactedThinking(_) => true,
+            MessageContent::Text(text) => {
+                (message.role == Role::Assistant && !text.text.trim().is_empty())
+                    || router_notices::split(&text.text)
+                        .iter()
+                        .any(|segment| matches!(segment, Segment::Notice(_)))
+            }
             _ => false,
         })
     })
@@ -96,6 +115,12 @@ pub fn collect(messages: &[Message]) -> Vec<ToolCall> {
     collect_page(messages, Vec::new()).0
 }
 
+/// Grouped history entries (thinking, coalesced tool groups, external messages, replies)
+/// matching the collapsed rows rendered in the session transcript.
+pub fn collect_groups(messages: &[Message]) -> Vec<ToolCall> {
+    collect_groups_page(messages, Vec::new()).0
+}
+
 /// `collect` for part of a conversation, given the responses after it without a call there.
 /// Also returns the responses whose calls come before it.
 fn collect_page(
@@ -104,13 +129,7 @@ fn collect_page(
 ) -> (Vec<ToolCall>, Vec<ToolResponse>) {
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut unmatched = Vec::new();
-    let contents = messages.iter().flat_map(|message| {
-        message
-            .content
-            .iter()
-            .map(move |content| (message, content))
-    });
-    for (message, content) in contents {
+    for content in messages.iter().flat_map(|message| &message.content) {
         match content {
             MessageContent::ToolRequest(request) => {
                 let kind = request
@@ -131,6 +150,9 @@ fn collect_page(
                         error: None,
                         status: CallStatus::Running,
                         notice: false,
+                        group_kind: None,
+                        children: Vec::new(),
+                        match_ids: Vec::new(),
                     },
                     Err(error) => ToolCall {
                         id: request.id.clone(),
@@ -142,6 +164,9 @@ fn collect_page(
                         error: Some(error.message.to_string()),
                         status: CallStatus::Failed,
                         notice: false,
+                        group_kind: None,
+                        children: Vec::new(),
+                        match_ids: Vec::new(),
                     },
                 });
             }
@@ -151,12 +176,12 @@ fn collect_page(
                 }
             }
             MessageContent::Text(text) => {
-                for (index, segment) in router_notices::split(&text.text).into_iter().enumerate() {
+                for segment in router_notices::split(&text.text) {
                     if let Segment::Notice(notice) = segment {
-                        let said = message.id.clone().unwrap_or(message.created.to_string());
+                        let id = router_notices::notice_id(&notice);
                         calls.push(ToolCall {
-                            id: format!("router-notice-{said}-{index}"),
-                            name: "router-acp".to_string(),
+                            id,
+                            name: "kory".to_string(),
                             summary: router_notices::summary(&notice),
                             kind: Some("router notice".to_string()),
                             arguments: None,
@@ -164,6 +189,9 @@ fn collect_page(
                             error: None,
                             status: CallStatus::Done,
                             notice: true,
+                            group_kind: None,
+                            children: Vec::new(),
+                            match_ids: Vec::new(),
                         });
                     }
                 }
@@ -177,6 +205,375 @@ fn collect_page(
             .filter(|response| !answer(&mut calls, response)),
     );
     (calls, unmatched)
+}
+
+fn collect_groups_page(
+    messages: &[Message],
+    later: Vec<ToolResponse>,
+) -> (Vec<ToolCall>, Vec<ToolResponse>) {
+    let mut raw_calls: HashMap<String, ToolCall> = HashMap::new();
+    let mut unmatched = Vec::new();
+    let mut pending_responses: Vec<ToolResponse> = Vec::new();
+
+    for message in messages {
+        for content in &message.content {
+            match content {
+                MessageContent::ToolRequest(request) => {
+                    let kind = request
+                        .tool_meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("goose.acp.kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let tc = match &request.tool_call {
+                        Ok(call) => ToolCall {
+                            id: request.id.clone(),
+                            name: call.name.to_string(),
+                            summary: tool_call_summary(call, false)
+                                .unwrap_or_else(|| call.name.to_string()),
+                            kind,
+                            arguments: call.arguments.clone(),
+                            output: Vec::new(),
+                            error: None,
+                            status: CallStatus::Running,
+                            notice: false,
+                            group_kind: None,
+                            children: Vec::new(),
+                            match_ids: Vec::new(),
+                        },
+                        Err(error) => ToolCall {
+                            id: request.id.clone(),
+                            name: "invalid tool call".to_string(),
+                            summary: "invalid tool call".to_string(),
+                            kind,
+                            arguments: None,
+                            output: Vec::new(),
+                            error: Some(error.message.to_string()),
+                            status: CallStatus::Failed,
+                            notice: false,
+                            group_kind: None,
+                            children: Vec::new(),
+                            match_ids: Vec::new(),
+                        },
+                    };
+                    raw_calls.insert(request.id.clone(), tc);
+                }
+                MessageContent::ToolResponse(resp) => pending_responses.push(resp.clone()),
+                _ => {}
+            }
+        }
+    }
+    pending_responses.extend(later);
+    for resp in pending_responses {
+        if let Some(call) = raw_calls.get_mut(&resp.id) {
+            apply_response_to_call(call, &resp);
+        } else {
+            unmatched.push(resp);
+        }
+    }
+
+    let mut groups: Vec<ToolCall> = Vec::new();
+    let mut open_thought = String::new();
+    let mut open_reply = String::new();
+    let mut open_reply_first_chunk = String::new();
+    let mut open_tool_group: Option<(GroupKind, Vec<ToolCall>, Vec<GroupItem>)> = None;
+
+    let flush_thought = |thought: &mut String, out: &mut Vec<ToolCall>| {
+        if thought.trim().is_empty() {
+            thought.clear();
+            return;
+        }
+        let body = std::mem::take(thought);
+        let id = thought_hash_id(&body);
+        let items = vec![GroupItem {
+            id: id.clone(),
+            detail: body.clone(),
+            status: CallStatus::Done,
+        }];
+        out.push(ToolCall {
+            id: id.clone(),
+            name: "thinking".to_string(),
+            summary: plain_group_summary(GroupKind::Thinking, &items, None),
+            kind: Some("thinking".to_string()),
+            arguments: None,
+            output: vec![body],
+            error: None,
+            status: CallStatus::Done,
+            notice: false,
+            group_kind: Some(GroupKind::Thinking),
+            children: Vec::new(),
+            match_ids: vec![id],
+        });
+    };
+
+    let flush_reply = |reply: &mut String, first_chunk: &mut String, out: &mut Vec<ToolCall>| {
+        if reply.trim().is_empty() {
+            reply.clear();
+            first_chunk.clear();
+            return;
+        }
+        let body = std::mem::take(reply);
+        let first = std::mem::take(first_chunk);
+        let id = reply_id_from_text(&body);
+        let mut match_ids = vec![id.clone()];
+        if !first.is_empty() {
+            let first_id = reply_id_from_text(&first);
+            if first_id != id {
+                match_ids.push(first_id);
+            }
+            let prefix = reply_prefix_key(&first);
+            if !prefix.is_empty() {
+                match_ids.push(format!("reply-prefix-{prefix}"));
+            }
+        }
+        let full_prefix = reply_prefix_key(&body);
+        if !full_prefix.is_empty() {
+            match_ids.push(format!("reply-prefix-{full_prefix}"));
+        }
+        let items = vec![GroupItem {
+            id: id.clone(),
+            detail: body.clone(),
+            status: CallStatus::Done,
+        }];
+        out.push(ToolCall {
+            id,
+            name: "assistant".to_string(),
+            summary: plain_group_summary(GroupKind::Reply, &items, None),
+            kind: Some("reply".to_string()),
+            arguments: None,
+            output: vec![body.trim().to_string()],
+            error: None,
+            status: CallStatus::Done,
+            notice: false,
+            group_kind: Some(GroupKind::Reply),
+            children: Vec::new(),
+            match_ids,
+        });
+    };
+
+    let flush_tools = |tool_group: &mut Option<(GroupKind, Vec<ToolCall>, Vec<GroupItem>)>,
+                       out: &mut Vec<ToolCall>| {
+        let Some((gkind, mut children, items)) = tool_group.take() else {
+            return;
+        };
+        if children.is_empty() {
+            return;
+        }
+        let status = aggregate_status(&items);
+        let summary = plain_group_summary(gkind, &items, None);
+        if children.len() == 1 {
+            let mut single = children.remove(0);
+            single.group_kind = Some(gkind);
+            single.summary = summary;
+            out.push(single);
+        } else {
+            let first_id = children[0].id.clone();
+            let match_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+            out.push(ToolCall {
+                id: first_id,
+                name: format!("{} items", children.len()),
+                summary,
+                kind: Some(format!("{gkind:?}").to_ascii_lowercase()),
+                arguments: None,
+                output: Vec::new(),
+                error: None,
+                status,
+                notice: false,
+                group_kind: Some(gkind),
+                children,
+                match_ids,
+            });
+        }
+    };
+
+    for message in messages {
+        if !message.is_user_visible() {
+            continue;
+        }
+        let visible = message.user_visible_content();
+        if visible.role == Role::User {
+            let has_user_text = visible
+                .content
+                .iter()
+                .any(|c| matches!(c, MessageContent::Text(t) if !t.text.trim().is_empty()));
+            if has_user_text {
+                flush_thought(&mut open_thought, &mut groups);
+                flush_reply(&mut open_reply, &mut open_reply_first_chunk, &mut groups);
+                flush_tools(&mut open_tool_group, &mut groups);
+            }
+            continue;
+        }
+
+        for content in &visible.content {
+            match content {
+                MessageContent::Thinking(t) => {
+                    if !t.thinking.trim().is_empty() || !open_thought.is_empty() {
+                        flush_reply(&mut open_reply, &mut open_reply_first_chunk, &mut groups);
+                        flush_tools(&mut open_tool_group, &mut groups);
+                        open_thought.push_str(&t.thinking);
+                    }
+                }
+                MessageContent::RedactedThinking(_) => {
+                    flush_thought(&mut open_thought, &mut groups);
+                    flush_reply(&mut open_reply, &mut open_reply_first_chunk, &mut groups);
+                    flush_tools(&mut open_tool_group, &mut groups);
+                    open_thought.push_str("Thinking was redacted");
+                    flush_thought(&mut open_thought, &mut groups);
+                }
+                MessageContent::ToolRequest(request) => {
+                    flush_thought(&mut open_thought, &mut groups);
+                    flush_reply(&mut open_reply, &mut open_reply_first_chunk, &mut groups);
+                    let Some(tc) = raw_calls.remove(&request.id) else {
+                        continue;
+                    };
+                    if tc.name == "load" {
+                        continue;
+                    }
+                    let (gkind, detail) = classify_tool_call(
+                        tc.kind.as_deref(),
+                        &tc.name,
+                        tc.arguments.as_ref(),
+                        &tc.summary,
+                    );
+                    let item = GroupItem {
+                        id: tc.id.clone(),
+                        detail,
+                        status: tc.status,
+                    };
+                    match open_tool_group.as_mut() {
+                        Some((cur_kind, children, items))
+                            if *cur_kind == gkind && gkind.coalesces_consecutive() =>
+                        {
+                            children.push(tc);
+                            items.push(item);
+                        }
+                        _ => {
+                            flush_tools(&mut open_tool_group, &mut groups);
+                            open_tool_group = Some((gkind, vec![tc], vec![item]));
+                        }
+                    }
+                }
+                MessageContent::Text(text) => {
+                    for segment in router_notices::split(&text.text) {
+                        match segment {
+                            Segment::Text(prose) => {
+                                if prose.trim().is_empty() && open_reply.is_empty() {
+                                    continue;
+                                }
+                                flush_thought(&mut open_thought, &mut groups);
+                                flush_tools(&mut open_tool_group, &mut groups);
+                                if open_reply_first_chunk.is_empty() && !prose.trim().is_empty() {
+                                    open_reply_first_chunk = prose.clone();
+                                }
+                                open_reply.push_str(&prose);
+                            }
+                            Segment::Notice(notice) => {
+                                flush_thought(&mut open_thought, &mut groups);
+                                flush_reply(
+                                    &mut open_reply,
+                                    &mut open_reply_first_chunk,
+                                    &mut groups,
+                                );
+                                flush_tools(&mut open_tool_group, &mut groups);
+                                let id = router_notices::notice_id(&notice);
+                                if let Some(ext) = router_notices::external_message(&notice) {
+                                    let items = vec![GroupItem {
+                                        id: ext.sender.clone(),
+                                        detail: ext.body.clone(),
+                                        status: CallStatus::Done,
+                                    }];
+                                    let full = external_message_lines(&ext).join("\n");
+                                    groups.push(ToolCall {
+                                        id,
+                                        name: format!("external message · {}", ext.sender),
+                                        summary: plain_group_summary(
+                                            GroupKind::ExternalMessage,
+                                            &items,
+                                            None,
+                                        ),
+                                        kind: Some("external message".to_string()),
+                                        arguments: None,
+                                        output: vec![full, String::new(), ext.body],
+                                        error: None,
+                                        status: CallStatus::Done,
+                                        notice: true,
+                                        group_kind: Some(GroupKind::ExternalMessage),
+                                        children: Vec::new(),
+                                        match_ids: Vec::new(),
+                                    });
+                                } else {
+                                    let summary_text = router_notices::summary(&notice);
+                                    let items = vec![GroupItem {
+                                        id: id.clone(),
+                                        detail: summary_text,
+                                        status: CallStatus::Done,
+                                    }];
+                                    groups.push(ToolCall {
+                                        id,
+                                        name: "kory".to_string(),
+                                        summary: plain_group_summary(
+                                            GroupKind::Route,
+                                            &items,
+                                            None,
+                                        ),
+                                        kind: Some("router notice".to_string()),
+                                        arguments: None,
+                                        output: vec![notice],
+                                        error: None,
+                                        status: CallStatus::Done,
+                                        notice: true,
+                                        group_kind: Some(GroupKind::Route),
+                                        children: Vec::new(),
+                                        match_ids: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    flush_thought(&mut open_thought, &mut groups);
+    flush_reply(&mut open_reply, &mut open_reply_first_chunk, &mut groups);
+    flush_tools(&mut open_tool_group, &mut groups);
+
+    if let Some(last_thought) = groups
+        .iter_mut()
+        .rfind(|g| g.group_kind == Some(GroupKind::Thinking))
+    {
+        last_thought.match_ids.push("thought-live".to_string());
+    }
+
+    (groups, unmatched)
+}
+
+use std::collections::HashMap;
+
+fn apply_response_to_call(call: &mut ToolCall, response: &ToolResponse) {
+    match &response.tool_result {
+        Ok(result) => {
+            call.output = result
+                .content
+                .iter()
+                .map(|block| match block.as_text() {
+                    Some(text) => text.text.clone(),
+                    None => serde_json::to_string(block).unwrap_or_default(),
+                })
+                .collect();
+            call.status = if result.is_error == Some(true) {
+                CallStatus::Failed
+            } else {
+                CallStatus::Done
+            };
+        }
+        Err(error) => {
+            call.error = Some(error.message.to_string());
+            call.status = CallStatus::Failed;
+        }
+    }
 }
 
 /// Puts a response on its call; false when the call is not among `calls`.
@@ -208,32 +605,6 @@ fn answer(calls: &mut [ToolCall], response: &ToolResponse) -> bool {
     true
 }
 
-/// What a key does in the list.
-#[derive(Debug, PartialEq, Eq)]
-enum ListStep {
-    Select(usize),
-    Open,
-    /// Back to the input: ↓ past the newest call, Esc or q.
-    Leave,
-    Stay,
-}
-
-fn list_step(selected: usize, len: usize, key: Key) -> ListStep {
-    let last = len.saturating_sub(1);
-    match key {
-        Key::Up | Key::WheelUp => ListStep::Select(selected.saturating_sub(1)),
-        Key::Down if selected >= last => ListStep::Leave,
-        Key::Down | Key::WheelDown => ListStep::Select((selected + 1).min(last)),
-        Key::PageUp => ListStep::Select(selected.saturating_sub(PAGE)),
-        Key::PageDown => ListStep::Select((selected + PAGE).min(last)),
-        Key::Home => ListStep::Select(0),
-        Key::End => ListStep::Select(last),
-        Key::Enter | Key::Right => ListStep::Open,
-        Key::Escape | Key::Char('q') => ListStep::Leave,
-        _ => ListStep::Stay,
-    }
-}
-
 /// What a key does in a call's detail view: scroll to a new offset, or close it.
 #[derive(Debug, PartialEq, Eq)]
 enum DetailStep {
@@ -259,9 +630,51 @@ fn detail_step(scroll: usize, max_scroll: usize, page: usize, key: Key) -> Detai
 
 /// Everything about one call, as plain lines before wrapping.
 pub fn detail_lines(call: &ToolCall) -> Vec<String> {
-    let mut lines = vec![format!("▸ {}", call.summary), String::new()];
+    if matches!(
+        call.group_kind,
+        Some(GroupKind::Thinking | GroupKind::Reply | GroupKind::ExternalMessage)
+    ) {
+        let mut lines = vec![call.summary.clone(), String::new()];
+        for block in &call.output {
+            lines.extend(block.lines().map(str::to_string));
+        }
+        return lines
+            .into_iter()
+            .map(|line| sanitize_terminal_line(&line))
+            .collect();
+    }
+
+    if call.children.len() > 1 {
+        let mut lines = vec![call.summary.clone(), String::new()];
+        let total = call.children.len();
+        for (idx, child) in call.children.iter().enumerate() {
+            if idx > 0 {
+                lines.push(String::new());
+            }
+            lines.push(format!(
+                "── [{}/{}] {} ({}) ──",
+                idx + 1,
+                total,
+                child.summary,
+                child.status.label()
+            ));
+            append_single_tool_lines(&mut lines, child);
+        }
+        return lines
+            .into_iter()
+            .map(|line| sanitize_terminal_line(&line))
+            .collect();
+    }
+
+    let headline =
+        if history_groups::GroupKind::Thinking.emoji() == "🤔" && call.group_kind.is_some() {
+            call.summary.clone()
+        } else {
+            format!("▸ {}", call.summary)
+        };
+    let mut lines = vec![headline, String::new()];
     if call.notice {
-        lines.push("router-acp notice".to_string());
+        lines.push("kory notice".to_string());
         lines.push(String::new());
         lines.extend(
             call.output
@@ -274,6 +687,14 @@ pub fn detail_lines(call: &ToolCall) -> Vec<String> {
             .map(|line| sanitize_terminal_line(&line))
             .collect();
     }
+    append_single_tool_lines(&mut lines, call);
+    lines
+        .into_iter()
+        .map(|line| sanitize_terminal_line(&line))
+        .collect()
+}
+
+fn append_single_tool_lines(lines: &mut Vec<String>, call: &ToolCall) {
     lines.push(format!("tool     {}", call.name));
     if let Some(kind) = &call.kind {
         lines.push(format!("kind     {kind}"));
@@ -320,10 +741,6 @@ pub fn detail_lines(call: &ToolCall) -> Vec<String> {
         lines.push("error".to_string());
         lines.extend(error.lines().map(|line| format!("  {line}")));
     }
-    lines
-        .into_iter()
-        .map(|line| sanitize_terminal_line(&line))
-        .collect()
 }
 
 /// `lines` wrapped to `cols` columns.
@@ -360,67 +777,6 @@ fn rule(text: &str, cols: usize) -> String {
         .to_string()
 }
 
-/// The first call shown so that `selected` is in view, moving the window as little as possible.
-fn follow(offset: usize, selected: usize, slots: usize, len: usize) -> usize {
-    let offset = if selected < offset {
-        selected
-    } else if slots > 0 && selected >= offset + slots {
-        selected + 1 - slots
-    } else {
-        offset
-    };
-    offset.min(len.saturating_sub(slots))
-}
-
-/// The call on screen row `row` of the list `list_frame` draws for `len` calls from `offset`
-/// on a screen `rows` tall.
-fn clicked_call(len: usize, offset: usize, rows: usize, row: usize) -> Option<usize> {
-    let slots = rows.saturating_sub(1);
-    let shown = len.saturating_sub(offset).min(slots);
-    let first = 1 + slots - shown;
-    (row >= first && row < first + shown).then(|| offset + row - first)
-}
-
-/// The list, bottom-anchored like the transcript it stands for: header, then the calls with
-/// the newest on the last row.
-fn list_frame(
-    calls: &[ToolCall],
-    selected: usize,
-    offset: usize,
-    size: (usize, usize),
-    older: bool,
-) -> Vec<String> {
-    let (cols, rows) = size;
-    let slots = rows.saturating_sub(1);
-    let mut frame = vec![rule(
-        &format!(
-            "── tool calls · {}{} · ↑↓ select · Enter details · ↓ past the last or Esc back ",
-            calls.len(),
-            if older { "+" } else { "" }
-        ),
-        cols,
-    )];
-    let shown = calls.len().saturating_sub(offset).min(slots);
-    frame.extend(std::iter::repeat_n(String::new(), slots - shown));
-    for (index, call) in calls.iter().enumerate().skip(offset).take(shown) {
-        let mark = match call.status {
-            CallStatus::Running => " …",
-            CallStatus::Failed => " ✗",
-            CallStatus::Done => "",
-        };
-        let line = tool_call_line(&format!("{}{mark}", call.summary), Some(cols));
-        frame.push(if index == selected {
-            let line = format!("›{}", line.get(1..).unwrap_or_default());
-            style(line).reverse().to_string()
-        } else if call.status == CallStatus::Failed {
-            style(line).red().dim().to_string()
-        } else {
-            style(line).dim().to_string()
-        });
-    }
-    frame
-}
-
 /// A call's details: header, the wrapped lines from `scroll`, and the keys at the bottom.
 fn detail_frame(call: &ToolCall, scroll: usize, size: (usize, usize)) -> (Vec<String>, usize) {
     let (cols, rows) = size;
@@ -428,7 +784,17 @@ fn detail_frame(call: &ToolCall, scroll: usize, size: (usize, usize)) -> (Vec<St
     let page = rows.saturating_sub(2);
     let max_scroll = body.len().saturating_sub(page);
     let scroll = scroll.min(max_scroll);
-    let mut frame = vec![rule("── tool call ", cols)];
+    let header_title = call
+        .group_kind
+        .map(|gk| gk.detail_header(call.children.len().max(1)))
+        .unwrap_or_else(|| {
+            if !call.kind.as_deref().unwrap_or_default().is_empty() && call.name == "task" {
+                "── task ".to_string()
+            } else {
+                "── tool call ".to_string()
+            }
+        });
+    let mut frame = vec![rule(&header_title, cols)];
     frame.extend(body.iter().skip(scroll).take(page).cloned());
     frame.resize(rows.saturating_sub(1).max(1), String::new());
     frame.push(rule(
@@ -443,26 +809,21 @@ fn detail_frame(call: &ToolCall, scroll: usize, size: (usize, usize)) -> (Vec<St
     (frame, max_scroll)
 }
 
-/// The list (and, over it, one call's details) on the alternate screen while it lives.
+/// One tool call's details on the alternate screen while open; Esc returns directly to the session.
 pub struct ToolCallsView {
     screen: Screen,
     calls: Vec<ToolCall>,
-    /// How many of `calls` came from `older`, before the ones the session holds.
     older_calls: usize,
     older: OlderCalls,
     selected: usize,
-    offset: usize,
-    detail: Option<usize>,
+    scroll: usize,
 }
 
-/// Calls of a long session before the ones it holds, read as the list is moved up to them.
 #[derive(Default)]
 struct OlderCalls {
     next: Option<Older>,
     load: Option<AbortOnDropHandle<OlderPage>>,
-    /// Responses read so far whose calls come before them.
     unmatched: Vec<ToolResponse>,
-    /// A clicked call that is not held, and how many pages may still be read for it.
     seek: Option<(String, usize)>,
 }
 
@@ -473,10 +834,6 @@ struct OlderPage {
 }
 
 impl OlderCalls {
-    fn more(&self) -> bool {
-        self.next.is_some() || self.load.is_some()
-    }
-
     fn start(&mut self) {
         if self.load.is_some() {
             return;
@@ -488,7 +845,7 @@ impl OlderCalls {
         self.load = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             match next.page(OLDER_MESSAGES).await {
                 Ok((messages, next)) => {
-                    let (calls, unmatched) = collect_page(&messages, later);
+                    let (calls, unmatched) = collect_groups_page(&messages, later);
                     OlderPage {
                         calls,
                         unmatched,
@@ -517,20 +874,38 @@ impl OlderCalls {
 }
 
 impl ToolCallsView {
-    /// Opens on the newest call; `None` when there are no calls.
     pub fn open(calls: Vec<ToolCall>) -> Option<Self> {
         Self::open_on(calls, OlderCalls::default(), None)
     }
 
-    /// Opens on call `id`'s details, as a click on its transcript line does (Esc goes to the
-    /// list); on the newest call when `id` is not among them.
     pub fn open_at(calls: Vec<ToolCall>, id: &str) -> Option<Self> {
         Self::open_on(calls, OlderCalls::default(), Some(id))
     }
 
-    /// The session's calls, opened on call `id` or the newest.
+    pub fn open_custom_detail(
+        summary: String,
+        status: CallStatus,
+        body: Vec<String>,
+    ) -> Option<Self> {
+        let call = ToolCall {
+            id: "task-detail".to_string(),
+            name: "task".to_string(),
+            summary,
+            kind: Some("task".to_string()),
+            arguments: None,
+            output: body,
+            error: None,
+            status,
+            notice: false,
+            group_kind: Some(GroupKind::Reply),
+            children: Vec::new(),
+            match_ids: Vec::new(),
+        };
+        Self::open_on(vec![call], OlderCalls::default(), Some("task-detail"))
+    }
+
     pub fn open_history(history: &History, older: Option<Older>, id: Option<&str>) -> Option<Self> {
-        let (calls, unmatched) = collect_page(history.messages(), Vec::new());
+        let (calls, unmatched) = collect_groups_page(history.messages(), Vec::new());
         let older = OlderCalls {
             next: older,
             unmatched,
@@ -543,7 +918,7 @@ impl ToolCallsView {
         if calls.is_empty() {
             return None;
         }
-        let found = id.and_then(|id| calls.iter().position(|call| call.id == id));
+        let found = id.and_then(|id| calls.iter().rposition(|call| call.matches_id(id)));
         let selected = found.unwrap_or(calls.len() - 1);
         let mut view = Self {
             screen: Screen::enter(),
@@ -551,8 +926,7 @@ impl ToolCallsView {
             older_calls: 0,
             older,
             selected,
-            offset: usize::MAX,
-            detail: found.map(|_| 0),
+            scroll: 0,
         };
         if let (Some(id), None) = (id, found) {
             view.older.seek = Some((id.to_string(), OLDER_PAGES));
@@ -572,7 +946,7 @@ impl ToolCallsView {
         self.calls.append(&mut calls);
         if self.calls.get(self.selected).map(|call| &call.id) != id.as_ref() {
             self.selected = id
-                .and_then(|id| self.calls.iter().position(|call| call.id == id))
+                .and_then(|id| self.calls.iter().rposition(|call| call.id == id))
                 .unwrap_or(self.selected)
                 .min(self.calls.len() - 1);
         }
@@ -588,13 +962,12 @@ impl ToolCallsView {
         self.calls.splice(0..0, page.calls);
         self.older_calls += added;
         self.selected += added;
-        self.offset = self.offset.saturating_add(added);
         self.older.unmatched = page.unmatched;
         self.older.next = page.next;
         if let Some((id, pages)) = self.older.seek.take() {
-            if let Some(index) = self.calls.iter().position(|call| call.id == id) {
+            if let Some(index) = self.calls.iter().rposition(|call| call.matches_id(&id)) {
                 self.selected = index;
-                self.detail = Some(0);
+                self.scroll = 0;
             } else if pages > 1 {
                 self.older.seek = Some((id, pages - 1));
                 self.older.start();
@@ -603,39 +976,16 @@ impl ToolCallsView {
         self.draw();
     }
 
-    /// Handles one key; false once the view has closed back to the input.
+    /// Handles one key; false once the detail view closes directly back to the session page.
     pub fn key(&mut self, key: Key) -> bool {
         self.older.seek = None;
         let (_, rows) = self.screen.size();
-        // A click on a call in the list opens its details, as selecting it and Enter would.
-        if let (Key::Click { row, .. }, None) = (key, self.detail) {
-            if let Some(index) = clicked_call(self.calls.len(), self.offset, rows, row as usize) {
-                self.selected = index;
-                self.detail = Some(0);
-                self.draw();
-            }
-            return true;
-        }
-        if let Some(scroll) = self.detail {
-            let (_, max_scroll) =
-                detail_frame(&self.calls[self.selected], scroll, self.screen.size());
-            match detail_step(scroll, max_scroll, rows.saturating_sub(2), key) {
-                DetailStep::Scroll(scroll) => self.detail = Some(scroll),
-                DetailStep::Close => self.detail = None,
-                DetailStep::Stay => return true,
-            }
-        } else {
-            match list_step(self.selected, self.calls.len(), key) {
-                ListStep::Select(selected) => {
-                    self.selected = selected;
-                    if selected < OLDER_AHEAD {
-                        self.older.start();
-                    }
-                }
-                ListStep::Open => self.detail = Some(0),
-                ListStep::Leave => return false,
-                ListStep::Stay => return true,
-            }
+        let (_, max_scroll) =
+            detail_frame(&self.calls[self.selected], self.scroll, self.screen.size());
+        match detail_step(self.scroll, max_scroll, rows.saturating_sub(2), key) {
+            DetailStep::Scroll(scroll) => self.scroll = scroll,
+            DetailStep::Close => return false,
+            DetailStep::Stay => return true,
         }
         self.draw();
         true
@@ -643,25 +993,7 @@ impl ToolCallsView {
 
     fn draw(&mut self) {
         let size = self.screen.size();
-        let lines = match self.detail {
-            Some(scroll) => detail_frame(&self.calls[self.selected], scroll, size).0,
-            None => {
-                let slots = size.1.saturating_sub(1);
-                self.offset = follow(
-                    self.offset.min(self.calls.len().saturating_sub(slots)),
-                    self.selected,
-                    slots,
-                    self.calls.len(),
-                );
-                list_frame(
-                    &self.calls,
-                    self.selected,
-                    self.offset,
-                    size,
-                    self.older.more(),
-                )
-            }
-        };
+        let (lines, _) = detail_frame(&self.calls[self.selected], self.scroll, size);
         self.screen.draw(&lines);
     }
 }
@@ -711,20 +1043,7 @@ mod tests {
         ]
     }
 
-    const DELEGATE: &str = r#"router-acp · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[router-acp planner role: implement-work] Policy identity...""#;
-
-    #[test]
-    fn a_click_lands_on_the_call_drawn_on_that_row() {
-        // 3 calls on a 6-row screen: the header, two blank rows, then calls 0, 1 and 2.
-        assert_eq!(clicked_call(3, 0, 6, 0), None);
-        assert_eq!(clicked_call(3, 0, 6, 2), None);
-        assert_eq!(clicked_call(3, 0, 6, 3), Some(0));
-        assert_eq!(clicked_call(3, 0, 6, 5), Some(2));
-        assert_eq!(clicked_call(3, 0, 6, 6), None);
-        // A long list scrolled to its end: every row under the header is a call.
-        assert_eq!(clicked_call(20, 15, 6, 1), Some(15));
-        assert_eq!(clicked_call(20, 15, 6, 5), Some(19));
-    }
+    const DELEGATE: &str = r#"kory · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[kory planner role: implement-work] Policy identity...""#;
 
     #[test]
     fn router_notices_are_listed_with_their_full_text() {
@@ -741,8 +1060,8 @@ mod tests {
             summaries,
             [
                 "Terminal",
-                "router-acp · delegate_task Feature · planner → opus",
-                "mcp.router-delegate.planner_workflow",
+                "kory · Feature → opus",
+                "kory · planning → mcp",
                 "Guardian Review",
             ]
         );
@@ -751,7 +1070,7 @@ mod tests {
         for expected in [
             "utility 3.63 = 0.84×quality",
             "claude@07460b494a7f4c0b9474e2957345695f/opus[1m]",
-            "\"[router-acp planner role: implement-work] Policy identity...\"",
+            "\"[kory planner role: implement-work] Policy identity...\"",
             "candidates: claude@07460b494a7f4c0b9474e2957345695f/opus[1m]",
         ] {
             assert!(
@@ -775,7 +1094,7 @@ mod tests {
             seen,
             [
                 ("Terminal", CallStatus::Done),
-                ("mcp.router-delegate.planner_workflow", CallStatus::Failed),
+                ("kory · planning → mcp", CallStatus::Failed),
                 ("Guardian Review", CallStatus::Running),
             ]
         );
@@ -808,44 +1127,13 @@ mod tests {
     }
 
     #[test]
-    fn list_moves_between_calls_and_leaves_past_the_newest() {
-        assert_eq!(list_step(2, 3, Key::Up), ListStep::Select(1));
-        assert_eq!(list_step(0, 3, Key::Up), ListStep::Select(0));
-        assert_eq!(list_step(1, 3, Key::Down), ListStep::Select(2));
-        assert_eq!(list_step(2, 3, Key::Down), ListStep::Leave);
-        assert_eq!(list_step(2, 3, Key::WheelDown), ListStep::Select(2));
-        assert_eq!(list_step(1, 3, Key::Enter), ListStep::Open);
-        assert_eq!(list_step(1, 3, Key::Escape), ListStep::Leave);
-        assert_eq!(list_step(1, 3, Key::Char('q')), ListStep::Leave);
-        assert_eq!(list_step(1, 3, Key::Char('x')), ListStep::Stay);
-    }
-
-    #[test]
     fn detail_scrolls_and_closes_on_esc_enter_or_q() {
         assert_eq!(detail_step(0, 5, 3, Key::Down), DetailStep::Scroll(1));
         assert_eq!(detail_step(5, 5, 3, Key::Down), DetailStep::Scroll(5));
         assert_eq!(detail_step(4, 5, 3, Key::PageUp), DetailStep::Scroll(1));
-        for key in [Key::Escape, Key::Enter, Key::Char('q')] {
+        for key in [Key::Escape, Key::Enter, Key::Char('q'), Key::Left] {
             assert_eq!(detail_step(2, 5, 3, key), DetailStep::Close);
         }
-    }
-
-    #[test]
-    fn list_is_bottom_anchored_with_the_selection_marked() {
-        let calls = collect(&conversation());
-        let frame: Vec<String> = list_frame(&calls, 2, 0, (60, 6), false)
-            .iter()
-            .map(|line| console::strip_ansi_codes(line).into_owned())
-            .collect();
-        let more =
-            console::strip_ansi_codes(&list_frame(&calls, 2, 0, (60, 6), true)[0]).into_owned();
-        assert!(more.starts_with("── tool calls · 3+"), "{more}");
-        assert_eq!(frame.len(), 6);
-        assert!(frame[0].starts_with("── tool calls · 3"));
-        assert_eq!(&frame[1..3], ["", ""]);
-        assert_eq!(frame[3], "  ▸ Terminal");
-        assert_eq!(frame[4], "  ▸ mcp.router-delegate.planner_workflow ✗");
-        assert_eq!(frame[5], "› ▸ Guardian Review …");
     }
 
     #[test]
@@ -859,14 +1147,6 @@ mod tests {
         assert!(unmatched.is_empty());
         assert_eq!(older[0].status, CallStatus::Done);
         assert_eq!(older[0].output, ["ok\n2 passed"]);
-    }
-
-    #[test]
-    fn window_follows_the_selection() {
-        assert_eq!(follow(7, 9, 3, 10), 7);
-        assert_eq!(follow(7, 5, 3, 10), 5);
-        assert_eq!(follow(0, 9, 3, 10), 7);
-        assert_eq!(follow(9, 9, 3, 10), 7);
     }
 
     #[test]

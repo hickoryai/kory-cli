@@ -634,7 +634,7 @@ pub(crate) fn try_acquire_roam_lock_owner() -> Result<Option<std::fs::File>> {
 
 pub(crate) fn try_acquire_roam_lock() -> Result<std::fs::File> {
     try_acquire_roam_lock_owner()?.ok_or_else(|| {
-        anyhow::anyhow!("another goose process is already running the roaming endpoint")
+        anyhow::anyhow!("another kory process is already running the roaming endpoint")
     })
 }
 

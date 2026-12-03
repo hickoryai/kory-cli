@@ -72,8 +72,8 @@ pub fn render_outcome(outcome: &Outcome, out: &mut dyn Write) {
         Outcome::InvalidTarget(detail) => fail(out, "Cannot tell which PR to review.", detail),
         Outcome::WorkstationUnreachable(detail) => fail(
             out,
-            "Workstation unreachable: router-acp is not available, so this review's model calls \
-             cannot run on your seats. Nothing was submitted.",
+            "Workstation unreachable: Kory's router seats are not available, so this review's \
+             model calls cannot run on your seats. Nothing was submitted.",
             detail,
         ),
         Outcome::HeadLookupFailed(detail) => {
@@ -154,7 +154,7 @@ fn failure_headline(code: &str) -> String {
             "seat_exhausted: your model seats were full on every attempt. Retry later.".into()
         }
         "workstation_outage" => "workstation_outage: this workstation could not run the review's \
-             model calls on every attempt. Check router-acp, then retry."
+             model calls on every attempt. Check your Kory accounts (`kory account-status`), then retry."
             .into(),
         "model_timeout" => "model_timeout: a review model call got no answer within its timeout."
             .into(),

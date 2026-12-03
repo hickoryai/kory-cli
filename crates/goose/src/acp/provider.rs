@@ -5,14 +5,14 @@ use agent_client_protocol::schema::v1::{
     ElicitationFormCapabilities, EnvVariable, HttpHeader, ImageContent, InitializeRequest,
     InitializeResponse, KillTerminalRequest, KillTerminalResponse, LoadSessionRequest,
     McpCapabilities, McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, ReleaseTerminalRequest,
-    ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, Role as AcpRole, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
-    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, SetSessionModeResponse, StopReason, TerminalOutputRequest, TextContent,
-    ToolCallContent, ToolCallStatus, ToolKind, WaitForTerminalExitRequest,
-    WaitForTerminalExitResponse,
+    NewSessionResponse, Plan, PlanEntryStatus, PromptRequest, PromptResponse,
+    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TerminalOutputRequest, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+    WaitForTerminalExitRequest, WaitForTerminalExitResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -45,8 +45,8 @@ use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_D
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{
-    ExtensionNotification, MessageStream, PermissionRouting, Provider, SteerOutcome,
-    UnsolicitedUpdate,
+    ExtensionNotification, MessageStream, PermissionRouting, PlanTask, PlanTaskStatus, Provider,
+    SteerOutcome, UnsolicitedUpdate,
 };
 use crate::subprocess::configure_subprocess;
 use crate::token_counter::create_token_counter;
@@ -458,6 +458,7 @@ pub struct AcpProvider {
     native_backgrounds: Arc<Mutex<Vec<NativeBackground>>>,
     /// The goal router-acp holds the session to, from its `_router/goal` notifications.
     session_goal: Arc<Mutex<Option<crate::providers::base::SessionGoal>>>,
+    session_plan: Arc<Mutex<Vec<PlanTask>>>,
     /// True after the first ACP prompt completes with the handoff context committed.
     /// Failed or abandoned first prompts reset this so the next prompt can retry it.
     handoff_context_sent: Arc<AtomicBool>,
@@ -598,6 +599,7 @@ impl AcpProvider {
         let (extension_notifications, _) = broadcast::channel(UNSOLICITED_CAPACITY);
         let native_backgrounds = Arc::new(Mutex::new(Vec::new()));
         let session_goal = Arc::new(Mutex::new(None));
+        let session_plan = Arc::new(Mutex::new(Vec::new()));
         tokio::spawn(follow_router_state(
             extension_notifications.subscribe(),
             native_backgrounds.clone(),
@@ -615,6 +617,7 @@ impl AcpProvider {
             connection.clone(),
             extension_notifications.clone(),
             terminals.clone(),
+            session_plan.clone(),
         );
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let loop_thread = spawn_client_loop(run(client_loop, rx, init_tx, cancel_rx));
@@ -659,6 +662,7 @@ impl AcpProvider {
             terminals,
             native_backgrounds,
             session_goal,
+            session_plan,
             handoff_context_sent: Arc::new(AtomicBool::new(false)),
             context_size,
             context_used,
@@ -902,6 +906,99 @@ fn fresh_text_run() -> (String, i64) {
     )
 }
 
+fn convert_acp_plan(plan: &Plan) -> Vec<PlanTask> {
+    plan.entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let meta_str = |key: &str| {
+                entry
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get(key))
+                    .and_then(serde_json::Value::as_str)
+            };
+            let status = match meta_str("status") {
+                Some("failed" | "error") => PlanTaskStatus::Failed,
+                _ => match entry.status {
+                    PlanEntryStatus::Pending => PlanTaskStatus::Pending,
+                    PlanEntryStatus::InProgress => PlanTaskStatus::InProgress,
+                    PlanEntryStatus::Completed => PlanTaskStatus::Completed,
+                    _ => PlanTaskStatus::Pending,
+                },
+            };
+            PlanTask {
+                id: meta_str("id")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("plan-{}", idx + 1)),
+                title: entry.content.clone(),
+                status,
+                details: meta_str("details").map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+fn extract_plan_tasks_from_tool_input(
+    title: &str,
+    raw_input: &serde_json::Value,
+) -> Option<Vec<PlanTask>> {
+    let obj = raw_input.as_object()?;
+    let lower_title = title.to_ascii_lowercase();
+    let arr = obj
+        .get("todos")
+        .or_else(|| obj.get("steps"))
+        .or_else(|| {
+            (lower_title.contains("plan") || lower_title.contains("todo"))
+                .then(|| obj.get("plan"))
+                .flatten()
+        })?
+        .as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let item_obj = item.as_object()?;
+        let item_title = item_obj
+            .get("content")
+            .or_else(|| item_obj.get("title"))
+            .or_else(|| item_obj.get("step"))
+            .and_then(serde_json::Value::as_str)?
+            .trim();
+        if item_title.is_empty() {
+            continue;
+        }
+        let status_raw = item_obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("pending")
+            .to_ascii_lowercase();
+        let status = match status_raw.as_str() {
+            "completed" | "done" => PlanTaskStatus::Completed,
+            "in_progress" | "in-progress" | "running" | "active" => PlanTaskStatus::InProgress,
+            "failed" | "error" | "cancelled" | "canceled" => PlanTaskStatus::Failed,
+            _ => PlanTaskStatus::Pending,
+        };
+        let details = item_obj
+            .get("activeForm")
+            .or_else(|| item_obj.get("details"))
+            .or_else(|| item_obj.get("description"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let id = item_obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("todo-{}", idx + 1));
+        out.push(PlanTask {
+            id,
+            title: item_title.to_string(),
+            status,
+            details,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[async_trait::async_trait]
 impl Provider for AcpProvider {
     fn get_name(&self) -> &str {
@@ -935,6 +1032,49 @@ impl Provider for AcpProvider {
             .tx
             .as_ref()
             .unwrap()
+            .send(ClientRequest::CloseSession {
+                session_id: previous_session_id,
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn start_new_session(&self) -> Result<(), ProviderError> {
+        let previous_session_id = self.acp_session_id();
+        let (response_tx, response_rx) = oneshot::channel();
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| ProviderError::RequestFailed("ACP client is unavailable".to_string()))?;
+        tx.send(ClientRequest::NewSession { response_tx })
+            .await
+            .map_err(|_| ProviderError::RequestFailed("ACP client is unavailable".to_string()))?;
+        let response = response_rx
+            .await
+            .map_err(|_| {
+                ProviderError::RequestFailed("ACP session creation cancelled".to_string())
+            })?
+            .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+        *self.session.lock().unwrap() = AcpSession {
+            id: response.session_id.clone(),
+            response,
+        };
+        self.handoff_context_sent.store(false, Ordering::Release);
+        self.context_size.store(0, Ordering::Relaxed);
+        self.context_used.store(0, Ordering::Relaxed);
+        if let Ok(mut goal) = self.session_goal.lock() {
+            *goal = None;
+        }
+        if let Ok(mut plan) = self.session_plan.lock() {
+            plan.clear();
+        }
+        if let Ok(mut bgs) = self.native_backgrounds.lock() {
+            bgs.clear();
+        }
+        if let Ok(mut tools) = self.pending_tool_updates.lock() {
+            tools.clear();
+        }
+        let _ = tx
             .send(ClientRequest::CloseSession {
                 session_id: previous_session_id,
             })
@@ -1130,6 +1270,13 @@ impl Provider for AcpProvider {
 
     fn session_goal(&self) -> Option<crate::providers::base::SessionGoal> {
         self.session_goal.lock().ok()?.clone()
+    }
+
+    fn session_plan(&self) -> Vec<PlanTask> {
+        self.session_plan
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
     }
 
     fn background_tasks(&self) -> Vec<crate::providers::base::BackgroundTask> {
@@ -1467,6 +1614,7 @@ struct AcpClientLoop {
     connection: SharedConnection,
     extension_notifications: broadcast::Sender<ExtensionNotification>,
     terminals: TerminalManager,
+    session_plan: Arc<Mutex<Vec<PlanTask>>>,
 }
 
 impl AcpClientLoop {
@@ -1482,6 +1630,7 @@ impl AcpClientLoop {
         connection: SharedConnection,
         extension_notifications: broadcast::Sender<ExtensionNotification>,
         terminals: TerminalManager,
+        session_plan: Arc<Mutex<Vec<PlanTask>>>,
     ) -> Self {
         Self {
             config,
@@ -1495,6 +1644,7 @@ impl AcpClientLoop {
             connection,
             extension_notifications,
             terminals,
+            session_plan,
         }
     }
 
@@ -1555,6 +1705,7 @@ impl AcpClientLoop {
             connection,
             extension_notifications,
             terminals: terminal_manager,
+            session_plan,
         } = self;
         let notification_callback = config.notification_callback.clone();
         let reverse_modes = reverse_mode_mapping(&config.mode_mapping);
@@ -1574,6 +1725,7 @@ impl AcpClientLoop {
                     let session_state = session_state.clone();
                     let unsolicited_tx = unsolicited_tx.clone();
                     let terminal_manager = terminal_manager.clone();
+                    let session_plan = session_plan.clone();
                     async move |notification: SessionNotification, _cx| {
                         let is_active_session =
                             session_state.active_id.lock().is_ok_and(|active| {
@@ -1667,6 +1819,18 @@ impl AcpClientLoop {
                                     deliver(AcpUpdate::Thought(text));
                                 }
                                 SessionUpdate::ToolCall(tool_call) => {
+                                    if let Some(tasks) =
+                                        tool_call.raw_input.as_ref().and_then(|raw_input| {
+                                            extract_plan_tasks_from_tool_input(
+                                                &tool_call.title,
+                                                raw_input,
+                                            )
+                                        })
+                                    {
+                                        if let Ok(mut guard) = session_plan.lock() {
+                                            *guard = tasks;
+                                        }
+                                    }
                                     let id = tool_call.tool_call_id.0.to_string();
                                     let initial_status = tool_call.status;
                                     let synchronous_terminal = matches!(
@@ -1766,6 +1930,11 @@ impl AcpClientLoop {
                                             content,
                                             is_error: matches!(status, ToolCallStatus::Failed),
                                         });
+                                    }
+                                }
+                                SessionUpdate::Plan(plan) => {
+                                    if let Ok(mut guard) = session_plan.lock() {
+                                        *guard = convert_acp_plan(&plan);
                                     }
                                 }
                                 _ => {}
@@ -2354,8 +2523,9 @@ async fn handle_requests(
 
                 match response {
                     Ok(r) => {
+                        let usage = r.usage.or_else(|| parse_meta_usage(r.meta.as_ref()));
                         log_undelivered(
-                            response_tx.try_send(AcpUpdate::Complete(r.stop_reason, r.usage)),
+                            response_tx.try_send(AcpUpdate::Complete(r.stop_reason, usage)),
                             AGENT_METHOD_NAMES.session_prompt,
                         );
                     }
@@ -2391,6 +2561,23 @@ async fn handle_requests(
 fn client_capabilities() -> ClientCapabilities {
     ClientCapabilities::new()
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
+}
+
+fn parse_meta_usage(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<AcpUsage> {
+    let usage = meta?.get("usage")?;
+    let pick = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| usage.get(*k).and_then(serde_json::Value::as_u64))
+    };
+    let input = pick(&["input_tokens", "inputTokens", "prompt_tokens"])?;
+    let output = pick(&["output_tokens", "outputTokens", "completion_tokens"])?;
+    let total = pick(&["total_tokens", "totalTokens"]).unwrap_or(input.saturating_add(output));
+    serde_json::from_value(serde_json::json!({
+        "inputTokens": input,
+        "outputTokens": output,
+        "totalTokens": total,
+    }))
+    .ok()
 }
 
 async fn apply_session_config_options(
@@ -3298,6 +3485,7 @@ mod tests {
                 terminals: TerminalManager::new(std::env::temp_dir()),
                 native_backgrounds: Arc::new(Mutex::new(Vec::new())),
                 session_goal: Arc::new(Mutex::new(None)),
+                session_plan: Arc::new(Mutex::new(Vec::new())),
                 handoff_context_sent: Arc::new(AtomicBool::new(false)),
                 context_size: Arc::new(AtomicU64::new(0)),
                 context_used: Arc::new(AtomicU64::new(0)),
@@ -3721,6 +3909,44 @@ mod tests {
         let claim = provider.claim_handoff_context(&messages);
         assert!(!claim.first_prompt);
         assert!(!claim.include_context);
+    }
+
+    #[tokio::test]
+    async fn start_new_session_replaces_session_resets_context_and_closes_previous() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let (provider, _) = test_provider_with_tx(Some(tx));
+        provider.context_used.store(42_001, Ordering::Relaxed);
+        provider.context_size.store(200_000, Ordering::Relaxed);
+        provider.handoff_context_sent.store(true, Ordering::Release);
+
+        let handle = tokio::spawn(async move {
+            provider.start_new_session().await.unwrap();
+            provider
+        });
+
+        let ClientRequest::NewSession { response_tx } =
+            rx.recv().await.expect("expected session/new")
+        else {
+            panic!("expected session/new");
+        };
+        response_tx
+            .send(Ok(NewSessionResponse::new("fresh-session")))
+            .unwrap();
+
+        let ClientRequest::CloseSession { session_id } =
+            rx.recv().await.expect("expected previous session close")
+        else {
+            panic!("expected previous session close");
+        };
+        assert_eq!(session_id.to_string(), "test-session");
+
+        let provider = handle.await.unwrap();
+        assert_eq!(
+            provider.provider_session_id().as_deref(),
+            Some("fresh-session")
+        );
+        assert_eq!(provider.context_tokens(), None);
+        assert!(!provider.handoff_context_sent.load(Ordering::Acquire));
     }
 
     #[tokio::test]

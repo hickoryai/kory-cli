@@ -188,7 +188,7 @@ pub const HANDOFF_CREATE_EPIC: &str = "Create EPIC";
 pub const HANDOFF_COORDINATE: &str = "Spawn sessions and coordinate";
 
 /// Header the planning-phase inject starts with — tests and log greps key on it.
-pub const PLAN_PROTOCOL_HEADER: &str = "[router-acp planner protocol]";
+pub const PLAN_PROTOCOL_HEADER: &str = "[kory planner protocol]";
 
 /// Built-in plan-first protocol injected whenever a planner session enters
 /// Planning. Host `planning_instructions` are appended separately.

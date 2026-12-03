@@ -71,10 +71,10 @@ chmod +x "$fixture/bin/"*
 export PATH="$fixture/bin:$PATH"
 bash "$producer"
 cd "$fixture/published"
-sha256sum --check router-acp-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum --check kory-x86_64-unknown-linux-gnu.tar.gz.sha256
 mkdir extracted
-tar -xzf router-acp-x86_64-unknown-linux-gnu.tar.gz -C extracted
-for binary in router-acp router-resource-run; do
+tar -xzf kory-x86_64-unknown-linux-gnu.tar.gz -C extracted
+for binary in kory router-resource-run; do
   cmp "$fixture/target/release/$binary" "extracted/$binary"
   test "$("extracted/$binary")" = "$binary"
 done

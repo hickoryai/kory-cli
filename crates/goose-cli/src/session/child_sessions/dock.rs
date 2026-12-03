@@ -39,6 +39,8 @@ const REPAINT: Duration = Duration::from_secs(1);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Child rows the pane shows; more collapse into a "+N more" row.
 const MAX_ROWS: usize = 6;
+const MAX_PLAN_ROWS: usize = 8;
+pub const PLAN_ROW_PREFIX: &str = "plan-task:";
 /// Rows a long message may wrap onto; a longer one shows the rows around the caret.
 const MAX_INPUT_ROWS: usize = 6;
 /// The input box's "› " gutter.
@@ -70,7 +72,7 @@ pub fn is_up() -> bool {
 }
 
 /// Enter in a child session's input box.
-const CHILD_TAKES_NO_MESSAGES: &str = "goose subagents take no messages · Esc returns";
+const CHILD_TAKES_NO_MESSAGES: &str = "kory subagents take no messages · Esc returns";
 
 /// The live pane, so a full-screen view or child process can hand the screen back and forth.
 static ACTIVE: OnceLock<Mutex<Weak<Shared>>> = OnceLock::new();
@@ -139,6 +141,8 @@ struct State {
     question: bool,
     /// The goal the session is held to, shown on the status line.
     goal: Option<goose::providers::base::SessionGoal>,
+    /// Active task list published by the provider's agent.
+    plan_tasks: Vec<goose::providers::base::PlanTask>,
     /// ↑ selected the goal: the next key edits or removes it, or moves on.
     goal_selected: bool,
     /// Counts edits made by the key reader, for a prompt that tracks what was typed.
@@ -297,14 +301,29 @@ impl Dock {
             loop {
                 let turn_active = painter.state.lock().unwrap().working();
                 let goal = load_goal(&sources).await;
+                let plan = load_plan(&sources).await;
+                let loaded_children = load_rows(&sources, turn_active).await;
                 {
                     let mut state = painter.state.lock().unwrap();
                     if goal.is_none() {
                         state.goal_selected = false;
                     }
                     state.goal = goal;
+                    state.plan_tasks = plan.clone();
                 }
-                painter.update(load_rows(&sources, turn_active).await);
+                let merged_rows = {
+                    let prefix = plan_rows(&plan, turn_active);
+                    match loaded_children {
+                        Some(mut children) => {
+                            let mut all = prefix;
+                            all.append(&mut children);
+                            Some(all)
+                        }
+                        None if !prefix.is_empty() => Some(prefix),
+                        None => None,
+                    }
+                };
+                painter.update(merged_rows);
                 tokio::time::sleep(REPAINT).await;
             }
         });
@@ -502,12 +521,7 @@ fn direct_key(state: &mut State, key: Key) -> Option<Key> {
                 return None;
             }
             Key::Up if turn && move_vertical(state, -1) => return None,
-            // ↑ reaches the goal first; the tool calls after it are the session's.
-            Key::Up if turn && state.queued.is_empty() && empty && state.goal.is_some() => {
-                state.goal_selected = true;
-                return None;
-            }
-            Key::Up if turn && !state.queued.is_empty() => {}
+            Key::Up if turn && !state.queued.is_empty() && empty => {}
             Key::Down if turn && state.selected.is_none() && move_vertical(state, 1) => {
                 return None
             }
@@ -660,7 +674,9 @@ fn type_into(state: &mut State, key: Key) -> Typed {
                         state.queued.push(text.trim().to_string());
                     }
                     match key {
-                        Key::SendNow if !state.queued.is_empty() => Typed::SendNow,
+                        Key::SendNow if !state.queued.is_empty() || state.steering.is_some() => {
+                            Typed::SendNow
+                        }
                         _ if text.trim().is_empty() => Typed::Ignored,
                         _ => Typed::Queued,
                     }
@@ -729,6 +745,26 @@ impl Dock {
         self.shared.state.lock().unwrap().rows.get(index).cloned()
     }
 
+    pub fn plan_task_for_row(&self, row: &ChildRow) -> Option<goose::providers::base::PlanTask> {
+        let task_id = row.id.strip_prefix(PLAN_ROW_PREFIX)?;
+        let state = self.shared.state.lock().unwrap();
+        state.plan_tasks.iter().find(|t| t.id == task_id).cloned()
+    }
+
+    pub fn complete_slash_on_tab(&self) -> bool {
+        let mut state = self.shared.state.lock().unwrap();
+        let text: String = state.input.text.iter().collect();
+        let matches = super::super::completion::live_suggestions(&text, 1);
+        let Some((cmd, _)) = matches.into_iter().next() else {
+            return false;
+        };
+        let completed = format!("{cmd} ");
+        state.input.set(&completed);
+        drop(state);
+        relay::repaint();
+        true
+    }
+
     pub fn is_selecting(&self) -> bool {
         self.shared.state.lock().unwrap().selected.is_some()
     }
@@ -745,7 +781,7 @@ impl Dock {
         selecting
     }
 
-    /// ↑ on an empty input box: selects the goal when there is one.
+    #[cfg(test)]
     pub fn select_goal(&self) -> bool {
         let selected = {
             let mut state = self.shared.state.lock().unwrap();
@@ -773,7 +809,7 @@ impl Dock {
             let action = match (key, objective) {
                 (Key::Enter, Some(objective)) => GoalKey::Edit(objective),
                 (Key::Backspace | Key::Delete, Some(_)) => GoalKey::Remove,
-                (Key::Up, _) => GoalKey::ToolCalls,
+                (Key::ShiftUp | Key::Up, _) => GoalKey::ToolCalls,
                 (Key::Down | Key::Escape, _) | (_, None) => GoalKey::Back,
                 _ => GoalKey::Stay,
             };
@@ -1005,15 +1041,62 @@ fn next_selection(selected: Option<usize>, rows: usize, delta: isize) -> Option<
     }
 }
 
+const MAX_SUGGESTIONS: usize = 5;
+
+fn suggestion_rows(state: &State, width: usize) -> Vec<String> {
+    if state.question || state.input.paste.is_some() {
+        return Vec::new();
+    }
+    let text: String = state.input.text.iter().collect();
+    let matches = super::super::completion::live_suggestions(&text, MAX_SUGGESTIONS);
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let cmd_col = matches
+        .iter()
+        .map(|(cmd, _)| cmd.len())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 24);
+    matches
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (cmd, desc))| {
+            let plain = format!("  {cmd:<cmd_col$}  {desc}");
+            let truncated = console::truncate_str(&plain, width.saturating_sub(1), "…");
+            if idx == 0 {
+                if console::colors_enabled() {
+                    let prefix_len = (2 + cmd.len()).min(truncated.len());
+                    let (head, tail) = truncated.split_at(prefix_len);
+                    format!(
+                        "\x1b[38;2;129;199;132m\x1b[1m{head}\x1b[22m\x1b[39m{}",
+                        style(tail).dim()
+                    )
+                } else {
+                    truncated.into_owned()
+                }
+            } else {
+                style(truncated.into_owned()).dim().to_string()
+            }
+        })
+        .collect()
+}
+
 /// Child rows that fit under the input box in a terminal `lines` tall.
 fn child_slots(state: &State, cols: usize, lines: usize) -> usize {
     let input = layout(&state.input.text, state.input.cursor, input_width(cols))
         .rows
         .len()
         .min(MAX_INPUT_ROWS);
+    let suggestions = suggestion_rows(state, cols.saturating_sub(1)).len();
     // Two rules, the input, the children's summary, and two rows of output.
-    let fixed = 2 + input + 1 + 2 + usize::from(state.notice.is_some());
-    lines.saturating_sub(fixed).min(MAX_ROWS)
+    let fixed = 2 + input + 1 + 2 + usize::from(state.notice.is_some()) + suggestions;
+    let cap = if state.rows.iter().any(|r| r.id.starts_with(PLAN_ROW_PREFIX)) {
+        MAX_PLAN_ROWS
+    } else {
+        MAX_ROWS
+    };
+    lines.saturating_sub(fixed).min(cap)
 }
 
 /// How many child rows show, and whether the last slot instead says what is out of view.
@@ -1046,6 +1129,7 @@ fn follow_selection(state: &mut State) {
 fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
     let width = cols.saturating_sub(1);
     let mut out = input_box(state, cols);
+    out.extend(suggestion_rows(state, width));
     if let Some(notice) = &state.notice {
         out.push(style(format!("  {notice}")).yellow().to_string());
     }
@@ -1056,17 +1140,22 @@ fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
         let index = state.offset + slot;
         if let Some(child) = state.rows.get(index) {
             let selected = state.selected == Some(index);
-            let row = view::child_row(child, selected, width);
-            // Gray until selected or under the pointer (the relay draws that white); a click
-            // opens it.
-            let row = if selected {
-                row
+            if let Some(task) = find_plan_task(state, &child.id) {
+                let row = format_plan_task_row(task, selected, width);
+                out.push(format!("{}{row}", relay::child_row_mark(index)));
             } else {
-                style(console::strip_ansi_codes(&row).into_owned())
-                    .dim()
-                    .to_string()
-            };
-            out.push(format!("{}{row}", relay::child_row_mark(index)));
+                let row = view::child_row(child, selected, width);
+                // Gray until selected or under the pointer (the relay draws that white); a click
+                // opens it.
+                let row = if selected {
+                    row
+                } else {
+                    style(console::strip_ansi_codes(&row).into_owned())
+                        .dim()
+                        .to_string()
+                };
+                out.push(format!("{}{row}", relay::child_row_mark(index)));
+            }
         }
     }
     if overflow && slots > 0 {
@@ -1264,7 +1353,7 @@ fn top_rule(state: &State, width: usize) -> String {
     let left = if left.is_empty() {
         left
     } else {
-        format!("  {left} ")
+        format!("{left} ")
     };
     let right = state
         .context
@@ -1330,16 +1419,21 @@ fn format_elapsed(elapsed: Duration) -> String {
 
 /// The children's count on the left and the keys that apply now on the right.
 fn children_summary(state: &State, width: usize) -> String {
+    let has_plan_rows = state.rows.iter().any(|r| r.id.starts_with(PLAN_ROW_PREFIX));
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
-    for row in &state.rows {
+    for row in state
+        .rows
+        .iter()
+        .filter(|r| !r.id.starts_with(PLAN_ROW_PREFIX))
+    {
         let label = row.status.label();
         match counts.iter_mut().find(|(name, _)| *name == label) {
             Some((_, count)) => *count += 1,
             None => counts.push((label, 1)),
         }
     }
-    let summary = if counts.is_empty() {
-        if state.always_list {
+    let child_part = if counts.is_empty() {
+        if state.always_list && !has_plan_rows {
             "no children running".to_string()
         } else {
             String::new()
@@ -1351,21 +1445,37 @@ fn children_summary(state: &State, width: usize) -> String {
             .collect::<Vec<_>>()
             .join(" · ")
     };
+    let summary = if has_plan_rows {
+        let done = state
+            .plan_tasks
+            .iter()
+            .filter(|t| t.status == goose::providers::base::PlanTaskStatus::Completed)
+            .count();
+        let total = state.plan_tasks.len();
+        if child_part.is_empty() {
+            format!("tasks {done}/{total}")
+        } else {
+            format!("tasks {done}/{total} · {child_part}")
+        }
+    } else {
+        child_part
+    };
     let keys = if state.question {
         String::new()
     } else if state.goal_selected {
-        "goal: Enter edit · Delete remove · ↑ tool calls · Esc back".to_string()
+        "goal: Enter edit · Delete remove · Esc back".to_string()
     } else if state.selected.is_some() {
         "↑↓ select · Enter open · Esc back".to_string()
     } else {
-        let mut keys = vec![if state.turn_started.is_some() {
-            "Enter queues · Ctrl+Enter interrupts"
-        } else {
-            "Enter sends · Ctrl+J newline"
-        }];
-        if !state.rows.is_empty() {
+        let mut keys = Vec::new();
+        if has_plan_rows && !counts.is_empty() {
+            keys.push("↓ tasks & children");
+        } else if has_plan_rows {
+            keys.push("↓ tasks");
+        } else if !state.rows.is_empty() {
             keys.push("↓ children");
         }
+        keys.push("Ctrl+Enter Interrupts · Ctrl+J Newline");
         keys.join(" · ")
     };
     spread(
@@ -1439,6 +1549,8 @@ fn layout(text: &[char], cursor: usize, width: usize) -> InputLayout {
 fn input_rows(state: &State, cols: usize) -> Vec<String> {
     let input = &state.input;
     let layout = layout(&input.text, input.cursor, input_width(cols));
+    let highlight = super::super::completion::recognized_highlight_span(&input.text);
+    let color_on = console::colors_enabled();
     let (caret_row, caret_offset) = layout.caret;
     let total = layout.rows.len();
     let shown = total.min(MAX_INPUT_ROWS);
@@ -1455,9 +1567,19 @@ fn input_rows(state: &State, cols: usize) -> Vec<String> {
                 " ".repeat(GUTTER)
             };
             for (offset, c) in input.text[start..end].iter().enumerate() {
+                let char_idx = start + offset;
                 let c = if *c == '\t' { ' ' } else { *c };
+                let in_green = color_on
+                    && highlight
+                        .is_some_and(|(h_start, h_end)| char_idx >= h_start && char_idx < h_end);
                 if row == caret_row && offset == caret_offset {
-                    text.push_str(&style(c).reverse().to_string());
+                    if in_green {
+                        text.push_str(&format!("\x1b[38;2;129;199;132m\x1b[7m{c}\x1b[27m\x1b[39m"));
+                    } else {
+                        text.push_str(&style(c).reverse().to_string());
+                    }
+                } else if in_green {
+                    text.push_str(&format!("\x1b[38;2;129;199;132m\x1b[1m{c}\x1b[22m\x1b[39m"));
                 } else {
                     text.push(c);
                 }
@@ -1500,6 +1622,73 @@ async fn load_goal(sources: &Sources) -> Option<goose::providers::base::SessionG
     let agent = sources.agent.as_ref()?;
     let provider = agent.provider(&sources.session_id).await.ok()?;
     provider.session_goal()
+}
+
+async fn load_plan(sources: &Sources) -> Vec<goose::providers::base::PlanTask> {
+    let Some(agent) = sources.agent.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(provider) = agent.provider(&sources.session_id).await else {
+        return Vec::new();
+    };
+    provider.session_plan()
+}
+
+fn plan_rows(plan: &[goose::providers::base::PlanTask], turn_active: bool) -> Vec<ChildRow> {
+    use goose::providers::base::PlanTaskStatus;
+    let show = !plan.is_empty()
+        && (turn_active || plan.iter().any(|t| t.status != PlanTaskStatus::Completed));
+    if !show {
+        return Vec::new();
+    }
+    plan.iter()
+        .map(|task| ChildRow {
+            id: format!("{PLAN_ROW_PREFIX}{}", task.id),
+            label: task.title.clone(),
+            status: ChildStatus::Running,
+            model: "task".to_string(),
+            started_at: None,
+            activity: task.details.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn find_plan_task<'a>(
+    state: &'a State,
+    row_id: &str,
+) -> Option<&'a goose::providers::base::PlanTask> {
+    let id = row_id.strip_prefix(PLAN_ROW_PREFIX)?;
+    state.plan_tasks.iter().find(|t| t.id == id)
+}
+
+fn format_plan_task_row(
+    task: &goose::providers::base::PlanTask,
+    selected: bool,
+    width: usize,
+) -> String {
+    use goose::providers::base::PlanTaskStatus;
+    let clean_title = super::super::output::sanitize_terminal_line(
+        task.title.lines().next().unwrap_or_default().trim(),
+    );
+    let icon = match task.status {
+        PlanTaskStatus::Completed => "●",
+        PlanTaskStatus::InProgress => "◐",
+        PlanTaskStatus::Failed => "✗",
+        PlanTaskStatus::Pending => "○",
+    };
+    if selected {
+        let plain = format!("› {icon} {clean_title}");
+        let truncated = console::truncate_str(&plain, width.saturating_sub(1), "…");
+        return super::super::output::sapling_green(truncated);
+    }
+    let plain = format!("{icon} {clean_title}");
+    let truncated = console::truncate_str(&plain, width.saturating_sub(1), "…").into_owned();
+    match task.status {
+        PlanTaskStatus::Completed => super::super::output::sapling_green(truncated),
+        PlanTaskStatus::InProgress => super::super::output::kory_yellow(truncated),
+        PlanTaskStatus::Failed => super::super::output::kory_red(truncated),
+        PlanTaskStatus::Pending => style(truncated).dim().to_string(),
+    }
 }
 
 /// Background work as rows of the children list: its kind where a child shows its model,
@@ -1698,7 +1887,7 @@ mod tests {
         assert!(line.contains(&yellow), "{line:?}");
         let plain_line = console::strip_ansi_codes(&line).into_owned();
         assert!(
-            plain_line.starts_with("  ⏸ usage cap 1m 12s ─") && !plain_line.contains("working"),
+            plain_line.starts_with("⏸ usage cap 1m 12s ─") && !plain_line.contains("working"),
             "{plain_line}"
         );
         assert!(
@@ -1792,7 +1981,9 @@ mod tests {
         assert!(lines[2].starts_with("───"), "{lines:?}");
         assert_eq!(lines[1], "› hi");
         assert!(
-            lines[3].contains("2 running") && lines[3].ends_with("↓ children"),
+            lines[3].contains("2 running")
+                && lines[3].contains("↓ children")
+                && lines[3].ends_with("Ctrl+Enter Interrupts · Ctrl+J Newline"),
             "{lines:?}"
         );
         assert!(lines[4].contains("opus 5.5") && lines[5].contains("opus 5.5"));
@@ -1828,7 +2019,7 @@ mod tests {
         dock.end_turn();
         let lines = painted(&dock.shared.state.lock().unwrap(), 100, 40);
         assert!(
-            lines[0].starts_with("  ⏹ 0s (") && !lines[0].contains("working"),
+            lines[0].starts_with("⏹ 0s (") && !lines[0].contains("working"),
             "{lines:?}"
         );
         // Ending again (the prompt loop does at every prompt) keeps the turn's stamp.
@@ -1946,7 +2137,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[3].ends_with("Enter queues · Ctrl+Enter interrupts"),
+            lines[3].ends_with("Ctrl+Enter Interrupts · Ctrl+J Newline"),
             "{lines:?}"
         );
         // A status too long for the row gives way; the bar and some rule stay.
@@ -1956,7 +2147,7 @@ mod tests {
             "{narrow:?}"
         );
         state.turn_started = None;
-        assert!(painted(&state, 120, 40)[3].ends_with("Enter sends · Ctrl+J newline"));
+        assert!(painted(&state, 120, 40)[3].ends_with("Ctrl+Enter Interrupts · Ctrl+J Newline"));
     }
 
     #[test]
@@ -2178,12 +2369,10 @@ mod tests {
         assert_eq!(press(&mut state, Key::Enter), Some(Key::Enter));
         assert_eq!(press(&mut state, Key::Up), None);
         assert_eq!(state.selected, None);
-        // A goal takes the keys once ↑ reached it.
+        // Plain Up during a turn with no queued messages passes through rather than hijacking input.
         state.goal = Some(goal("active"));
-        assert_eq!(press(&mut state, Key::Up), None);
-        assert!(state.goal_selected);
-        assert_eq!(press(&mut state, Key::Delete), Some(Key::Delete));
-        state.goal_selected = false;
+        assert_eq!(press(&mut state, Key::Up), Some(Key::Up));
+        assert!(!state.goal_selected);
         // While nothing can be sent, Enter keeps the text for the session to answer.
         state.closed = true;
         press(&mut state, Key::Char('x'));
@@ -2495,5 +2684,55 @@ mod tests {
             ..State::default()
         };
         assert!(painted(&state, 80, 40)[3].contains("no children running"));
+    }
+
+    #[test]
+    fn in_progress_task_list_renders_at_bottom_with_kory_colors_and_selection() {
+        use goose::providers::base::{PlanTask, PlanTaskStatus};
+        let tasks = vec![
+            PlanTask {
+                id: "1".into(),
+                title: "Fix slash command routing".into(),
+                status: PlanTaskStatus::Completed,
+                details: None,
+            },
+            PlanTask {
+                id: "2".into(),
+                title: "Build bottom task list".into(),
+                status: PlanTaskStatus::InProgress,
+                details: Some("Rendering in dock".into()),
+            },
+            PlanTask {
+                id: "3".into(),
+                title: "Broken check".into(),
+                status: PlanTaskStatus::Failed,
+                details: None,
+            },
+            PlanTask {
+                id: "4".into(),
+                title: "Install binary".into(),
+                status: PlanTaskStatus::Pending,
+                details: None,
+            },
+        ];
+        let mut state = State {
+            rows: plan_rows(&tasks, true),
+            plan_tasks: tasks,
+            size: (80, 40),
+            ..State::default()
+        };
+        let lines = painted(&state, 80, 40);
+        assert!(
+            lines[3].contains("tasks 1/4") && lines[3].contains("↓ tasks"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[4], "● Fix slash command routing");
+        assert_eq!(lines[5], "◐ Build bottom task list");
+        assert_eq!(lines[6], "✗ Broken check");
+        assert_eq!(lines[7], "○ Install binary");
+
+        state.selected = Some(1);
+        let selected_lines = painted(&state, 80, 40);
+        assert_eq!(selected_lines[5], "› ◐ Build bottom task list");
     }
 }

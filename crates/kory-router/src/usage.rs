@@ -1385,7 +1385,7 @@ async fn codex_rate_limits_rpc(
     let init = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": { "clientInfo": {
-            "name": "router-acp", "title": "router-acp",
+            "name": "kory", "title": "kory",
             "version": env!("CARGO_PKG_VERSION"),
         } },
     });

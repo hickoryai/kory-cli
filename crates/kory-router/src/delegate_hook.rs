@@ -155,7 +155,7 @@ pub struct RepinEvent {
 /// is configured, so the worker knows the id its host registered.
 pub fn identity_line(event: &DelegateEvent) -> String {
     format!(
-        "[router-acp delegate] worker id: {} · model: {} · parent session: {}",
+        "[kory delegate] worker id: {} · model: {} · parent session: {}",
         event.worker_id, event.candidate, event.parent_downstream_session_id
     )
 }

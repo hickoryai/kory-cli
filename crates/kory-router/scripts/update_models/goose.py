@@ -44,7 +44,7 @@ class GooseRename:
 
 
 def available() -> bool:
-    return shutil.which("goose") is not None
+    return shutil.which("kory") is not None or shutil.which("goose") is not None
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -130,12 +130,13 @@ def run_recipe(
     band: tuple[float, float],
     transcript_out: Path | None = None,
 ) -> tuple[list[GooseJudgment], list[GooseRename]]:
-    if not available():
-        raise GooseError("`goose` is not on PATH — rerun with --no-goose")
+    binary = shutil.which("kory") or shutil.which("goose")
+    if binary is None:
+        raise GooseError("`kory` is not on PATH — rerun with --no-goose")
     if not recipe.exists():
         raise GooseError(f"recipe not found: {recipe}")
 
-    command = ["goose", "run", "--recipe", str(recipe), "--no-session"]
+    command = [binary, "run", "--recipe", str(recipe), "--no-session"]
     for key, value in params.items():
         command += ["--params", f"{key}={value}"]
 

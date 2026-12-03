@@ -1,4 +1,4 @@
-//! router-acp: an ACP session router over `(agent, model)` candidates,
+//! kory: an ACP session router over `(agent, model)` candidates,
 //! with bounded in-session delegation.
 
 pub mod account_scope;
@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod auth;
 pub mod candidate;
 pub mod classifier;
+pub mod cli;
 pub mod codex_logs;
 pub mod config;
 pub mod config_admin;
@@ -27,6 +28,7 @@ pub mod maintenance;
 pub mod mcp_broker;
 pub mod mcp_menu;
 pub mod mcp_oauth;
+pub mod model_menu;
 pub mod native_backgrounds;
 pub mod notice;
 pub mod pause;
@@ -47,6 +49,8 @@ pub mod pre_classifier;
 pub mod presets;
 pub mod project_config;
 pub mod relay;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod resource_guard;
 pub mod restoration;
 pub mod session;
 pub mod session_input;

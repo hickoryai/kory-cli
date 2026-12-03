@@ -183,6 +183,320 @@ pub fn summarize(shared: &Arc<Shared>) -> String {
     format!("Usage\n\n{}", sections.join("\n\n"))
 }
 
+const PRETTY_BAR_WIDTH: usize = 16;
+
+pub fn pretty_summarize(shared: &Arc<Shared>) -> String {
+    let mut accounts: Vec<(usize, AgentConfig, String)> = shared
+        .agent_configs()
+        .into_iter()
+        .filter(crate::accounts::registered)
+        .enumerate()
+        .map(|(index, agent)| {
+            let provider = crate::accounts::provider(&agent)
+                .unwrap_or("unknown")
+                .to_string();
+            (index, agent, provider)
+        })
+        .collect();
+
+    if accounts.is_empty() {
+        return "**Account Usage**\n\nNo provider accounts configured yet. Run `/login` or `kory configure` to add one.".to_string();
+    }
+
+    accounts.sort_by(
+        |(left_index, left, left_provider), (right_index, right, right_provider)| {
+            provider_order(left_provider)
+                .cmp(&provider_order(right_provider))
+                .then_with(|| left_provider.cmp(right_provider))
+                .then_with(|| {
+                    priority_key(left.account_priority).cmp(&priority_key(right.account_priority))
+                })
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left_index.cmp(right_index))
+        },
+    );
+
+    let sections: Vec<String> = accounts
+        .iter()
+        .map(|(_, agent, _)| pretty_account_section(shared, agent))
+        .collect();
+    format!("**Account Usage**\n\n{}", sections.join("\n\n"))
+}
+
+fn pretty_account_section(shared: &Arc<Shared>, agent: &AgentConfig) -> String {
+    let provider = crate::accounts::provider(agent).unwrap_or("unknown");
+    let (identity, plan) = crate::accounts::identity(agent);
+    let identity = identity.trim();
+    let label = if identity.is_empty() || identity == agent.name {
+        safe_text(&agent.name)
+    } else {
+        safe_text(identity)
+    };
+
+    let auth = crate::credentials::availability(agent);
+    let (reactive_cordon, model_cordons) = {
+        let mut headroom = shared.headroom.lock().unwrap();
+        let reactive_cordon = headroom.cordon_active(&agent.name);
+        let model_cordons = agent
+            .models
+            .iter()
+            .filter_map(|model| {
+                let id = CandidateId::new(&agent.name, &model.id);
+                headroom
+                    .usage_cordon(&id)
+                    .map(|cordon| (model.id.clone(), cordon.clone()))
+            })
+            .collect::<Vec<_>>();
+        (reactive_cordon, model_cordons)
+    };
+
+    let disabled = crate::accounts::routing_disabled(agent);
+    let badge = if disabled {
+        "⚪"
+    } else if matches!(auth, AuthAvailability::Unauthenticated { .. }) {
+        "🔴"
+    } else if reactive_cordon.is_some()
+        || (!agent.models.is_empty() && model_cordons.len() >= agent.models.len())
+    {
+        "🟡"
+    } else {
+        "🟢"
+    };
+
+    let mut header = format!("{badge} **{provider}** · {label}");
+    if let Some(plan) = plan.as_deref().filter(|p| !p.trim().is_empty()) {
+        header.push_str(&format!(" `[{}]`", safe_text(plan)));
+    }
+    if agent.account_priority.is_some() {
+        let group = crate::accounts::account_group(shared, &agent.name);
+        if group.len() > 1
+            && let Some(rank) = group.iter().position(|name| name == &agent.name)
+        {
+            header.push_str(&format!(" · #{}", rank + 1));
+        }
+    }
+    if disabled {
+        header.push_str(" · paused");
+    }
+
+    let mut rows = Vec::new();
+    if let AuthAvailability::Unauthenticated { reason } = &auth {
+        rows.push(format!(
+            "Auth rejected ({}) — run `/login` to reconnect",
+            safe_text(reason)
+        ));
+    }
+    if let Some((_, reason)) = &reactive_cordon {
+        rows.push(format!("Paused: {}", safe_text(reason)));
+    }
+    for (model, cordon) in &model_cordons {
+        rows.push(format!(
+            "Limit ({}) — {} · resets {}",
+            safe_text(model),
+            safe_text(&cordon.reason),
+            reset_label(&cordon.resets_at_rfc3339)
+        ));
+    }
+    if let Some(reserves) = pretty_reserves(agent) {
+        rows.push(reserves);
+    }
+
+    if provider == "grok" {
+        if reactive_cordon.is_none() {
+            rows.push("Access gate: available".to_string());
+        }
+    } else if provider == "gemini" {
+        rows.push("Usage meter: not exposed by Gemini".to_string());
+    } else {
+        let snapshot = crate::usage_cache::read_agent_snapshot(agent);
+        rows.extend(pretty_snapshot_lines(
+            provider,
+            snapshot.as_ref(),
+            unix_now(),
+        ));
+    }
+
+    let mut out = format!("{header}  ");
+    for row in rows {
+        out.push_str("\n  ");
+        out.push_str(&row);
+        out.push_str("  ");
+    }
+    out
+}
+
+fn pretty_reserves(agent: &AgentConfig) -> Option<String> {
+    let weekly = agent.reserve_capacity.weekly;
+    let session = agent.reserve_capacity.session;
+    if weekly <= 0.0 && session <= 0.0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if session > 0.0 {
+        parts.push(format!("{}% session", compact_number(session)));
+    }
+    if weekly > 0.0 {
+        parts.push(format!("{}% weekly", compact_number(weekly)));
+    }
+    Some(format!("Reserves: {}", parts.join(" · ")))
+}
+
+fn pretty_snapshot_lines(provider: &str, snapshot: Option<&Snapshot>, now: u64) -> Vec<String> {
+    let Some(snapshot) = snapshot else {
+        return vec!["Usage not yet sampled".to_string()];
+    };
+    let mut lines = Vec::new();
+    if let Some(payload) = snapshot.payload.as_ref() {
+        lines.extend(pretty_payload_lines(provider, payload));
+    }
+    if let Some(err) = snapshot.last_error.as_deref() {
+        lines.push(format!("Last check failed: {}", safe_text(err)));
+    } else if lines.is_empty() {
+        lines.push("Usage not yet sampled".to_string());
+    } else if snapshot.fetched_at > 0 && now >= snapshot.fetched_at {
+        let age_mins = now.saturating_sub(snapshot.fetched_at) / 60;
+        if age_mins >= 10 {
+            lines.push(format!("Updated {age_mins}m ago"));
+        }
+    }
+    lines
+}
+
+fn pretty_payload_lines(provider: &str, payload: &Value) -> Vec<String> {
+    match provider {
+        "claude" => pretty_claude_lines(payload),
+        "codex" => pretty_codex_lines(payload),
+        _ => Vec::new(),
+    }
+}
+
+fn pretty_claude_lines(payload: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(limits) = object_array(payload, "limits") {
+        for limit in limits {
+            let Some(percent) = number(limit, &["percent"]) else {
+                continue;
+            };
+            let kind = string(limit, &["kind"]).unwrap_or_else(|| "limit".to_string());
+            let scope = nested_string(
+                limit,
+                &["scope"],
+                &["model"],
+                &["display_name", "displayName", "id"],
+            );
+            let label = claude_label(&kind, scope.as_deref());
+            lines.push(pretty_window_line(
+                &label,
+                percent,
+                value_string(limit, &["resets_at", "resetsAt"]),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        for (snake_key, camel_key, label) in [
+            ("five_hour", "fiveHour", "Session (5h)"),
+            ("seven_day", "sevenDay", "Weekly - all models"),
+        ] {
+            if let Some(window) = payload
+                .get(snake_key)
+                .or_else(|| payload.get(camel_key))
+                .filter(|v| v.is_object())
+                && let Some(percent) = number(window, &["utilization", "percent"])
+            {
+                lines.push(pretty_window_line(
+                    label,
+                    percent,
+                    value_string(window, &["resets_at", "resetsAt"]),
+                ));
+            }
+        }
+    }
+    if let Some(credits) = claude_credits(payload) {
+        lines.push(
+            credits
+                .strip_prefix("extra usage: ")
+                .unwrap_or(&credits)
+                .to_string(),
+        );
+    }
+    lines
+}
+
+fn pretty_codex_lines(payload: &Value) -> Vec<String> {
+    let mut pools: Vec<(String, Value)> = Vec::new();
+    if let Some(map) = object(payload, "rateLimitsByLimitId")
+        .or_else(|| object(payload, "rate_limits_by_limit_id"))
+    {
+        pools.extend(map.iter().map(|(key, value)| (key.clone(), value.clone())));
+        pools.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+    if pools.is_empty()
+        && let Some(rate_limits) =
+            object(payload, "rateLimits").or_else(|| object(payload, "rate_limits"))
+    {
+        pools.push((
+            map_string(rate_limits, &["limitId", "limit_id"]).unwrap_or_default(),
+            Value::Object(rate_limits.clone()),
+        ));
+    }
+    let multi = pools.len() > 1;
+    let mut lines = Vec::new();
+    for (pool_key, pool) in pools {
+        let tag = if multi && !pool_key.is_empty() {
+            format!(" · {}", safe_text(&pool_key))
+        } else {
+            String::new()
+        };
+        for (slot, fallback) in [("primary", "Usage"), ("secondary", "Secondary usage")] {
+            let Some(window) = pool.get(slot).filter(|v| v.is_object()) else {
+                continue;
+            };
+            let Some(percent) = number(window, &["usedPercent", "used_percent"]) else {
+                continue;
+            };
+            let label = codex_label(window, fallback, &tag);
+            lines.push(pretty_window_line(
+                &label,
+                percent,
+                value_string(window, &["resetsAt", "resets_at"]),
+            ));
+        }
+        if let Some(member) = codex_member_limit(&pool, &tag) {
+            lines.push(member);
+        }
+        if let Some(credits) = codex_credits(&pool, &tag) {
+            lines.push(credits);
+        }
+    }
+    if let Some(credits) = object(payload, "rateLimitResetCredits")
+        .or_else(|| object(payload, "rate_limit_reset_credits"))
+        .and_then(|credits| map_number(credits, &["availableCount", "available_count"]))
+    {
+        lines.push(format!(
+            "Reset credits: {} available",
+            rounded_number(credits)
+        ));
+    }
+    lines
+}
+
+fn pretty_window_line(label: &str, percent: f64, reset: Option<String>) -> String {
+    let clamped = percent.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * PRETTY_BAR_WIDTH as f64).round() as usize;
+    let bar = format!(
+        "{}{}",
+        "━".repeat(filled.min(PRETTY_BAR_WIDTH)),
+        "╌".repeat(PRETTY_BAR_WIDTH.saturating_sub(filled)),
+    );
+    let pct = format!("{}%", rounded_percent(percent));
+    let label = safe_text(label);
+    let mut line = format!("{label:<22} {bar}  {pct:>5}");
+    if let Some(reset) = reset {
+        line.push_str(&format!(" · resets {}", reset_label(&reset)));
+    }
+    line
+}
+
 /// Format one account for the `/login` account detail.
 pub fn summarize_account(shared: &Arc<Shared>, agent: &AgentConfig) -> String {
     let mut lines = vec![account_title(agent)];
@@ -993,5 +1307,13 @@ mod tests {
             "numeric usage unavailable; Gemini exposes no usage meter"
         );
         assert!(provider_order("kimi") < provider_order("gemini"));
+    }
+
+    #[test]
+    fn pretty_window_line_renders_unicode_bar_and_percentage() {
+        let line = pretty_window_line("Session (5h)", 50.0, None);
+        assert!(line.contains("Session (5h)"));
+        assert!(line.contains("━━━━━━━━╌╌╌╌╌╌╌╌"));
+        assert!(line.contains("50%"));
     }
 }

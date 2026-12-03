@@ -61,13 +61,13 @@ async fn a_killed_grok_hook_cannot_cancel_rotation_or_repeat_a_siblings_repair()
         .to_string(),
     )
     .unwrap();
-    let config = router_acp::config::Config::from_yaml(&format!(
+    let config = kory_router::config::Config::from_yaml(&format!(
         "agents:\n  - name: grok\n    command: {{type: stdio, command: grok, env: [{{name: HOME, value: {}}}, {{name: GROK_HOME, value: {}}}]}}\n    model_selection: {{type: config-option}}\n    models: [{{id: grok, cost_rank: 1}}]\n",
         home.display(),
         home.join(".grok").display()
     )).unwrap();
     let agent = &config.agents[0];
-    let observed = router_acp::credentials::request_generation(agent).unwrap();
+    let observed = kory_router::credentials::request_generation(agent).unwrap();
     let receipt = runtime.join(".router-acp-token.json");
     std::fs::write(&receipt, json!({"generation":observed}).to_string()).unwrap();
     let command = || {
@@ -90,8 +90,8 @@ async fn a_killed_grok_hook_cannot_cancel_rotation_or_repeat_a_siblings_repair()
     helper.kill().await.unwrap();
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while router_acp::credentials::availability(agent)
-            != router_acp::auth::AuthAvailability::Authenticated
+        while kory_router::credentials::availability(agent)
+            != kory_router::auth::AuthAvailability::Authenticated
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -158,11 +158,11 @@ async fn separate_router_processes_wait_for_one_kimi_rotation() {
         json!({"access_token":"original-access", "refresh_token":"original-refresh"}).to_string(),
     )
     .unwrap();
-    let config = router_acp::config::Config::from_yaml(&format!(
+    let config = kory_router::config::Config::from_yaml(&format!(
         "agents:\n  - name: kimi\n    command: {{type: stdio, command: kimi, env: [{{name: KIMI_SHARE_DIR, value: {}}}]}}\n    model_selection: {{type: config-option}}\n    models: [{{id: kimi, cost_rank: 1}}]\n", dir.display()
     )).unwrap();
     let agent = &config.agents[0];
-    let observed = router_acp::credentials::request_generation(agent).unwrap();
+    let observed = kory_router::credentials::request_generation(agent).unwrap();
     let spawn = || {
         tokio::process::Command::from(support::router_command())
             .args(["credential-repair", "--provider", "kimi", "--directory"])
@@ -200,8 +200,8 @@ async fn separate_router_processes_wait_for_one_kimi_rotation() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        router_acp::credentials::availability(agent),
-        router_acp::auth::AuthAvailability::Authenticated
+        kory_router::credentials::availability(agent),
+        kory_router::auth::AuthAvailability::Authenticated
     );
     let published: Value = serde_json::from_slice(&std::fs::read(credentials).unwrap()).unwrap();
     assert_eq!(published["refresh_token"], "rotated-refresh");

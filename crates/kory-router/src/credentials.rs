@@ -65,9 +65,14 @@ pub(crate) fn configuration_directory(agent: &AgentConfig, dir: &Path) -> PathBu
     let Some(home) = agent.env_var("HOME").map(PathBuf::from) else {
         return dir.to_path_buf();
     };
-    let accounts = home.join(".config/router-acp/accounts");
-    let accounts = accounts.canonicalize().unwrap_or(accounts);
-    if !dir.starts_with(&accounts) {
+    let is_router_account = [
+        home.join(".config/kory/accounts"),
+        home.join(".config/router-acp/accounts"),
+    ]
+    .into_iter()
+    .map(|accounts| accounts.canonicalize().unwrap_or(accounts))
+    .any(|accounts| dir.starts_with(&accounts));
+    if !is_router_account {
         return dir.to_path_buf();
     }
     let shared = match crate::accounts::provider(agent) {
@@ -503,9 +508,23 @@ pub(crate) async fn runtime(
         }
         let binary = crate::transport::router_env()
             .iter()
-            .find(|(k, _)| k == "ROUTER_ACP_BIN")
+            .find(|(k, _)| k == "KORY_BIN" || k == "ROUTER_ACP_BIN")
             .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| "router-acp".into());
+            .or_else(|| std::env::var("KORY_BIN").ok())
+            .or_else(|| std::env::var("ROUTER_ACP_BIN").ok())
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                #[cfg(test)]
+                {
+                    let sibling = exe.parent()?.parent()?.join("kory-router-test-cli");
+                    sibling.is_file().then(|| sibling.display().to_string())
+                }
+                #[cfg(not(test))]
+                {
+                    Some(exe.display().to_string())
+                }
+            })
+            .unwrap_or_else(|| "kory".into());
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let helper = runtime.root.join(".router-acp-auth-provider");
         let script = format!(
@@ -954,7 +973,7 @@ pub(crate) fn record_success(agent: &AgentConfig) {
 /// runs with a `security` that holds no items (exit 44, errSecItemNotFound)
 /// and refuses writes (exit 1, not the transient "locked" 36). Where
 /// `security` does not exist (Linux, containers) the shim changes nothing.
-const CLAUDE_SECURITY_SHIM: &str = "#!/bin/sh\n# router-acp: Claude credentials live in the router-owned .credentials.json.\ncase \"$1\" in find-generic-password) exit 44 ;; esac\n[ \"$1\" = -i ] && cat >/dev/null\nexit 1\n";
+const CLAUDE_SECURITY_SHIM: &str = "#!/bin/sh\n# kory: Claude credentials live in the router-owned .credentials.json.\ncase \"$1\" in find-generic-password) exit 44 ;; esac\n[ \"$1\" = -i ] && cat >/dev/null\nexit 1\n";
 
 /// The `PATH` a Claude login or adapter runs with: the manager's `security`
 /// shim first, then `base` (the configured `PATH`, else the router's own).
@@ -964,8 +983,8 @@ pub(crate) fn claude_file_store_path(
     agent: &AgentConfig,
     base: Option<&str>,
 ) -> Result<String, String> {
-    let dir = PathBuf::from(agent.env_var("HOME").ok_or("HOME is unavailable")?)
-        .join(".local/state/router-acp/bin");
+    let home = PathBuf::from(agent.env_var("HOME").ok_or("HOME is unavailable")?);
+    let dir = crate::local_state::state_dir_for_home(&home).join("bin");
     let shim = dir.join("security");
     if std::fs::read(&shim).ok().as_deref() != Some(CLAUDE_SECURITY_SHIM.as_bytes()) {
         std::fs::create_dir_all(&dir)
@@ -1312,11 +1331,10 @@ struct Refresh {
 /// consumer of shared credentials: it never refreshes or rewrites a login. For a build agent
 /// that mounts a workstation's synced router configuration read-only.
 pub fn credential_refresh_enabled() -> bool {
-    refresh_setting_enabled(
-        std::env::var("ROUTER_ACP_CREDENTIAL_REFRESH")
-            .ok()
-            .as_deref(),
-    )
+    let setting = std::env::var("KORY_CREDENTIAL_REFRESH")
+        .or_else(|_| std::env::var("ROUTER_ACP_CREDENTIAL_REFRESH"))
+        .ok();
+    refresh_setting_enabled(setting.as_deref())
 }
 
 fn refresh_setting_enabled(value: Option<&str>) -> bool {
@@ -2231,7 +2249,7 @@ mod tests {
         });
         let path = claude_file_store_path(&agent, Some("/usr/bin:/bin")).unwrap();
         let dirs: Vec<_> = std::env::split_paths(&path).collect();
-        let shim_dir = root.path().join(".local/state/router-acp/bin");
+        let shim_dir = root.path().join(".local/state/kory/bin");
         assert!(
             !directory(&agent).unwrap().join(".router-acp-bin").exists(),
             "an account directory holds only its login and usage"

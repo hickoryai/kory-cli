@@ -34,6 +34,7 @@ pub type Painter = Arc<dyn Fn(usize, usize) -> Vec<String> + Send + Sync>;
 const MARKER: &[u8] = b"7799";
 const SUSPEND: &str = "\x1b]7799;kory-pane;suspend\x07";
 const RESUME: &str = "\x1b]7799;kory-pane;resume\x07";
+const CLEAR: &str = "\x1b]7799;kory-pane;clear\x07";
 /// Transcript lines kept above the screen.
 const SCROLLBACK: usize = 20_000;
 /// Ctrl-C this many times within the window ends the process even when the session does not
@@ -59,6 +60,7 @@ const LEAVE: &str =
 const PILL: &str = " Jump to bottom (click) ↓ ";
 /// What can be clicked is drawn white under the pointer.
 const HOVER: &str = "\x1b[0m\x1b[97m";
+const SELECTED_TOOL: &str = "\x1b[0m\x1b[38;2;129;199;132m\x1b[1m";
 /// The whole screen's background (header, transcript, input and pane): pure black, whatever
 /// the terminal's own theme background is.
 const BAR: &str = "\x1b[48;2;0;0;0m";
@@ -242,9 +244,11 @@ impl ChildView {
                 Some(more) => self.view.output(more),
                 None => {
                     let scroll_up = self.view.scroll_up;
+                    let selected_tool = self.view.selected_tool.clone();
                     self.view = View::new(self.view.size().0, self.view.size().1);
                     self.view.output(&feed.transcript);
                     self.view.scroll_up = scroll_up;
+                    self.view.selected_tool = selected_tool;
                 }
             }
             self.fed = feed.transcript.clone();
@@ -362,6 +366,12 @@ pub fn suspend() {
 pub fn resume() {
     if active().is_some() {
         write_stdout(RESUME);
+    }
+}
+
+pub fn clear_transcript() {
+    if active().is_some() {
+        write_stdout(CLEAR);
     }
 }
 
@@ -931,8 +941,28 @@ struct View {
     pane_children: Vec<(usize, usize)>,
     /// Where the pointer is, as (col, row) on the screen.
     hover: Option<(u16, u16)>,
+    /// A tool-call row highlighted in green via Shift+Up / Up / Down: (transcript row, call id).
+    selected_tool: Option<(usize, String)>,
     /// A click on a target, waiting for `input` to report it.
     clicked: Option<Target>,
+}
+
+fn is_history_row(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('▸')
+        || trimmed.starts_with('🤔')
+        || trimmed.starts_with("🖥️")
+        || trimmed.starts_with('🔍')
+        || trimmed.starts_with('✏')
+        || trimmed.starts_with('🔀')
+        || trimmed.starts_with('🌐')
+        || trimmed.starts_with('🔧')
+        || trimmed.starts_with('🤖')
+        || trimmed.starts_with('🌱')
+        || trimmed.starts_with('●')
+        || trimmed.starts_with('◐')
+        || trimmed.starts_with('○')
+        || trimmed.starts_with('✗')
 }
 
 impl View {
@@ -960,6 +990,7 @@ impl View {
             tool_rows: Default::default(),
             pane_children: Vec::new(),
             hover: None,
+            selected_tool: None,
             clicked: None,
         }
     }
@@ -980,10 +1011,7 @@ impl View {
             // A mark from before the scrollback dropped its oldest rows names another row now.
             let (cols, _) = self.size();
             let (text, _) = self.row_text(at, 0, cols);
-            return text
-                .trim_start()
-                .starts_with('▸')
-                .then_some(Target::ToolCall(id));
+            return is_history_row(&text).then_some(Target::ToolCall(id));
         }
         self.pane_children
             .iter()
@@ -996,9 +1024,37 @@ impl View {
         (cols as usize, rows as usize)
     }
 
-    fn output(&mut self, bytes: &[u8]) {
+    fn output(&mut self, mut bytes: &[u8]) {
+        if let Some(pos) = bytes
+            .windows(CLEAR.len())
+            .rposition(|window| window == CLEAR.as_bytes())
+        {
+            let size = self.size();
+            *self = Self::new(size.0, size.1);
+            bytes = &bytes[pos + CLEAR.len()..];
+            if bytes.is_empty() {
+                return;
+            }
+        }
         let fed = self.feed(bytes);
-        self.log.extend_from_slice(&fed);
+        if bytes.starts_with(b"\x1b[1A\r\x1b[2K") {
+            if let Some(stripped) = self.log.strip_suffix(b"\r\n") {
+                let prev_end = stripped
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |idx| idx + 1);
+                self.log.truncate(prev_end);
+                if let Some(rest) = fed.strip_prefix(b"\x1b[1A\r\x1b[2K") {
+                    self.log.extend_from_slice(rest);
+                } else {
+                    self.log.extend_from_slice(&fed);
+                }
+            } else {
+                self.log.extend_from_slice(&fed);
+            }
+        } else {
+            self.log.extend_from_slice(&fed);
+        }
         if self.log.len() > LOG_LIMIT {
             // Keep the newer half, from a line start.
             let cut = self.log.len() - LOG_LIMIT / 2;
@@ -1095,10 +1151,87 @@ impl View {
         let tools = std::mem::take(&mut parser.callbacks_mut().tools);
         // What replaying asked of the real terminal was done the first time.
         *parser.callbacks_mut() = Sink::default();
+        let prev_selected = self.selected_tool.as_ref().map(|(_, id)| id.clone());
         self.parser = parser;
         self.tool_rows = tools.into_iter().collect();
         self.selection = None;
         self.last_end = self.end();
+        if let Some(id) = prev_selected {
+            self.selected_tool = self
+                .valid_tool_rows()
+                .into_iter()
+                .rfind(|(_, row_id)| *row_id == id);
+        }
+    }
+
+    fn valid_tool_rows(&mut self) -> Vec<(usize, String)> {
+        let end = self.end();
+        let (cols, _) = self.size();
+        let mut rows: Vec<(usize, String)> = self
+            .tool_rows
+            .iter()
+            .filter(|(&at, _)| at < end)
+            .map(|(&at, id)| (at, id.clone()))
+            .collect();
+        rows.sort_by_key(|(at, _)| *at);
+        rows.retain(|(at, _)| is_history_row(&self.row_text(*at, 0, cols).0));
+        rows
+    }
+
+    fn reveal_row(&mut self, at: usize) {
+        if self.transcript_rows == 0 {
+            return;
+        }
+        let end = self.end();
+        let rows = self.transcript_rows;
+        let view_end = end.saturating_sub(self.scroll_up);
+        let view_start = view_end.saturating_sub(rows);
+        if at < view_start {
+            let target_end = (at + rows).min(end);
+            self.scroll_up = end.saturating_sub(target_end);
+        } else if at >= view_end {
+            let target_end = (at + 1).min(end);
+            self.scroll_up = end.saturating_sub(target_end);
+        }
+    }
+
+    fn select_or_step_tool(&mut self, delta: isize) -> bool {
+        let valid = self.valid_tool_rows();
+        if valid.is_empty() {
+            return self.selected_tool.take().is_some();
+        }
+        match self.selected_tool.clone() {
+            None if delta < 0 => {
+                let (at, id) = valid[valid.len() - 1].clone();
+                self.selected_tool = Some((at, id));
+                self.reveal_row(at);
+                true
+            }
+            None => false,
+            Some((cur_at, cur_id)) => {
+                let idx = valid
+                    .iter()
+                    .position(|(at, id)| *at == cur_at && *id == cur_id)
+                    .or_else(|| valid.iter().rposition(|(_, id)| *id == cur_id))
+                    .unwrap_or(valid.len() - 1);
+                if delta < 0 {
+                    let next = idx.saturating_sub(1);
+                    let (at, id) = valid[next].clone();
+                    self.selected_tool = Some((at, id));
+                    self.reveal_row(at);
+                    true
+                } else if idx + 1 >= valid.len() {
+                    self.selected_tool = None;
+                    self.follow();
+                    true
+                } else {
+                    let (at, id) = valid[idx + 1].clone();
+                    self.selected_tool = Some((at, id));
+                    self.reveal_row(at);
+                    true
+                }
+            }
+        }
     }
 
     fn holding_input(&self) -> bool {
@@ -1124,6 +1257,15 @@ impl View {
                             return input;
                         }
                         // A lone ESC or a sequence that never completed.
+                        if rest == [0x1b]
+                            && !full_screen
+                            && !self.question
+                            && self.selected_tool.take().is_some()
+                        {
+                            self.follow();
+                            input.scrolled = true;
+                            break;
+                        }
                         input.forward.extend_from_slice(rest);
                         break;
                     }
@@ -1155,7 +1297,51 @@ impl View {
                             }
                             // A key release the protocol reports separately means nothing here.
                             sequence if is_kitty_release(sequence) => {}
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && is_shift_up_sequence(sequence) =>
+                            {
+                                input.scrolled |= self.select_or_step_tool(-1);
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_up_sequence(sequence) =>
+                            {
+                                input.scrolled |= self.select_or_step_tool(-1);
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_down_sequence(sequence) =>
+                            {
+                                input.scrolled |= self.select_or_step_tool(1);
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_kitty_escape(sequence) =>
+                            {
+                                self.selected_tool = None;
+                                self.follow();
+                                input.scrolled = true;
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_kitty_plain_enter(sequence) =>
+                            {
+                                if let Some((_, ref id)) = self.selected_tool {
+                                    self.clicked = Some(Target::ToolCall(id.clone()));
+                                }
+                            }
                             _ => {
+                                self.selected_tool = None;
                                 input.scrolled |= self.follow();
                                 input.forward.extend_from_slice(sequence);
                             }
@@ -1165,9 +1351,19 @@ impl View {
                 }
             }
             if rest[0] == 0x03 {
+                self.selected_tool = None;
                 input.interrupt += 1;
                 input.interrupts.push(vec![0x03]);
+            } else if rest[0] == b'\r'
+                && !full_screen
+                && !self.question
+                && self.selected_tool.is_some()
+            {
+                if let Some((_, ref id)) = self.selected_tool {
+                    self.clicked = Some(Target::ToolCall(id.clone()));
+                }
             } else {
+                self.selected_tool = None;
                 input.scrolled |= self.follow();
                 input.forward.push(rest[0]);
             }
@@ -1520,6 +1716,23 @@ impl View {
             out.extend(format!("\x1b[{};1H\x1b[0m{BAR}\x1b[2K", place(row)).into_bytes());
             out.extend(on_bar(&format!("{HOVER}{}", text.trim_end())).into_bytes());
         }
+        if let Some((sel_at, ref sel_id)) = self.selected_tool.clone() {
+            let actual_at = if self.tool_rows.get(&sel_at) == Some(sel_id) {
+                Some(sel_at)
+            } else {
+                self.tool_rows
+                    .iter()
+                    .filter(|(_, id)| *id == sel_id)
+                    .map(|(r, _)| *r)
+                    .max()
+            };
+            if let Some(at) = actual_at.filter(|at| (view_start..view_end).contains(at)) {
+                let row = at - view_start;
+                let (text, _) = self.row_text(at, 0, cols);
+                out.extend(format!("\x1b[{};1H\x1b[0m{BAR}\x1b[2K", place(row)).into_bytes());
+                out.extend(on_bar(&format!("{SELECTED_TOOL}{}", text.trim_end())).into_bytes());
+            }
+        }
         if self.scroll_up > 0 && rows > 0 {
             let (start, _) = pill_columns(cols);
             out.extend(
@@ -1590,6 +1803,44 @@ fn is_kitty_ctrl_c(sequence: &[u8]) -> bool {
 
 fn is_kitty_release(sequence: &[u8]) -> bool {
     sequence.starts_with(b"\x1b[") && sequence.ends_with(b":3u")
+}
+
+fn parse_kitty_key(sequence: &[u8]) -> Option<(u32, u32)> {
+    let body = sequence.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?;
+    let text = std::str::from_utf8(body).ok()?;
+    let mut fields = text.split(';');
+    let code = fields.next()?.split(':').next()?.parse::<u32>().ok()?;
+    let mut modifier = fields.next().unwrap_or("1").split(':');
+    let mods = modifier.next()?.parse::<u32>().ok().unwrap_or(1);
+    if modifier.next() == Some("3") {
+        return None;
+    }
+    Some((code, mods.saturating_sub(1) & !(64 | 128)))
+}
+
+fn is_shift_up_sequence(sequence: &[u8]) -> bool {
+    matches!(sequence, b"\x1b[1;2A" | b"\x1b[1;2:1A" | b"\x1b[1;2:2A")
+        || matches!(parse_kitty_key(sequence), Some((57352, 1)))
+}
+
+fn is_up_sequence(sequence: &[u8]) -> bool {
+    matches!(sequence, b"\x1b[A" | b"\x1bOA")
+        || matches!(parse_kitty_key(sequence), Some((57352, 0)))
+}
+
+fn is_down_sequence(sequence: &[u8]) -> bool {
+    matches!(
+        sequence,
+        b"\x1b[B" | b"\x1bOB" | b"\x1b[1;2B" | b"\x1b[1;2:1B" | b"\x1b[1;2:2B"
+    ) || matches!(parse_kitty_key(sequence), Some((57353, 0 | 1)))
+}
+
+fn is_kitty_escape(sequence: &[u8]) -> bool {
+    matches!(parse_kitty_key(sequence), Some((27, 0)))
+}
+
+fn is_kitty_plain_enter(sequence: &[u8]) -> bool {
+    matches!(parse_kitty_key(sequence), Some((13 | 57414, 0)))
 }
 
 /// The pill's first and last column (0-based), centered.
@@ -2203,5 +2454,72 @@ mod tests {
         assert_eq!(rows[rows.len() - 1], "line 7", "{rows:?}");
         let transcript = plain(&view.transcript());
         assert!(transcript.starts_with("line 0\r\n"), "{transcript}");
+    }
+
+    #[test]
+    fn clear_marker_resets_transcript_and_preserves_following_bytes() {
+        let mut view = View::new(60, 8);
+        view.output(b"old splash line 1\r\nold splash line 2\r\n");
+        view.output(format!("{CLEAR}fresh header line\r\n").as_bytes());
+        let transcript = plain(&view.transcript());
+        assert!(!transcript.contains("old splash"), "{transcript:?}");
+        assert!(transcript.contains("fresh header line"), "{transcript:?}");
+    }
+
+    #[test]
+    fn shift_up_highlights_last_tool_call_in_green_and_arrows_navigate_in_place() {
+        let mut view = View::new(60, 10);
+        let mark1 = "\x1b]7799;kory-pane;tool;call-1\x07";
+        let mark2 = "\x1b]7799;kory-pane;tool;call-2\x07";
+        view.output(
+            format!(
+                "intro\r\n{mark1}🤔 Thought (checking build)\r\nmiddle\r\n{mark2}🔀 kory · CodingGeneral → opus\r\n"
+            )
+            .as_bytes(),
+        );
+        let p = pane();
+        view.frame(&p);
+
+        // Plain Up is NOT intercepted before Shift+Up: it goes to the session for input history.
+        let plain_up = view.input(b"\x1b[A", Instant::now());
+        assert_eq!(plain_up.forward, b"\x1b[A");
+        assert!(view.selected_tool.is_none());
+
+        // Shift+Up selects the last tool call right inside the transcript in green.
+        let step1 = view.input(b"\x1b[1;2A", Instant::now());
+        assert!(step1.forward.is_empty());
+        assert_eq!(
+            view.selected_tool.as_ref().map(|(_, id)| id.as_str()),
+            Some("call-2")
+        );
+        let painted = String::from_utf8_lossy(&view.frame(&p)).into_owned();
+        assert!(
+            painted.contains(&on_bar(&format!(
+                "{SELECTED_TOOL}🔀 kory · CodingGeneral → opus"
+            ))),
+            "{painted:?}"
+        );
+
+        // Once selected, normal Up moves to the previous tool call without holding Shift.
+        let step2 = view.input(b"\x1b[A", Instant::now());
+        assert!(step2.forward.is_empty());
+        assert_eq!(
+            view.selected_tool.as_ref().map(|(_, id)| id.as_str()),
+            Some("call-1")
+        );
+
+        // Enter on a selected tool call activates it directly.
+        let enter = view.input(b"\r", Instant::now());
+        assert!(enter.forward.is_empty());
+        assert_eq!(enter.activate, Some(Target::ToolCall("call-1".into())));
+
+        // Normal Down moves forward, and Down past the last clears selection back to input.
+        view.input(b"\x1b[B", Instant::now());
+        assert_eq!(
+            view.selected_tool.as_ref().map(|(_, id)| id.as_str()),
+            Some("call-2")
+        );
+        view.input(b"\x1b[B", Instant::now());
+        assert!(view.selected_tool.is_none());
     }
 }

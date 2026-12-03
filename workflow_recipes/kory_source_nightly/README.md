@@ -18,7 +18,7 @@ export KORY_COMPLETION_TIMEOUT_CAP_SECONDS=1800
 # Optional if using an already-running loopback relay:
 # export MIRA_ROUTER_ACP_URL=http://127.0.0.1:8799
 
-goose run --recipe workflow_recipes/kory_source_nightly/recipe.yaml \
+kory run --recipe workflow_recipes/kory_source_nightly/recipe.yaml \
   --params source_checkout=/absolute/path/to/kory-source \
   --params private_storage=/private/local/kory-parity \
   --params seat_budget=128
@@ -28,7 +28,7 @@ For a deterministic trigger without an orchestration model call, the equivalent 
 
 ```bash
 uv run --project /absolute/path/to/kory-source python \
-  /absolute/path/to/goose/workflow_recipes/kory_source_nightly/nightly.py \
+  /absolute/path/to/kory-cli/workflow_recipes/kory_source_nightly/nightly.py \
   --source /absolute/path/to/kory-source --state-dir /private/local/kory-parity \
   --seat-budget 128
 ```
@@ -42,7 +42,7 @@ host, pass its audited routeable candidates while keeping the same models:
   --judge-model claude@<local-account-id>/opus
 ```
 
-Use `router-acp account-status` to confirm both candidates are authenticated and
+Use `kory account-status` to confirm both candidates are authenticated and
 routeable. Do not use `auto` or enable fallback substitution for parity runs.
 
 **No trigger is installed by this change.** After operator approval, run once

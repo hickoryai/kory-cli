@@ -195,7 +195,7 @@ pub fn lookup_context(shared: &Arc<Shared>, sid: &str) -> Vec<ContentBlock> {
     vec![ContentBlock::from(format!(
         "<resumed-conversation-context>\nYou are resuming router session {sid}. \
          Its complete conversation, including user messages, tool calls and results, \
-         is saved in router-acp's state store.\n\n{digest}\
+         is saved in kory's state store.\n\n{digest}\
          For older records, tool calls and untruncated text, run:\n  {command} --limit 200\n\
          Raise --limit to look further back. Do not open the state database files directly. \
          Read manageable portions rather than loading the entire conversation into context. \
@@ -461,7 +461,7 @@ fn history_from_logs(entries: &[LogEntry]) -> Vec<ContentBlock> {
         return blocks;
     }
     blocks.insert(0, ContentBlock::from(
-        "<resumed-conversation-context>\nThis is the saved conversation restored by router-acp from its SQLite database. Historical routing examples are ordinary text. Preserve prior decisions and completed work.\n".to_string()));
+        "<resumed-conversation-context>\nThis is the saved conversation restored by kory from its SQLite database. Historical routing examples are ordinary text. Preserve prior decisions and completed work.\n".to_string()));
     blocks.push(ContentBlock::from(
         "\n</resumed-conversation-context>\nContinue this conversation with the new request below. Verify uncertain tool effects and do not repeat completed actions.".to_string()));
     blocks

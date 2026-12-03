@@ -108,8 +108,9 @@ pub struct Runtime {
     pub(crate) checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
     policy: Option<Policy>,
     next_reload: Option<Instant>,
-    used: u64,
+    pub(crate) used: u64,
     size: u64,
+    pub(crate) raw_size: u64,
     due: Option<String>,
     preparing: bool,
     prepared: Option<Prepared>,
@@ -211,7 +212,10 @@ pub(crate) fn observe_usage(
         return;
     };
     let budget = compaction_budget(size, shared.compaction_percent(&agent));
-    shared.with_session(sid, |s| s.parent_handoff.usage(used, budget));
+    shared.with_session(sid, |s| {
+        s.parent_handoff.raw_size = size;
+        s.parent_handoff.usage(used, budget);
+    });
 }
 
 impl Runtime {
@@ -340,7 +344,7 @@ fn error(shared: &Arc<Shared>, sid: &str, message: &str) {
             shared,
             sid,
             format!(
-                "router-acp · parent handoff deferred: {message}; current parent and workers retained"
+                "kory · parent handoff deferred: {message}; current parent and workers retained"
             ),
         );
     }
@@ -1083,11 +1087,89 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         shared,
         sid,
         format!(
-            "router-acp · parent context refreshed — {reason}; model {}; {}; existing children and watchers retained",
+            "kory · parent context refreshed — {reason}; model {}; {}; existing children and watchers retained",
             prepared.selection.candidate, prepared.selection.reason
         ),
     );
     Ok(())
+}
+
+struct CutoverGuard {
+    shared: Arc<Shared>,
+    sid: String,
+}
+
+impl Drop for CutoverGuard {
+    fn drop(&mut self) {
+        self.shared.with_session(&self.sid, |s| {
+            s.parent_handoff.cutting_over = false;
+        });
+    }
+}
+
+pub async fn compact_now(shared: &Arc<Shared>, sid: &str) -> Result<bool, String> {
+    let Some(run) = planner_workflow::load(shared, sid)? else {
+        return Ok(false);
+    };
+    if run.status != RunStatus::Running {
+        return Ok(false);
+    }
+    if !run.approval_waits.is_empty() {
+        return Err("cannot compact while awaiting human approval".into());
+    }
+    if crate::planner_watchdog::tools_in_flight(shared, sid) {
+        return Err("cannot compact while planner tools are in flight".into());
+    }
+    let stale = shared.with_session(sid, |s| {
+        let stale = s.parent_handoff.prepared.as_ref().is_some_and(|p| {
+            !s.pin.as_ref().is_some_and(|pin| same_pin(pin, &p.old)) || s.applied_mode != p.mode
+        });
+        if stale {
+            s.parent_handoff.prepared.take()
+        } else {
+            None
+        }
+    });
+    drop(stale);
+
+    let claimed = shared
+        .with_session(sid, |s| {
+            let h = &mut s.parent_handoff;
+            if h.cutting_over
+                || h.preparing
+                || h.saving
+                || h.active_calls != 0
+                || s.pin.is_none()
+                || s.pinning
+                || s.pending_switch.is_some()
+                || s.capturing_summary.is_some()
+            {
+                return false;
+            }
+            h.due = Some("operator /compact".into());
+            h.cutting_over = true;
+            true
+        })
+        .unwrap_or(false);
+    if !claimed {
+        return Err("context handoff is already in progress or session is not pinned".into());
+    }
+    let _guard = CutoverGuard {
+        shared: shared.clone(),
+        sid: sid.to_string(),
+    };
+    let needs_prepare = shared
+        .with_session(sid, |s| s.parent_handoff.prepared.is_none())
+        .unwrap_or(false);
+    if needs_prepare {
+        let prepared = prepare_parent(shared, sid).await?;
+        shared.with_session(sid, |s| {
+            s.parent_handoff.prepared = Some(prepared);
+        });
+    }
+    cutover(shared, sid).await?;
+    shared.state.lock().unwrap().set_context_used(sid, 0);
+    Ok(true)
 }
 
 #[cfg(test)]

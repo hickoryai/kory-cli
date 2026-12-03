@@ -175,6 +175,9 @@ pub fn make_process_transport(shared: &Arc<Shared>, spec: &ProcessTargetSpec) ->
         command: spec.command.clone(),
         args: spec.args.clone(),
         env: shared.llm_proxy.process_env(spec),
+        router_env: shared.router_env.clone(),
+        cwd: Some(shared.probe_cwd.clone()),
+        instance_pids: Some(shared.instance_pids.clone()),
         scrub_auth_env: false,
     }
 }
@@ -297,6 +300,9 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
             .as_ref()
             .and_then(crate::credentials::RuntimeCredential::claude_settings),
     );
+    if let Some(observer) = shared.startup_observer.get() {
+        observer.on_target_started(&key.0);
+    }
 
     let relay_shared = shared.clone();
     let relay_key = key.clone();

@@ -7,7 +7,7 @@
 //! that cannot load: the user pastes that address with `/mcp callback <url>`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -91,8 +91,12 @@ fn session_dir(shared: &Arc<Shared>, sid: &str) -> PathBuf {
 
 /// `mcp-status` rows for the session's project, credential helper included.
 async fn rows(shared: &Arc<Shared>, sid: &str) -> (Option<String>, Vec<Value>) {
+    rows_in_dir(shared, &session_dir(shared, sid)).await
+}
+
+async fn rows_in_dir(shared: &Arc<Shared>, dir: &Path) -> (Option<String>, Vec<Value>) {
     let status = crate::mcp_oauth::project_status_json(
-        &session_dir(shared, sid),
+        dir,
         &crate::mcp_oauth::store_root(),
         shared.cfg.mcp_credential_command.as_ref(),
     )
@@ -118,7 +122,11 @@ fn row_label(row: &Value) -> String {
 }
 
 fn remote(shared: &Arc<Shared>, sid: &str, name: &str) -> Option<RemoteServer> {
-    crate::mcp_oauth::project_servers(&session_dir(shared, sid))
+    remote_in_dir(&session_dir(shared, sid), name)
+}
+
+fn remote_in_dir(dir: &Path, name: &str) -> Option<RemoteServer> {
+    crate::mcp_oauth::project_servers(dir)
         .into_iter()
         .find(|s| s.name == name)
         .and_then(|s| s.remote())
@@ -151,7 +159,11 @@ fn refresh_session(shared: &Arc<Shared>, sid: &str) {
 }
 
 async fn menu(shared: &Arc<Shared>, sid: &str, state: &McpMenu) -> (String, Vec<String>) {
-    let (file, servers) = rows(shared, sid).await;
+    menu_in_dir(shared, &session_dir(shared, sid), state).await
+}
+
+async fn menu_in_dir(shared: &Arc<Shared>, dir: &Path, state: &McpMenu) -> (String, Vec<String>) {
+    let (file, servers) = rows_in_dir(shared, dir).await;
     match state {
         McpMenu::Servers => {
             let mut options: Vec<String> = servers.iter().map(row_label).collect();
@@ -174,7 +186,7 @@ async fn menu(shared: &Arc<Shared>, sid: &str, state: &McpMenu) -> (String, Vec<
                 row_label(row),
                 row["url"].as_str().unwrap_or("none")
             );
-            let options = match remote(shared, sid, name) {
+            let options = match remote_in_dir(dir, name) {
                 Some(server) => {
                     let mine = router_signed_in(&server);
                     let mut options = vec![if mine { SIGN_IN_AGAIN } else { SIGN_IN }.to_string()];
@@ -200,7 +212,7 @@ async fn menu(shared: &Arc<Shared>, sid: &str, state: &McpMenu) -> (String, Vec<
                 "Project-level account".into(),
             ];
             if *moving
-                && let Some(mut server) = remote(shared, sid, name)
+                && let Some(mut server) = remote_in_dir(dir, name)
                 && server.account.take().is_some()
                 && server.store(&crate::mcp_oauth::store_root()).configured()
             {
@@ -442,3 +454,74 @@ async fn finish(server: &RemoteServer, callback_url: &str) -> String {
 /// `/mcp` state per session, beside `/login`'s.
 pub type McpMenus = std::sync::Mutex<HashMap<String, McpMenu>>;
 pub type McpLogins = std::sync::Mutex<HashMap<String, PendingMcpLogin>>;
+
+pub async fn cli_run_mcp_menu<U: crate::accounts::CliMenuUi>(
+    shared: &Arc<Shared>,
+    cwd: &Path,
+    ui: &mut U,
+) -> Result<(), String> {
+    let mut state = McpMenu::Servers;
+    loop {
+        let (body, options) = menu_in_dir(shared, cwd, &state).await;
+        let Some(choice) = ui.select(&body, &options) else {
+            return Ok(());
+        };
+        let picked = choice.checked_sub(1).and_then(|i| options.get(i)).cloned();
+        match (state.clone(), picked.as_deref()) {
+            (_, None) => {}
+            (McpMenu::Servers, Some(CLOSE)) => return Ok(()),
+            (McpMenu::Servers, Some(_)) => {
+                let (_, servers) = rows_in_dir(shared, cwd).await;
+                if let Some(name) = servers.get(choice - 1).and_then(|r| r["name"].as_str()) {
+                    state = McpMenu::Server(name.to_string());
+                }
+            }
+            (McpMenu::Server(_), Some(BACK)) => state = McpMenu::Servers,
+            (McpMenu::Scope(name, _), Some(BACK)) => state = McpMenu::Server(name),
+            (McpMenu::Server(name), Some(CHANGE_SCOPE)) => state = McpMenu::Scope(name, true),
+            (McpMenu::Server(name), Some(SIGN_OUT)) => {
+                if let Some(server) = remote_in_dir(cwd, &name) {
+                    match crate::mcp_oauth::logout(&server) {
+                        Ok(msg) => ui.success(&msg),
+                        Err(why) => ui.error(&format!("Sign-out failed: {why}")),
+                    }
+                }
+            }
+            (McpMenu::Server(name), Some(_)) => state = McpMenu::Scope(name, false),
+            (McpMenu::Scope(name, moving), Some(_)) => {
+                let Some(server) = remote_in_dir(cwd, &name) else {
+                    ui.error("Server is no longer brokered");
+                    state = McpMenu::Servers;
+                    continue;
+                };
+                let select_existing = options.get(choice - 1).is_some_and(|s| s == USE_SYSTEM);
+                let scope = if choice == 1 || select_existing {
+                    crate::account_scope::Scope::System
+                } else {
+                    crate::account_scope::Scope::Project
+                };
+                match crate::mcp_oauth::set_account_scope(
+                    cwd,
+                    &server,
+                    scope,
+                    moving && !select_existing,
+                )
+                .await
+                {
+                    Ok(target_server) if !moving => {
+                        match crate::mcp_oauth::login_interactive(&target_server, true).await {
+                            Ok(msg) => ui.success(&msg),
+                            Err(err) => ui.error(&err),
+                        }
+                    }
+                    Ok(_) if select_existing => ui.success(
+                        "Using the existing system login; the project login was retained.",
+                    ),
+                    Ok(_) => ui.success(&format!("MCP account moved to {} scope.", scope.label())),
+                    Err(error) => ui.error(&format!("Scope change failed: {error}")),
+                }
+                state = McpMenu::Server(name);
+            }
+        }
+    }
+}

@@ -161,8 +161,8 @@ fn path(agent: &AgentConfig) -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME")?;
     Some(
-        PathBuf::from(home)
-            .join(".local/state/router-acp/usage/capacity")
+        crate::local_state::state_dir_for_home(std::path::Path::new(&home))
+            .join("usage/capacity")
             .join(format!("{}.json", agent.name)),
     )
 }

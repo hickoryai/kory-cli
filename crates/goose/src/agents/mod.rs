@@ -52,7 +52,10 @@ pub(crate) fn latest_provider_session_id<'a>(
         .iter()
         .rev()
         .find_map(|message| message.metadata.inference.as_ref())?;
-    (inference.provider == provider)
+    let same_provider = inference.provider == provider
+        || (crate::providers::router_acp::is_kory_router(&inference.provider)
+            && crate::providers::router_acp::is_kory_router(provider));
+    same_provider
         .then_some(inference.provider_session_id.as_deref())
         .flatten()
 }

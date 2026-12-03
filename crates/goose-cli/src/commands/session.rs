@@ -483,12 +483,79 @@ pub async fn prompt_interactive_session_selection(
         return Err(anyhow::anyhow!("No session selected"));
     }
 
-    // Retrieve the selected session
     if let Some(session) = display_map.get(&selected_display_text) {
         Ok(session.id.clone())
     } else {
         Err(anyhow::anyhow!("Invalid selection"))
     }
+}
+
+pub fn same_working_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .is_some_and(|(ca, cb)| ca == cb)
+}
+
+pub async fn recent_sessions_in_dir(
+    session_manager: &SessionManager,
+    cwd: &Path,
+) -> Result<Vec<Session>> {
+    let mut sessions = session_manager
+        .list_sessions_by_types(&[SessionType::User])
+        .await?;
+    sessions.retain(|s| same_working_dir(&s.working_dir, cwd));
+    sessions.sort_by_key(|s| std::cmp::Reverse(session_activity_at(s)));
+    Ok(sessions)
+}
+
+pub fn format_resume_session_choice(session: &Session) -> (String, String) {
+    let raw_label = if session.user_set_name && !session.name.trim().is_empty() {
+        session.name.trim().to_string()
+    } else if let Some(snippet) = session
+        .last_message_snippet
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        snippet.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else if !session.name.trim().is_empty() {
+        session.name.trim().to_string()
+    } else {
+        "CLI Session".to_string()
+    };
+
+    let label = safe_truncate(&raw_label, TRUNCATED_DESC_LENGTH);
+    let ts = session_activity_at(session)
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M");
+    let msgs = format!(
+        "{} msg{}",
+        session.message_count,
+        if session.message_count == 1 { "" } else { "s" }
+    );
+    let hint = format!("{ts} · {msgs} · {}", session.id);
+    (label, hint)
+}
+
+pub fn prompt_resume_session_in_dir(sessions: &[Session], cwd: &Path) -> Result<String> {
+    const MAX_RECENT_SESSIONS: usize = 20;
+    let items: Vec<(String, String, String)> = sessions
+        .iter()
+        .take(MAX_RECENT_SESSIONS)
+        .map(|s| {
+            let (label, hint) = format_resume_session_choice(s);
+            (s.id.clone(), label, hint)
+        })
+        .collect();
+
+    let prompt = format!(
+        "Select a recent session to resume in {}:",
+        display_path_with_tilde(cwd)
+    );
+    let selected = select(prompt).items(&items).interact()?;
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -565,5 +632,56 @@ mod diagnostics_output_tests {
 
         assert!(open_diagnostics_output(&output).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), "preserve");
+    }
+
+    #[tokio::test]
+    async fn recent_sessions_in_dir_filters_by_directory_and_orders_newest_first() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().join("data");
+        let dir_a = temp.path().join("project_a");
+        let dir_b = temp.path().join("project_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let manager = SessionManager::new(data_dir);
+        let first = manager
+            .create_session(
+                dir_a.clone(),
+                "First in A".to_string(),
+                SessionType::User,
+                goose::config::GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let _other = manager
+            .create_session(
+                dir_b.clone(),
+                "Only in B".to_string(),
+                SessionType::User,
+                goose::config::GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let second = manager
+            .create_session(
+                dir_a.clone(),
+                "Second in A".to_string(),
+                SessionType::User,
+                goose::config::GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+
+        let found_a = recent_sessions_in_dir(&manager, &dir_a).await.unwrap();
+        let ids: Vec<&str> = found_a.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec![second.id.as_str(), first.id.as_str()]);
+
+        let empty_dir = temp.path().join("empty_project");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(recent_sessions_in_dir(&manager, &empty_dir)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

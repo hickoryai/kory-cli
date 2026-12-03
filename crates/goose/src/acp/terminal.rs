@@ -154,7 +154,7 @@ impl TerminalManager {
         let background = request
             .meta
             .as_ref()
-            .and_then(|meta| meta.get("router_acp"))
+            .and_then(|meta| meta.get("kory").or_else(|| meta.get("router_acp")))
             .and_then(|router| router.get("managed_background"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);

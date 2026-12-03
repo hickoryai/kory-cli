@@ -719,6 +719,7 @@ pub struct Shared {
     /// `/mcp` menus and started sign-ins, per session.
     pub mcp_menus: crate::mcp_menu::McpMenus,
     pub mcp_logins: crate::mcp_menu::McpLogins,
+    pub model_menus: crate::model_menu::ModelMenus,
     pub scores: ScoreTable,
     pub rules: ClassifierRules,
     pub state: Mutex<StateStore>,
@@ -795,10 +796,28 @@ pub struct Shared {
     client_caps: OnceLock<ClientCapabilities>,
     initialized: AtomicBool,
     pub probe_cwd: PathBuf,
+    pub router_env: Vec<(String, String)>,
+    pub instance_pids: Arc<Mutex<HashSet<u32>>>,
+    pub startup_observer: OnceLock<Arc<dyn StartupObserver>>,
+}
+
+pub trait StartupObserver: Send + Sync {
+    fn on_target_started(&self, target: &str);
+    fn on_target_failed(&self, target: &str);
 }
 
 impl Shared {
     pub fn new(cfg: Config) -> Result<Arc<Self>, AcpError> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        Self::new_in_process(cfg, cwd, None)
+    }
+
+    pub fn new_in_process(
+        cfg: Config,
+        probe_cwd: PathBuf,
+        observer: Option<Arc<dyn StartupObserver>>,
+    ) -> Result<Arc<Self>, AcpError> {
+        crate::transport::raise_open_file_limit();
         let scores = match &cfg.score_table {
             Some(path) => {
                 ScoreTable::from_file(path).map_err(|e| AcpError::invalid_params().data(e))?
@@ -891,6 +910,7 @@ impl Shared {
             crate::mcp_oauth::store_root(),
             cfg.mcp_credential_command.clone(),
         );
+        let router_env = crate::transport::build_router_env(cfg.source_path.as_deref());
         Ok(Arc::new(Self {
             mcp_broker,
             account_config: Mutex::new(cfg.clone()),
@@ -901,6 +921,7 @@ impl Shared {
             account_write: Default::default(),
             mcp_menus: Default::default(),
             mcp_logins: Default::default(),
+            model_menus: Default::default(),
             cfg,
             scores,
             rules,
@@ -938,8 +959,21 @@ impl Shared {
             upstream: OnceLock::new(),
             client_caps: OnceLock::new(),
             initialized: AtomicBool::new(false),
-            probe_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            probe_cwd,
+            router_env,
+            instance_pids: Arc::default(),
+            startup_observer: {
+                let lock = OnceLock::new();
+                if let Some(observer) = observer {
+                    let _ = lock.set(observer);
+                }
+                lock
+            },
         }))
+    }
+
+    pub fn kill_downstreams(&self) {
+        crate::transport::kill_instance_downstreams(&self.instance_pids);
     }
 
     // ------------------------------------------------------------------
@@ -1051,6 +1085,9 @@ impl Shared {
 
     pub fn set_target_failed(&self, key: &ProcessKey, reason: &str) {
         tracing::warn!(target = %key, reason, "downstream target failed verification");
+        if let Some(observer) = self.startup_observer.get() {
+            observer.on_target_failed(&key.0);
+        }
         let reason = reason.to_string();
         self.update_candidates(key, move |c| {
             c.status = CandidateStatus::Invalid(reason.clone());
@@ -1812,7 +1849,7 @@ impl Shared {
                     .description("Always the configured candidate".to_string()),
             ],
         )
-        .description("How router-acp picks the candidate at first prompt".to_string());
+        .description("How kory picks the candidate at first prompt".to_string());
 
         let mut groups = vec![SessionConfigSelectGroup::new(
             "router",
@@ -2056,7 +2093,7 @@ pub(crate) fn refresh_pinned_effort(
     });
 }
 
-fn persist_runtime_context(shared: &Shared, sid: &str) -> Result<(), AcpError> {
+pub(crate) fn persist_runtime_context(shared: &Shared, sid: &str) -> Result<(), AcpError> {
     let patch = shared.with_session(sid, |s| json!({
         "candidate": s.pin.as_ref().map(|p| p.candidate.to_string()),
         "goal": s.goal,
@@ -3118,7 +3155,7 @@ pub fn handle_downstream_dispatch(
                                         notify_user(
                                             shared,
                                             &router_sid,
-                                            "router-acp · delegation bypassed: the model used \
+                                            "kory · delegation bypassed: the model used \
                                              its built-in sub-agent tool instead of the router's \
                                              `delegate_task`; that work is invisible to router \
                                              routing and cost telemetry",
@@ -4465,7 +4502,7 @@ pub fn record_delivery_failure(shared: &Arc<Shared>, router_sid: &str, error: &s
         crate::state::LogEntry {
             kind: "router_notice".into(),
             role: "router".into(),
-            summary: format!("router-acp · Router-owned turn could not start: {error}"),
+            summary: format!("kory · Router-owned turn could not start: {error}"),
             detail: Some(serde_json::json!({ "notices": [{
                 "kind": "delivery_failed",
                 "reason": "unroutable",
@@ -4515,7 +4552,7 @@ fn client_title(shared: &Arc<Shared>, router_sid: &str) -> Option<String> {
                 .cwd
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "router-acp".into());
+                .unwrap_or_else(|| "kory".into());
             Some(format!("{project} [{model}]"))
         })
         .flatten()
@@ -4690,6 +4727,11 @@ pub struct TurnUsage {
 /// `usage` when present (the `unstable_end_turn_token_usage` ACP capability);
 /// otherwise estimates the output from the collected text (input unknown →
 /// 0, flagged estimated).
+fn meta_usage_u64(usage: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| usage.get(*key).and_then(serde_json::Value::as_u64))
+}
+
 pub fn turn_tokens(resp: &PromptResponse, output_text: &str) -> TurnUsage {
     if let Some(usage) = &resp.usage {
         TurnUsage {
@@ -4697,6 +4739,41 @@ pub fn turn_tokens(resp: &PromptResponse, output_text: &str) -> TurnUsage {
             output: usage.output_tokens,
             cache_read: usage.cached_read_tokens.unwrap_or(0),
             cache_write: usage.cached_write_tokens.unwrap_or(0),
+            estimated: false,
+        }
+    } else if let Some(meta_usage) = resp.meta.as_ref().and_then(|m| m.get("usage"))
+        && let (Some(input), Some(output)) = (
+            meta_usage_u64(
+                meta_usage,
+                &["input_tokens", "inputTokens", "prompt_tokens"],
+            ),
+            meta_usage_u64(
+                meta_usage,
+                &["output_tokens", "outputTokens", "completion_tokens"],
+            ),
+        )
+    {
+        TurnUsage {
+            input,
+            output,
+            cache_read: meta_usage_u64(
+                meta_usage,
+                &[
+                    "cached_read_tokens",
+                    "cachedReadTokens",
+                    "cache_read_input_tokens",
+                ],
+            )
+            .unwrap_or(0),
+            cache_write: meta_usage_u64(
+                meta_usage,
+                &[
+                    "cached_write_tokens",
+                    "cachedWriteTokens",
+                    "cache_creation_input_tokens",
+                ],
+            )
+            .unwrap_or(0),
             estimated: false,
         }
     } else {
@@ -5632,10 +5709,7 @@ fn plan_route(
             notify_user(
                 shared,
                 router_sid,
-                format!(
-                    "router-acp · account priority: {candidate} → {}",
-                    ordered.id
-                ),
+                format!("kory · account priority: {candidate} → {}", ordered.id),
             );
             ordered.id.clone()
         } else {
@@ -6067,18 +6141,18 @@ async fn pin_ranked(
                 // routing line.
                 let mut lines = vec![match &cordon_redirect {
                     Some((_from, reason, Some(resets))) => format!(
-                        "router-acp · failover: cordon → {} · task {} ({reason}, resets {})",
+                        "kory · failover: cordon → {} · task {} ({reason}, resets {})",
                         candidate,
                         profile.class.as_str(),
                         resets.split('T').next().unwrap_or(resets),
                     ),
                     Some((_from, reason, None)) => format!(
-                        "router-acp · failover: cordon → {} · task {} ({reason})",
+                        "kory · failover: cordon → {} · task {} ({reason})",
                         candidate,
                         profile.class.as_str(),
                     ),
                     None => format!(
-                        "router-acp · {}{} → {} · task {} (complexity {:.2})",
+                        "kory · {}{} → {} · task {} (complexity {:.2})",
                         if is_failover { "failover: " } else { "" },
                         strategy_kind.as_str(),
                         candidate,
@@ -6186,7 +6260,7 @@ async fn pin_ranked(
     // candidate was tried and why each one was skipped.
     if !skipped.is_empty() {
         let mut lines = Vec::new();
-        lines.push("router-acp · every candidate failed before the prompt".to_string());
+        lines.push("kory · every candidate failed before the prompt".to_string());
         for (skipped_candidate, why) in &skipped {
             lines.push(format!("skipped {skipped_candidate}: {why}"));
         }
@@ -6294,7 +6368,10 @@ pub(crate) fn parse_seeded_mcp_catalogs(raw: Option<&str>) -> HashMap<String, Ve
 }
 
 fn seeded_mcp_catalogs() -> HashMap<String, Vec<McpServer>> {
-    parse_seeded_mcp_catalogs(std::env::var(MCP_CATALOGS_ENV).ok().as_deref())
+    let raw = std::env::var("KORY_MCP_CATALOGS")
+        .or_else(|_| std::env::var(MCP_CATALOGS_ENV))
+        .ok();
+    parse_seeded_mcp_catalogs(raw.as_deref())
 }
 
 /// Resolve opaque capability names to host-provided catalog entries. The
@@ -6433,7 +6510,7 @@ fn build_delegation_instructions(policy: crate::config::NativeSubagentPolicy) ->
         }
     };
     format!(
-        "[router-acp delegation]\n\
+        "[kory delegation]\n\
          The router's `delegate_task`, `delegate_await`, `delegate_followup`, and \
          `delegate_close` tools are available for cheaper sub-sessions. Proactively \
          delegate only bounded, independent work when the briefing and verification \
@@ -6517,13 +6594,13 @@ mod delegation_directive_tests {
 }
 
 fn build_background_instructions() -> String {
-    "[router-acp managed backgrounds]\n\
+    "[kory managed backgrounds]\n\
      The router's `background_start` tool is available. Use it for every \
      long-running watcher, monitor, server, or background shell instead of a \
      provider-native `run_in_background` mode. The tool call returns immediately \
      while the ACP client keeps the process visible, inspectable, and cancellable. \
      A watcher should exit when its condition fires. End your turn after starting it. \
-     router-acp keeps the upstream prompt \
+     kory keeps the upstream prompt \
      open and resumes you with its exit status and output. Set `wake_on_exit: false` \
      only for a persistent server that must not resume this turn."
         .to_string()
@@ -6549,10 +6626,7 @@ pub fn no_questions_instruction(planner: &crate::config::PlannerRouterConfig) ->
 }
 
 fn build_planner_question_instructions(planner: &crate::config::PlannerRouterConfig) -> String {
-    format!(
-        "[router-acp questions]\n{}",
-        no_questions_instruction(planner)
-    )
+    format!("[kory questions]\n{}", no_questions_instruction(planner))
 }
 
 fn is_question_method(method: &str) -> bool {
@@ -6596,7 +6670,7 @@ fn refuse_planner_question(
 }
 
 fn build_question_instructions() -> String {
-    "[router-acp questions]\n\
+    "[kory questions]\n\
      Whenever you need an answer, choice, confirmation, or approval from the user, use the \
      structured question-asking tool/mechanism exposed by your agent harness so the ACP client \
      can render its question UI. Do not ask the user only in prose."
@@ -6868,7 +6942,7 @@ async fn wait_for_managed_backgrounds(
                 format!("Terminal {terminal_id} exited with {status}.\nOutput:\n{retained}")
             };
             Ok::<_, AcpError>(BackgroundWait::Completed(
-                format!("[router-acp managed background completed]\n{completion}\nContinue the original task now."),
+                format!("[kory managed background completed]\n{completion}\nContinue the original task now."),
                 terminal_id.clone(),
             ))
             });
@@ -6955,7 +7029,7 @@ async fn wait_for_managed_backgrounds(
                 .extend(terminal_ids.iter().cloned());
             record("woken", None, wake.as_ref());
             let mut blocks = vec![ContentBlock::from(format!(
-                "[router-acp managed background continues]\nAutomatic router input arrived while \
+                "[kory managed background continues]\nAutomatic router input arrived while \
                  terminal(s) {} remain owned and running. Handle the input; do not restart those \
                  operations. Their completion will still be collected.\nInput:",
                 terminal_ids.join(", ")
@@ -6965,8 +7039,8 @@ async fn wait_for_managed_backgrounds(
         }
         BackgroundWait::Steered(prompt) => {
             let mut blocks = vec![ContentBlock::from(format!(
-                "[router-acp managed background interrupted]\nNew input arrived while this \
-                 turn waited on background terminal(s) {}. router-acp stopped them. Handle the \
+                "[kory managed background interrupted]\nNew input arrived while this \
+                 turn waited on background terminal(s) {}. kory stopped them. Handle the \
                  input according to its recorded origin; start a new watcher only if it is still needed.\nInput:",
                 terminal_ids.join(", ")
             ))];
@@ -7125,7 +7199,7 @@ fn queue_usage_cordon_recovery(shared: &Arc<Shared>, router_sid: &str) {
             user_pick: self::human_pick(s, &target),
         });
     });
-    notify_user(shared, router_sid, format!("router-acp · {reason}"));
+    notify_user(shared, router_sid, format!("kory · {reason}"));
     tracing::info!(session = router_sid, %target, "usage-cordon recovery queued");
 }
 
@@ -7315,7 +7389,7 @@ async fn run_primary_turn_inner(
                     &shared,
                     &router_sid,
                     format!(
-                        "router-acp · switch to {} failed — {e}; this turn was not run on the \
+                        "kory · switch to {} failed — {e}; this turn was not run on the \
                          previous model",
                         sw.target
                     ),
@@ -7327,7 +7401,7 @@ async fn run_primary_turn_inner(
                 &shared,
                 &router_sid,
                 format!(
-                    "router-acp · switch to {} failed — {e}; staying on the current model",
+                    "kory · switch to {} failed — {e}; staying on the current model",
                     sw.target
                 ),
             ),
@@ -7377,7 +7451,7 @@ async fn run_primary_turn_inner(
             && (automated || !crate::planner_workflow::human_prompt(&req))
         {
             let error = interactive_route_error(&candidate, "automated turns");
-            notify_user(&shared, &router_sid, format!("router-acp · {error}"));
+            notify_user(&shared, &router_sid, format!("kory · {error}"));
             flush_pending_disclosure(&shared, &router_sid);
             return Err(error);
         }
@@ -7737,7 +7811,7 @@ async fn run_primary_turn_inner(
                     &shared,
                     &router_sid,
                     format!(
-                        "router-acp · escalation to {} failed — {e}; continuing on the current model",
+                        "kory · escalation to {} failed — {e}; continuing on the current model",
                         esc.target
                     ),
                 ),
@@ -7949,7 +8023,7 @@ async fn run_primary_turn_inner(
                             notify_user(
                                 &shared,
                                 &router_sid,
-                                "router-acp · credential repaired; continuing this session",
+                                "kory · credential repaired; continuing this session",
                             );
                             continue;
                         }
@@ -8050,7 +8124,7 @@ async fn run_primary_turn_inner(
                         notify_user(
                             &shared,
                             &router_sid,
-                            format!("router-acp · {candidate} {symptom} — {human}{detail}"),
+                            format!("kory · {candidate} {symptom} — {human}{detail}"),
                         );
                     }
                     queue_held_text(&shared, &router_sid);
@@ -8076,7 +8150,7 @@ async fn run_primary_turn_inner(
                 notify_user(
                     &shared,
                     &router_sid,
-                    format!("router-acp · {candidate} {symptom} — {human}{tail}"),
+                    format!("kory · {candidate} {symptom} — {human}{tail}"),
                 );
                 queue_held_text(&shared, &router_sid);
 
@@ -8201,7 +8275,7 @@ async fn run_primary_turn_inner(
                         notify_user(
                             &shared,
                             &router_sid,
-                            format!("router-acp · no fallback candidate available — {pin_err}"),
+                            format!("kory · no fallback candidate available — {pin_err}"),
                         );
                         // Keep the bounded wait, but retry routing when another
                         // seat recovers. Availability is only a wake hint: the
@@ -8254,7 +8328,7 @@ async fn run_primary_turn_inner(
                                     notify_user(
                                         &shared,
                                         &router_sid,
-                                        format!("router-acp · retry failed — {retry_err}"),
+                                        format!("kory · retry failed — {retry_err}"),
                                     );
                                     flush_pending_disclosure(&shared, &router_sid);
                                     retry_error = retry_err;
@@ -8352,7 +8426,7 @@ async fn hold_offline(
     notify_user(
         shared,
         router_sid,
-        "router-acp · paused: offline; continuing when the network is back",
+        "kory · paused: offline; continuing when the network is back",
     );
     flush_pending_disclosure(shared, router_sid);
     let online = crate::pause::until_online(shared, &[router_sid], &[], || {
@@ -8364,7 +8438,7 @@ async fn hold_offline(
             shared,
             router_sid,
             format!(
-                "router-acp · resumed after {}",
+                "kory · resumed after {}",
                 crate::limits::humanize(started.elapsed())
             ),
         );
@@ -8420,7 +8494,7 @@ async fn hold_unroutable(
             shared,
             router_sid,
             format!(
-                "router-acp · paused: {}; continuing when a model is available",
+                "kory · paused: {}; continuing when a model is available",
                 reason.label()
             ),
         );
@@ -8440,7 +8514,7 @@ fn end_hold(shared: &Arc<Shared>, router_sid: &str, guard: &mut Option<crate::pa
             shared,
             router_sid,
             format!(
-                "router-acp · resumed after {}",
+                "kory · resumed after {}",
                 crate::limits::humanize(guard.elapsed())
             ),
         );
@@ -8641,7 +8715,7 @@ pub(crate) fn queue_proxy_fallback(
     };
     let label = reason.label(&model);
     let mark = notice_mark(shared, router_sid);
-    notify_user(shared, router_sid, format!("router-acp · {detail}"));
+    notify_user(shared, router_sid, format!("kory · {detail}"));
     queue_router_notice(
         shared,
         router_sid,
@@ -8726,9 +8800,7 @@ fn carry_human_pick(
             notify_user(
                 shared,
                 router_sid,
-                format!(
-                    "router-acp · keeping your pick: {pick} cannot run ({why}); {seat} runs it"
-                ),
+                format!("kory · keeping your pick: {pick} cannot run ({why}); {seat} runs it"),
             );
         }
         None => {
@@ -8741,7 +8813,7 @@ fn carry_human_pick(
                 shared,
                 router_sid,
                 format!(
-                    "router-acp · your pick {pick} cannot run ({why}) and no other account \
+                    "kory · your pick {pick} cannot run ({why}) and no other account \
                      serves {}; this turn routes automatically{}",
                     pick.model,
                     if recovers {
@@ -8822,7 +8894,7 @@ fn adopt_capacity_substitute(shared: &Arc<Shared>, router_sid: &str, failed: &Ca
         shared,
         router_sid,
         format!(
-            "router-acp · {failed} is at capacity; switching this session's pick to {} \
+            "kory · {failed} is at capacity; switching this session's pick to {} \
              (nearest quality)",
             substitute.id
         ),
@@ -9050,7 +9122,7 @@ fn cordon_escape_target(
 /// or newest model. Across account seats the highest-quality eligible one
 /// wins. `None` = it names no model (so the caller leaves the prompt
 /// untouched rather than mis-routing prose).
-fn resolve_candidate_ref(
+pub(crate) fn resolve_candidate_ref(
     shared: &Arc<Shared>,
     reference: &str,
     class: TaskClass,
@@ -9275,7 +9347,7 @@ fn enter_planning_phase(shared: &Arc<Shared>, router_sid: &str) {
     shared.with_session(router_sid, |s| {
         s.planner_phase = Some(PlannerPhase::Planning);
         s.pending_injects
-            .retain(|p| !p.starts_with("[router-acp planner"));
+            .retain(|p| !p.starts_with("[kory planner") && !p.starts_with("[kory planner"));
         s.pending_injects.push(protocol);
         if let Ok(role) = role {
             s.pending_injects.push(role);
@@ -9343,7 +9415,7 @@ fn maybe_update_planner_phase(
             shared,
             router_sid,
             format!(
-                "router-acp · planner: skill `{}` → implementation phase",
+                "kory · planner: skill `{}` → implementation phase",
                 route.pattern
             ),
         );
@@ -9361,7 +9433,7 @@ fn maybe_update_planner_phase(
         notify_user(
             shared,
             router_sid,
-            "router-acp · planner: staying in planning — present a plan before handoff",
+            "kory · planner: staying in planning — present a plan before handoff",
         );
         return false;
     }
@@ -9373,7 +9445,7 @@ fn maybe_update_planner_phase(
 
 /// Pick the best candidate for a planner phase via the planner strategy.
 /// Used for mid-session switches when the phase upgrades post-pin.
-fn select_planner_target(
+pub(crate) fn select_planner_target(
     shared: &Arc<Shared>,
     phase: crate::config::PlannerPhase,
     class: crate::candidate::TaskClass,
@@ -9648,7 +9720,7 @@ fn maybe_demote(shared: &Arc<Shared>, router_sid: &str) {
     notify_user(
         shared,
         router_sid,
-        format!("router-acp · demoting to {target} for the next turn — {reason}"),
+        format!("kory · demoting to {target} for the next turn — {reason}"),
     );
     tracing::info!(session = router_sid, %target, reason, "demotion queued (verdict expired)");
 }
@@ -9781,7 +9853,7 @@ fn update_confidence_and_maybe_upgrade(
             shared,
             router_sid,
             format!(
-                "router-acp · confidence {confidence:.2} below threshold {threshold:.2}; \
+                "kory · confidence {confidence:.2} below threshold {threshold:.2}; \
                  upgrading to {target} for the next turn"
             ),
         );
@@ -9847,7 +9919,7 @@ fn escalation_post_turn(
     notify_user(
         shared,
         router_sid,
-        format!("router-acp · escalating to {target} for the next turn — {reason}"),
+        format!("kory · escalating to {target} for the next turn — {reason}"),
     );
     tracing::info!(session = router_sid, %target, reason, "escalation queued (post-turn)");
 }
@@ -9894,7 +9966,7 @@ pub(crate) fn transcript_command(shared: &Arc<Shared>, router_sid: &str) -> Stri
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(str::to_string))
-        .unwrap_or_else(|| "router-acp".to_string());
+        .unwrap_or_else(|| "kory".to_string());
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     format!(
         "{} transcript --state {} --session {}",
@@ -10059,7 +10131,7 @@ fn enter_planner_parent(shared: &Arc<Shared>, router_sid: &str, coordinator: &mu
     notify_user(
         shared,
         router_sid,
-        "router-acp · planner parent: planning_candidates — this session selects, \
+        "kory · planner parent: planning_candidates — this session selects, \
          assigns and reviews work; its children use implementation_candidates",
     );
 }
@@ -10075,7 +10147,7 @@ fn refuse_coordinator_switch(shared: &Arc<Shared>, router_sid: &str, sw: &Switch
         shared,
         router_sid,
         format!(
-            "router-acp · coordinator: refused switch to {} ({}) — coordinator sessions stay \
+            "kory · coordinator: refused switch to {} ({}) — coordinator sessions stay \
              on planning_candidates unless a human picks the model",
             sw.target, sw.reason
         ),
@@ -10096,6 +10168,18 @@ async fn switch_pin(
     reason: &str,
     style: HandoffStyle,
     user_pick: bool,
+) -> Result<Vec<String>, AcpError> {
+    handoff_pin(shared, router_sid, target, reason, style, user_pick, false).await
+}
+
+async fn handoff_pin(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    target: &CandidateId,
+    reason: &str,
+    style: HandoffStyle,
+    user_pick: bool,
+    allow_same_target: bool,
 ) -> Result<Vec<String>, AcpError> {
     let automated = shared
         .with_session(router_sid, |s| s.coordinator || s.external_worker)
@@ -10123,7 +10207,10 @@ async fn switch_pin(
     else {
         return Err(AcpError::internal_error().data("cannot switch: session is not pinned"));
     };
-    if target == &old_candidate && shared.route_for(&old_process_key, &old_down_sid).is_some() {
+    if !allow_same_target
+        && target == &old_candidate
+        && shared.route_for(&old_process_key, &old_down_sid).is_some()
+    {
         return Ok(vec![]); // already there
     }
     // Validate the target BEFORE summarizing, so an unknown/dead candidate
@@ -10407,10 +10494,139 @@ async fn switch_pin(
     }
     tracing::info!(session = router_sid, from = %old_candidate, to = %target, reason, handoff = handoff_note, "session model switched");
 
-    Ok(vec![
-        format!("router-acp · switched {old_candidate} → {target} — {reason}"),
-        format!("note: {handoff_note}; the new model does not see the earlier transcript verbatim"),
-    ])
+    if allow_same_target && target == &old_candidate {
+        shared.state.lock().unwrap().set_context_used(router_sid, 0);
+        Ok(vec![
+            format!("kory · parent context refreshed — {reason}; model {target}; {handoff_note}"),
+            "note: conversation compacted into a fresh downstream context".to_string(),
+        ])
+    } else {
+        Ok(vec![
+            format!("kory · switched {old_candidate} → {target} — {reason}"),
+            format!(
+                "note: {handoff_note}; the new model does not see the earlier transcript verbatim"
+            ),
+        ])
+    }
+}
+
+fn is_compact_prompt(prompt: &[ContentBlock]) -> bool {
+    let mut typed = String::new();
+    for block in prompt {
+        let ContentBlock::Text(t) = block else {
+            return false;
+        };
+        typed.push_str(&crate::accounts::without_turn_context(&t.text));
+        typed.push('\n');
+    }
+    let trimmed = typed.trim();
+    trimmed.eq_ignore_ascii_case("/compact")
+        || trimmed
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case("/compact "))
+        || trimmed.eq_ignore_ascii_case("/summarize")
+}
+
+fn emit_context_reset_update(shared: &Arc<Shared>, router_sid: &str) {
+    let raw_size = shared
+        .with_session(router_sid, |s| {
+            s.parent_handoff.used = 0;
+            s.parent_handoff.raw_size
+        })
+        .unwrap_or(0);
+    if raw_size > 0
+        && let Some(upstream) = shared.upstream()
+    {
+        let _ = upstream.send_notification(SessionNotification::new(
+            router_sid.to_string(),
+            SessionUpdate::UsageUpdate(agent_client_protocol::schema::v1::UsageUpdate::new(
+                0, raw_size,
+            )),
+        ));
+    }
+}
+
+async fn handle_compact_command(
+    shared: Arc<Shared>,
+    router_sid: String,
+    responder: Responder<PromptResponse>,
+) -> Result<(), AcpError> {
+    if crate::planner_preempt::router_turn_in_flight(&shared, &router_sid) {
+        let _ = crate::planner_preempt::preempt(
+            &shared,
+            &router_sid,
+            crate::planner_preempt::Reason::ContextHandoff,
+        )
+        .await;
+    }
+
+    match crate::planner_handoff::compact_now(&shared, &router_sid).await {
+        Ok(true) => {
+            emit_context_reset_update(&shared, &router_sid);
+            flush_pending_disclosure(&shared, &router_sid);
+            crate::accounts::emit(
+                &shared,
+                &router_sid,
+                "Context compacted via live planner handoff.",
+            );
+            return responder.respond(PromptResponse::new(StopReason::EndTurn));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            crate::accounts::emit(&shared, &router_sid, &format!("Could not compact: {err}"));
+            return responder.respond(PromptResponse::new(StopReason::EndTurn));
+        }
+    }
+
+    let pin_state = shared
+        .with_session(&router_sid, |s| {
+            s.pin
+                .as_ref()
+                .map(|pin| (pin.candidate.clone(), s.pin_user_pick))
+        })
+        .flatten();
+    let Some((target, user_pick)) = pin_state else {
+        crate::accounts::emit(
+            &shared,
+            &router_sid,
+            "Nothing to compact yet — this session has no active model context.",
+        );
+        return responder.respond(PromptResponse::new(StopReason::EndTurn));
+    };
+
+    match handoff_pin(
+        &shared,
+        &router_sid,
+        &target,
+        "operator /compact",
+        HandoffStyle::Full,
+        user_pick,
+        true,
+    )
+    .await
+    {
+        Ok(notices) => {
+            if !notices.is_empty() {
+                queue_notice(&shared, &router_sid, notices);
+            }
+            emit_context_reset_update(&shared, &router_sid);
+            flush_pending_disclosure(&shared, &router_sid);
+            crate::accounts::emit(&shared, &router_sid, "Context compacted.");
+        }
+        Err(err) => {
+            let detail = err
+                .data
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&err.message);
+            crate::accounts::emit(
+                &shared,
+                &router_sid,
+                &format!("Could not compact: {detail}"),
+            );
+        }
+    }
+    responder.respond(PromptResponse::new(StopReason::EndTurn))
 }
 
 /// True when a prompt is goose's session-title/name meta-request rather than
@@ -10606,7 +10822,7 @@ fn build_initialize_response(shared: &Arc<Shared>) -> InitializeResponse {
     InitializeResponse::new(ProtocolVersion::V1)
         .agent_capabilities(capabilities)
         .auth_methods(auth_methods)
-        .agent_info(Implementation::new("router-acp", env!("CARGO_PKG_VERSION")))
+        .agent_info(Implementation::new("kory", env!("CARGO_PKG_VERSION")))
 }
 
 // ----------------------------------------------------------------------
@@ -10627,6 +10843,18 @@ pub async fn serve_shared(
     shared: Arc<Shared>,
     transport: impl ConnectTo<AgentPeer> + 'static,
 ) -> Result<(), AcpError> {
+    struct InstanceShutdownGuard(Arc<Shared>);
+    impl Drop for InstanceShutdownGuard {
+        fn drop(&mut self) {
+            crate::accounts::cancel_all(&self.0);
+            self.0.kill_downstreams();
+            if let Err(err) = self.0.state.lock().unwrap().flush_log_final() {
+                tracing::warn!(%err, "session_log rows lost at shutdown");
+            }
+        }
+    }
+    let _shutdown_guard = InstanceShutdownGuard(shared.clone());
+
     // Bind before downstream adapters spawn so their base-URL environment can
     // point at the actual ephemeral port. Failure is transparent: no env is
     // changed and ACP-turn routing continues.
@@ -10702,6 +10930,7 @@ pub async fn serve_shared(
     }
     log_task.abort();
     maintenance_task.abort();
+    shared.kill_downstreams();
     if let Err(err) = shared.state.lock().unwrap().flush_log_final() {
         tracing::warn!(%err, "session_log rows lost at shutdown");
     }
@@ -10731,7 +10960,7 @@ fn build_agent(
 
     AgentPeer
         .builder()
-        .name("router-acp")
+        .name("kory")
         // -------------------------------------------------- initialize
         .on_receive_request(
             move |req: InitializeRequest, responder: Responder<InitializeResponse>, cx| {
@@ -11003,7 +11232,7 @@ fn on_initialize(
                 .any(|a| crate::accounts::provider(a).is_some())
         {
             let _ = responder.respond_with_error(AcpError::invalid_params().data(
-                "router-acp has zero routeable candidates after config/auth/catalog validation; \
+                "kory has zero routeable candidates after config/auth/catalog validation; \
                  check agent commands and declared model ids",
             ));
             return Ok(());
@@ -11037,9 +11266,10 @@ fn on_authenticate(
         .iter()
         .any(|a| a.name == agent && crate::accounts::provider(a).is_some())
     {
-        return responder.respond_with_error(AcpError::invalid_params().data(
-            "Use /login to authenticate this account through router-acp's credential manager.",
-        ));
+        return responder
+            .respond_with_error(AcpError::invalid_params().data(
+                "Use /login to authenticate this account through kory's credential manager.",
+            ));
     }
     let keys = shared.target_keys_for_agent(agent);
     if keys.is_empty() {
@@ -11481,6 +11711,25 @@ fn on_prompt(
         drop(activity);
         result
     });
+    match crate::goals::handle_command(&shared, &router_sid, &req.prompt) {
+        Some(crate::goals::Handling::Answered) => {
+            persist_runtime_context(&shared, &router_sid)?;
+            return responder.respond(PromptResponse::new(StopReason::EndTurn));
+        }
+        Some(crate::goals::Handling::Dispatch) | None => {}
+    }
+    if crate::accounts::intercepts(&shared, &router_sid, &req.prompt) {
+        return cx.spawn(async move {
+            crate::accounts::handle_prompt(shared, router_sid, req, responder).await
+        });
+    }
+    if is_compact_prompt(&req.prompt) {
+        shared.account_menus.lock().unwrap().remove(&router_sid);
+        shared.mcp_menus.lock().unwrap().remove(&router_sid);
+        crate::model_menu::cancel(&shared, &router_sid);
+        return cx
+            .spawn(async move { handle_compact_command(shared, router_sid, responder).await });
+    }
     if shared
         .with_session(&router_sid, |s| s.parent_handoff.cutting_over)
         .unwrap_or(false)
@@ -11522,7 +11771,7 @@ fn on_prompt(
             notify_user(
                 &shared,
                 &router_sid,
-                "router-acp · your message was handed to the turn waiting on its background terminals",
+                "kory · your message was handed to the turn waiting on its background terminals",
             );
             flush_pending_disclosure(&shared, &router_sid);
             return responder.respond(PromptResponse::new(StopReason::EndTurn));
@@ -11567,7 +11816,7 @@ fn on_prompt(
                 notify_user(
                     &shared,
                     &router_sid,
-                    "router-acp · your message was steered into the running router-owned turn",
+                    "kory · your message was steered into the running router-owned turn",
                 );
                 return responder.respond(PromptResponse::new(StopReason::EndTurn));
             }
@@ -11640,7 +11889,7 @@ fn queue_parent_prompt(
     notify_user(
         shared,
         router_sid,
-        "router-acp · original input and controls retained for the next parent turn",
+        "kory · original input and controls retained for the next parent turn",
     );
     // Shown with this prompt's own answer. Left queued, every retained input's
     // notice waited for the next streamed text and arrived there as one burst.
@@ -11659,6 +11908,7 @@ fn continue_prompt(
     // A client turn starts the goal's continuation count over, and its words are the
     // guidance a stalled goal was waiting for.
     shared.with_session(&router_sid, |s| {
+        s.cancelled = false;
         if let Some(goal) = s.goal.as_mut() {
             goal.continuations = 0;
             if goal.status == crate::goals::Status::Stalled {
@@ -11677,6 +11927,13 @@ fn continue_prompt(
         return cx.spawn(async move {
             crate::accounts::handle_prompt(shared, router_sid, req, responder).await
         });
+    }
+    if is_compact_prompt(&req.prompt) {
+        shared.account_menus.lock().unwrap().remove(&router_sid);
+        shared.mcp_menus.lock().unwrap().remove(&router_sid);
+        crate::model_menu::cancel(&shared, &router_sid);
+        return cx
+            .spawn(async move { handle_compact_command(shared, router_sid, responder).await });
     }
 
     // goose auto-generates a session title by sending a "Generate a short
@@ -11745,7 +12002,7 @@ fn queue_planner_phase_switch(shared: &Arc<Shared>, router_sid: &str) {
         notify_user(
             shared,
             router_sid,
-            format!("router-acp · planner: phase changed · keeping your picked model {pin}"),
+            format!("kory · planner: phase changed · keeping your picked model {pin}"),
         );
         return;
     }
@@ -11919,7 +12176,7 @@ fn prepare_parent_prompt_inner(
                     notify_user(
                         &shared,
                         &router_sid,
-                        format!("router-acp · planner: `{lower_ref}:` prefix → {pool_label} pool"),
+                        format!("kory · planner: `{lower_ref}:` prefix → {pool_label} pool"),
                     );
                     tracing::info!(
                         session = router_sid,
@@ -12100,7 +12357,7 @@ fn prepare_parent_prompt_inner(
                             notify_user(
                                 &shared,
                                 &router_sid,
-                                "router-acp · planner: [router: phase=implementation] → \
+                                "kory · planner: [router: phase=implementation] → \
                                  implementation phase",
                             );
                         }
@@ -12173,7 +12430,7 @@ fn prepare_parent_prompt_inner(
                 notify_user(
                     &shared,
                     &router_sid,
-                    "router-acp · note: routing directive ignored (session already pinned; \
+                    "kory · note: routing directive ignored (session already pinned; \
                      use switch= to change models mid-session)",
                 );
             }
@@ -12193,10 +12450,10 @@ fn prepare_parent_prompt_inner(
                         .declared_version(&candidate, requested)
                         .is_some();
                 let note = if declared {
-                    format!("router-acp · version: {candidate} runs {running}")
+                    format!("kory · version: {candidate} runs {running}")
                 } else {
                     format!(
-                        "router-acp · version: {requested} is not a version of {candidate}; \
+                        "kory · version: {requested} is not a version of {candidate}; \
                          it runs {running}"
                     )
                 };
@@ -12245,13 +12502,14 @@ fn prepare_parent_prompt_inner(
                 planner_needs_switch |= already_pinned && current != Some(phase) && !coordinator;
                 shared.with_session(&router_sid, |s| {
                     s.planner_phase = Some(phase);
-                    s.pending_injects
-                        .retain(|p| !p.starts_with("[router-acp planner"));
+                    s.pending_injects.retain(|p| {
+                        !p.starts_with("[kory planner") && !p.starts_with("[kory planner")
+                    });
                 });
                 notify_user(
                     &shared,
                     &router_sid,
-                    format!("router-acp · explicit workflow phase: {phase:?}"),
+                    format!("kory · explicit workflow phase: {phase:?}"),
                 );
                 if phase == crate::config::PlannerPhase::Implementation {
                     crate::planner_guard::with_runtime(&shared, &router_sid, |rt| {
@@ -12291,7 +12549,7 @@ fn prepare_parent_prompt_inner(
                     req = admitted_command;
                     let summary = report.summary();
                     tracing::warn!(session = router_sid, from = report.from, "{summary}");
-                    notify_user(&shared, &router_sid, format!("router-acp · {summary}"));
+                    notify_user(&shared, &router_sid, format!("kory · {summary}"));
                     let note = crate::planner_workflow::load(&shared, &router_sid)
                         .ok()
                         .flatten()
@@ -12299,10 +12557,10 @@ fn prepare_parent_prompt_inner(
                         .and_then(crate::planner_workflow::continuation_brief);
                     if let Some(note) = note {
                         req.prompt
-                            .push(ContentBlock::from(format!("[router-acp · {note}]")));
+                            .push(ContentBlock::from(format!("[kory · {note}]")));
                     }
                     req.prompt.push(ContentBlock::from(format!(
-                        "[router-acp · {summary}. Those works are now this run's. Follow the selected \
+                        "[kory · {summary}. Those works are now this run's. Follow the selected \
                          parent role's priority; reconcile each assignment through planner_workflow \
                          before resuming that work. Unrelated assignment reconciliation is not a \
                          prerequisite for the selected role's next action. The earlier parent's unacknowledged operator \
@@ -12405,7 +12663,7 @@ async fn dispatch_prompt(
             notify_user(
                 &shared,
                 &router_sid,
-                "router-acp · pre-class start · evaluating prompt…",
+                "kory · pre-class start · evaluating prompt…",
             );
         }
         let result = crate::pre_classifier::evaluate(
@@ -12427,7 +12685,7 @@ async fn dispatch_prompt(
         if result.routing.is_none() {
             crate::pre_classifier::disclose(&shared, &router_sid, &result);
             let msg = format!(
-                "router-acp · pre-classifier could not classify this prompt on any evaluator \
+                "kory · pre-classifier could not classify this prompt on any evaluator \
                  ({}). Refusing to route without a classification.",
                 result
                     .skip_reason
@@ -12759,7 +13017,7 @@ fn commit_named_skill_route(shared: &Arc<Shared>, router_sid: &str, pin: NamedSk
     notify_user(
         shared,
         router_sid,
-        format!("router-acp · skill `{pattern}` steering this session to {target}"),
+        format!("kory · skill `{pattern}` steering this session to {target}"),
     );
     tracing::info!(
         session = router_sid,
@@ -12891,9 +13149,7 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
                         notify_user(
                             shared,
                             router_sid,
-                            format!(
-                                "router-acp · skill `{pattern}` steering this session to {target}"
-                            ),
+                            format!("kory · skill `{pattern}` steering this session to {target}"),
                         );
                         tracing::info!(session = router_sid, skill = %pattern, %target, "skill pin steered");
                     }
@@ -12903,7 +13159,7 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
                 shared,
                 router_sid,
                 format!(
-                    "router-acp · skill `{}` prefers {:?} but none are available; \
+                    "kory · skill `{}` prefers {:?} but none are available; \
                      keeping current routing",
                     route.pattern, route.candidates
                 ),
@@ -13051,7 +13307,7 @@ fn client_steer_prompt_boundary(
         notify_user(
             shared,
             sid,
-            "router-acp · this agent does not support live steering; ending the current turn so your queued message can run next",
+            "kory · this agent does not support live steering; ending the current turn so your queued message can run next",
         );
         flush_pending_disclosure(shared, sid);
     }
@@ -13113,7 +13369,10 @@ fn on_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dispat
                 retry: false,
             });
         }
-        if msg.method() == "router-acp/planner-child" {
+        if matches!(
+            msg.method(),
+            "kory/planner-child" | "router-acp/planner-child"
+        ) {
             let params = msg.params().clone();
             if let Some(upstream) = shared.upstream() {
                 upstream.spawn(async move {
@@ -13145,7 +13404,10 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
     // Router-owned extension: a client's seat-availability hint (session-less;
     // consumed here, never relayed downstream).
     if let Dispatch::Notification(msg) = &message
-        && msg.method() == crate::usage::AVAILABILITY_HINT_METHOD
+        && matches!(
+            msg.method(),
+            "kory/availability_hint" | crate::usage::AVAILABILITY_HINT_METHOD
+        )
     {
         crate::usage::apply_availability_hint(&shared, msg.params());
         return Ok(Handled::Yes);
@@ -13155,7 +13417,10 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
     // named bundle. This is intentionally generic: router-acp never knows the
     // integration, URL, or credential behind a catalog entry.
     if let Dispatch::Notification(msg) = &message
-        && msg.method() == "router-acp/delegate_mcp_catalogs"
+        && matches!(
+            msg.method(),
+            "kory/delegate_mcp_catalogs" | "router-acp/delegate_mcp_catalogs"
+        )
     {
         if shared.cfg.delegation.mcp_catalogs.is_empty() {
             return Ok(Handled::Yes);
@@ -13491,7 +13756,7 @@ mod prompt_framing_tests {
     #[test]
     fn terse_handoff_does_not_assume_repository_tools() {
         let from = CandidateId::new("agent", "model");
-        let text = frame_terse(&from, "TASK: continue", "router-acp transcript");
+        let text = frame_terse(&from, "TASK: continue", "kory transcript");
         for forbidden in ["git status", "gh pr", "current branch", "the ticket"] {
             assert!(
                 !text.contains(forbidden),
@@ -13506,10 +13771,7 @@ mod prompt_framing_tests {
         assert!(text.contains("background_start"), "{text}");
         assert!(text.contains("run_in_background"), "{text}");
         assert!(text.contains("exit when its condition fires"), "{text}");
-        assert!(
-            text.contains("router-acp keeps the upstream prompt"),
-            "{text}"
-        );
+        assert!(text.contains("kory keeps the upstream prompt"), "{text}");
         assert!(
             text.contains("visible, inspectable, and cancellable"),
             "{text}"
@@ -13519,7 +13781,7 @@ mod prompt_framing_tests {
     #[test]
     fn question_guidance_requires_the_structured_agent_mechanism() {
         let text = build_question_instructions();
-        assert!(text.contains("[router-acp questions]"), "{text}");
+        assert!(text.contains("[kory questions]"), "{text}");
         assert!(text.contains("structured question-asking"), "{text}");
         assert!(text.contains("ACP client"), "{text}");
         assert!(text.contains("Do not ask the user only in prose"), "{text}");
@@ -14552,5 +14814,26 @@ mod first_match_spread_tests {
         crate::accounts::prioritize(&mut views, &agents, None, false);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id.agent, "grok@aaa");
+    }
+
+    #[test]
+    fn recognizes_compact_prompts_even_with_turn_context_or_memo() {
+        use super::{ContentBlock, is_compact_prompt};
+        assert!(is_compact_prompt(&[ContentBlock::from(
+            "/compact".to_string()
+        )]));
+        assert!(is_compact_prompt(&[ContentBlock::from(
+            "/summarize".to_string()
+        )]));
+        assert!(is_compact_prompt(&[
+            ContentBlock::from(
+                "Conversation context from goose before this ACP provider session was created:\n\n[user]: hi"
+                    .to_string(),
+            ),
+            ContentBlock::from("<turn-context>cwd=/tmp</turn-context>\n/compact".to_string()),
+        ]));
+        assert!(!is_compact_prompt(&[ContentBlock::from(
+            "please compact this struct".to_string()
+        )]));
     }
 }

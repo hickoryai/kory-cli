@@ -27,7 +27,7 @@
 //! - `MOCK_LIST_DELEGATE_TOOLS=1`: during `session/new`, call `tools/list` on
 //!   the `router-delegate` MCP server and log the names. This is the Codex
 //!   adapter's timing: list happens before the router commits `session.pin`.
-//! - `MOCK_PRECLASS_JSON`: when a prompt contains `[router-acp pre-classifier]`,
+//! - `MOCK_PRECLASS_JSON`: when a prompt contains `[kory pre-classifier]`,
 //!   reply with this JSON body (pre-classifier evaluator tests)
 //! - `MOCK_PRECLASS_TOOL=1`: pre-classifier prompts emit a tool call before
 //!   replying (execution-safety regression tests)
@@ -481,7 +481,7 @@ async fn run_prompt(
 
     // Pre-classifier evaluator: return scripted JSON (no echo: wrapper so the
     // router's parser can consume it directly).
-    if text.contains("[router-acp pre-classifier]") {
+    if text.contains("[kory pre-classifier]") || text.contains("[kory pre-classifier]") {
         if std::env::var("MOCK_PRECLASS_HANG").as_deref() == Ok("1") {
             // Never respond, never stream, never exit. The responder is dropped
             // only when the process is torn down at end of test.
@@ -1721,11 +1721,11 @@ async fn main() {
             },
             on_receive_dispatch!(),
         )
-        .connect_to(router_acp::transport::stdio_lines())
+        .connect_to(kory_router::transport::stdio_lines())
         .await;
 
     if let Err(err) = result {
-        if router_acp::transport::is_disconnect(&err) {
+        if kory_router::transport::is_disconnect(&err) {
             return;
         }
         eprintln!("mock-agent exited with error: {err}");

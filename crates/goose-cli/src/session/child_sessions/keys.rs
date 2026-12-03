@@ -6,6 +6,8 @@ pub enum Key {
     Open,
     Up,
     Down,
+    ShiftUp,
+    ShiftDown,
     Left,
     Right,
     Home,
@@ -61,6 +63,7 @@ pub enum Key {
 pub const ACTIVATE_SEQUENCE: &[u8] = b"\x1b[7799~";
 
 const ESC: u8 = 0x1b;
+const SUPER: u16 = 8;
 const CTRL: u16 = 4;
 const ALT: u16 = 2;
 const SHIFT: u16 = 1;
@@ -233,6 +236,8 @@ fn parse_csi(bytes: &[u8]) -> Parsed {
         (b"200", b'~') => Some(Key::PasteStart),
         (b"201", b'~') => Some(Key::PasteEnd),
         (b"3", b'~') => Some(Key::Delete),
+        (b"1;2" | b"1;2:1" | b"1;2:2", b'A') => Some(Key::ShiftUp),
+        (b"1;2" | b"1;2:1" | b"1;2:2", b'B') => Some(Key::ShiftDown),
         (b"1;3" | b"1;5", b'D') => Some(Key::WordLeft),
         (b"1;3" | b"1;5", b'C') => Some(Key::WordRight),
         (b"5", b'~') => Some(Key::PageUp),
@@ -274,10 +279,15 @@ fn csi_u(params: &[u8]) -> Option<Key> {
 /// A key with modifiers (bit 1 Alt, bit 2 Ctrl), from either extended keyboard report.
 fn modified(code: u32, mods: u16) -> Option<Key> {
     let ctrl = mods & CTRL != 0;
+    let super_key = mods & SUPER != 0;
     match code {
-        13 if ctrl || mods & ALT != 0 => Some(Key::SendNow),
-        13 if mods & SHIFT != 0 => Some(Key::Newline),
-        13 => Some(Key::Enter),
+        13 | 10 | 57414 if ctrl || super_key || mods & ALT != 0 => Some(Key::SendNow),
+        13 | 57414 if mods & SHIFT != 0 => Some(Key::Newline),
+        13 | 57414 => Some(Key::Enter),
+        57352 if mods & SHIFT != 0 => Some(Key::ShiftUp),
+        57353 if mods & SHIFT != 0 => Some(Key::ShiftDown),
+        57352 => Some(Key::Up),
+        57353 => Some(Key::Down),
         27 => Some(Key::Escape),
         9 => Some(Key::Open),
         127 | 8 if ctrl || mods & ALT != 0 => Some(Key::KillWord),
@@ -382,15 +392,19 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_and_alt_enter_send_now() {
+    fn ctrl_cmd_and_alt_enter_send_now_and_shift_up_selects() {
         assert_eq!(
-            parse(b"\x1b[13;5u\x1b[27;5;13~\x1b\r\x1b\n\x1b[13u"),
+            parse(b"\x1b[13;5u\x1b[13;9u\x1b[27;5;13~\x1b\r\x1b\n\x1b[13u\x1b[1;2A\x1b[57352;2u\x1b[1;2B"),
             [
                 Key::SendNow,
                 Key::SendNow,
                 Key::SendNow,
                 Key::SendNow,
-                Key::Enter
+                Key::SendNow,
+                Key::Enter,
+                Key::ShiftUp,
+                Key::ShiftUp,
+                Key::ShiftDown,
             ]
         );
     }

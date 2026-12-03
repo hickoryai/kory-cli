@@ -16,6 +16,7 @@ const UNPINNED: &[&str] = &[
     "auto",
     "default",
     "router-default",
+    "kory-default",
     "router-acp-default",
 ];
 
@@ -129,7 +130,7 @@ pub fn classify_router_error(message: &str) -> Failure {
     }
 }
 
-/// Strips router-acp's routing disclosure (a `> router-acp · ...` blockquote line and its
+/// Strips Kory's routing disclosure (a `> kory · ...` blockquote line and its
 /// `> why:`-style details) and returns the visible text with the last model it names.
 pub fn split_disclosure(raw: &str) -> (String, Option<String>) {
     const DETAILS: &[&str] = &["why: ", "effort: ", "note: ", "skipped "];
@@ -138,7 +139,10 @@ pub fn split_disclosure(raw: &str) -> (String, Option<String>) {
     let mut in_disclosure = false;
     for line in raw.lines() {
         let quoted = line.trim_start().trim_start_matches('>').trim_start();
-        if let Some(headline) = quoted.strip_prefix("router-acp · ") {
+        if let Some(headline) = quoted
+            .strip_prefix("kory · ")
+            .or_else(|| quoted.strip_prefix("router-acp · "))
+        {
             in_disclosure = true;
             if let Some(model) = routed_model(headline) {
                 actual = Some(model);
@@ -188,13 +192,13 @@ fn completion_overlay(store: &std::path::Path) -> String {
     )
 }
 
-/// One fresh router-acp session per work item, in a temporary project whose overlay keeps
+/// One fresh Kory router session per work item, in a temporary project whose overlay keeps
 /// the router from adding anything to the prompt.
 pub struct RouterSeat;
 
 impl SeatCompleter for RouterSeat {
     fn check(&self) -> anyhow::Result<()> {
-        goose::providers::router_acp::router_binary().map(drop)
+        Ok(())
     }
 
     fn complete(
@@ -226,8 +230,8 @@ async fn run_router(prompt: String, model: String) -> Completion {
         Ok(dir) => dir,
         Err(error) => return failed(Failure::WorkstationOutage, error.to_string()),
     };
-    let overlay: PathBuf = workdir.path().join(".router-acp/router.yaml");
-    let written = std::fs::create_dir_all(workdir.path().join(".router-acp")).and_then(|_| {
+    let overlay: PathBuf = workdir.path().join(".kory/router.yaml");
+    let written = std::fs::create_dir_all(workdir.path().join(".kory")).and_then(|_| {
         std::fs::write(
             &overlay,
             completion_overlay(&workdir.path().join("completion.db")),
@@ -361,7 +365,7 @@ mod tests {
 
     #[test]
     fn disclosure_lines_name_the_model_and_leave_the_text() {
-        let raw = "> router-acp · pareto-code → grok/grok-4.6 · task Feature (complexity 0.40)\n> why: cheapest\n> effort: no automatic or explicit request\n\n{\"summary\": \"x\"}";
+        let raw = "> kory · pareto-code → grok/grok-4.6 · task Feature (complexity 0.40)\n> why: cheapest\n> effort: no automatic or explicit request\n\n{\"summary\": \"x\"}";
         assert_eq!(
             split_disclosure(raw),
             (
@@ -369,7 +373,7 @@ mod tests {
                 Some("grok/grok-4.6".to_string())
             )
         );
-        let switched = "router-acp · switched codex/gpt-6 → claude/opus · usage cordon\nhello";
+        let switched = "kory · switched codex/gpt-6 → claude/opus · usage cordon\nhello";
         assert_eq!(
             split_disclosure(switched),
             ("hello".to_string(), Some("claude/opus".to_string()))

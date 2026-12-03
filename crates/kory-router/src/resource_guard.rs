@@ -269,6 +269,36 @@ pub fn internal_entry(args: &[String]) -> Option<io::Result<()>> {
     })())
 }
 
+pub fn run_subcommand(inherit_group: bool, command_args: &[String]) -> io::Result<()> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    if command_args.is_empty() {
+        return Err(io::Error::other(
+            "usage: kory resource-run [--inherit-group] -- <command> [arguments]",
+        ));
+    }
+    let mut command = Command::new(&command_args[0]);
+    command.args(&command_args[1..]);
+    if !enabled() {
+        return Err(command.exec());
+    }
+    // The runner is the durable group anchor, including when a very short command
+    // leaves grandchildren before the watcher's first sample.
+    if !inherit_group
+        && unsafe { libc::getpgrp() } != std::process::id() as i32
+        && unsafe { libc::setsid() } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = start()?;
+    let result = command.status()?;
+    drop(guard);
+    std::process::exit(
+        result
+            .code()
+            .unwrap_or_else(|| 128 + result.signal().unwrap_or(1)),
+    );
+}
+
 fn watch(
     owner_pid: i32,
     owner_birth: u64,

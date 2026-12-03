@@ -230,7 +230,7 @@ impl ResolvedPlanner {
     pub fn instructions(&self, role: PlannerRole) -> String {
         let skill = &self.roles[&role];
         format!(
-            "[router-acp planner role: {}]\nPolicy identity: {}\nSkill: {}\nSource: {}\nContent hash: {}\nThis is an internal role invocation, not a user mode command. Execute its guidance once for this assignment. Mode selection never grants merge, deploy, or publication permission.\n{}\n{}\n{}",
+            "[kory planner role: {}]\nPolicy identity: {}\nSkill: {}\nSource: {}\nContent hash: {}\nThis is an internal role invocation, not a user mode command. Execute its guidance once for this assignment. Mode selection never grants merge, deploy, or publication permission.\n{}\n{}\n{}",
             role.name(),
             self.identity,
             skill.name,

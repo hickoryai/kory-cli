@@ -31,12 +31,17 @@ pub struct Paths {
 
 pub fn project_path(cwd: &Path) -> PathBuf {
     for dir in cwd.ancestors() {
-        let file = dir.join(".router-acp/router.yaml");
-        if file.exists() || dir.join(".git").exists() {
-            return file;
+        for folder in [".kory", ".router-acp"] {
+            let file = dir.join(folder).join("router.yaml");
+            if file.exists() {
+                return file;
+            }
+        }
+        if dir.join(".git").exists() {
+            return dir.join(".kory/router.yaml");
         }
     }
-    cwd.join(".router-acp/router.yaml")
+    cwd.join(".kory/router.yaml")
 }
 
 pub fn active_path(shared: &Shared) -> Result<PathBuf, String> {
@@ -98,7 +103,7 @@ impl Paths {
         } else {
             path
         };
-        Ok(Config::from_file(path)
+        Ok(Config::load_or_default(path)
             .map_err(|e| e.to_string())?
             .agents
             .into_iter()
@@ -142,7 +147,8 @@ pub fn document(path: &Path) -> Result<Value, String> {
 }
 
 pub fn reload(shared: &Shared, path: &Path) -> Result<(), String> {
-    *shared.account_config.lock().unwrap() = Config::from_file(path).map_err(|e| e.to_string())?;
+    *shared.account_config.lock().unwrap() =
+        Config::load_or_default(path).map_err(|e| e.to_string())?;
     Ok(())
 }
 

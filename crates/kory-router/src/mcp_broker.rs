@@ -4,7 +4,7 @@
 //! The router defines no servers. A session's project `.mcp.json`
 //! (`mcp_oauth::project_servers`) names them; every remote streamable-HTTP
 //! entry without its own credential that the router has signed in to
-//! (`router-acp mcp-login <name>`) is brokered. Everything else in the file
+//! (`kory mcp-login <name>`) is brokered. Everything else in the file
 //! (stdio, legacy SSE, entries with static headers, servers not signed in) is
 //! left to the adapters exactly as before: Claude reads the file itself, the
 //! other adapters never do.
@@ -238,7 +238,7 @@ impl Broker {
             Err(RpcError::Refused) => {
                 source.mark_access_rejected(&token).await;
                 Err(CallFailure::SignedOut(format!(
-                    "{} MCP reconnect needed: sign in with `router-acp mcp-login {}`",
+                    "{} MCP reconnect needed: sign in with `kory mcp-login {}`",
                     entry.name, entry.name
                 )))
             }
@@ -561,7 +561,7 @@ fn access_failure(entry: &Entry, error: AccessError) -> Response {
     let name = &entry.name;
     let message = match error {
         AccessError::SignedOut(label) => {
-            format!("{name} MCP {label}: sign in with `router-acp mcp-login {name}`")
+            format!("{name} MCP {label}: sign in with `kory mcp-login {name}`")
         }
         AccessError::Unavailable(why) => {
             tracing::warn!(server = name, "MCP broker credential unavailable: {why}");
@@ -663,7 +663,7 @@ fn tool_call(body: &[u8]) -> Option<(Value, String)> {
 fn denied_message(server: &str, tool: &str) -> String {
     format!(
         "{server} MCP: `{tool}` needs your own sign-in; the host credential may not call it. \
-         Sign in with /mcp or `router-acp mcp-login {server}`."
+         Sign in with /mcp or `kory mcp-login {server}`."
     )
 }
 
@@ -1069,7 +1069,7 @@ fn rpc_failure(error: RpcError) -> CallFailure {
 fn access_failure_cli(entry: &Entry, error: AccessError) -> CallFailure {
     match error {
         AccessError::SignedOut(label) => CallFailure::SignedOut(format!(
-            "{} MCP {label}: sign in with `router-acp mcp-login {}`",
+            "{} MCP {label}: sign in with `kory mcp-login {}`",
             entry.name, entry.name
         )),
         AccessError::Unavailable(why) => CallFailure::Transient(why),
@@ -1749,7 +1749,7 @@ mod tests {
             .unwrap();
         assert_eq!(after.status(), 503);
         let text = after.text().await.unwrap();
-        assert!(text.contains("router-acp mcp-login fake"), "{text}");
+        assert!(text.contains("kory mcp-login fake"), "{text}");
         assert!(!text.contains("newer"), "{text}");
     }
 
@@ -1927,7 +1927,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(failure.exit_code(), 2);
-        assert!(failure.message().contains("router-acp mcp-login fake"));
+        assert!(failure.message().contains("kory mcp-login fake"));
         assert!(!failure.message().contains("new"));
         assert_eq!(
             crate::mcp_oauth::status(&store).state,

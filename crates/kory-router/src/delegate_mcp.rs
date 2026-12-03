@@ -85,7 +85,7 @@ const BACKGROUND_START_TOOL_DESCRIPTION: &str = "Start a long-running shell, wat
      or monitor in the ACP client's managed background-terminal lifecycle. Use this instead of \
      provider-native run_in_background/background shell modes: the client can keep it alive \
      across relay restarts and lets the user inspect its output or cancel it independently. \
-     Returns immediately after the process starts. By default router-acp keeps the current prompt \
+     Returns immediately after the process starts. By default kory keeps the current prompt \
      open and resumes the agent when the process exits. Persistent servers must set wake_on_exit \
      false.";
 
@@ -660,7 +660,8 @@ fn parent_server_entry(
         return None;
     }
     let socket = shared.delegate_socket.get()?.clone();
-    let exe = std::env::var("ROUTER_ACP_HELPER_EXE")
+    let exe = std::env::var("KORY_HELPER_EXE")
+        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
         .map(PathBuf::from)
         .or_else(|_| std::env::current_exe())
         .ok()?;
@@ -1643,7 +1644,10 @@ async fn begin_planner_attempt(
         },
     );
     args.classification_text = Some(args.task.clone());
-    args.task = format!("{instructions}\n\nHere's what I'd like you to work on.\n\n{}", args.task);
+    args.task = format!(
+        "{instructions}\n\nHere's what I'd like you to work on.\n\n{}",
+        args.task
+    );
     args.planner_identity = Some(identity.clone());
     args.planner_workspace = Some(workspace.path);
     args.planner_environment = workspace.environment;
@@ -2255,7 +2259,7 @@ async fn run_delegate_task_inner(
                     shared,
                     router_sid,
                     format!(
-                        "router-acp · delegate_task → {candidate} · task {} · {} · \"{}\"",
+                        "kory · delegate_task → {candidate} · task {} · {} · \"{}\"",
                         profile.class.as_str(),
                         rc.reason,
                         task_summary
@@ -2593,7 +2597,7 @@ async fn run_delegate_task_inner(
                     shared,
                     router_sid,
                     format!(
-                        "router-acp · delegate candidate {candidate} unavailable — {human}; \
+                        "kory · delegate candidate {candidate} unavailable — {human}; \
                          trying next"
                     ),
                 );
@@ -2712,7 +2716,7 @@ async fn gate_turns(
                             }
                         } else if continued >= hook.max_continuations {
                             gate.capture.lock().unwrap().push_str(&format!(
-                                "\n\n[router-acp · the host still returned this turn after \
+                                "\n\n[kory · the host still returned this turn after \
                                  {continued} continuations: {message}]"
                             ));
                             return Ok(resp);
@@ -2732,7 +2736,7 @@ async fn gate_turns(
             .unwrap()
             .remove(gate.worker_id);
         gate.capture.lock().unwrap().push_str(&format!(
-            "\n\n[router-acp · the host returned the turn: {message}]\n\n"
+            "\n\n[kory · the host returned the turn: {message}]\n\n"
         ));
         shared.state.lock().unwrap().log(
             gate.sub_sid,
@@ -3014,7 +3018,7 @@ fn delegate_failover(
         shared,
         parent_sid,
         format!(
-            "router-acp · worker {candidate} unavailable — {reason}; continuing on an eligible account with saved history"
+            "kory · worker {candidate} unavailable — {reason}; continuing on an eligible account with saved history"
         ),
     );
     Some(resumed)
@@ -3068,7 +3072,7 @@ async fn prompt_unless_stalled_inner(
         crate::session::notify_user(
             shared,
             parent_sid,
-            format!("router-acp · worker turn stalled {span}: cancelling ({sub_sid})"),
+            format!("kory · worker turn stalled {span}: cancelling ({sub_sid})"),
         );
         let _ = conn.send_notification(CancelNotification::new(downstream_sid.clone()));
         if let Ok(Ok(resp)) =
@@ -3166,7 +3170,8 @@ fn worker_server_entry(
     worker: WorkerBinding,
 ) -> Option<(McpServer, String)> {
     let socket = shared.delegate_socket.get()?.clone();
-    let exe = std::env::var("ROUTER_ACP_HELPER_EXE")
+    let exe = std::env::var("KORY_HELPER_EXE")
+        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
         .map(PathBuf::from)
         .or_else(|_| std::env::current_exe())
         .ok()?;

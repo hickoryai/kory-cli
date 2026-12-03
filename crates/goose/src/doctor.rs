@@ -13,7 +13,7 @@ use crate::session::{
 };
 use goose_providers::errors::ProviderError;
 
-pub(crate) const DEVELOPER_EXTENSION_REQUIRED_MESSAGE: &str = "**Goose Doctor**\n\n\
+pub(crate) const DEVELOPER_EXTENSION_REQUIRED_MESSAGE: &str = "**Kory Doctor**\n\n\
 `/doctor` requires the Developer extension, but it is disabled for this session.\n\n\
 Enable it for this session and run `/doctor` again:\n\
 - CLI: `/builtin developer`\n\
@@ -89,78 +89,20 @@ fn is_developer_platform_config(config: &ExtensionConfig) -> bool {
 }
 
 async fn ensure_working_provider(
-    session_manager: &SessionManager,
-    session_id: &str,
+    _session_manager: &SessionManager,
+    _session_id: &str,
 ) -> anyhow::Result<Option<Message>> {
-    let config = Config::global();
-    let mut log: Vec<String> = Vec::new();
-
-    let provider_name = config.get_goose_provider().ok();
-    let model_name = config.get_goose_model().ok();
-
-    if let (Some(ref pname), Some(ref mname)) = (&provider_name, &model_name) {
-        log.push(format!("Checking {} / {} ...", pname, mname));
-        match try_create_and_test(pname, mname).await {
-            Ok(_) => {
-                return Ok(None);
-            }
-            Err(e) => {
-                log.push(format!("❌ {} / {}: {}", pname, mname, describe_error(&e)));
-            }
-        }
-
-        log.push(format!("Looking for alternative models on {} ...", pname));
-        if let Some((working, model_config)) = try_other_models(pname, mname, &mut log).await {
-            let new_model = model_config.model_name.clone();
-            save_and_set(session_manager, session_id, working, model_config).await?;
-            let preamble = log.join("\n");
-            return Ok(Some(Message::assistant().with_text(format!(
-                "**Goose Doctor**\n\n{}\n\n\
-                 Your configured model wasn't working, so I switched to \
-                 **{} / {}**. Your next message will use it.",
-                preamble, pname, new_model,
-            ))));
-        }
-    } else {
-        log.push("No provider/model configured.".to_string());
+    let provider_name = crate::providers::router_acp::KORY_PROVIDER_NAME;
+    let model_name = crate::acp::ACP_CURRENT_MODEL;
+    match try_create_and_test(provider_name, model_name).await {
+        Ok(_) => Ok(None),
+        Err(error) => Ok(Some(Message::assistant().with_text(format!(
+            "**Kory Doctor**\n\n\
+             ❌ Built-in router check failed: {}\n\n\
+             Run `kory configure` (or `/login` inside a session) to connect or repair your provider accounts.",
+            describe_error(&error),
+        )))),
     }
-
-    log.push("Looking for other configured providers ...".to_string());
-    let skip = provider_name.as_deref().unwrap_or("");
-    if let Some((working, model_config)) = try_other_providers(skip, &mut log).await {
-        let name = working.get_name().to_string();
-        let model = model_config.model_name.clone();
-        save_and_set(session_manager, session_id, working, model_config).await?;
-        let preamble = log.join("\n");
-        return Ok(Some(Message::assistant().with_text(format!(
-            "**Goose Doctor**\n\n{}\n\n\
-             Switched to **{} / {}**. Your next message will use it.",
-            preamble, name, model,
-        ))));
-    }
-
-    let preamble = log.join("\n");
-    Ok(Some(Message::assistant().with_text(format!(
-        "**Goose Doctor**\n\n{}\n\n\
-         No working provider found. Run `kory configure` to set one up.",
-        preamble,
-    ))))
-}
-
-async fn save_and_set(
-    session_manager: &SessionManager,
-    session_id: &str,
-    provider: Arc<dyn Provider>,
-    model_config: goose_providers::model::ModelConfig,
-) -> anyhow::Result<()> {
-    let config = Config::global();
-    crate::config::set_active_provider(config, provider.get_name(), &model_config.model_name)?;
-    session_manager
-        .update(session_id)
-        .provider_name(provider.get_name())
-        .model_config(model_config)
-        .apply()
-        .await
 }
 
 async fn test_provider(
@@ -195,65 +137,6 @@ async fn try_create_and_test(
 
     test_provider(provider.as_ref(), &model_config).await?;
     Ok((provider, model_config))
-}
-
-async fn try_other_models(
-    provider_name: &str,
-    skip_model: &str,
-    log: &mut Vec<String>,
-) -> Option<(Arc<dyn Provider>, goose_providers::model::ModelConfig)> {
-    let entry = providers::get_from_registry(provider_name).await.ok()?;
-    let temp = entry.create_with_default_model(vec![]).await.ok()?;
-    let toolshim = Config::global()
-        .get_param::<bool>("GOOSE_TOOLSHIM")
-        .unwrap_or(false);
-    let models = temp.fetch_recommended_models(toolshim).await.ok()?;
-
-    for model in models.iter().filter(|m| m.as_str() != skip_model).take(3) {
-        log.push(format!("  Trying {} / {} ...", provider_name, model));
-        match try_create_and_test(provider_name, model).await {
-            Ok(p) => {
-                log.push(format!("  ✓ {} / {} works", provider_name, model));
-                return Some(p);
-            }
-            Err(e) => log.push(format!("  ✗ {}", describe_error(&e))),
-        }
-    }
-    None
-}
-
-async fn try_other_providers(
-    skip: &str,
-    log: &mut Vec<String>,
-) -> Option<(Arc<dyn Provider>, goose_providers::model::ModelConfig)> {
-    for (meta, _) in providers::providers().await {
-        if meta.name == skip {
-            continue;
-        }
-        let entry = match providers::get_from_registry(&meta.name).await {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let model_name = entry.metadata().default_model.clone();
-        let model_config =
-            match crate::model_config::model_config_from_user_config(&meta.name, &model_name) {
-                Ok(config) => config,
-                Err(_) => continue,
-            };
-        let provider = match entry.create_with_default_model(vec![]).await {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        log.push(format!("  Trying {} / {} ...", meta.name, model_name));
-        match test_provider(provider.as_ref(), &model_config).await {
-            Ok(()) => {
-                log.push(format!("  ✓ {} / {} works", meta.name, model_name));
-                return Some((provider, model_config));
-            }
-            Err(e) => log.push(format!("  ✗ {}", describe_error(&e))),
-        }
-    }
-    None
 }
 
 fn describe_error(e: &ProviderError) -> String {

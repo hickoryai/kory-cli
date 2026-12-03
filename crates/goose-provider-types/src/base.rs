@@ -379,6 +379,24 @@ pub struct SessionGoal {
     pub status: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanTaskStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTask {
+    pub id: String,
+    pub title: String,
+    pub status: PlanTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PermissionRouting {
     ActionRequired,
@@ -590,6 +608,10 @@ pub trait Provider: MaybeSend + MaybeSync {
     }
 
     async fn resume(&self, _session_id: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    async fn start_new_session(&self) -> Result<(), ProviderError> {
         Ok(())
     }
 
@@ -884,6 +906,11 @@ pub trait Provider: MaybeSend + MaybeSync {
     /// The goal this provider holds its session to, when it holds one.
     fn session_goal(&self) -> Option<SessionGoal> {
         None
+    }
+
+    /// Current task list published by the provider's agent (`session/update` `plan` or todo tools).
+    fn session_plan(&self) -> Vec<PlanTask> {
+        Vec::new()
     }
 
     /// The background work running for this provider's session, oldest first.

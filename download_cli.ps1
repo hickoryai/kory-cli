@@ -8,7 +8,7 @@
 # Supported Architectures: x86_64
 #
 # Usage:
-#   Invoke-WebRequest -Uri "https://github.com/hickoryai/goose/releases/download/stable/download_cli.ps1" -OutFile "download_cli.ps1"; .\download_cli.ps1
+#   Invoke-WebRequest -Uri "https://github.com/hickoryai/kory-cli/releases/download/stable/download_cli.ps1" -OutFile "download_cli.ps1"; .\download_cli.ps1
 #   Or simply: .\download_cli.ps1
 #
 # Environment variables:
@@ -25,7 +25,7 @@
 $ErrorActionPreference = "Stop"
 
 # --- 1) Variables ---
-$REPO = "hickoryai/goose"
+$REPO = "hickoryai/kory-cli"
 $OUT_FILE = "kory.exe"
 
 # Set default bin directory if not specified

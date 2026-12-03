@@ -312,11 +312,8 @@ mod tests {
                        "content": {"type": "text", "text": "hello"}}
         }));
         assert!(is_agent_text_chunk(&chunk));
-        let out = prepend_agent_text(&chunk, "> router-acp\n\n").unwrap();
-        assert_eq!(
-            out.params()["update"]["content"]["text"],
-            "> router-acp\n\nhello"
-        );
+        let out = prepend_agent_text(&chunk, "> kory\n\n").unwrap();
+        assert_eq!(out.params()["update"]["content"]["text"], "> kory\n\nhello");
         // A tool-call update is untouched and not a text chunk.
         let tool = msg(json!({
             "sessionId": "s",

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RELEASE_REPO="${DEV_WORKSTATION_RELEASE_REPO:-zaneclaes/router-acp}"
+RELEASE_REPO="${DEV_WORKSTATION_RELEASE_REPO:-hickoryai/kory-cli}"
 TARGET="x86_64-unknown-linux-gnu"
-BINARY="router-acp"
+BINARY="kory"
 BINARIES=("$BINARY" "router-resource-run")
 
 root="$(git rev-parse --show-toplevel)"
@@ -26,10 +26,10 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
   exit 1
 fi
 
-cargo build --locked --release --bin "$BINARY" --bin router-resource-run
+cargo build --locked --release -p goose-cli --bin "$BINARY" -p kory-router --bin router-resource-run
 "target/release/${BINARY}" --version
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/router-acp-release.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/kory-release.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 package_dir="${tmp}/package"
 asset="${BINARY}-${TARGET}.tar.gz"

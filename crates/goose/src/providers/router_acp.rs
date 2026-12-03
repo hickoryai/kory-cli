@@ -4,89 +4,141 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::acp::{
     configured_model_for_provider, extension_configs_to_mcp_servers, AcpProvider,
     AcpProviderConfig, ACP_CURRENT_MODEL,
 };
-use crate::config::search_path::SearchPaths;
 use crate::config::{Config, ConfigError};
 use crate::providers::base::{
     current_working_dir, ProviderDef, ProviderDescriptor, ProviderMetadata,
 };
-use crate::providers::catalog::ProviderSetupMetadata;
 
-pub(crate) const ROUTER_ACP_PROVIDER_NAME: &str = "router-acp";
-pub(crate) const ROUTER_ACP_BINARY: &str = "router-acp";
-const ROUTER_ACP_DOC_URL: &str = "https://github.com/zaneclaes/router-acp";
-const ROUTER_ACP_CONFIG_KEY: &str = "ROUTER_ACP_CONFIG";
+pub const KORY_PROVIDER_NAME: &str = "kory";
+pub const ROUTER_ACP_PROVIDER_NAME: &str = "router-acp";
+const KORY_DOC_URL: &str = "https://github.com/hickoryai/kory-cli";
+const KORY_ROUTER_CONFIG_KEY: &str = "KORY_ROUTER_CONFIG";
+const LEGACY_ROUTER_CONFIG_KEY: &str = "ROUTER_ACP_CONFIG";
 
-pub struct RouterAcpProvider;
-
-impl goose_providers::base::ProviderDescriptor for RouterAcpProvider {
-    fn metadata() -> ProviderMetadata {
-        ProviderMetadata::new(
-            ROUTER_ACP_PROVIDER_NAME,
-            "Router",
-            "Route each session across agents and models with router-acp.",
-            ACP_CURRENT_MODEL,
-            vec![],
-            ROUTER_ACP_DOC_URL,
-            vec![],
-        )
-        .with_setup_steps(vec![
-            "Install router-acp and connect its provider accounts",
-            "Use .router-acp/router.yaml for project overrides, or set ROUTER_ACP_CONFIG to select a specific file",
-        ])
-        .with_setup(
-            ProviderSetupMetadata::cli_agent(ROUTER_ACP_BINARY, &["router-acp"])
-                .with_acp()
-                .with_docs_url(ROUTER_ACP_DOC_URL)
-                .show_only_when_installed(),
-        )
-    }
-}
-
-/// The router owns project discovery, precedence and environment expansion.
-/// Hosts use its selected path for both ACP startup and read-only state queries.
-fn router_config_path(config: &Config, binary: &Path, cwd: &Path) -> Result<PathBuf> {
-    let explicit = match config.get_param::<String>(ROUTER_ACP_CONFIG_KEY) {
-        Ok(value) => Some(value),
-        Err(ConfigError::NotFound(_)) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let mut command = std::process::Command::new(binary);
-    command
-        .args(["config-path", "--cwd"])
-        .arg(cwd)
-        .stdin(Stdio::null());
-    if let Some(path) = explicit {
-        command.arg("--config").arg(path);
-    }
-    let output = command.output()?;
-    anyhow::ensure!(output.status.success(),
-        "router-acp could not resolve its configuration; install a version supporting config-path and check ROUTER_ACP_CONFIG");
-    let selected = String::from_utf8(output.stdout)?;
-    let selected = PathBuf::from(selected.trim());
-    anyhow::ensure!(
-        selected.is_absolute(),
-        "router-acp returned a non-absolute configuration path"
-    );
-    Ok(selected)
+pub fn is_kory_router(provider_name: &str) -> bool {
+    matches!(provider_name, KORY_PROVIDER_NAME | ROUTER_ACP_PROVIDER_NAME)
 }
 
 pub fn is_router_acp(provider_name: &str) -> bool {
-    provider_name == ROUTER_ACP_PROVIDER_NAME
+    is_kory_router(provider_name)
 }
 
-/// Where router-acp keeps the state a router session's delegates live in: the binary the
-/// provider spawns and the config it spawns it with.
+pub struct KoryProvider;
+pub struct RouterAcpProvider;
+
+impl ProviderDescriptor for KoryProvider {
+    fn metadata() -> ProviderMetadata {
+        ProviderMetadata::new(
+            KORY_PROVIDER_NAME,
+            "Kory",
+            "Built-in multi-account ACP router across agents and models.",
+            ACP_CURRENT_MODEL,
+            vec![],
+            KORY_DOC_URL,
+            vec![],
+        )
+        .with_setup_steps(vec![
+            "Run `kory configure` to connect provider accounts and adjust routing settings",
+            "Use .kory/router.yaml for project overrides, or set KORY_ROUTER_CONFIG to select a specific file",
+        ])
+    }
+}
+
+impl ProviderDescriptor for RouterAcpProvider {
+    fn metadata() -> ProviderMetadata {
+        ProviderMetadata::new(
+            ROUTER_ACP_PROVIDER_NAME,
+            "Kory Router (Legacy Alias)",
+            "Legacy alias for Kory's built-in session router.",
+            ACP_CURRENT_MODEL,
+            vec![],
+            KORY_DOC_URL,
+            vec![],
+        )
+    }
+}
+
+struct GooseStartupObserver;
+
+impl kory_router::session::StartupObserver for GooseStartupObserver {
+    fn on_target_started(&self, target: &str) {
+        crate::acp::startup_progress::observe_target_started(target);
+    }
+
+    fn on_target_failed(&self, target: &str) {
+        crate::acp::startup_progress::observe_target_failed(target);
+    }
+}
+
+fn explicit_config_param(config: &Config) -> Result<Option<String>> {
+    for key in [KORY_ROUTER_CONFIG_KEY, LEGACY_ROUTER_CONFIG_KEY] {
+        match config.get_param::<String>(key) {
+            Ok(value) if !value.trim().is_empty() => return Ok(Some(value)),
+            Ok(_) | Err(ConfigError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+pub fn resolve_router_config(config: &Config, cwd: &Path) -> Result<(PathBuf, bool)> {
+    let param = explicit_config_param(config)?;
+    let has_env = std::env::var_os(kory_router::project_config::CONFIG_ENV).is_some()
+        || std::env::var_os(kory_router::project_config::LEGACY_CONFIG_ENV).is_some();
+    let selected = kory_router::project_config::select(param.as_deref().map(Path::new), cwd)
+        .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        selected.is_absolute(),
+        "kory returned a non-absolute configuration path"
+    );
+    Ok((selected, param.is_some() || has_env))
+}
+
+pub fn load_router_config(path: &Path, explicit: bool) -> Result<kory_router::config::Config> {
+    if explicit {
+        kory_router::config::Config::from_file(path).map_err(Into::into)
+    } else {
+        kory_router::config::Config::load_or_default(path).map_err(Into::into)
+    }
+}
+
+async fn build_in_process_shared(
+    config_path: PathBuf,
+    explicit: bool,
+    working_dir: PathBuf,
+) -> Result<Arc<kory_router::session::Shared>> {
+    kory_router::transport::raise_open_file_limit();
+    let cfg = tokio::task::spawn_blocking(move || -> Result<kory_router::config::Config> {
+        match kory_router::accounts::adopt_seat_directories(&config_path) {
+            Ok(report) => report.iter().for_each(|line| tracing::info!("{line}")),
+            Err(err) => tracing::warn!("{err}"),
+        }
+        match kory_router::accounts::merge_same_login_accounts(&config_path) {
+            Ok(report) => report.iter().for_each(|line| tracing::info!("{line}")),
+            Err(err) => tracing::warn!("{err}"),
+        }
+        let cfg = load_router_config(&config_path, explicit)?;
+        kory_router::local_state::migrate(&cfg);
+        Ok(cfg)
+    })
+    .await??;
+
+    let observer: Arc<dyn kory_router::session::StartupObserver> = Arc::new(GooseStartupObserver);
+    kory_router::session::Shared::new_in_process(cfg, working_dir, Some(observer))
+        .map_err(|error| anyhow::anyhow!("failed to initialize kory router: {error}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterStateSource {
-    pub binary: PathBuf,
     pub config: PathBuf,
+    explicit: bool,
 }
 
 impl RouterStateSource {
@@ -94,114 +146,104 @@ impl RouterStateSource {
         Self::configured_for(&current_working_dir())
     }
 
-    fn configured_for(cwd: &Path) -> Result<Self> {
-        let binary = router_binary()?;
-        let config = router_config_path(Config::global(), &binary, cwd)?;
-        Ok(Self { binary, config })
+    pub fn configured_for(cwd: &Path) -> Result<Self> {
+        let (config, explicit) = resolve_router_config(Config::global(), cwd)?;
+        Ok(Self { config, explicit })
     }
 
-    /// Delegate panels of every given router session, from router-acp's read-only
-    /// `state-query v1 delegates` boundary. [`DelegateLogs`] bounds what each panel carries: a long run
-    /// has thousands of delegates, and their whole logs are hundreds of megabytes.
     pub async fn delegates(
         &self,
         parent_session_ids: &[String],
         logs: &DelegateLogs,
         timeout: Duration,
     ) -> Result<Vec<RouterDelegate>> {
-        let mut command = tokio::process::Command::new(&self.binary);
-        command
-            .arg("state-query")
-            .arg("--config")
-            .arg(&self.config)
-            .args(["v1", "delegates"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for id in parent_session_ids {
-            command.arg("--session").arg(id);
-        }
-        command.arg("--log-limit").arg(logs.recent.to_string());
-        for id in &logs.whole {
-            command.arg("--whole-log").arg(id);
-        }
-        if logs.live_only {
-            command.arg("--live-only");
-        }
-        crate::subprocess::configure_subprocess(&mut command);
-        let output = tokio::time::timeout(timeout, command.output())
-            .await
-            .map_err(|_| anyhow::anyhow!("router-acp state-query timed out"))??;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let reason = stderr.trim().lines().last().unwrap_or("no error output");
-            anyhow::bail!("router-acp state-query failed: {reason}");
-        }
-        // Decoding has no yield points; keep it off the tasks that draw and take keys.
-        tokio::task::spawn_blocking(move || parse_delegates(&output.stdout)).await?
+        let config_path = self.config.clone();
+        let explicit = self.explicit;
+        let parents = parent_session_ids.to_vec();
+        let recent = logs.recent;
+        let whole = logs.whole.clone();
+        let live_only = logs.live_only;
+
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || -> Result<Vec<RouterDelegate>> {
+                let cfg = load_router_config(&config_path, explicit)?;
+                if kory_router::state::StateStore::state_absent(&cfg.state_file) {
+                    return Ok(Vec::new());
+                }
+                let store = kory_router::state::StateStore::open_readonly(
+                    &cfg.state_file,
+                    cfg.retention(),
+                )?;
+                let children = store.delegate_children(
+                    &parents,
+                    &kory_router::state::DelegateLogs {
+                        recent: Some(recent),
+                        whole,
+                        live_only,
+                    },
+                )?;
+                let envelope = serde_json::to_vec(&serde_json::json!({
+                    "version": kory_router::state::STATE_QUERY_VERSION,
+                    "command": "delegates",
+                    "data": { "children": children },
+                }))?;
+                parse_delegates(&envelope)
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("kory state-query timed out"))??
     }
 
-    /// Every account router-acp routes to, from its sanitized `account-status` reader (labels,
-    /// providers and availability only; it never prints a credential).
     pub async fn accounts(&self, timeout: Duration) -> Result<Vec<RouterAccount>> {
-        parse_accounts(&self.run(&["account-status"], &[], timeout).await?)
+        let config_path = self.config.clone();
+        let explicit = self.explicit;
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || -> Result<Vec<RouterAccount>> {
+                let cfg = load_router_config(&config_path, explicit)?;
+                let status = serde_json::to_vec(&kory_router::account_usage::status(&cfg))?;
+                parse_accounts(&status)
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("kory account-status timed out"))??
     }
 
-    /// The account (router agent, e.g. `claude@<id>`) a router session is routed to now.
     pub async fn session_agent(
         &self,
         session_id: &str,
         timeout: Duration,
     ) -> Result<Option<String>> {
-        let output = self
-            .run(
-                &["state-query"],
-                &["v1", "session", "--session", session_id],
-                timeout,
-            )
-            .await?;
-        parse_session_agent(&output)
-    }
-
-    /// `router-acp <command> --config <config> <rest>`, its stdout when it succeeds.
-    async fn run(
-        &self,
-        command_args: &[&str],
-        rest: &[&str],
-        timeout: Duration,
-    ) -> Result<Vec<u8>> {
-        let mut command = tokio::process::Command::new(&self.binary);
-        command
-            .args(command_args)
-            .arg("--config")
-            .arg(&self.config)
-            .args(rest)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        crate::subprocess::configure_subprocess(&mut command);
-        let name = command_args.first().copied().unwrap_or("command");
-        let output = tokio::time::timeout(timeout, command.output())
-            .await
-            .map_err(|_| anyhow::anyhow!("router-acp {name} timed out"))??;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let reason = stderr.trim().lines().last().unwrap_or("no error output");
-            anyhow::bail!("router-acp {name} failed: {reason}");
-        }
-        Ok(output.stdout)
+        let config_path = self.config.clone();
+        let explicit = self.explicit;
+        let session_id = session_id.to_string();
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                let cfg = load_router_config(&config_path, explicit)?;
+                if kory_router::state::StateStore::state_absent(&cfg.state_file) {
+                    return Ok(None);
+                }
+                let store = kory_router::state::StateStore::open_readonly(
+                    &cfg.state_file,
+                    cfg.retention(),
+                )?;
+                Ok(store
+                    .session_metadata(&session_id)
+                    .map(|record| record.session.agent)
+                    .filter(|agent| !agent.is_empty()))
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("kory state-query timed out"))??
     }
 }
 
-/// One account from `router-acp account-status`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouterAccount {
-    /// The router agent name, e.g. `claude@<id>`.
     pub id: String,
     pub provider: String,
-    /// The account's sign-in label (its email), or its id when it has none.
     pub label: String,
     pub state: AccountState,
     pub usage: Option<AccountUsage>,
@@ -210,19 +252,13 @@ pub struct RouterAccount {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountUsage {
     pub percent: i64,
-    /// The selected window's consumption ceiling when capacity is reserved.
     pub max_percent: Option<f64>,
 }
 
-/// Whether an account is signed in, and whether the router can use it now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountState {
-    /// Signed in and routable.
     Available,
-    /// Signed in (`authState` "authenticated"), but the router is not routing to it now: a
-    /// usage limit, a reserve or a cordon.
     Paused,
-    /// Authentication failed, or neither authentication nor routability is confirmed.
     SignedOut,
 }
 
@@ -280,8 +316,6 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
             } else {
                 AccountState::Paused
             };
-            // Use the router's normalized windows, excluding model-scoped and spend caps.
-            // For multiple pools, show the most consumed window of the preferred kind.
             let usage = account.usage.as_ref().and_then(|usage| {
                 let window = usage
                     .windows
@@ -318,8 +352,6 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
                 .provider
                 .unwrap_or_else(|| account.id.split('@').next().unwrap_or_default().to_string());
             RouterAccount {
-                // Older router-acp builds name the Gemini provider `antigravity`; the id keeps
-                // the router's spelling so it still matches the session's routed agent.
                 provider: if provider == "antigravity" {
                     "gemini".to_string()
                 } else {
@@ -340,7 +372,7 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
 pub fn parse_session_agent(json: &[u8]) -> Result<Option<String>> {
     let value: serde_json::Value = serde_json::from_slice(json)?;
     if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
-        anyhow::bail!("unexpected router-acp state-query session reply");
+        anyhow::bail!("unexpected kory state-query session reply");
     }
     Ok(value
         .pointer("/data/session/agent")
@@ -348,14 +380,10 @@ pub fn parse_session_agent(json: &[u8]) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
-/// How much of each delegate's log a `delegates` read returns.
 #[derive(Debug, Clone, Default)]
 pub struct DelegateLogs {
-    /// Newest entries per delegate; its task is always included.
     pub recent: usize,
-    /// Delegates whose log is returned whole.
     pub whole: Vec<String>,
-    /// Leaves out delegates a later session replaced.
     pub live_only: bool,
 }
 
@@ -371,12 +399,8 @@ pub struct RouterDelegate {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub has_response: bool,
-    /// The planner work this delegate runs, when router-acp's planner started it.
     #[serde(default)]
     pub work_id: Option<String>,
-    /// A planner worker's lifecycle from router-acp's durable work record: `running`
-    /// while its attempt is open, else the work's status (`review-pending`, `finished`,
-    /// `interrupted`, ...), or `ended` for a session a later one replaced.
     #[serde(default)]
     pub state: Option<String>,
     pub routing: Option<serde_json::Value>,
@@ -385,7 +409,6 @@ pub struct RouterDelegate {
 }
 
 impl RouterDelegate {
-    /// The router session that delegated this one.
     pub fn parent_id(&self) -> Option<&str> {
         self.routing
             .as_ref()
@@ -395,7 +418,6 @@ impl RouterDelegate {
     }
 }
 
-/// router-acp names a delegate session `<parent router id>::delegate-<downstream id>`.
 pub const DELEGATE_ID_SEPARATOR: &str = "::delegate-";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -425,7 +447,7 @@ pub fn parse_delegates(json: &[u8]) -> Result<Vec<RouterDelegate>> {
     let envelope: StateQueryEnvelope = serde_json::from_slice(json)?;
     if envelope.version != 1 || envelope.command != "delegates" {
         anyhow::bail!(
-            "unexpected router-acp state-query reply: version {} {}",
+            "unexpected kory state-query reply: version {} {}",
             envelope.version,
             envelope.command
         );
@@ -433,27 +455,28 @@ pub fn parse_delegates(json: &[u8]) -> Result<Vec<RouterDelegate>> {
     Ok(envelope.data.children)
 }
 
-/// The router-acp binary goose would serve, or why it cannot be found.
-pub fn router_binary() -> Result<PathBuf> {
-    SearchPaths::builder().with_npm().resolve(ROUTER_ACP_BINARY)
+fn current_kory_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kory"))
 }
 
-/// A one-prompt router session for a completion the host runs on the user's seats rather
-/// than as an agent turn. `config` is served as-is, so a project overlay
-/// (`.router-acp/router.yaml`) still layers onto the user's accounts. Chat mode rejects every
-/// tool permission request, and a `candidate` pins `router.candidate` before the prompt.
 pub async fn connect_completion_session(
     work_dir: PathBuf,
     config: PathBuf,
     candidate: Option<String>,
 ) -> Result<AcpProvider> {
+    let shared = build_in_process_shared(config, true, work_dir.clone()).await?;
+    let (server_chan, client_chan) = agent_client_protocol::Channel::duplex();
+    tokio::spawn(async move {
+        if let Err(err) = kory_router::session::serve_shared(shared, server_chan).await {
+            if !kory_router::transport::is_disconnect(&err) {
+                tracing::warn!(%err, "in-process kory completion router exited with error");
+            }
+        }
+    });
+
     let provider_config = AcpProviderConfig {
-        command: router_binary()?,
-        args: vec![
-            "serve".to_string(),
-            "--config".to_string(),
-            config.display().to_string(),
-        ],
+        command: current_kory_exe(),
+        args: vec![],
         env: vec![],
         env_remove: vec![],
         work_dir,
@@ -464,67 +487,108 @@ pub async fn connect_completion_session(
             .unwrap_or_default(),
         model_config_option_id: None,
         mode_mapping: HashMap::new(),
-        // A one-shot completion runs no commands.
         terminal: false,
         notification_callback: None,
     };
-    AcpProvider::connect(
-        ROUTER_ACP_PROVIDER_NAME.to_string(),
+    AcpProvider::connect_with_transport(
+        KORY_PROVIDER_NAME.to_string(),
         crate::config::GooseMode::Chat,
         provider_config,
+        client_chan,
     )
     .await
 }
 
-impl RouterAcpProvider {
-    fn create(
+fn create_in_process(
+    provider_name: &'static str,
+    extensions: Vec<crate::config::ExtensionConfig>,
+    working_dir: PathBuf,
+    use_default_model: bool,
+) -> BoxFuture<'static, Result<AcpProvider>> {
+    Box::pin(async move {
+        let config = Config::global();
+        let RouterStateSource {
+            config: router_config,
+            explicit,
+        } = RouterStateSource::configured_for(&working_dir)?;
+        let goose_mode = config.resolve_goose_mode()?;
+        let model = if use_default_model {
+            ACP_CURRENT_MODEL.to_string()
+        } else {
+            let configured = configured_model_for_provider(config, provider_name);
+            if configured == ACP_CURRENT_MODEL && provider_name == KORY_PROVIDER_NAME {
+                configured_model_for_provider(config, ROUTER_ACP_PROVIDER_NAME)
+            } else {
+                configured
+            }
+        };
+
+        let session_config_options = if model == ACP_CURRENT_MODEL || model == "default" {
+            vec![]
+        } else {
+            vec![("model".to_string(), model)]
+        };
+
+        let shared = build_in_process_shared(router_config, explicit, working_dir.clone()).await?;
+        let (server_chan, client_chan) = agent_client_protocol::Channel::duplex();
+        tokio::spawn(async move {
+            if let Err(err) = kory_router::session::serve_shared(shared, server_chan).await {
+                if !kory_router::transport::is_disconnect(&err) {
+                    tracing::warn!(%err, "in-process kory router exited with error");
+                }
+            }
+        });
+
+        let provider_config = AcpProviderConfig {
+            command: current_kory_exe(),
+            args: vec![],
+            env: vec![],
+            env_remove: vec![],
+            work_dir: working_dir,
+            mcp_servers: extension_configs_to_mcp_servers(&extensions),
+            session_mode_id: None,
+            session_config_options,
+            model_config_option_id: Some("model".to_string()),
+            mode_mapping: HashMap::new(),
+            terminal: true,
+            notification_callback: None,
+        };
+
+        AcpProvider::connect_with_transport(
+            provider_name.to_string(),
+            goose_mode,
+            provider_config,
+            client_chan,
+        )
+        .await
+    })
+}
+
+impl ProviderDef for KoryProvider {
+    type Provider = AcpProvider;
+    const SESSION_BOUND: bool = true;
+    const RUNS_OWN_TOOL_LOOP: bool = true;
+
+    fn from_env(
+        extensions: Vec<crate::config::ExtensionConfig>,
+        tls_config: Option<crate::providers::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<AcpProvider>> {
+        Self::from_env_with_working_dir(extensions, current_working_dir(), tls_config)
+    }
+
+    fn from_env_with_working_dir(
         extensions: Vec<crate::config::ExtensionConfig>,
         working_dir: PathBuf,
-        use_default_model: bool,
+        _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        Box::pin(async move {
-            let config = Config::global();
-            let RouterStateSource {
-                binary: resolved_command,
-                config: router_config,
-            } = RouterStateSource::configured_for(&working_dir)?;
-            let goose_mode = config.resolve_goose_mode()?;
-            let model = if use_default_model {
-                ACP_CURRENT_MODEL.to_string()
-            } else {
-                configured_model_for_provider(config, ROUTER_ACP_PROVIDER_NAME)
-            };
+        create_in_process(KORY_PROVIDER_NAME, extensions, working_dir, false)
+    }
 
-            let session_config_options = if model == ACP_CURRENT_MODEL {
-                vec![]
-            } else {
-                vec![("model".to_string(), model)]
-            };
-
-            let provider_config = AcpProviderConfig {
-                command: resolved_command,
-                args: vec![
-                    "serve".to_string(),
-                    "--config".to_string(),
-                    router_config.display().to_string(),
-                ],
-                env: vec![],
-                env_remove: vec![],
-                work_dir: working_dir,
-                mcp_servers: extension_configs_to_mcp_servers(&extensions),
-                session_mode_id: None,
-                session_config_options,
-                model_config_option_id: Some("model".to_string()),
-                mode_mapping: HashMap::new(),
-                // The session hosts the agent's terminals, so router-acp offers its
-                // `background_start` and every background command has a visible lifecycle.
-                terminal: true,
-                notification_callback: None,
-            };
-
-            let metadata = Self::metadata();
-            AcpProvider::connect(metadata.name, goose_mode, provider_config).await
-        })
+    fn from_env_with_default_model(
+        extensions: Vec<crate::config::ExtensionConfig>,
+        _tls_config: Option<crate::providers::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<AcpProvider>> {
+        create_in_process(KORY_PROVIDER_NAME, extensions, current_working_dir(), true)
     }
 }
 
@@ -545,14 +609,19 @@ impl ProviderDef for RouterAcpProvider {
         working_dir: PathBuf,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        Self::create(extensions, working_dir, false)
+        create_in_process(ROUTER_ACP_PROVIDER_NAME, extensions, working_dir, false)
     }
 
     fn from_env_with_default_model(
         extensions: Vec<crate::config::ExtensionConfig>,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        Self::create(extensions, current_working_dir(), true)
+        create_in_process(
+            ROUTER_ACP_PROVIDER_NAME,
+            extensions,
+            current_working_dir(),
+            true,
+        )
     }
 }
 
@@ -562,7 +631,6 @@ mod tests {
 
     #[test]
     fn account_status_preserves_authentication_and_routing_evidence() {
-        // The shape `router-acp account-status` printed on 2026-11-19 (labels replaced).
         let reply = br#"{"revision":"r","accounts":[
             {"id":"claude@a","provider":"claude","label":"a@example.com","plan":"Personal Max","authState":"authenticated","credentialPresent":true,"priority":1,"routing":{"available":true,"reason":null,"resetsAt":null}},
             {"id":"claude@w","provider":"claude","label":"w@example.com","authState":"authenticated","routing":{"available":false,"reason":"capacity","resetsAt":"2026-11-25T04:00:00.377938+00:00"}},
@@ -628,8 +696,6 @@ mod tests {
 
     #[test]
     fn session_agent_comes_from_a_v1_session_envelope() {
-        // The shape `router-acp state-query v1 session --session <id>` printed for a live
-        // planner parent on 2026-11-19 (trimmed).
         let reply = br#"{"version":1,"command":"session","data":{"session":{"router_session_id":"rtr-1","agent":"claude@a","model":"claude-opus-5-5","routing":{"candidate":"claude@a/claude-opus-5-5"}}}}"#;
         assert_eq!(
             parse_session_agent(reply).unwrap().as_deref(),
@@ -654,31 +720,50 @@ mod tests {
         assert!(parse_delegates(other).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn router_config_uses_native_discovery_and_forwards_explicit_overrides() {
-        use std::os::unix::fs::PermissionsExt;
-        let _guard = env_lock::lock_env([(ROUTER_ACP_CONFIG_KEY, None::<&str>)]);
+    #[serial_test::serial]
+    fn router_config_uses_in_process_discovery_and_legacy_fallbacks() {
         let directory = tempfile::tempdir().unwrap();
+        let home_str = directory.path().to_string_lossy().to_string();
+        let _guard = env_lock::lock_env([
+            ("HOME", Some(home_str.as_str())),
+            (KORY_ROUTER_CONFIG_KEY, None::<&str>),
+            (LEGACY_ROUTER_CONFIG_KEY, None::<&str>),
+        ]);
         let config = Config::new(directory.path().join("config.yaml"), "test").unwrap();
-        let binary = directory.path().join("router-acp");
         let cwd = directory.path().join("project");
-        std::fs::create_dir(&cwd).unwrap();
-        std::fs::write(&binary, "#!/bin/sh\n[ \"$1\" = config-path ] && [ \"$2\" = --cwd ] || exit 1\nif [ \"$4\" = --config ]; then printf '%s/explicit.yaml\\n' \"$3\"; else printf '%s/.router-acp/router.yaml\\n' \"$3\"; fi\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+
+        let (default_path, explicit) = resolve_router_config(&config, &cwd).unwrap();
         assert_eq!(
-            router_config_path(&config, &binary, &cwd).unwrap(),
+            default_path,
+            directory.path().join(".config/kory/router.yaml")
+        );
+        assert!(!explicit);
+
+        std::fs::create_dir_all(cwd.join(".router-acp")).unwrap();
+        std::fs::write(cwd.join(".router-acp/router.yaml"), "{}\n").unwrap();
+        assert_eq!(
+            resolve_router_config(&config, &cwd).unwrap().0,
             cwd.join(".router-acp/router.yaml")
         );
 
-        config
-            .set_param(ROUTER_ACP_CONFIG_KEY, "~/routers/kory.yaml")
-            .unwrap();
+        std::fs::create_dir_all(cwd.join(".kory")).unwrap();
+        std::fs::write(cwd.join(".kory/router.yaml"), "{}\n").unwrap();
         assert_eq!(
-            router_config_path(&config, &binary, &cwd).unwrap(),
-            cwd.join("explicit.yaml")
+            resolve_router_config(&config, &cwd).unwrap().0,
+            cwd.join(".kory/router.yaml")
         );
-        std::fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
-        assert!(router_config_path(&config, &binary, &cwd).is_err());
+
+        let override_file = directory.path().join("custom.yaml");
+        config
+            .set_param(
+                LEGACY_ROUTER_CONFIG_KEY,
+                override_file.display().to_string(),
+            )
+            .unwrap();
+        let (resolved, explicit) = resolve_router_config(&config, &cwd).unwrap();
+        assert_eq!(resolved, override_file);
+        assert!(explicit);
     }
 }

@@ -1,15 +1,15 @@
-//! Progress while an ACP agent answers `initialize`. router-acp holds its `initialize` reply
+//! Progress while an ACP agent answers `initialize`. Kory holds its `initialize` reply
 //! until every provider adapter it starts has been probed (up to its `probe_timeout_ms`, two
 //! minutes by default), and a slow adapter used to leave the session on a blank screen for that
 //! whole time. After [`WARN_AFTER`] the session is told it is still starting, and why when the
-//! agent's stderr names a cause. Failed verification is reported when observed; elapsed time
+//! router or agent stderr names a cause. Failed verification is reported when observed; elapsed time
 //! alone does not establish that an adapter failed.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const WARN_AFTER: Duration = Duration::from_secs(10);
-/// router-acp's default `probe_timeout_ms`.
+/// Kory's default `probe_timeout_ms`.
 pub const FAIL_AFTER: Duration = Duration::from_secs(120);
 /// How often the waiting message is refreshed.
 pub const TICK: Duration = Duration::from_secs(5);
@@ -52,6 +52,14 @@ pub(crate) fn observe_stderr(line: &str) {
     CAUSES.lock().unwrap().observe(line);
 }
 
+pub(crate) fn observe_target_started(target: &str) {
+    CAUSES.lock().unwrap().record_started(target);
+}
+
+pub(crate) fn observe_target_failed(target: &str) {
+    CAUSES.lock().unwrap().record_failed(target);
+}
+
 pub(crate) fn snapshot() -> Causes {
     CAUSES.lock().unwrap().clone()
 }
@@ -61,14 +69,23 @@ pub(crate) fn reset() {
     *CAUSES.lock().unwrap() = Causes::new();
 }
 
+fn display_agent(agent: &str) -> &str {
+    if agent == "router-acp" {
+        "kory"
+    } else {
+        agent
+    }
+}
+
 pub(crate) fn completion<T, E>(
     agent: &str,
     elapsed: Duration,
     reply: &Result<Result<T, E>, tokio::sync::oneshot::error::RecvError>,
 ) -> Progress {
+    let agent = display_agent(agent);
     let seconds = elapsed.as_secs();
     match reply {
-        Ok(Ok(_)) => Progress::Done(format!("{agent} started after {seconds}s")),
+        Ok(Ok(_)) => Progress::Done(format!("{agent} started in {seconds}s")),
         Ok(Err(_)) => Progress::Failed(format!("{agent} initialization failed after {seconds}s")),
         Err(_) => Progress::Failed(format!(
             "{agent} initialization was cancelled after {seconds}s"
@@ -93,18 +110,27 @@ impl Causes {
         }
     }
 
+    fn record_started(&mut self, target: &str) {
+        if !target.is_empty() && !self.started.iter().any(|s| s == target) {
+            self.started.push(target.to_string());
+        }
+    }
+
+    fn record_failed(&mut self, target: &str) {
+        if !target.is_empty() && !self.failed.iter().any(|f| f == target) {
+            self.failed.push(target.to_string());
+        }
+    }
+
     fn observe(&mut self, raw: &str) {
         let line = strip_ansi(raw);
         let Some(target) = field(&line, "target") else {
             return;
         };
-        let target = target.to_string();
         if line.contains("failed verification") {
-            if !self.failed.contains(&target) {
-                self.failed.push(target);
-            }
-        } else if line.contains("interposing adapter") && !self.started.contains(&target) {
-            self.started.push(target);
+            self.record_failed(target);
+        } else if line.contains("interposing adapter") {
+            self.record_started(target);
         }
     }
 }
@@ -114,6 +140,7 @@ pub fn message(agent: &str, elapsed: Duration, causes: &Causes) -> Option<Progre
     if elapsed < WARN_AFTER {
         return None;
     }
+    let agent = display_agent(agent);
     let seconds = elapsed.as_secs();
     if !causes.failed.is_empty() {
         return Some(Progress::Failed(format!(

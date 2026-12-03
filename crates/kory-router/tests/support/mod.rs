@@ -26,7 +26,7 @@ pub fn stop_router(child: &mut tokio::process::Child) {
 /// credential stores (`cargo test` run by a router-spawned agent).
 #[allow(dead_code)]
 pub fn router_command() -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_router-acp"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"));
     for name in [
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",

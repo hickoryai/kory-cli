@@ -36,7 +36,7 @@ impl Fixture {
     }
 
     fn command(&self, verb: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_router-acp"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kory-router-test-cli"));
         command
             .arg(verb)
             .env_clear()

@@ -1353,7 +1353,7 @@ async fn reject_pinned_rewrite(
         &state.shared,
         &active.parent_router_sid,
         format!(
-            "router-acp · {} rejected by the provider (HTTP {}): {detail}{tail}",
+            "kory · {} rejected by the provider (HTTP {}): {detail}{tail}",
             active.candidate,
             status.as_u16(),
         ),
@@ -1490,7 +1490,7 @@ fn start_request_record(
         &LogEntry {
             kind: "llm_request".to_string(),
             role: "router".to_string(),
-            summary: format!("router-acp · LLM request → {model_id} — {reason}"),
+            summary: format!("kory · LLM request → {model_id} — {reason}"),
             detail: Some(json!({
                 "request_id": request_id,
                 "event": event,

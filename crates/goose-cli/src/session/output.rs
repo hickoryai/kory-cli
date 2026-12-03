@@ -36,13 +36,31 @@ struct Capture {
     line_start: bool,
 }
 
+struct LiveGroup {
+    id: String,
+    kind: super::history_groups::GroupKind,
+    items: Vec<super::history_groups::GroupItem>,
+    capture_offset: Option<usize>,
+}
+
 thread_local! {
     static CAPTURED: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    static LIVE_GROUP: RefCell<Option<LiveGroup>> = const { RefCell::new(None) };
+    static REPLY_OPEN: RefCell<bool> = const { RefCell::new(false) };
 }
 
 /// Whether what this module last wrote to stdout ended its line, so a tool-call line can
 /// start on a line of its own after streamed text that did not.
 static LINE_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+macro_rules! out {
+    ($($arg:tt)*) => { emit(format_args!($($arg)*)) };
+}
+
+macro_rules! outln {
+    () => { emit(format_args!("\n")) };
+    ($($arg:tt)*) => { emit(format_args!("{}\n", format_args!($($arg)*))) };
+}
 
 /// Runs `render` with everything this module prints collected into a string instead of
 /// written to stdout, so output can be handed to something that owns the terminal (the
@@ -60,11 +78,162 @@ pub fn capture_output_after(line_start: bool, render: impl FnOnce()) -> String {
             line_start,
         }))
     });
+    let outer_group = LIVE_GROUP.with(|g| g.replace(None));
+    let outer_reply = REPLY_OPEN.with(|r| r.replace(false));
     render();
+    finish_live_history_group();
+    REPLY_OPEN.with(|r| *r.borrow_mut() = outer_reply);
+    LIVE_GROUP.with(|g| *g.borrow_mut() = outer_group);
     CAPTURED
         .with(|captured| captured.replace(outer))
         .map(|capture| capture.text)
         .unwrap_or_default()
+}
+
+fn current_capture_offset() -> Option<usize> {
+    CAPTURED.with(|captured| captured.borrow().as_ref().map(|c| c.text.len()))
+}
+
+fn truncate_capture_to(offset: usize) {
+    CAPTURED.with(|captured| {
+        if let Some(capture) = captured.borrow_mut().as_mut() {
+            if offset <= capture.text.len() {
+                capture.text.truncate(offset);
+            }
+        }
+    });
+}
+
+fn set_reply_open(open: bool) {
+    REPLY_OPEN.with(|r| *r.borrow_mut() = open);
+}
+
+fn take_or_set_reply_open() -> bool {
+    REPLY_OPEN.with(|r| std::mem::replace(&mut *r.borrow_mut(), true))
+}
+
+pub fn finish_live_history_group() {
+    let group = LIVE_GROUP.with(|g| g.borrow_mut().take());
+    let Some(mut group) = group else {
+        return;
+    };
+    let mut changed = false;
+    for item in &mut group.items {
+        if item.status == super::tool_calls::CallStatus::Running {
+            item.status = super::tool_calls::CallStatus::Done;
+            changed = true;
+        }
+    }
+    if changed {
+        redraw_group_in_place(&group);
+    }
+}
+
+fn redraw_group_in_place(group: &LiveGroup) {
+    let mark = super::child_sessions::tool_call_mark(&group.id);
+    let line =
+        super::history_groups::render_group_line(group.kind, &group.items, None, terminal_width());
+    if is_capturing() {
+        if let Some(offset) = group.capture_offset {
+            truncate_capture_to(offset);
+        }
+        if !at_line_start() {
+            outln!();
+        }
+        outln!("{mark}{line}");
+    } else if std::io::stdout().is_terminal() {
+        out!("\x1b[1A\r\x1b[2K{mark}{line}\n");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn emit_tool_group_item(
+    id: &str,
+    kind: super::history_groups::GroupKind,
+    detail: String,
+    initial_status: super::tool_calls::CallStatus,
+) {
+    set_reply_open(false);
+    let item = super::history_groups::GroupItem {
+        id: id.to_string(),
+        detail,
+        status: initial_status,
+    };
+
+    let coalesced = LIVE_GROUP.with(|g| {
+        let mut borrow = g.borrow_mut();
+        if let Some(existing) = borrow.as_mut() {
+            if existing.kind == kind
+                && kind.coalesces_consecutive()
+                && (is_capturing() || std::io::stdout().is_terminal())
+            {
+                existing.items.push(item.clone());
+                return Some((
+                    existing.id.clone(),
+                    existing.kind,
+                    existing.items.clone(),
+                    existing.capture_offset,
+                ));
+            }
+        }
+        None
+    });
+
+    if let Some((gid, gkind, items, capture_offset)) = coalesced {
+        let temp = LiveGroup {
+            id: gid,
+            kind: gkind,
+            items,
+            capture_offset,
+        };
+        redraw_group_in_place(&temp);
+        return;
+    }
+
+    finish_live_history_group();
+    if !at_line_start() {
+        outln!();
+    }
+    let capture_offset = current_capture_offset();
+    let items = vec![item];
+    let mark = super::child_sessions::tool_call_mark(id);
+    let line = super::history_groups::render_group_line(kind, &items, None, terminal_width());
+    outln!("{mark}{line}");
+    LIVE_GROUP.with(|g| {
+        *g.borrow_mut() = Some(LiveGroup {
+            id: id.to_string(),
+            kind,
+            items,
+            capture_offset,
+        });
+    });
+}
+
+fn update_live_group_status(id: &str, status: super::tool_calls::CallStatus) {
+    let updated = LIVE_GROUP.with(|g| {
+        let mut borrow = g.borrow_mut();
+        let existing = borrow.as_mut()?;
+        let found = existing.items.iter_mut().find(|i| i.id == id)?;
+        if found.status == status {
+            return None;
+        }
+        found.status = status;
+        Some((
+            existing.id.clone(),
+            existing.kind,
+            existing.items.clone(),
+            existing.capture_offset,
+        ))
+    });
+    if let Some((gid, gkind, items, capture_offset)) = updated {
+        let temp = LiveGroup {
+            id: gid,
+            kind: gkind,
+            items,
+            capture_offset,
+        };
+        redraw_group_in_place(&temp);
+    }
 }
 
 fn is_capturing() -> bool {
@@ -109,28 +278,37 @@ fn emit(args: std::fmt::Arguments<'_>) {
     }
 }
 
-macro_rules! out {
-    ($($arg:tt)*) => { emit(format_args!($($arg)*)) };
-}
-
-macro_rules! outln {
-    () => { emit(format_args!("\n")) };
-    ($($arg:tt)*) => { emit(format_args!("{}\n", format_args!($($arg)*))) };
-}
-
 fn accent<T: Display>(value: T) -> StyledObject<T> {
     style(value).cyan()
 }
 
 /// The sapling's leaf green (the seedling's `l` pixels).
 const SAPLING_GREEN: (u8, u8, u8) = (129, 199, 132);
+const KORY_YELLOW: (u8, u8, u8) = (230, 180, 80);
+const KORY_RED: (u8, u8, u8) = (229, 72, 77);
 
-/// `text` in the sapling's green: what is working, selected or being written.
+/// `text` in the sapling's green: what is working, selected or completed.
 pub fn sapling_green(text: impl Display) -> String {
     if !console::colors_enabled() {
         return text.to_string();
     }
     let (r, g, b) = SAPLING_GREEN;
+    format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[39m")
+}
+
+pub fn kory_yellow(text: impl Display) -> String {
+    if !console::colors_enabled() {
+        return text.to_string();
+    }
+    let (r, g, b) = KORY_YELLOW;
+    format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[39m")
+}
+
+pub fn kory_red(text: impl Display) -> String {
+    if !console::colors_enabled() {
+        return text.to_string();
+    }
+    let (r, g, b) = KORY_RED;
     format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[39m")
 }
 
@@ -431,8 +609,10 @@ pub fn render_message(message: &Message, debug: bool) {
             MessageContent::Text(text) => {
                 let mut buffer = MarkdownBuffer::new();
                 let shown = text.text.trim_start_matches(['\n', '\r']);
+                set_reply_open(false);
                 render_reply_text(shown, &mut buffer, theme);
                 flush_markdown_buffer(&mut buffer, theme);
+                set_reply_open(false);
             }
             MessageContent::ToolRequest(req) => render_tool_request(req, theme, debug),
             MessageContent::ToolResponse(resp) => render_tool_response(resp, debug),
@@ -474,6 +654,8 @@ pub fn render_message(message: &Message, debug: bool) {
     if reached_output_token_limit(&message) {
         render_output_token_limit_warning();
     }
+    finish_live_history_group();
+    set_reply_open(false);
     let _ = std::io::stdout().flush();
 }
 
@@ -519,6 +701,7 @@ pub fn render_message_streaming(
             MessageContent::Text(_) | MessageContent::SystemNotification(_)
         ) {
             thinking.in_reply = false;
+            set_reply_open(false);
         }
 
         match content {
@@ -633,6 +816,8 @@ pub fn render_transcript(entries: &[TranscriptEntry], debug: bool) -> String {
             thinking.close();
             thinking.in_reply = false;
             flush_markdown_buffer(buffer, theme);
+            finish_live_history_group();
+            set_reply_open(false);
         };
         for entry in entries {
             match entry {
@@ -692,25 +877,23 @@ fn transcript_message(message: &Message) -> Message {
     message
 }
 
-/// A submitted prompt as the transcript keeps it: `›` and its first line, the rest indented.
+/// A submitted prompt as the transcript keeps it: `💬` and its first line, the rest indented.
 /// It always starts a line of its own, even after output that did not end its line.
 pub(super) fn print_submitted(text: &str) {
     if text.trim().is_empty() {
         return;
     }
+    finish_live_history_group();
+    set_reply_open(false);
     if !at_line_start() {
         outln!();
     }
     let mut lines = text.trim_matches(['\n', '\r']).lines();
     if let Some(first) = lines.next() {
-        outln!(
-            "{} {}",
-            style(sapling_green("›")).bold(),
-            sanitize_terminal_line(first)
-        );
+        outln!("💬 {}", sanitize_terminal_line(first));
     }
     for line in lines {
-        outln!("  {}", sanitize_terminal_line(line));
+        outln!("   {}", sanitize_terminal_line(line));
     }
 }
 
@@ -758,10 +941,33 @@ pub fn flush_markdown_buffer(buffer: &mut MarkdownBuffer, theme: Theme) {
     let remaining = buffer.flush();
     let body = remaining.trim_end_matches(['\n', '\r']);
     if !body.is_empty() {
-        print_markdown(&format!("{body}\n"), theme);
+        emit_reply_markdown(&format!("{body}\n"), theme);
     } else if !remaining.is_empty() && !at_line_start() {
         outln!();
     }
+}
+
+fn emit_reply_markdown(content: &str, theme: Theme) {
+    finish_live_history_group();
+    if !take_or_set_reply_open() {
+        if !at_line_start() {
+            outln!();
+        }
+        let prefix = super::history_groups::reply_prefix_key(content);
+        let mark_id = if prefix.is_empty() {
+            super::history_groups::reply_id_from_text(content)
+        } else {
+            format!("reply-prefix-{prefix}")
+        };
+        let mark = super::child_sessions::tool_call_mark(&mark_id);
+        let trimmed = content.trim_start();
+        if trimmed.starts_with('|') || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            outln!("{mark}🌱");
+        } else {
+            out!("{mark}🌱 ");
+        }
+    }
+    print_markdown(content, theme);
 }
 
 pub fn flush_markdown_buffer_current_theme(buffer: &mut MarkdownBuffer) {
@@ -797,93 +1003,105 @@ fn thinking_enabled(config: &Config) -> bool {
     std::env::var_os("GOOSE_CLI_SHOW_THINKING").is_some()
         || config
             .get_param::<bool>("GOOSE_CLI_SHOW_THINKING")
-            .unwrap_or(false)
+            .unwrap_or(true)
 }
 
 fn should_show_thinking() -> bool {
     thinking_enabled(Config::global()) && std::io::stdout().is_terminal()
 }
 
-/// Where a thinking block's lines start, under the text after its `  ▸ `.
-const THINKING_INDENT: usize = 4;
-const THINKING_LABEL: &str = "Thinking:";
-
-/// One thinking block as it streams: `  ▸ Thinking: ` and gray prose wrapped at the terminal's
-/// edge under a hanging indent, with no blank line above, below or inside it.
-///
-/// Every word carries its own color. Styling a whole chunk would put line ends inside one
-/// color span, and the printer, which splits output at line ends, would then show the words
-/// after the split in white.
 #[derive(Default)]
 pub struct ThinkingBlock {
     open: bool,
-    column: usize,
+    started_at: Option<std::time::Instant>,
+    last_paint: Option<std::time::Instant>,
     width: Option<usize>,
-    word: String,
-    space_before_word: bool,
-    break_before_word: bool,
+    raw_text: String,
+    live_drawn: bool,
+    capture_offset: Option<usize>,
     /// Reply text is in progress, so its blank lines separate paragraphs.
     in_reply: bool,
 }
 
 impl ThinkingBlock {
     fn push(&mut self, text: &str, width: Option<usize>) {
-        self.width = width.map(|width| width.saturating_sub(1));
-        for character in text.chars() {
-            if character == '\n' || character == '\r' {
-                self.end_word();
-                self.break_before_word = self.open;
-                self.space_before_word = false;
-            } else if character.is_whitespace() {
-                self.end_word();
-                self.space_before_word = self.open && !self.break_before_word;
-            } else if !character.is_control() {
-                self.word.push(character);
-            }
-        }
-    }
-
-    fn end_word(&mut self) {
-        if self.word.is_empty() {
-            return;
-        }
-        let word = std::mem::take(&mut self.word);
-        let word_width = console::measure_text_width(&word);
+        self.width = width;
+        self.raw_text.push_str(text);
         if !self.open {
+            if self.raw_text.trim().is_empty() {
+                return;
+            }
+            finish_live_history_group();
+            set_reply_open(false);
             if !at_line_start() {
                 outln!();
             }
-            out!(
-                "{} {} ",
-                style("  ▸").dim(),
-                style(THINKING_LABEL).dim().italic()
-            );
-            self.column = THINKING_INDENT + THINKING_LABEL.len() + 1;
+            self.capture_offset = current_capture_offset();
+            self.started_at = Some(std::time::Instant::now());
             self.open = true;
         }
-        let spaced_width = word_width + usize::from(self.space_before_word);
-        let overflows = self
-            .width
-            .is_some_and(|width| self.column + spaced_width > width);
-        if self.break_before_word || (overflows && self.column > THINKING_INDENT) {
-            outln!();
-            out!("{}", " ".repeat(THINKING_INDENT));
-            self.column = THINKING_INDENT;
-        } else if self.space_before_word {
-            out!(" ");
-            self.column += 1;
+        if !is_capturing()
+            && std::io::stdout().is_terminal()
+            && self
+                .last_paint
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+        {
+            let items = [super::history_groups::GroupItem {
+                id: "thought-live".to_string(),
+                detail: self.raw_text.clone(),
+                status: super::tool_calls::CallStatus::Running,
+            }];
+            let mark = super::child_sessions::tool_call_mark("thought-live");
+            let line = super::history_groups::render_group_line(
+                super::history_groups::GroupKind::Thinking,
+                &items,
+                None,
+                self.width,
+            );
+            if !self.live_drawn {
+                outln!("{mark}{line}");
+                self.live_drawn = true;
+            } else {
+                out!("\x1b[1A\r\x1b[2K{mark}{line}\n");
+            }
+            self.last_paint = Some(std::time::Instant::now());
         }
-        out!("{}", style(word).dim());
-        self.column += word_width;
-        self.space_before_word = false;
-        self.break_before_word = false;
     }
 
-    /// Ends the block's last line. The next thinking text starts a new block.
+    /// Ends the thinking block with its final collapsed summary line.
     pub fn close(&mut self) {
-        self.end_word();
-        if self.open {
-            outln!();
+        if self.open && !self.raw_text.trim().is_empty() {
+            let elapsed = self.started_at.map(|s| s.elapsed());
+            let id = super::history_groups::thought_hash_id(&self.raw_text);
+            let items = [super::history_groups::GroupItem {
+                id: id.clone(),
+                detail: self.raw_text.clone(),
+                status: super::tool_calls::CallStatus::Done,
+            }];
+            let mark = super::child_sessions::tool_call_mark(&id);
+            let width = self.width.or_else(terminal_width);
+            let line = super::history_groups::render_group_line(
+                super::history_groups::GroupKind::Thinking,
+                &items,
+                elapsed,
+                width,
+            );
+            if is_capturing() {
+                if let Some(offset) = self.capture_offset {
+                    truncate_capture_to(offset);
+                }
+                if !at_line_start() {
+                    outln!();
+                }
+                outln!("{mark}{line}");
+            } else if self.live_drawn && std::io::stdout().is_terminal() {
+                out!("\x1b[1A\r\x1b[2K{mark}{line}\n");
+            } else {
+                if !at_line_start() {
+                    outln!();
+                }
+                outln!("{mark}{line}");
+            }
             let _ = std::io::stdout().flush();
         }
         *self = Self {
@@ -928,12 +1146,32 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
             let Some(summary) = tool_call_summary(call, debug) else {
                 return;
             };
-            print_marked_tool_call_line(&summary, Some(&req.id));
+            let acp_kind = req
+                .tool_meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose.acp.kind"))
+                .and_then(Value::as_str);
+            let (kind, detail) = super::history_groups::classify_tool_call(
+                acp_kind,
+                call.name.as_ref(),
+                call.arguments.as_ref(),
+                &summary,
+            );
+            emit_tool_group_item(
+                &req.id,
+                kind,
+                detail,
+                super::tool_calls::CallStatus::Running,
+            );
             if debug {
+                finish_live_history_group();
                 print_params(&call.arguments, 1, debug);
             }
         }
-        Err(e) => print_markdown(&e.to_string(), theme),
+        Err(e) => {
+            finish_live_history_group();
+            print_markdown(&e.to_string(), theme);
+        }
     }
 }
 
@@ -989,8 +1227,45 @@ fn first_line(text: &str) -> String {
     text.trim().lines().next().unwrap_or_default().to_string()
 }
 
+fn router_mcp_tool_label(name: &str) -> Option<String> {
+    let trimmed = name.strip_prefix("Tool: ").unwrap_or(name);
+    let trimmed = trimmed.strip_suffix(" mcp").unwrap_or(trimmed);
+    let (server, tool) = trimmed
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("mcp.")
+                .and_then(|rest| rest.split_once('.'))
+        })
+        .or_else(|| trimmed.split_once("__"))
+        .or_else(|| trimmed.split_once('/'))?;
+    if !matches!(
+        server,
+        "router-delegate" | "router-worker" | "kory-delegate" | "kory-worker"
+    ) {
+        return None;
+    }
+    let action = match tool {
+        "planner_workflow" => "planning".to_string(),
+        "delegate_task" => "delegating".to_string(),
+        "delegate_followup" => "follow-up".to_string(),
+        "delegate_await" => "awaiting".to_string(),
+        "delegate_result" => "result".to_string(),
+        "delegate_close" => "closing".to_string(),
+        "background_start" => "background".to_string(),
+        "worker_whoami" => "whoami".to_string(),
+        "worker_handoff" => "handoff".to_string(),
+        other => other.replace('_', " "),
+    };
+    Some(format!("kory · {action} → mcp"))
+}
+
 /// `tool extension` for an extension's tool, else the name (an ACP agent's call title).
 fn tool_display_name(name: &str) -> String {
+    if let Some(label) = router_mcp_tool_label(name) {
+        return label;
+    }
     let parts = ToolNameParts::from(name);
     match parts.extension_name {
         Some(extension_name) => format!(
@@ -1002,13 +1277,17 @@ fn tool_display_name(name: &str) -> String {
     }
 }
 
-/// `  ▸ summary`, cut to the terminal's width so it stays one row.
+/// Left-justified emoji-prefixed history line, cut to the terminal's width so it stays one row.
+#[cfg(test)]
 pub(super) fn tool_call_line(summary: &str, width: Option<usize>) -> String {
-    let line = format!("  ▸ {summary}");
-    match width {
-        Some(width) if width > 1 => console::truncate_str(&line, width - 1, "…").into_owned(),
-        _ => line,
-    }
+    let (kind, detail) = super::history_groups::classify_tool_call(None, summary, None, summary);
+    let items = [super::history_groups::GroupItem {
+        id: String::new(),
+        detail,
+        status: super::tool_calls::CallStatus::Done,
+    }];
+    let rendered = super::history_groups::render_group_line(kind, &items, None, width);
+    console::strip_ansi_codes(&rendered).into_owned()
 }
 
 /// One dim line on a line of its own: text streamed without a line end is ended first, so
@@ -1020,6 +1299,8 @@ fn print_tool_call_line(summary: &str) {
 /// Presentation only: append a boundary to the existing scrollback. Neither the
 /// stored conversation nor already-rendered transcript is cleared or replaced.
 fn print_context_boundary(label: &str) {
+    finish_live_history_group();
+    set_reply_open(false);
     if !at_line_start() {
         outln!();
     }
@@ -1056,26 +1337,89 @@ fn context_boundary_lines(label: &str, width: usize) -> Vec<String> {
 /// `print_tool_call_line` for call `id`: the line carries the relay's mark, so a click on it
 /// opens that call. The mark shows nothing and is on the line itself, captured or not.
 fn print_marked_tool_call_line(summary: &str, id: Option<&str>) {
+    finish_live_history_group();
+    set_reply_open(false);
     if !at_line_start() {
         outln!();
     }
     let mark = id
         .map(super::child_sessions::tool_call_mark)
         .unwrap_or_default();
-    outln!(
-        "{mark}{}",
-        style(tool_call_line(summary, terminal_width())).dim()
-    );
+    let (kind, detail) = super::history_groups::classify_tool_call(None, summary, None, summary);
+    let items = [super::history_groups::GroupItem {
+        id: id.unwrap_or_default().to_string(),
+        detail,
+        status: super::tool_calls::CallStatus::Done,
+    }];
+    let line = super::history_groups::render_group_line(kind, &items, None, terminal_width());
+    outln!("{mark}{line}");
 }
 
 /// A session status line (e.g. `◼ shutdown · …`), dim and on a line of its own like a tool
 /// call.
 pub fn print_status_line(line: &str) {
+    finish_live_history_group();
+    set_reply_open(false);
     if !at_line_start() {
         outln!();
     }
     outln!("{}", style(sanitize_terminal_line(line)).dim());
     let _ = std::io::stdout().flush();
+}
+
+/// Ensures subsequent output starts on a fresh line without inserting a blank line.
+pub fn ensure_line_start() {
+    if !at_line_start() {
+        outln!();
+    }
+}
+
+fn locale_thousands_separator() -> char {
+    let raw = std::env::var("LC_NUMERIC")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("LC_ALL").ok().filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+    let tag = raw
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if tag.ends_with("_ch") {
+        '\''
+    } else if matches!(
+        tag.split('_').next().unwrap_or_default(),
+        "de" | "es" | "it" | "nl" | "pt" | "da" | "tr" | "id" | "vi"
+    ) {
+        '.'
+    } else if matches!(
+        tag.split('_').next().unwrap_or_default(),
+        "fr" | "sv" | "fi" | "no" | "nb" | "nn" | "pl" | "cs" | "ru" | "uk"
+    ) {
+        ' '
+    } else {
+        ','
+    }
+}
+
+pub fn format_grouped_int(n: usize, sep: char) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Prints the left-justified turn indicator with elapsed duration and localized token count.
+pub fn print_turn_stopwatch(elapsed_str: &str, tokens: usize) {
+    let unit = if tokens == 1 { "token" } else { "tokens" };
+    let formatted = format_grouped_int(tokens, locale_thousands_separator());
+    print_status_line(&format!("⏳ {elapsed_str} ({formatted} {unit})"));
 }
 
 /// Where a turn stopped, in the transcript: `🕐 1h 30m (12:34am)`, how long it ran and when.
@@ -1114,18 +1458,25 @@ pub(super) fn external_message_lines(
     lines
 }
 
-fn print_external_message(message: &super::router_notices::ExternalMessage) {
+fn print_external_message(message: &super::router_notices::ExternalMessage, notice_id: &str) {
+    finish_live_history_group();
+    set_reply_open(false);
     if !at_line_start() {
         outln!();
     }
-    let mut lines = external_message_lines(message).into_iter();
-    if let Some(header) = lines.next() {
-        outln!("{}", style(header).magenta().bold());
-    }
-    for line in lines {
-        outln!("{}", style(line).magenta());
-    }
-    outln!();
+    let mark = super::child_sessions::tool_call_mark(notice_id);
+    let items = [super::history_groups::GroupItem {
+        id: message.sender.clone(),
+        detail: message.body.clone(),
+        status: super::tool_calls::CallStatus::Done,
+    }];
+    let line = super::history_groups::render_group_line(
+        super::history_groups::GroupKind::ExternalMessage,
+        &items,
+        None,
+        terminal_width(),
+    );
+    outln!("{mark}{line}");
     let _ = std::io::stdout().flush();
 }
 
@@ -1144,7 +1495,7 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
                         buffer.hold(&safe_content);
                     } else {
                         let line_end = if trailing > 0 { "\n" } else { "" };
-                        print_markdown(&format!("{body}{line_end}"), theme);
+                        emit_reply_markdown(&format!("{body}{line_end}"), theme);
                         buffer.hold(&"\n".repeat(trailing.saturating_sub(1)));
                     }
                 }
@@ -1159,18 +1510,25 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
                     continue;
                 }
                 if let Some(message) = super::router_notices::external_message(&notice) {
-                    print_external_message(&message);
+                    print_external_message(&message, &super::router_notices::notice_id(&notice));
                     continue;
                 }
-                print_tool_call_line(&sanitize_terminal_line(&super::router_notices::summary(
-                    &notice,
-                )));
+                print_marked_tool_call_line(
+                    &sanitize_terminal_line(&super::router_notices::summary(&notice)),
+                    Some(&super::router_notices::notice_id(&notice)),
+                );
             }
         }
     }
 }
 
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
+    let status = match &resp.tool_result {
+        Ok(result) if result.is_error == Some(true) => super::tool_calls::CallStatus::Failed,
+        Ok(_) => super::tool_calls::CallStatus::Done,
+        Err(_) => super::tool_calls::CallStatus::Failed,
+    };
+    update_live_group_status(&resp.id, status);
     // Output stays out of the transcript unless asked for; the detail view has all of it.
     if !debug && !get_show_full_tool_output() && std::io::stdout().is_terminal() {
         return;
@@ -1837,39 +2195,137 @@ fn shorten_path(path: &str, debug: bool) -> String {
     shortened.join("/")
 }
 
+pub fn clear_screen() {
+    if super::child_sessions::relay::is_active() {
+        super::child_sessions::relay::clear_transcript();
+    } else {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(b"\x1b[2J\x1b[3J\x1b[H");
+        let _ = stdout.flush();
+    }
+}
+
+pub fn display_loading_splash(detail: Option<&str>) {
+    set_terminal_title();
+    clear_screen();
+
+    let cwd_display = std::env::current_dir()
+        .ok()
+        .map(|p| shorten_path(&p.display().to_string(), false))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let subtitle = match detail {
+        Some(text) if !text.is_empty() => style(sanitize_terminal_line(text)).yellow().to_string(),
+        _ => style("initializing router and provider seats…")
+            .dim()
+            .to_string(),
+    };
+
+    let info = [
+        format!("🌱 {}", style("kory is loading...").green().bold()),
+        style(cwd_display).dim().to_string(),
+        subtitle,
+    ];
+    print_seedling(&info);
+}
+
+pub fn format_startup_duration(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 1 {
+        format!("{secs}s")
+    } else {
+        format!("{:.1}s", elapsed.as_secs_f64().max(0.1))
+    }
+}
+
+#[cfg(test)]
+pub fn session_headline_plain(
+    resume: bool,
+    provider: &str,
+    model: &str,
+    has_session_id: bool,
+    started_in: Option<std::time::Duration>,
+) -> String {
+    let status = if resume {
+        "resumed session"
+    } else if !has_session_id {
+        "ephemeral session"
+    } else {
+        "new session"
+    };
+    let brand = if provider.is_empty() || goose::providers::router_acp::is_kory_router(provider) {
+        "kory"
+    } else {
+        provider
+    };
+    let started = match started_in {
+        Some(elapsed) => format!("{brand} started in {}", format_startup_duration(elapsed)),
+        None => brand.to_string(),
+    };
+    if model.is_empty() || model == goose::acp::ACP_CURRENT_MODEL || model == "default" {
+        format!("● {status} · {started}")
+    } else {
+        format!("● {status} · {started} · {model}")
+    }
+}
+
 pub fn display_session_info(
     resume: bool,
     provider: &str,
     model: &str,
     session_id: &Option<String>,
+    started_in: Option<std::time::Duration>,
 ) {
     set_terminal_title();
 
     let status = if resume {
-        "resuming"
+        "resumed session"
     } else if session_id.is_none() {
-        "ephemeral"
+        "ephemeral session"
     } else {
         "new session"
     };
 
-    let model_display = model.to_string();
+    let brand = if provider.is_empty() || goose::providers::router_acp::is_kory_router(provider) {
+        "kory"
+    } else {
+        provider
+    };
+
+    let started = match started_in {
+        Some(elapsed) => format!("{brand} started in {}", format_startup_duration(elapsed)),
+        None => brand.to_string(),
+    };
+
+    let headline =
+        if model.is_empty() || model == goose::acp::ACP_CURRENT_MODEL || model == "default" {
+            format!(
+                "{} {} {} {}",
+                style("●").green(),
+                style(status).dim(),
+                style("·").dim(),
+                style(started).dim(),
+            )
+        } else {
+            format!(
+                "{} {} {} {} {} {}",
+                style("●").green(),
+                style(status).dim(),
+                style("·").dim(),
+                style(started).dim(),
+                style("·").dim(),
+                style(model).cyan(),
+            )
+        };
 
     let cwd_display = std::env::current_dir()
         .ok()
-        .map(|p| p.display().to_string())
+        .map(|p| shorten_path(&p.display().to_string(), false))
         .unwrap_or_else(|| "unknown".to_string());
 
-    // kory's seedling with the session info beside its leaves
     let info = [
-        format!(
-            "{} {} {} {} {}",
-            style("●").green(),
-            style(status).dim(),
-            style("·").dim(),
-            style(provider).dim(),
-            style(&model_display).cyan(),
-        ),
+        headline,
         match session_id {
             Some(id) => format!(
                 "{} {}",
@@ -2227,12 +2683,26 @@ mod tests {
             capture_output_after(false, || print_submitted("To be specific:\nmore"));
         assert_eq!(
             strip_str(&after_open_line).to_string(),
-            "\n› To be specific:\n  more\n"
+            "\n💬 To be specific:\n   more\n"
         );
         // ...and after one that did, with no blank line between.
         let after_line_end = capture_output_after(true, || print_submitted("hi"));
-        assert_eq!(strip_str(&after_line_end).to_string(), "› hi\n");
+        assert_eq!(strip_str(&after_line_end).to_string(), "💬 hi\n");
         assert!(capture_output(|| print_submitted("  \n")).is_empty());
+
+        assert_eq!(format_grouped_int(18_461, ','), "18,461");
+        assert_eq!(format_grouped_int(999, ','), "999");
+        assert_eq!(format_grouped_int(1_234_567, ','), "1,234,567");
+
+        let after_stopwatch = capture_output_after(false, || {
+            print_turn_stopwatch("5.57s", 18_461);
+            print_submitted("What model are you?");
+        });
+        let expected_tokens = format_grouped_int(18_461, locale_thousands_separator());
+        assert_eq!(
+            strip_str(&after_stopwatch).to_string(),
+            format!("\n⏳ 5.57s ({expected_tokens} tokens)\n💬 What model are you?\n")
+        );
 
         // A message steered into the running turn reads the same way.
         let mut buffer = MarkdownBuffer::new();
@@ -2242,7 +2712,7 @@ mod tests {
             message.metadata.steer = true;
             render_message_streaming(&message, &mut buffer, &mut thinking, false);
         });
-        assert_eq!(strip_str(&steered).to_string(), "\n› keep going\n");
+        assert_eq!(strip_str(&steered).to_string(), "\n💬 keep going\n");
     }
 
     #[test]
@@ -2261,13 +2731,18 @@ mod tests {
         );
         let plain = strip_str(&rendered).to_string();
         let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
-        assert_eq!(lines[0], "› Map the jam packets");
-        assert_eq!(lines[1], "  fast");
-        assert!(lines.contains(&"Reading the code."), "{lines:?}");
+        assert_eq!(lines[0], "💬 Map the jam packets");
+        assert_eq!(lines[1], "   fast");
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("▸") && line.contains("Read file")),
+                .any(|line| line.contains("🌱 Reading the code.")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with('🔍') && line.contains("Explored 1 file")),
             "{lines:?}"
         );
         assert!(!rendered.contains("\x1b[2J"));
@@ -2302,7 +2777,7 @@ mod tests {
         let rendered = capture_output(|| {
             render_message_streaming(
                 &Message::assistant().with_text(
-                    "> router-acp · external message from repair agent · hold:1 (steered)\n\
+                    "> kory · external message from repair agent · hold:1 (steered)\n\
                      > Stop run 7 now.\n\nStopping run 7.\n",
                 ),
                 &mut buffer,
@@ -2313,12 +2788,11 @@ mod tests {
         });
         let plain = strip_str(&rendered).to_string();
         assert!(
-            plain.contains("✉ external message · from repair agent · hold:1 (steered)"),
+            plain.contains("🤖 Message from repair agent (Stop run 7 now.)"),
             "{plain}"
         );
-        assert!(plain.contains("│ Stop run 7 now."), "{plain}");
-        assert!(plain.contains("Stopping run 7."), "{plain}");
-        assert!(!plain.contains("▸ router-acp"), "{plain}");
+        assert!(plain.contains("🌱 Stopping run 7."), "{plain}");
+        assert!(!plain.contains("▸ kory"), "{plain}");
     }
 
     #[test]
@@ -2598,7 +3072,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_is_one_arrowed_block_with_no_gaps() {
+    fn thinking_is_one_collapsed_left_justified_row() {
         let printed = thinking_output(
             &[
                 "\n\nChecking the ",
@@ -2610,17 +3084,17 @@ mod tests {
         );
         assert_eq!(
             console::strip_ansi_codes(&printed),
-            "  ▸ Thinking: Checking the build.\n    Then the tests.\n"
+            "🤔 Thought (Checking the build. Then the tests.)\n"
         );
     }
 
     #[test]
-    fn thinking_wraps_at_the_side_under_its_indent() {
-        let printed = thinking_output(&["one two three four five six seven"], Some(25));
-        assert_eq!(
-            console::strip_ansi_codes(&printed),
-            "  ▸ Thinking: one two\n    three four five six\n    seven\n"
-        );
+    fn thinking_truncates_with_balanced_parenthesis_at_terminal_width() {
+        let printed = thinking_output(&["one two three four five six seven"], Some(30));
+        let plain = console::strip_ansi_codes(&printed);
+        assert!(plain.starts_with("🤔 Thought ("), "{plain:?}");
+        assert!(plain.trim_end().ends_with("…)"), "{plain:?}");
+        assert!(measure_text_width(plain.trim_end()) <= 29, "{plain:?}");
     }
 
     #[test]
@@ -2628,17 +3102,19 @@ mod tests {
         assert_eq!(thinking_output(&["", " \n\n "], None), "");
     }
 
-    /// The printer splits output at line ends. Each line has to open its own color, or the
-    /// words after the split show white among the gray.
     #[test]
-    fn every_line_of_thinking_opens_its_own_color() {
+    fn closed_thinking_uses_kory_green_and_dim_preview() {
         console::set_colors_enabled(true);
         let printed = thinking_output(&["first line\n\nsecond line"], None);
         console::set_colors_enabled(false);
-        for line in printed.lines() {
-            assert!(line.contains("\u{1b}[2m"), "{line:?}");
-            assert!(line.ends_with("\u{1b}[0m"), "{line:?}");
-        }
+        assert!(
+            printed.contains("\u{1b}[38;2;129;199;132mThought"),
+            "{printed:?}"
+        );
+        assert!(
+            printed.contains("\u{1b}[2m(first line second line)"),
+            "{printed:?}"
+        );
     }
 
     #[test]
@@ -2649,7 +3125,10 @@ mod tests {
                 false,
             )
         });
-        assert_eq!(console::strip_ansi_codes(&printed), "The build passed.\n");
+        assert_eq!(
+            console::strip_ansi_codes(&printed),
+            "🌱 The build passed.\n"
+        );
     }
 
     #[test]
@@ -2662,12 +3141,12 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "First paragraph.\n\nSecond paragraph.\n  ▸ Terminal\nDone.\n"
+            "🌱 First paragraph.\n\nSecond paragraph.\n🖥️ Ran 1 command (Terminal)\n🌱 Done.\n"
         );
     }
 
     #[test]
-    fn a_tool_call_after_unterminated_prose_starts_its_own_line() {
+    fn a_tool_call_after_unterminated_prose_starts_its_own_line_and_coalesces() {
         let printed = stream(&[
             Message::assistant().with_text(
                 "Now retrying the chord-spelling warm-up, which the memory guard deferred.",
@@ -2677,7 +3156,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "Now retrying the chord-spelling warm-up, which the memory guard deferred.\n  ▸ Terminal\n  ▸ Terminal\n"
+            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n🖥️ Ran 2 commands (Terminal · Terminal)\n"
         );
     }
 
@@ -2687,15 +3166,17 @@ mod tests {
             Message::assistant().with_text("Done.\n"),
             terminal_request("t1"),
         ]);
-        assert_eq!(printed, "Done.\n  ▸ Terminal\n");
-        // Output that continues text that did not end its line is ended first.
-        let continued = capture_output_after(false, || print_tool_call_line("Edit"));
-        assert_eq!(console::strip_ansi_codes(&continued), "\n  ▸ Edit\n");
+        assert_eq!(printed, "🌱 Done.\n🖥️ Ran 1 command (Terminal)\n");
+        let continued = capture_output_after(false, || print_tool_call_line("Edit main.rs"));
+        assert_eq!(
+            console::strip_ansi_codes(&continued),
+            "\n✏️ Edited 1 file (main.rs)\n"
+        );
     }
 
     #[test]
     fn router_notices_print_as_plain_tool_call_lines() {
-        let notice = r#"router-acp · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[router-acp planner role: implement-work] Policy identity...""#;
+        let notice = r#"kory · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[kory planner role: implement-work] Policy identity...""#;
         let printed = stream(&[
             terminal_request("t0"),
             Message::assistant().with_text(format!(
@@ -2704,7 +3185,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "  ▸ Terminal\n  ▸ router-acp · delegate_task Feature · planner → opus\nOn it."
+            "🖥️ Ran 1 command (Terminal)\n🔀 kory · Feature → opus\n🌱 On it."
         );
     }
 
@@ -2800,7 +3281,10 @@ mod tests {
                 false,
             )
         });
-        assert_eq!(console::strip_ansi_codes(&printed), "  ▸ Terminal\n");
+        assert_eq!(
+            console::strip_ansi_codes(&printed),
+            "🖥️ Ran 1 command (cargo test)\n"
+        );
     }
 
     #[test]
@@ -2817,6 +3301,18 @@ mod tests {
         assert_eq!(
             summary("developer__shell", Value::Null).as_deref(),
             Some("shell developer")
+        );
+        assert_eq!(
+            summary("mcp__router-delegate__planner_workflow", Value::Null).as_deref(),
+            Some("kory · planning → mcp")
+        );
+        assert_eq!(
+            summary("router-delegate__planner_workflow mcp", Value::Null).as_deref(),
+            Some("kory · planning → mcp")
+        );
+        assert_eq!(
+            summary("mcp.router-delegate.planner_workflow", Value::Null).as_deref(),
+            Some("kory · planning → mcp")
         );
         assert_eq!(
             summary(
@@ -2836,13 +3332,13 @@ mod tests {
 
     #[test]
     fn tool_call_lines_fit_the_terminal_width() {
-        let line = tool_call_line(
-            "router-delegate__delegate_task mcp with a long tail",
-            Some(20),
-        );
+        let line = tool_call_line("kory · delegating → mcp with a long tail", Some(20));
         assert!(console::measure_text_width(&line) <= 19, "{line:?}");
-        assert!(line.starts_with("  ▸ router"));
-        assert_eq!(tool_call_line("Terminal", None), "  ▸ Terminal");
+        assert!(line.starts_with("🔀 kory"));
+        assert_eq!(
+            tool_call_line("Terminal", None),
+            "🖥️ Ran 1 command (Terminal)"
+        );
     }
 
     #[test]
@@ -2994,7 +3490,7 @@ mod tests {
         assert!(!thinking_enabled(&disabled));
 
         let (unset, _c3, _s3) = config_with("");
-        assert!(!thinking_enabled(&unset));
+        assert!(thinking_enabled(&unset));
     }
 
     #[test]
@@ -3002,5 +3498,71 @@ mod tests {
         let _guard = env_lock::lock_env([("GOOSE_CLI_SHOW_THINKING", Some("1"))]);
 
         assert_eq!(should_show_thinking(), std::io::stdout().is_terminal());
+    }
+
+    #[test]
+    fn session_headline_formats_started_duration_and_normalizes_kory_branding() {
+        assert_eq!(
+            session_headline_plain(
+                false,
+                "kory",
+                "current",
+                true,
+                Some(std::time::Duration::from_secs(13))
+            ),
+            "● new session · kory started in 13s"
+        );
+        assert_eq!(
+            session_headline_plain(
+                false,
+                "router-acp",
+                "default",
+                true,
+                Some(std::time::Duration::from_secs(13))
+            ),
+            "● new session · kory started in 13s"
+        );
+        assert_eq!(
+            session_headline_plain(
+                true,
+                "kory",
+                "claude/opus[1m]",
+                true,
+                Some(std::time::Duration::from_secs(2))
+            ),
+            "● resumed session · kory started in 2s · claude/opus[1m]"
+        );
+        assert_eq!(
+            session_headline_plain(false, "kory", "current", true, None),
+            "● new session · kory"
+        );
+    }
+
+    #[test]
+    fn loading_splash_and_session_header_render_sprout_and_kory_status() {
+        let splash = capture_output(|| display_loading_splash(None));
+        let plain_splash = console::strip_ansi_codes(&splash);
+        assert!(
+            plain_splash.contains("🌱 kory is loading..."),
+            "{plain_splash}"
+        );
+        assert!(!plain_splash.contains("router-acp"), "{plain_splash}");
+
+        let header = capture_output(|| {
+            display_session_info(
+                false,
+                "router-acp",
+                "default",
+                &Some("20261202_153000".to_string()),
+                Some(std::time::Duration::from_secs(13)),
+            );
+        });
+        let plain_header = console::strip_ansi_codes(&header);
+        assert!(
+            plain_header.contains("● new session · kory started in 13s"),
+            "{plain_header}"
+        );
+        assert!(plain_header.contains("🌱 kory is ready"), "{plain_header}");
+        assert!(!plain_header.contains("router-acp"), "{plain_header}");
     }
 }

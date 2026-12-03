@@ -331,7 +331,7 @@ where
                 log_notice(
                     shared,
                     sid,
-                    &format!("router-acp · the adapter has no {tool}: replacing it"),
+                    &format!("kory · the adapter has no {tool}: replacing it"),
                 );
                 with_runtime_stalled(shared, sid);
                 cancel_downstream(shared, sid);
@@ -379,7 +379,7 @@ where
         log_notice(
             shared,
             sid,
-            &format!("router-acp · parent turn stalled {span}: cancelling"),
+            &format!("kory · parent turn stalled {span}: cancelling"),
         );
         with_runtime_stalled(shared, sid);
         let cancelled_at = Instant::now();
@@ -397,7 +397,7 @@ where
                         log_notice(
                             shared,
                             sid,
-                            "router-acp · stalled parent turn kept running after its cancel: restarting its adapter",
+                            "kory · stalled parent turn kept running after its cancel: restarting its adapter",
                         );
                         restart_adapter(shared, sid).await;
                     }
@@ -421,7 +421,7 @@ where
             log_notice(
                 shared,
                 sid,
-                "router-acp · stalled parent turn came back: watching it again",
+                "kory · stalled parent turn came back: watching it again",
             );
             crate::planner_guard::with_runtime(shared, sid, |rt| rt.stalled = false);
             started = Instant::now();
@@ -434,7 +434,7 @@ where
         log_notice(
             shared,
             sid,
-            "router-acp · stalled parent turn ignored its cancel: released; restarting its adapter",
+            "kory · stalled parent turn ignored its cancel: released; restarting its adapter",
         );
         // The turn future is dropped on return; clear what it would have.
         shared.with_session(sid, |s| s.cancelled = true);

@@ -25,8 +25,6 @@ pub struct ReviewOptions {
     /// Default model used for the main review agent and for any check that
     /// does not declare its own `model:`.
     pub default_model: Option<String>,
-    /// Provider for the main review agent.
-    pub provider: Option<String>,
     /// Force every discovered check to run with this model, regardless of
     /// the check's own `model:` field.
     pub override_model: Option<String>,
@@ -218,7 +216,6 @@ pub async fn handle_review(opts: ReviewOptions) -> Result<()> {
             no_session: true,
             no_profile: true,
             builtins: vec!["developer".to_string(), "summon".to_string()],
-            provider: opts.provider.clone(),
             model: opts.default_model.clone(),
             quiet: opts.quiet,
             output_format: "text".to_string(),
