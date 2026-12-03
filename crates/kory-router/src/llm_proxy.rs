@@ -91,8 +91,11 @@ pub struct LlmProxyRuntime {
     /// Test hook run before each bounded temporary-credential retry, with the
     /// retry's 1-based number, so a fixture can change the store deterministically.
     #[cfg(test)]
-    credential_retry_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
+    credential_retry_hook: Mutex<Option<CredentialRetryHook>>,
 }
+
+#[cfg(test)]
+type CredentialRetryHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 impl std::fmt::Debug for LlmProxyRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
