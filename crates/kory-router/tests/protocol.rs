@@ -288,6 +288,25 @@ where
         std::sync::Arc<kory_router::session::Shared>,
     ) -> Result<(), AcpError>,
 {
+    run_test_client(
+        cfg_yaml,
+        Box::new(move |cx, observed, shared| Box::pin(test_fn(cx, observed, shared))),
+    )
+    .await;
+}
+
+type TestCallback<'a> = Box<
+    dyn FnOnce(
+            ConnectionTo<AgentPeer>,
+            ObservedHandle,
+            Arc<Shared>,
+        ) -> futures::future::LocalBoxFuture<'a, Result<(), AcpError>>
+        + 'a,
+>;
+
+// Compile the ACP handler stack once, rather than duplicating it for every
+// test closure and exceeding the debug compiler and compact-unwind budgets.
+async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
