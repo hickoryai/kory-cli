@@ -1,0 +1,209 @@
+state_file: ~/.local/state/router-acp/sessions.db
+
+# Routine automatic implementation starts at Medium. Explicit user effort
+# remains uncapped. Use evidence before increasing automatic effort.
+effort:
+  max_automatic: high
+
+# EXAMPLE config for standalone / non-Hickory deployments of router-acp.
+# Hickory engineer workstations do NOT load this file — their source of truth
+# is hickory-ai's `kory-code/router.yaml`, shipped by `dev-env code-install`.
+# Keep this example useful for new router-acp consumers; Hickory routing policy
+# changes land in the monorepo file, not here.
+#
+# Opt in only after the adapter-specific endpoints and `api_model` ids below
+# have been verified. This moves routing from one decision per ACP turn to one
+# decision per provider inference request while preserving auth and SSE.
+llm_proxy:
+  enabled: true
+  listen: 127.0.0.1:0
+  context_window_fraction: 0.9
+
+delegation:
+  enabled: true
+  # Prompt ordinary parents to use router-owned delegation for bounded,
+  # independent work when its briefing/verification overhead is worthwhile.
+  inject_prompt: true
+  # The host maps opaque capabilities to its registered MCP catalogs.
+  mcp_catalogs: []
+  max_concurrent: 3
+  # The parent has already decomposed the work into a fully-specified brief;
+  # long, detailed briefs otherwise classify as max complexity, which zeroes
+  # the auto strategy's cost term (and trips its quality gate) so every
+  # subtask lands on the most expensive candidate. Cap restores cost-aware
+  # worker routing; 1.0 disables.
+  complexity_cap: 0.6
+  # Set `candidate_hints: exact`, `native_subagents: allow` and a
+  # `lifecycle_hook` when a host workflow assigns whole tasks to named worker
+  # models (README → Host-directed workers).
+  candidate_hints: prefer
+
+# `providers:` changes router-acp's defaults for a provider
+# (data/providers/<name>.yaml); `agents:` would list accounts. With no
+# `agents:`, every provider runs one agent.
+providers:
+  # Larger plan on claude: prefer it over codex when candidates are
+  # otherwise comparable (small additive utility bonus). This is the STATIC
+  # base: `availability_preference` also folds candidate-specific free plan
+  # headroom into effective cost and scales this bonus by that headroom.
+  claude:
+    preference: 0.1
+
+router: auto
+routers:
+  escalation:
+    initial_router: auto
+    escalation_path: ladder            # ladder | leap
+    escalate_before_side_effects: true # mid-turn default; false = post-turn only
+    min_start_score: 0.0               # optional floor on the starting model
+    escalate_after_reads: 6            # mid-turn read-volume trigger (0 = off)
+    escalate_after_tool_calls: 30      # mid-turn "grinding" trigger: escalate once
+                                       # one turn issues this many tool calls without
+                                       # finishing (robust to Bash/edit-heavy work; 0 = off)
+    escalate_after_tool_failures: 3    # mid-turn churn trigger (0 = off)
+    escalate_on_max_tokens: true
+    escalate_on_refusal: true
+    max_escalations: 3
+
+  auto:
+    # 0 = pure quality, 10 = cheapest survivor. Seats are flat-rate, so lean
+    # quality: trivial prompts still go cheap because the tradeoff scales
+    # down with classified complexity (complexity_scales_tradeoff, on by
+    # default) — hard prompts get frontier models. NOTE: this is a GLOBAL
+    # cost/quality knob — raising it skews toward candidates with more free
+    # plan headroom and lower scarcity ranks. Quality differences come only
+    # from the benchmark calibration in data/model-policy.yaml.
+    cost_quality_tradeoff: 3
+    # Floor on the effective cost weight after complexity scaling. Without
+    # it, a complexity-1.0 classification zeroes the cost term entirely and
+    # routing becomes pure quality-max — observed as 96% of delegate spend
+    # landing on the top-rank model. 0 disables (legacy behavior).
+    min_cost_weight: 0.15
+    # At/above this classified complexity, ranking bypasses cost entirely
+    # (pure quality, tradeoff forced to 0) — the break-glass path that lets a
+    # score-table compression pair's preferred member (see
+    # `data/model-policy.yaml`'s `benchmark_scoring.compression`) win `auto`
+    # itself at genuine extremes, not only via explicit pins/planner globs.
+    apex_complexity: 0.9
+
+  # Two-phase routing (used when `router: planner`). Everyday planning is
+  # Opus 5.5 / Sol; Fable and Astra stay in the pool so auto's
+  # apex_complexity (pure quality) can reach them for exceptionally hard
+  # plans. Implementation workers stay Opus / Sol / Grok.
+  planner:
+    # handoff: { enabled: false }  # opt out of automatic parent context refresh
+    # See README for generic opportunities; project-specific keys go in its overlay.
+    profile: markdown
+    # roadmap: ROADMAP.md
+    # finish-work: { skill: ship-pr }  # requires this repository skill
+    planning_candidates: ["*opus*", "*sol*", "*astra*", "*fable*"]
+    implementation_candidates: ["*sol*", "*opus*", "*grok*"]
+    # Per-prompt prefixes (stripped, never reach the model):
+    #   easy:  → opus/sol     hard: → astra/fable
+    # No prefix keeps auto ranking (astra/fable only at apex_complexity).
+    easy_planning_candidates: ["*opus*", "*sol*"]
+    hard_planning_candidates: ["*astra*", "*fable*"]
+
+# Proactive usage-cap cordoning (on by default; inert unless an agent declares a
+# `usage_source` above). Polls the provider usage API and marks a model
+# unroutable while its cap is exhausted with no overage/credit headroom — so
+# auto/failover skip it, an explicit pin to it falls back, and a client's model
+# picker can show it disabled. Generic (models discovered from the API) and
+# fail-open (a usage-endpoint hiccup never makes a model unroutable).
+# Per-account reserves cordon earlier even with overage; router-accounts.yaml
+# shows how to keep independent logins and set their reserve_capacity values.
+cordon:
+  enabled: true
+  poll_secs: 300
+
+# Plan-aware effective cost (on by default). A candidate's quota term uses the
+# lower of local sliding-window headroom and its seat budget. Seats are
+# compared in real DOLLARS, not the fraction of each provider's own cap — a
+# $9k pool at 3% free and a $3k pool at 3% free are the same percentage but
+# not the same seat. Overage/credit pools report real dollars straight from
+# the provider API; included-plan windows have no dollar field on either
+# provider, so the router estimates them from its own metered spend vs the
+# window's percent (falls back to the percent fraction when the estimate
+# lacks signal). The static `agents[].preference` bonus fades the same way,
+# and a seat past its cap but still routable via overage/credits pays a
+# difficulty-scaled `cost_aversion × (1 - complexity)` surcharge. Model-scoped
+# windows (including Claude Fable's separate weekly cap) affect only matching
+# models. Availability comes from the same usage polls as `cordon` plus
+# optional client hints (the `router-acp/availability_hint` extension
+# notification; e.g. Kory Code pushes its own per-minute seat-usage view,
+# optionally with real dollar amounts). A fresh hint outranks the poll for
+# `hint_ttl_secs`, then the poll rules again.
+availability_preference:
+  enabled: true
+  cost_aversion: 0.1           # 0 = happy to pay; higher raises the difficulty bar
+  hint_ttl_secs: 600           # how long a client hint stays authoritative
+  headroom_scale_dollars: 200  # remaining budget at/above which a seat reads fully free
+
+# Composable LLM pre-classifier: one cheap ACP evaluation authoritatively
+# decides task class, complexity, the planner router's phase, and host
+# dimensions. When disabled or invalid, routing falls back to the static
+# classifier.
+# Hosts (e.g. Kory Code) register extra dimensions under `dimensions:`.
+# Hickory boxes load defaults from kory-code/router.yaml, not this example.
+pre_classifier:
+  enabled: false                            # opt in; Hickory enables in monorepo yaml
+  evaluator: ["*haiku*", "*mini*", "*flash*"]
+  timeout_ms: 15000                         # prompt-turn budget only (spawn + session/new excluded)
+  disclose: true
+  dimensions: []
+  # Example host dimension (Kory Code registers ui_planning in monorepo yaml):
+  # dimensions:
+  #   - id: ui_planning
+  #     description: |
+  #       Is this a non-trivial UI-bearing request that should enter mockup-first
+  #       planning? mode is one of: planning | trivial-bypass | execution.
+  #     min_confidence: 0.70
+  #     act_when: { field: mode, equals: planning }
+  #     inject_prompt: |
+  #       [host guidance text…]
+
+# Demotion — the counterpart of escalation/auto-upgrade. An ELEVATED pin (one
+# the router raised for an escalation, an auto-upgrade, or a skill_routing
+# rule — never an explicit user pick) expires after this many consecutive
+# quiet turns (no tool failures, token-ceiling hits, or refusals), and the
+# session steps back down to the strongest cheaper candidate. Without it, one
+# hard patch — or one `/ship-pr` turn — pins a long session (e.g. a ship
+# watcher's CI-poll loop) to frontier pricing for every routine turn that
+# follows. Re-escalation on fresh difficulty still applies.
+demotion:
+  after_quiet_turns: 3
+
+# Mid-session model switching. A pinned session can move to a more capable
+# model on its own when its confidence drops. Confidence = the pinned model's
+# quality for the task class minus accumulated "struggle" (token-ceiling hits,
+# refusals, repeated tool failures). Explicit `[router: switch=agent/model]`
+# always works regardless of this setting.
+auto_upgrade:
+  enabled: false                # off by default; true opts in
+  confidence_threshold: 0.55    # upgrade below this; higher = more eager
+
+# Ticket context (pluggable). When a prompt mentions <prefix><digits> (e.g.
+# "Fix HAI-1234"), the router runs `command` ($TICKET substituted) and prepends
+# its stdout to the prompt BEFORE classification — so a bare ticket reference
+# routes on the ticket's real content. Works with any ticketing system whose
+# CLI can print an issue; the
+# command runs without a shell and fails open (a bad fetch never blocks the
+# turn). Each ticket is injected once per session.
+ticket_context:
+  - prefix: "HAI-"                                    # Linear (CLI keychain auth)
+    command: ["linear", "issue", "view", "$TICKET"]   # use an absolute path if
+                                                      # `linear` isn't on the
+                                                      # router's PATH
+  # - prefix: "PROJ-"                                 # Jira
+  #   command: ["jira", "issue", "view", "$TICKET", "--plain"]
+  # - prefix: "GH-"                                   # GitHub (GH-123 → issue 123;
+  #   command: ["/bin/sh", "-c", "gh issue view \"${1#GH-}\"", "sh", "$TICKET"]
+
+# Force skills onto a class of models. When a prompt invokes `pattern`
+# (as `/name` or a standalone token) and the pinned model isn't already in
+# `candidates`, the session switches to the best available match (summarize +
+# re-pin). Candidates are candidate globs in preference order.
+skill_routing:
+  - pattern: ship-pr
+    # Opus 5 > Grok on quality; prefer Opus when the Claude seat is free.
+    candidates: ["*opus*", "*grok*", "*gpt-5.6-terra*"]

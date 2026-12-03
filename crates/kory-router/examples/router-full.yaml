@@ -1,0 +1,182 @@
+# Example router-acp configuration: Claude + Codex seat adapters.
+#
+# Copy, adjust the model ids to what your adapters actually expose, and run:
+#   router-acp check-config --config router.yaml
+#   router-acp serve --config router.yaml
+
+router: auto                    # auto | pareto-code | escalation | static
+# SQLite state DB. The `sessions` table records the title and full routing
+# decision (router, weights, task class/complexity, skipped candidates) plus
+# parent links for delegated sub-agents and token counters; `session_log`
+# captures every ACP interaction with token usage. Inspect with
+# `router-acp sessions --config <file>`.
+state_file: ~/.local/state/router-acp/sessions.db
+# Keep sessions (and their logs) this long, then auto-prune. Duration string:
+# 30d / 12h / 90m / 3600s, or a bare number of days.
+history: 30d
+
+classifier:
+  backend: heuristic            # heuristic | local-model
+  local_model: null             # e.g. ollama:qwen3:4b; optional
+  timeout_ms: 1500
+
+delegation:
+  enabled: true
+  # Opt in to a one-shot, scoped delegation directive, but only on ordinary
+  # sessions where the router actually attached a cheaper-worker tool.
+  inject_prompt: false
+  # The host defines catalog names and opaque capabilities. Its classifier
+  # extension decides when they are required; the router owns neither meanings
+  # nor credentials.
+  mcp_catalogs: []
+  # A client that spawns router-acp but never holds a live post-`session/new`
+  # connection into the session it created (e.g. a recipe runner relaying only
+  # stdout) can never send `router-acp/delegate_mcp_catalogs`. Such a host sets
+  # the ROUTER_ACP_MCP_CATALOGS env var instead, with the same JSON shape as
+  # that notification's `catalogs` param, before starting the router process.
+  max_concurrent: 3
+  # Host-directed workers (README → Host-directed workers). `prefer` keeps a
+  # `hints.candidate` inside the cheaper pool; `exact` lets it name any
+  # eligible model and fails instead of substituting.
+  candidate_hints: prefer
+  # `forbid` tells delegating parents never to use provider-native subagent
+  # tools; `allow` leaves that to the host's own workflow.
+  native_subagents: forbid
+  # Run a host command with a JSON delegate_start / delegate_turn_end /
+  # delegate_stop / parent_repinned event on stdin. A failed start refuses the
+  # delegate; exit 2 at a turn end sends the worker back with the hook's
+  # stderr (at most max_continuations times). Stops and repins are retried
+  # from the state DB's outbox until accepted.
+  # lifecycle_hook:
+  #   command: /path/to/host/worker-ledger
+  #   args: ["router-delegate"]
+  #   timeout_ms: 30000
+  #   max_continuations: 3
+  # Per-agent delegate limits go on the agent: `agents[].max_delegates`.
+
+# Graceful degradation. Rate/usage-limited agents are cordoned until the
+# reset time parsed from the model's error (or cordon_default_secs when the
+# model reported none); outages fail over to the next best candidate with a
+# visible notice and dead adapters are respawned automatically. Partial output
+# and tool statuses are handed off for continuation. Client cancellation stops.
+headroom:
+  cordon_default_secs: 900
+failover:
+  enabled: true
+  respawn_cooldown_secs: 30
+  max_attempts: 3
+  # A provider outage cordons the model on every account for this long.
+  outage_cordon_secs: 300
+  # With no other model available, wait up to this long for the cordon to end.
+  max_wait_secs: 1800
+
+# Per-LLM-request routing. When enabled, router-acp binds one loopback HTTP
+# listener and injects each configured adapter's base-URL override. It keeps
+# auth and request/response bodies intact except for the top-level `model`,
+# streams responses, and keeps every request on the ACP-pinned model unless that
+# model is out of plan budget, when it fails over to the strongest same-agent
+# model with budget left. It never switches models to save cost.
+# Keep disabled until `api_model` values and upstream OAuth/API endpoints have
+# been verified for your installed adapters.
+llm_proxy:
+  enabled: true
+  listen: 127.0.0.1:0
+  context_window_fraction: 0.9
+
+# Proactive usage-cap cordoning. On top of the reactive (error-driven) cordons
+# above, poll each agent's provider usage API and mark a candidate unroutable
+# BEFORE it's tried when its cap is exhausted with no overage/credit headroom.
+# Per-account reserve_capacity cordons earlier even with overage; see
+# router-accounts.yaml for independent logins and reserve examples.
+# Generic: which models are exhausted is read from the API, never hardcoded.
+# Enable per-agent with `usage_source` (see the claude agent below). Cordoned
+# candidates are excluded from auto, skipped by failover, refused (with a
+# fallback) on an explicit pin, and advertised to the client as unavailable.
+cordon:
+  enabled: true          # default true (inert unless an agent has a usage_source)
+  poll_secs: 300         # usage poll interval / cache TTL (~5 min)
+
+# Mid-session model switching. A pinned session can move to a more capable
+# model on its own when its confidence drops. Confidence = the fraction of
+# classified capability demand met by benchmark quality minus accumulated
+# "struggle" (token-ceiling hits, refusals, repeated tool failures). Explicit
+# `[router: switch=agent/model]` always works regardless of this setting.
+auto_upgrade:
+  enabled: false                # off by default; true opts in
+  confidence_threshold: 0.55    # upgrade below this; higher = more eager
+
+# Ticket context (pluggable): load referenced tickets into the prompt before
+# routing. Any prefix + any command that prints the ticket ($TICKET
+# substituted, run without a shell); fails open; once per session per ticket.
+ticket_context:
+  - prefix: "HAI-"
+    command: ["linear", "issue", "view", "$TICKET"]
+
+# Force skills onto a class of models. When a prompt invokes `pattern`
+# (as `/name` or a standalone token) and the pinned model isn't already
+# acceptable, the session switches to the best available match (summarize +
+# re-pin). Candidates are candidate globs in preference order.
+#
+# `candidates` is the switch-TARGET pool. `also_acceptable` (optional) names
+# pins that are fine to stay on but must never be switched to — use it for
+# models already good enough for the skill that you don't want to route to,
+# typically the expensive top of the range. Without it, the only way to stop
+# force-switching a good pin is to widen the target pool, which sends every
+# genuine switch to the most expensive entry.
+skill_routing:
+  - pattern: ship-pr
+    candidates: ["*opus*", "*gpt-5.6-terra*"]
+    also_acceptable: ["*fable*", "*sol*"]
+
+# Reasoning effort for primary sessions when nobody asked for a level (the
+# `router.effort` option or `[router: effort=…]`). `default` replaces the
+# automatic class/complexity recommendation — a long, detailed prompt such as a
+# whole skill's instructions otherwise reads as maximum complexity — and
+# `max_automatic` caps whatever the router picks by itself.
+# effort:
+#   default: medium
+#   max_automatic: high
+
+# `providers:` changes router-acp's defaults for a provider
+# (data/providers/<name>.yaml): an entry states only what it changes, merged
+# over the default (mappings merge, lists and scalars replace). Its `models:`
+# merge over the provider's catalog by `id`: an entry overrides that model's
+# fields or adds a model the catalog lacks. Here: run Claude's adapter through
+# npx, and prefer Claude a little when candidates are otherwise comparable.
+#
+# `agents:` lists accounts (`claude@<seat>`), each inheriting its provider's
+# settings; omit it for one agent per provider.
+providers:
+  claude:
+    command:
+      command: npx
+      args: ["-y", "@agentclientprotocol/claude-agent-acp"]
+    preference: 0.1
+
+routers:
+  # Planner handoffs default on; override thresholds/opportunities under
+  # planner.handoff. Deployment labels belong in each project's overlay.
+  static:
+    candidate: claude/sonnet
+  auto:
+    cost_quality_tradeoff: 7    # 0 = pure quality, 10 = cheapest survivor
+    complexity_floor: 0.7
+    allowed_candidates: ["*"]
+  pareto-code:
+    min_coding_score: 0.66      # >= 0.66 high tier, >= 0.33 medium, else low
+  escalation:
+    # Start on the cheapest capable model; escalate only when observed
+    # execution reveals hidden difficulty (not from guessing the prompt).
+    escalation_path: ladder            # ladder (next tier up) | leap (strongest)
+    # initial_router: auto             # delegate the STARTING pick to another
+                                       # router instead of picking cheapest; escalation
+                                       # still applies from there (auto|pareto-code|static)
+    escalate_before_side_effects: true # mid-turn, while still investigating
+    escalate_after_reads: 6            # reads before a side effect → escalate (0=off)
+    escalate_after_tool_calls: 30      # total tool calls in one turn without finishing
+                                       # → escalate (the robust "grinding" signal; 0=off)
+    escalate_after_tool_failures: 3    # tool-failure churn → escalate mid-turn (0=off)
+    escalate_on_max_tokens: true
+    escalate_on_refusal: true
+    min_start_score: 0.0               # optional floor on the starting model
+    max_escalations: 3

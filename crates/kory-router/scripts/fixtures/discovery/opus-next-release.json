@@ -1,0 +1,10 @@
+{
+  "_comment": "Synthetic release: Anthropic ships `opus-next[1m]` and retires nothing. It is a new model, not a version of `opus`: there are no families, so it inherits nothing and lands commented-out, awaiting its own evidence (or a stated scored_as), pricing and rank.",
+  "generated_at": "2026-11-12",
+  "agents": {
+    "claude": { "status": "ok", "method": "command", "releases": ["opus-next[1m]"], "note": "synthetic fixture for the new-release path" },
+    "codex": { "status": "snapshot", "method": "snapshot", "note": "unchanged" },
+    "grok": { "status": "ok", "method": "command", "note": "unchanged" },
+    "kimi": { "status": "snapshot", "method": "command", "note": "unchanged" }
+  }
+}

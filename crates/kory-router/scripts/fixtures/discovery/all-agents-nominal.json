@@ -1,0 +1,10 @@
+{
+  "_comment": "Recorded discovery for the shipped catalog: every model in data/models.yaml is still offered, so a dry run using this fixture must propose no changes. claude/codex report `snapshot` because neither exposes an offline model list; `available` is taken relative to the catalog (no `releases`, no `retires`).",
+  "generated_at": "2026-11-12",
+  "agents": {
+    "claude": { "status": "snapshot", "method": "snapshot", "note": "model list comes from the ACP adapter's model selector" },
+    "codex": { "status": "snapshot", "method": "snapshot", "note": "ids come from the codex rollout config" },
+    "grok": { "status": "ok", "method": "command", "note": "parsed from `grok models`" },
+    "kimi": { "status": "snapshot", "method": "command", "note": "probe only: CLI present, no list available" }
+  }
+}
