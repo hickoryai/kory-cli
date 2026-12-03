@@ -30,6 +30,11 @@ fn git(path: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(path)
         .args(args)
+        // A linked worktree or clone has no repository identity of its own.
+        .env("GIT_AUTHOR_NAME", "Planner Test")
+        .env("GIT_AUTHOR_EMAIL", "planner-test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Planner Test")
+        .env("GIT_COMMITTER_EMAIL", "planner-test@example.invalid")
         .output()
         .unwrap_or_else(|error| panic!("git {:?}: {error}", args));
     assert!(
