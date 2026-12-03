@@ -16839,6 +16839,15 @@ async fn planner_child_with_only_hook_warnings_requires_reconciliation() {
                     {
                         assert!(work.artifact.is_none() && work.finish.is_none());
                         assert!(work.workspace.is_some(), "preserved source remains owned");
+                        // The child never started its task: the specific
+                        // startup failure and the adapter's own notice are
+                        // reported, not a generic three-empty-turn stall.
+                        let reason = work.reason.as_deref().unwrap_or_default();
+                        assert!(reason.contains("startup-no-task-activity"), "{reason}");
+                        assert!(
+                            reason.contains("UserPromptSubmit hook could not compile its adapter"),
+                            "{reason}"
+                        );
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

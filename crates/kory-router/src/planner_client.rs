@@ -274,6 +274,131 @@ pub(crate) fn stop_child(shared: &Arc<Shared>, sid: &str, child: &str) {
     crate::delegate_mcp::drop_worker_tokens(shared, child);
 }
 
+/// What a delegate's downstream session is to its parent run right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionState {
+    /// Running, idle between turns of an attempt that may still be followed
+    /// up, or an ordinary delegate its parent closes itself.
+    Live,
+    /// Its attempt ended for good (finished, fenced by reconcile, replaced,
+    /// retired or awaiting reconciliation) while the session stayed resident.
+    EndedResident,
+    /// Its parent run or work cannot be read: never disposed, only reported.
+    Unknown,
+}
+
+/// One delegate session and the exact adapter process tree it lives in.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionCensusEntry {
+    pub delegate_id: String,
+    pub work_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub process_key: String,
+    pub downstream_sid: String,
+    /// The adapter process serves only this child.
+    pub dedicated: bool,
+    /// The adapter's PID and start identity, while that exact process runs.
+    pub process: Option<crate::transport::ProcessIdentity>,
+    pub state: SessionState,
+}
+
+/// Classify one delegate against its parent run. Pure, so the rule is the
+/// same for the census, disposal and their controls.
+pub fn session_state(
+    run: Option<&planner_workflow::PlannerRun>,
+    identity: Option<&WorkerIdentity>,
+) -> SessionState {
+    use planner_workflow::WorkStatus;
+    let Some(identity) = identity else {
+        return SessionState::Live;
+    };
+    let Some(work) = run.and_then(|run| run.works.get(&identity.work_id)) else {
+        return SessionState::Unknown;
+    };
+    match work.attempt.as_ref().filter(|a| a.id == identity.attempt_id) {
+        Some(attempt) if !attempt.ended => SessionState::Live,
+        // Between turns: the router may still resume this attempt, or the
+        // parent send its review's corrections to the same child.
+        Some(_)
+            if matches!(
+                work.status,
+                WorkStatus::Interrupted | WorkStatus::Corrections | WorkStatus::ReviewPending
+            ) && !work.reconciliation.required
+                && !work.paused =>
+        {
+            SessionState::Live
+        }
+        _ => SessionState::EndedResident,
+    }
+}
+
+/// A read-only census of every delegate session this parent's router holds,
+/// bound to the PID and start identity of the adapter process it runs in.
+/// Sessions of other parents, operators or routers are never listed.
+pub fn session_census(shared: &Shared, sid: &str) -> Vec<SessionCensusEntry> {
+    let run = planner_workflow::load(shared, sid).ok().flatten();
+    let dedicated = shared.planner_child_targets.lock().unwrap().clone();
+    let identities = shared.process_identities.lock().unwrap().clone();
+    let mut entries = shared
+        .live_delegates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, d)| d.parent_sid == sid)
+        .map(|(id, d)| SessionCensusEntry {
+            delegate_id: id.clone(),
+            work_id: d.planner.as_ref().map(|p| p.work_id.clone()),
+            attempt_id: d.planner.as_ref().map(|p| p.attempt_id.clone()),
+            process_key: d.process_key.0.clone(),
+            downstream_sid: d.downstream_sid.clone(),
+            dedicated: dedicated.contains(&d.process_key),
+            process: identities.get(&d.process_key.0).copied().filter(|identity| {
+                crate::resource_guard::process_birth(identity.pid) == Some(identity.birth)
+            }),
+            state: session_state(run.as_ref(), d.planner.as_ref()),
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.delegate_id.cmp(&b.delegate_id));
+    entries
+}
+
+/// The census summary in `planner_workflow status`.
+pub fn session_census_block(shared: &Shared, sid: &str) -> Value {
+    let entries = session_census(shared, sid);
+    let count = |state| entries.iter().filter(|e| e.state == state).count();
+    json!({
+        "live": count(SessionState::Live),
+        "ended_resident": count(SessionState::EndedResident),
+        "unknown": count(SessionState::Unknown),
+        "entries": entries.iter().take(64).collect::<Vec<_>>(),
+    })
+}
+
+/// Close each of this parent's sessions whose attempt ended for good, one
+/// session at a time: a sibling on the same adapter, the parent and any session
+/// this router cannot attribute stay untouched. A dedicated adapter stops with
+/// its session, which reaps its process group (agent and MCP children) unless
+/// its PID now names another process.
+pub fn dispose_ended_sessions(shared: &Arc<Shared>, sid: &str) -> Vec<String> {
+    let ended = session_census(shared, sid)
+        .into_iter()
+        .filter(|entry| entry.state == SessionState::EndedResident)
+        .map(|entry| entry.delegate_id)
+        .collect::<Vec<_>>();
+    for delegate_id in &ended {
+        tracing::info!(parent = sid, delegate = %delegate_id, "closing an ended resident session");
+        let _ = crate::delegate_mcp::run_delegate_close(
+            shared,
+            sid,
+            crate::delegate_mcp::DelegateCloseArgs {
+                delegate_id: delegate_id.clone(),
+            },
+        );
+    }
+    ended
+}
+
 /// A child whose work holds its finished receipt (or is integrated) has nothing
 /// left to do: close it at the end of that turn. A finished worker never stays
 /// alive waiting for a release; deploys and their proof are the parent's.

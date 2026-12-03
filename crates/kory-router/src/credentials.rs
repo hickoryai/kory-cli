@@ -836,6 +836,21 @@ pub(crate) struct ClaudeAccess {
 
 /// Long-lived adapters retain their launch token. The HTTP boundary reads the
 /// canonical store for every request instead, without locking model traffic.
+/// Record a definitive provider rejection of the current credential without a
+/// network refresh, as a completed repair would.
+#[cfg(test)]
+pub(crate) async fn reject_current_for_test(agent: &AgentConfig) {
+    let generation = request_generation(agent).expect("a readable credential");
+    let outcome = durable_repair(agent, Some(&generation), |_, _| async {
+        Refresh {
+            outcome: RepairOutcome::Rejected,
+            value: None,
+        }
+    })
+    .await;
+    assert_eq!(outcome, RepairOutcome::Rejected);
+}
+
 pub(crate) async fn claude_access(agent: &AgentConfig) -> Result<ClaudeAccess, RepairOutcome> {
     claude_access_with(agent, |generation| async move {
         repair(agent, Some(&generation)).await

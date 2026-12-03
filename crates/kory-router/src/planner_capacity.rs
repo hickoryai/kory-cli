@@ -640,6 +640,10 @@ pub async fn tick(shared: &Arc<Shared>, sid: &str, now: i64) {
     }
     let timing = timing(shared);
     resume_workers(shared, sid, &run, now).await;
+    // A finished, fenced or replaced attempt's session must not stay resident
+    // (Chordzy 2026-11-22: 82 agent sessions and their MCP children, ~35 GB,
+    // stayed resident under 1-3 live workers and held host memory pressure).
+    crate::planner_client::dispose_ended_sessions(shared, sid);
     // The audit runs whatever the free slots and the parent's activity.
     crate::planner_guard::audit_tick(shared, sid, now).await;
     let Some(run) = planner_workflow::load(shared, sid).ok().flatten() else {
@@ -767,7 +771,7 @@ async fn fill_slots(
     // a work. They keep the slots-empty condition open and are named in the wake
     // (2026-11-06: after a Kory restart, 42 interrupted works waited on reconcile
     // with 0 children live, the production repair owner among them).
-    let awaiting = awaiting_reconciliation(&run);
+    let awaiting = awaiting_reconciliation(&run, now);
     if host.ok && unheld.is_empty() && awaiting.is_empty() {
         reset_unfilled(shared, sid, &run);
         return false;
@@ -818,10 +822,16 @@ async fn fill_slots(
         .unfilled_since
         .unwrap_or(now)
         .max(run.capacity.last_wake_at);
-    if now - since < timing.wake_after_secs as i64 || pending_wake(&run, "capacity:") {
+    // A pending wake is refreshed from this snapshot below, never left
+    // repeating an old one (2026-11-13: 47 deliveries of one wake still said
+    // "3/50, 103 works" while status reported 5/50).
+    let pending = pending_wake(&run, "capacity:");
+    if now - since < timing.wake_after_secs as i64 && !pending {
         return false;
     }
-    let reason = if host.ok && unheld.is_empty() {
+    // The pending wake was already counted when it was raised.
+    let ordinal = run.capacity.unfilled_wakes + u32::from(!pending);
+    let mut reason = if host.ok && unheld.is_empty() {
         format!(
             "capacity: {live} of {max} worker slots are in use, {free} free, and {} work(s) wait \
              only on your planner_workflow `reconcile` (record current scope and preserved source) \
@@ -852,7 +862,7 @@ async fn fill_slots(
              source-conflict, dependency and disk-floor. Breadth is always permitted: \
              depth-first ordering never leaves a slot empty. This is capacity wake {} of {}; \
              after that the router admits and starts the unheld candidates itself.",
-            run.capacity.unfilled_wakes + 1,
+            ordinal,
             timing.auto_admit_after_wakes
         ));
         text
@@ -865,9 +875,26 @@ async fn fill_slots(
             host.error.as_deref().unwrap_or("no answer")
         )
     };
+    let custody = custody_awaiting_reconciliation(&run);
+    if !custody.is_empty() {
+        reason.push_str(&format!(
+            "\nSeparately, {} accepted work(s) wait on your `reconcile` for review or \
+             integration custody; they do not fill worker slots: {}.",
+            custody.len(),
+            custody.join(", ")
+        ));
+    }
     let counted = host.ok;
     let result = planner_workflow::mutate(shared, sid, |run| {
-        if pending_wake(run, "capacity:") {
+        if let Some((_, wake)) = run
+            .wakes
+            .iter_mut()
+            .find(|(id, w)| id.starts_with("capacity:") && !w.acknowledged)
+        {
+            // Coalesce an identical snapshot; replace a changed one in place.
+            if wake.reason != reason {
+                wake.reason = reason.clone();
+            }
             return Ok(());
         }
         if counted {
@@ -887,7 +914,7 @@ async fn fill_slots(
     if let Err(error) = result {
         tracing::warn!(session = sid, %error, "capacity wake not recorded");
     }
-    true
+    !pending
 }
 
 fn reset_unfilled(shared: &Shared, sid: &str, run: &PlannerRun) {
@@ -1034,32 +1061,58 @@ pub const RECONCILIATION: &str = "reconciliation";
 /// superseded, not waiting: listing it buried the few real ones (one adopted
 /// run named 119 works, about 30 of them live) and the parent dismissed the
 /// whole wake as stale.
-pub fn awaiting_reconciliation(run: &PlannerRun) -> Vec<String> {
-    use planner_workflow::WorkStatus;
+///
+/// Only work a worker slot could take counts: an Accepted work is custody or
+/// review for the parent ([`custody_awaiting_reconciliation`]), and a paused
+/// work, one whose dependencies are not ready, or one parked on a fresh pending
+/// observation of its own exact build cannot fill a slot either (2026-11-13: a
+/// capacity wake kept "103 works" waiting, most of them not runnable). A
+/// failed, stale or different-revision build observation stays actionable.
+pub fn awaiting_reconciliation(run: &PlannerRun, now: i64) -> Vec<String> {
+    reconcile_candidates(run)
+        .filter(|(_, work)| {
+            work.status != WorkStatus::Accepted
+                && !work.paused
+                && planner_workflow::dependencies_ready(run, work).is_ok()
+                && !waiting_on_build(run, work, now)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Accepted works that wait on the parent's `reconcile` for review, integration
+/// or release custody. They are named in a capacity wake but never count as
+/// runnable filler for empty worker slots.
+pub fn custody_awaiting_reconciliation(run: &PlannerRun) -> Vec<String> {
+    reconcile_candidates(run)
+        .filter(|(_, work)| work.status == WorkStatus::Accepted)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn reconcile_candidates(
+    run: &PlannerRun,
+) -> impl Iterator<Item = (&String, &planner_workflow::Work)> {
     let same_plan = |a: &planner_workflow::Work, b: &planner_workflow::Work| {
         a.spec.plan_id == b.spec.plan_id
             || (a.spec.external_id.is_some() && a.spec.external_id == b.spec.external_id)
     };
-    run.works
-        .iter()
-        .filter(|(id, work)| {
-            work.reconciliation.required
-                && matches!(
-                    work.status,
-                    WorkStatus::Admitted
-                        | WorkStatus::Interrupted
-                        | WorkStatus::Corrections
-                        | WorkStatus::Accepted
-                )
-                && work.attempt.as_ref().is_none_or(|attempt| attempt.ended)
-                && !run.works.iter().any(|(other_id, other)| {
-                    other_id != *id
-                        && same_plan(work, other)
-                        && !matches!(other.status, WorkStatus::Admitted | WorkStatus::Retired)
-                })
-        })
-        .map(|(id, _)| id.clone())
-        .collect()
+    run.works.iter().filter(move |(id, work)| {
+        work.reconciliation.required
+            && matches!(
+                work.status,
+                WorkStatus::Admitted
+                    | WorkStatus::Interrupted
+                    | WorkStatus::Corrections
+                    | WorkStatus::Accepted
+            )
+            && work.attempt.as_ref().is_none_or(|attempt| attempt.ended)
+            && !run.works.iter().any(|(other_id, other)| {
+                other_id != *id
+                    && same_plan(work, other)
+                    && !matches!(other.status, WorkStatus::Admitted | WorkStatus::Retired)
+            })
+    })
 }
 
 pub(crate) fn recovery_prerequisite(

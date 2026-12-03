@@ -802,6 +802,9 @@ pub struct Shared {
     pub probe_cwd: PathBuf,
     pub router_env: Vec<(String, String)>,
     pub instance_pids: Arc<Mutex<HashSet<u32>>>,
+    /// Each running adapter process by target name: its PID and kernel start
+    /// identity, so a session census names the exact process tree it means.
+    pub process_identities: crate::transport::ProcessIdentities,
     pub startup_observer: OnceLock<Arc<dyn StartupObserver>>,
 }
 
@@ -973,6 +976,7 @@ impl Shared {
             probe_cwd,
             router_env,
             instance_pids: Arc::default(),
+            process_identities: Arc::default(),
             startup_observer: {
                 let lock = OnceLock::new();
                 if let Some(observer) = observer {

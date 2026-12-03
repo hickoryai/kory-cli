@@ -267,7 +267,32 @@ pub fn build_router_env(config: Option<&std::path::Path>) -> Vec<(String, String
 /// reused by an unrelated process.
 pub(crate) struct DownstreamPidGuard {
     pid: Option<u32>,
+    /// The kernel start identity read when the process was registered.
+    birth: Option<u64>,
     instance: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
+    identity: Option<(String, ProcessIdentities)>,
+}
+
+/// One adapter process: its PID and the kernel's start identity for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub birth: u64,
+}
+
+/// Running adapter processes by target name.
+pub type ProcessIdentities =
+    std::sync::Arc<Mutex<std::collections::HashMap<String, ProcessIdentity>>>;
+
+/// Whether a process group led by `pid` may be signalled for a process born
+/// at `birth`. A live process with another birth recycled the PID (and may
+/// lead its own group): it is never ours. An exited leader cannot have its
+/// PID reused while any member of its group remains, so that group is ours.
+pub(crate) fn group_still_ours(pid: u32, birth: Option<u64>) -> bool {
+    match (birth, crate::resource_guard::process_birth(pid)) {
+        (Some(expected), Some(now)) => expected == now,
+        _ => true,
+    }
 }
 
 impl DownstreamPidGuard {
@@ -285,7 +310,24 @@ impl DownstreamPidGuard {
                 instance.lock().unwrap().insert(pid);
             }
         }
-        Self { pid, instance }
+        Self {
+            pid,
+            birth: pid.and_then(crate::resource_guard::process_birth),
+            instance,
+            identity: None,
+        }
+    }
+
+    /// Publish this process under its target name until the guard drops.
+    fn with_identity(mut self, name: &str, identities: Option<ProcessIdentities>) -> Self {
+        if let (Some(pid), Some(birth), Some(identities)) = (self.pid, self.birth, identities) {
+            identities
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), ProcessIdentity { pid, birth });
+            self.identity = Some((name.to_string(), identities));
+        }
+        self
     }
 }
 
@@ -295,14 +337,22 @@ impl Drop for DownstreamPidGuard {
             // Account re-login cancels this connection. Retire its children
             // before a new credential writer can start in the same directory.
             #[cfg(unix)]
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            if group_still_ours(pid, self.birth) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             downstream_pids().lock().unwrap().remove(&pid);
             if let Some(instance) = &self.instance {
                 instance.lock().unwrap().remove(&pid);
+            }
+            if let Some((name, identities)) = &self.identity {
+                let mut identities = identities.lock().unwrap();
+                if identities.get(name).is_some_and(|identity| identity.pid == pid) {
+                    identities.remove(name);
+                }
             }
         }
     }
@@ -319,6 +369,7 @@ pub struct ProcessTransport {
     pub router_env: Vec<(String, String)>,
     pub cwd: Option<std::path::PathBuf>,
     pub instance_pids: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
+    pub process_identities: Option<ProcessIdentities>,
     pub scrub_auth_env: bool,
 }
 
@@ -431,7 +482,8 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         })?;
         // Track the PID and unregister when this connection future is dropped.
         let pid = child.id();
-        let _pid_guard = DownstreamPidGuard::with_instance(pid, self.instance_pids.clone());
+        let _pid_guard = DownstreamPidGuard::with_instance(pid, self.instance_pids.clone())
+            .with_identity(&self.name, self.process_identities.clone());
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -488,6 +540,26 @@ mod tests {
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::schema::v1::InitializeRequest;
     use agent_client_protocol::{Client as ClientPeer, UntypedRole};
+
+    // The group kill names a process by PID and start identity. A live process
+    // with another birth holds a recycled PID and is never signalled; the
+    // recorded process itself, or a leader that has exited, is still ours.
+    #[cfg(unix)]
+    #[test]
+    fn a_recycled_pid_stays_out_of_the_cleanup_set() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let birth = crate::resource_guard::process_birth(pid).expect("a running process");
+        assert!(group_still_ours(pid, Some(birth)));
+        assert!(
+            !group_still_ours(pid, Some(birth.wrapping_add(1))),
+            "the same PID born at another time is a different process"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(crate::resource_guard::process_birth(pid), None);
+        assert!(group_still_ours(pid, Some(birth)), "an exited leader's group is ours");
+    }
 
     #[test]
     fn missing_program_checks_explicit_paths_and_the_adapters_path() {

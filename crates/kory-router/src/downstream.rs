@@ -178,6 +178,7 @@ pub fn make_process_transport(shared: &Arc<Shared>, spec: &ProcessTargetSpec) ->
         router_env: shared.router_env.clone(),
         cwd: Some(shared.probe_cwd.clone()),
         instance_pids: Some(shared.instance_pids.clone()),
+        process_identities: Some(shared.process_identities.clone()),
         scrub_auth_env: false,
     }
 }

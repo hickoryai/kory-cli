@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -88,6 +88,10 @@ pub struct LlmProxyRuntime {
     /// Upstream base URLs that refused compression and accepted the same body plain.
     /// A refusal must not disable compression for another provider or endpoint.
     compression_refused: Mutex<HashSet<String>>,
+    /// Test hook run before each bounded temporary-credential retry, with the
+    /// retry's 1-based number, so a fixture can change the store deterministically.
+    #[cfg(test)]
+    credential_retry_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for LlmProxyRuntime {
@@ -139,6 +143,8 @@ impl LlmProxyRuntime {
             next_registration: AtomicU64::new(1),
             client,
             compression_refused: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            credential_retry_hook: Mutex::new(None),
         }))
     }
 
@@ -566,6 +572,64 @@ async fn hold_request(state: &ProxyServerState, active: Option<&ActiveTurn>) -> 
         .await
 }
 
+/// Backoff between attempts while a managed credential is temporarily
+/// unavailable: an unreadable store mid-rotation, or a refresh the provider did
+/// not answer. About eight seconds in total, so a brief outage no longer ends
+/// the turn with a 503, while a lasting one still returns the same typed 503.
+#[cfg(not(test))]
+const TEMPORARY_CREDENTIAL_BACKOFF: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+#[cfg(test)]
+const TEMPORARY_CREDENTIAL_BACKOFF: [Duration; 5] = [Duration::from_millis(1); 5];
+
+/// Run one managed-credential step, retrying only a temporary outcome
+/// ([`RepairOutcome::Unknown`]). A usable credential and a definitive
+/// rejection return at once; an offline machine keeps the existing hold; a
+/// cancelled turn or an exhausted backoff returns the temporary outcome so the
+/// caller answers with its usual 503. Each step runs before any upstream
+/// response is streamed, so nothing the provider sent is ever resent.
+async fn with_temporary_credential_retry<T, F, Fut>(
+    state: &ProxyServerState,
+    active: Option<&ActiveTurn>,
+    mut step: F,
+) -> Result<T, crate::credentials::RepairOutcome>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::credentials::RepairOutcome>>,
+{
+    let mut backoff = TEMPORARY_CREDENTIAL_BACKOFF.iter().enumerate();
+    loop {
+        let result = step().await;
+        if !matches!(result, Err(crate::credentials::RepairOutcome::Unknown)) {
+            return result;
+        }
+        if hold_request(state, active).await {
+            continue;
+        }
+        let cancelled = active.is_some_and(|active| {
+            state
+                .shared
+                .with_session(&active.state_sid, |s| s.cancelled)
+                .unwrap_or(false)
+        });
+        let Some((index, delay)) = backoff.next().filter(|_| !cancelled) else {
+            return result;
+        };
+        tokio::time::sleep(*delay).await;
+        #[cfg(test)]
+        if let Some(hook) = state.runtime.credential_retry_hook.lock().unwrap().clone() {
+            hook(index + 1);
+        }
+        #[cfg(not(test))]
+        let _ = index;
+    }
+}
+
 async fn proxy_request(
     state: ProxyServerState,
     token: String,
@@ -651,16 +715,11 @@ async fn proxy_request(
     });
     let mut observed = None;
     if let Some(agent) = &managed_agent {
-        let access = loop {
-            let access = crate::credentials::claude_access(agent).await;
-            // A credential that cannot be read is not a rejected one.
-            if matches!(access, Err(crate::credentials::RepairOutcome::Unknown))
-                && hold_request(&state, attributed.as_ref()).await
-            {
-                continue;
-            }
-            break access;
-        };
+        // A credential that cannot be read is not a rejected one.
+        let access = with_temporary_credential_retry(&state, attributed.as_ref(), || {
+            crate::credentials::claude_access(agent)
+        })
+        .await;
         match access {
             Ok(access) => {
                 if set_claude_authorization(&mut outbound_headers, &access.token).is_err() {
@@ -818,12 +877,15 @@ async fn proxy_request(
         && let Some(agent) = &managed_agent
     {
         drop(upstream);
-        let mut outcome = crate::credentials::repair(agent, observed.as_deref()).await;
-        while outcome == crate::credentials::RepairOutcome::Unknown
-            && hold_request(&state, attributed.as_ref()).await
-        {
-            outcome = crate::credentials::repair(agent, observed.as_deref()).await;
-        }
+        let outcome = with_temporary_credential_retry(&state, attributed.as_ref(), || async {
+            match crate::credentials::repair(agent, observed.as_deref()).await {
+                crate::credentials::RepairOutcome::Repaired => Ok(()),
+                outcome => Err(outcome),
+            }
+        })
+        .await
+        .err()
+        .unwrap_or(crate::credentials::RepairOutcome::Repaired);
         crate::auth::sync_from_manager(&state.shared, agent);
         if outcome != crate::credentials::RepairOutcome::Repaired {
             record_proxy_result(
@@ -841,7 +903,11 @@ async fn proxy_request(
             );
             return credential_error(outcome);
         }
-        match crate::credentials::claude_access(agent).await {
+        let access = with_temporary_credential_retry(&state, attributed.as_ref(), || {
+            crate::credentials::claude_access(agent)
+        })
+        .await;
+        match access {
             Ok(access) => {
                 if set_claude_authorization(&mut outbound_headers, &access.token).is_err() {
                     return credential_error(crate::credentials::RepairOutcome::Unknown);
@@ -2846,6 +2912,133 @@ agents:
             2,
             "missing credentials never fall back to the launch token"
         );
+        server.abort();
+    }
+
+    // A managed credential that is temporarily unavailable (here, a store that
+    // cannot be read mid-rotation) is retried with bounded backoff against the
+    // original request. A usable credential sends it upstream unchanged; a
+    // lasting outage returns the same typed 503; a definitive rejection is
+    // never retried and never reaches the provider.
+    #[tokio::test]
+    async fn managed_claude_proxy_retries_a_temporarily_unavailable_credential() {
+        type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+        async fn upstream(
+            State(calls): State<Calls>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> Response<Body> {
+            let authorization = headers["authorization"].to_str().unwrap().to_string();
+            calls.lock().unwrap().push((authorization, body));
+            Response::new(Body::from("accepted"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        let usable = json!({"claudeAiOauth": {
+            "accessToken": "synthetic-usable", "expiresAt": 4070908800000u64
+        }})
+        .to_string();
+        let calls: Calls = Arc::new(Mutex::new(vec![]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/messages", axum::routing::post(upstream))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let yaml = format!(
+            r#"
+state_file: {state}
+llm_proxy: {{ enabled: true }}
+agents:
+  - name: claude@test
+    command:
+      type: stdio
+      command: mock-agent
+      env: [{{ name: CLAUDE_CONFIG_DIR, value: {directory} }}]
+    model_selection: {{ type: config-option }}
+    models: [{{ id: opus, cost_rank: 1 }}]
+    llm_proxy:
+      protocol: anthropic
+      base_url_env: ANTHROPIC_BASE_URL
+      upstream_base_url: http://{addr}/v1
+"#,
+            state = dir.path().join("router.db").display(),
+            directory = dir.path().display()
+        );
+        let shared = Shared::new(crate::config::Config::from_yaml(&yaml).unwrap()).unwrap();
+        let state = ProxyServerState {
+            runtime: shared.llm_proxy.clone(),
+            shared,
+        };
+        let token = state.runtime.token_by_key.lock().unwrap()[&ProcessKey("claude@test".into())]
+            .clone();
+        let body = json!({"model":"opus", "messages":[{"role":"user","content":"hello"}]});
+        let send = || {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("authorization", "Bearer synthetic-launch-snapshot")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            proxy_request(state.clone(), token.clone(), "v1/messages".into(), request)
+        };
+        let retries = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let install_hook = |restore_on: Option<usize>| {
+            let retries = retries.clone();
+            let path = path.clone();
+            let usable = usable.clone();
+            retries.lock().unwrap().clear();
+            *state.runtime.credential_retry_hook.lock().unwrap() =
+                Some(Arc::new(move |retry: usize| {
+                    retries.lock().unwrap().push(retry);
+                    if Some(retry) == restore_on {
+                        std::fs::write(&path, &usable).unwrap();
+                    }
+                }));
+        };
+
+        // Temporary, then usable on the second retry.
+        install_hook(Some(2));
+        let response = send().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            "accepted"
+        );
+        assert_eq!(*retries.lock().unwrap(), vec![1, 2]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("Bearer synthetic-usable".to_string(), body.clone())],
+            "the accepted request reaches upstream once and unchanged"
+        );
+
+        // Persistently temporary: the backoff is bounded and the 503 is typed.
+        calls.lock().unwrap().clear();
+        std::fs::remove_file(&path).unwrap();
+        install_hook(None);
+        let response = send().await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            String::from_utf8_lossy(&to_bytes(response.into_body(), 1024).await.unwrap())
+                .contains("Managed credential temporarily unavailable")
+        );
+        assert_eq!(
+            retries.lock().unwrap().len(),
+            TEMPORARY_CREDENTIAL_BACKOFF.len()
+        );
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Definitive rejection: no retry and no provider call.
+        std::fs::write(&path, &usable).unwrap();
+        crate::credentials::reject_current_for_test(&state.shared.agent_configs()[0]).await;
+        install_hook(None);
+        let response = send().await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(retries.lock().unwrap().is_empty());
+        assert!(calls.lock().unwrap().is_empty());
         server.abort();
     }
     use crate::candidate::EffortLevel;

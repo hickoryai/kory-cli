@@ -68,6 +68,10 @@ pub struct TurnProgress {
     pub tools_seen: bool,
     /// A router tool the adapter says does not exist.
     pub missing_router_tool: Option<String>,
+    /// The first adapter notice of this turn (an informational message, such
+    /// as a hook warning), or a `HOOK_SOURCE_BROKEN` line wherever it appears.
+    /// It names the cause when a child never starts its task.
+    pub adapter_notice: Option<String>,
 }
 
 impl TurnProgress {
@@ -80,6 +84,44 @@ impl TurnProgress {
             active_tools: BTreeSet::new(),
             tools_seen: false,
             missing_router_tool: None,
+            adapter_notice: None,
+        }
+    }
+
+    fn note_adapter_notice(&mut self, params: &Value) {
+        let Some(update) = params.get("update") else {
+            return;
+        };
+        let text = match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("agent_message_chunk" | "agent_thought_chunk") => update
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .filter(|_| {
+                    update.pointer("/_meta/claudeCode/kind").and_then(Value::as_str)
+                        == Some("informational")
+                }),
+            Some("tool_call_update" | "tool_call")
+                if update.get("status").and_then(Value::as_str) == Some("failed") =>
+            {
+                update.pointer("/rawOutput/message").and_then(Value::as_str)
+            }
+            _ => None,
+        };
+        let Some(text) = text else {
+            return;
+        };
+        let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let bounded = |line: &str| line.chars().take(300).collect::<String>();
+        if let Some(broken) = lines().find(|line| line.contains("HOOK_SOURCE_BROKEN")) {
+            if !self
+                .adapter_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("HOOK_SOURCE_BROKEN"))
+            {
+                self.adapter_notice = Some(bounded(broken));
+            }
+        } else if self.adapter_notice.is_none() {
+            self.adapter_notice = lines().next().map(bounded);
         }
     }
 
@@ -163,6 +205,36 @@ pub fn note_update(shared: &Shared, sid: &str, params: &Value) {
     }
     current.autonomous_result_at = autonomous.then_some(now);
     current.note_tool(params);
+    current.note_adapter_notice(params);
+}
+
+/// The adapter notice recorded for the current (or just-ended) turn of `sid`.
+pub fn adapter_notice(shared: &Shared, sid: &str) -> Option<String> {
+    shared
+        .turn_progress
+        .lock()
+        .unwrap()
+        .get(sid)?
+        .adapter_notice
+        .clone()
+}
+
+/// Why a planner child failed the empty-turn fence. A child that never once
+/// produced agent output or tool activity failed to start its task, which is
+/// reported as `startup-no-task-activity` with the adapter's own notice, if
+/// any, instead of a generic stall.
+pub fn inactive_turns_reason(turns: u32, ever_active: bool, notice: Option<&str>) -> String {
+    if ever_active {
+        return format!(
+            "worker hook returned {turns} consecutive turns without agent output or tool activity; reconcile the worker's runtime prerequisites before retrying"
+        );
+    }
+    let notice = notice
+        .map(|notice| format!(" adapter: {notice};"))
+        .unwrap_or_default();
+    format!(
+        "startup-no-task-activity:{notice} no agent output or tool activity in any of {turns} turns; reconcile the worker's runtime prerequisites before retrying"
+    )
 }
 
 /// The current (or just-ended) turn for `sid` started a tool call.
@@ -553,6 +625,53 @@ async fn restart_adapter(shared: &Arc<Shared>, sid: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A child that never starts names its adapter's notice, and a broken hook
+    // source wins over an earlier generic warning. A child that did work and
+    // then stalled keeps the stall message: startup is not blamed for it.
+    #[test]
+    fn a_child_that_never_starts_reports_its_adapter_notice() {
+        let notice = |text: &str| {
+            json_update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+                "_meta": {"claudeCode": {"kind": "informational"}}
+            }))
+        };
+        let mut progress = TurnProgress::new(Instant::now());
+        progress.note_adapter_notice(&json_update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "real model output"}
+        })));
+        assert_eq!(progress.adapter_notice, None, "model output is not a notice");
+        progress.note_adapter_notice(&notice("\n  MCP server datadog failed to start\nmore"));
+        assert_eq!(
+            progress.adapter_notice.as_deref(),
+            Some("MCP server datadog failed to start")
+        );
+        progress.note_adapter_notice(&json_update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "failed",
+            "rawOutput": {"message": "hook failed\nHOOK_SOURCE_BROKEN .agents/hooks/Guard.cs"}
+        })));
+        progress.note_adapter_notice(&notice("a later warning"));
+        assert_eq!(
+            progress.adapter_notice.as_deref(),
+            Some("HOOK_SOURCE_BROKEN .agents/hooks/Guard.cs")
+        );
+
+        let startup = inactive_turns_reason(3, false, progress.adapter_notice.as_deref());
+        assert!(startup.starts_with("startup-no-task-activity:"), "{startup}");
+        assert!(startup.contains("HOOK_SOURCE_BROKEN .agents/hooks/Guard.cs"), "{startup}");
+        assert!(inactive_turns_reason(3, false, None).starts_with("startup-no-task-activity:"));
+        let stalled = inactive_turns_reason(3, true, Some("ignored"));
+        assert!(!stalled.contains("startup-no-task-activity"), "{stalled}");
+        assert!(stalled.contains("3 consecutive turns"), "{stalled}");
+    }
+
+    fn json_update(update: Value) -> Value {
+        serde_json::json!({"sessionId": "s", "update": update})
+    }
+    use serde_json::json;
 
     #[test]
     fn only_a_failed_lookup_of_a_router_tool_means_the_adapter_lost_its_tools() {

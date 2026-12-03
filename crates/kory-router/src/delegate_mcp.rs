@@ -2646,6 +2646,11 @@ async fn gate_turns(
     }
     let mut continued = 0u32;
     let mut inactive_turns = 0u32;
+    // Whether any turn of this session did real work, and the first adapter
+    // notice seen while none had: together they tell a child that never started
+    // its task from one that stalled later.
+    let mut ever_active = false;
+    let mut startup_notice: Option<String> = None;
     loop {
         if !matches!(
             resp.stop_reason,
@@ -2675,17 +2680,19 @@ async fn gate_turns(
                     crate::delegate_hook::TurnVerdict::Release => return Ok(resp),
                     crate::delegate_hook::TurnVerdict::Continue(message) => {
                         if let Some(identity) = gate.planner {
-                            inactive_turns = if crate::planner_watchdog::had_agent_activity(
-                                shared,
-                                gate.sub_sid,
-                            ) {
-                                0
-                            } else {
-                                inactive_turns + 1
-                            };
+                            let active =
+                                crate::planner_watchdog::had_agent_activity(shared, gate.sub_sid);
+                            ever_active |= active;
+                            if !ever_active && startup_notice.is_none() {
+                                startup_notice =
+                                    crate::planner_watchdog::adapter_notice(shared, gate.sub_sid);
+                            }
+                            inactive_turns = if active { 0 } else { inactive_turns + 1 };
                             if inactive_turns >= crate::planner_capacity::SAME_FAILURE_LIMIT {
-                                let reason = format!(
-                                    "worker hook returned {inactive_turns} consecutive turns without agent output or tool activity; reconcile the worker's runtime prerequisites before retrying"
+                                let reason = crate::planner_watchdog::inactive_turns_reason(
+                                    inactive_turns,
+                                    ever_active,
+                                    startup_notice.as_deref(),
                                 );
                                 crate::planner_workflow::mutate(shared, gate.parent_sid, |run| {
                                     let work = run

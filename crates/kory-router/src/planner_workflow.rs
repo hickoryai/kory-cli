@@ -328,6 +328,11 @@ pub struct Reconciliation {
     /// without this work's integration receipt: the continuing work owns it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    /// The completion contract version the trusted allocator holds for this
+    /// work's existing lease, recorded when it refused a different spec
+    /// version. `reconcile` may restate the work under it; nothing else does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_contract_version: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1973,6 +1978,9 @@ async fn operate_once(
             &run,
             chrono::Utc::now().timestamp_millis(),
         );
+        if work_id.is_none() && actor.is_none() {
+            capacity["sessions"] = crate::planner_client::session_census_block(shared, sid);
+        }
         if (work_id.is_some() || actor.is_some())
             && let Some(fields) = capacity.as_object_mut()
         {
@@ -2116,7 +2124,7 @@ async fn operate_once(
             }
         }
         Operation::Reconcile {
-            work,
+            mut work,
             source_revision,
             evidence,
             ..
@@ -2127,6 +2135,12 @@ async fn operate_once(
                 .ok_or("unknown reconciliation work")?
                 .clone();
             validate_work_spec(&work)?;
+            // An omitted version restates the admitted one; it never resets a
+            // v2 work to the legacy contract (Chordzy 2026-11-15: a version-less
+            // reconcile of a v2 work was refused, and so was naming v2).
+            if work.completion_contract_version.is_none() {
+                work.completion_contract_version = existing.spec.completion_contract_version;
+            }
             if run.execution_request.is_none()
                 || work.plan_id != existing.spec.plan_id
                 || work.scope.trim().is_empty()
@@ -2135,15 +2149,30 @@ async fn operate_once(
             {
                 return Err("reconcile requires the same admitted plan, complete current scope and parent custody evidence".into());
             }
-            if work.completion_contract_version != existing.spec.completion_contract_version {
-                return Err(
-                    "reconcile cannot change the admitted completion contract version".into(),
-                );
-            }
             let terminal_correction = matches!(
                 existing.status,
                 WorkStatus::Finished | WorkStatus::Integrated
             );
+            // The trusted allocator's existing lease is the other authority on
+            // a contract: an unfinished work may be restated under the version
+            // that lease holds (Chordzy 2026-11-21: session-insert-deadlock and
+            // log-file-submit-duplicate held v1 leases under v2 specs, and both
+            // the allocator and reconcile refused them forever).
+            let lease_restatement = !terminal_correction
+                && work.completion_contract_version.is_some()
+                && work.completion_contract_version
+                    == existing.reconciliation.lease_contract_version;
+            if work.completion_contract_version != existing.spec.completion_contract_version
+                && !lease_restatement
+            {
+                return Err(
+                    "reconcile cannot change the admitted completion contract version".into(),
+                );
+            }
+            let same_assignment = WorkSpec {
+                completion_contract_version: existing.spec.completion_contract_version,
+                ..work.clone()
+            } == existing.spec;
             if terminal_correction
                 && (work.external_id != existing.spec.external_id
                     || work.scope == existing.spec.scope
@@ -2222,7 +2251,7 @@ async fn operate_once(
                 )
             }) && work.external_id == existing.spec.external_id;
             if historical_custody {
-                if (work != existing.spec && !rescoping_requested)
+                if (!same_assignment && !rescoping_requested)
                     || !existing.attempt.as_ref().is_some_and(|a| a.ended)
                 {
                     return Err("historical release custody requires the unchanged assignment (or the corrected scope a reassignment request asked for) and an ended attempt".into());
@@ -2237,14 +2266,34 @@ async fn operate_once(
                 // An artifact the worker built on its pinned source is the newer
                 // custody head, not a competing claim (Chordzy 2026-11-28:
                 // affiliate-v3 and music-styles-v3 could never be handed back).
-                let artifact_is_newer = match (artifact_revision, pinned_source) {
+                // A rejected artifact claims no custody: its worker may drop it
+                // and return to the last green base. An artifact the preserved
+                // source descends from is carried, not competing (Chordzy
+                // 2026-11-27: jam-lan-smoke reset past its rejected artifact and
+                // licensing merged staging onto its accepted one; both were
+                // refused with conflicting revisions and could never resume).
+                let rejected_artifact = existing.artifact.as_ref().is_some_and(|artifact| {
+                    existing.review.as_ref().is_some_and(|review| {
+                        !review.accepted && review.revision == artifact.revision
+                    })
+                });
+                let artifact_claim = artifact_revision.filter(|_| !rejected_artifact);
+                let artifact_is_newer = match (artifact_claim, pinned_source) {
                     (Some(artifact), Some(pinned)) => {
                         artifact == pinned || is_ancestor(&path, pinned, artifact).await
                     }
                     (Some(_), None) => true,
                     _ => false,
                 };
-                let older_artifact = artifact_revision.filter(|_| !artifact_is_newer);
+                let artifact_carried = match artifact_claim {
+                    Some(artifact) => {
+                        artifact == &source_revision
+                            || is_ancestor(&path, artifact, &source_revision).await
+                    }
+                    None => false,
+                };
+                let older_artifact =
+                    artifact_claim.filter(|_| !artifact_is_newer && !artifact_carried);
                 // A preserved source pin can supersede a historical artifact,
                 // but cannot arbitrate between two claims to current custody.
                 if older_artifact.is_some_and(|artifact| {
@@ -2258,9 +2307,9 @@ async fn operate_once(
                     );
                 }
                 let recorded_source = if artifact_is_newer {
-                    artifact_revision
+                    artifact_claim
                 } else {
-                    pinned_source.or(artifact_revision)
+                    pinned_source.or(artifact_claim)
                 };
                 // The pushed tip may move forward from recorded custody. It may
                 // drop recorded custody only when no round ever deployed it.
@@ -3409,6 +3458,9 @@ async fn begin_work_once(
     work.reason = None;
     work.handoff = None;
     save(shared, sid, &mut run)?;
+    // The version the allocator holds for this work's own existing lease, when
+    // it differs from the spec. Recorded on refusal so `reconcile` can restate it.
+    let mut lease_contract_version = None;
     let allocation = async {
         let workspace = match snapshot.workspace.clone() {
             Some(previous) if run.policy.workspace.is_some() => {
@@ -3427,7 +3479,14 @@ async fn begin_work_once(
             None => allocate_workspace(shared, sid, &snapshot, &run.policy).await?,
         };
         workspace_available(&workspace)?;
-        allocator_contract_recovery(&snapshot, &workspace)?;
+        allocator_contract_recovery(&snapshot, &workspace).inspect_err(|_| {
+            let same_lease = snapshot.workspace.as_ref().is_some_and(|previous| {
+                previous.path == workspace.path && previous.lease == workspace.lease
+            });
+            lease_contract_version = workspace
+                .completion_contract_version
+                .filter(|version| same_lease && matches!(version, 1 | 2));
+        })?;
         shared.state.lock().unwrap().claim_planner_workspace(
             &workspace.path,
             sid,
@@ -3448,6 +3507,13 @@ async fn begin_work_once(
                     attempt.ended = true;
                     work.status = WorkStatus::Interrupted;
                     work.reason = Some(error.clone());
+                    if let Some(version) = lease_contract_version {
+                        work.reconciliation.lease_contract_version = Some(version);
+                        work.reason = Some(format!(
+                            "{error}; its existing lease holds completion contract version \
+                             {version}: reconcile it under that version to resume"
+                        ));
+                    }
                 }
                 Ok(())
             })?;
@@ -3473,6 +3539,7 @@ async fn begin_work_once(
             work.spec.completion_contract_version = Some(version);
         }
         work.workspace = Some(workspace.clone());
+        work.reconciliation.lease_contract_version = None;
         if suspended {
             attempt.ended = true;
             work.status = WorkStatus::Interrupted;
