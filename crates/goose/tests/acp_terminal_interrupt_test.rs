@@ -14,9 +14,9 @@ use tokio::time::{timeout, Duration};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 /// Exercise the actual provider's ACP dispatch loop: a pending wait must not
-/// prevent the kill request that makes that same wait complete.
+/// prevent cancellation or the kill request that makes a later wait complete.
 #[tokio::test]
-async fn terminal_wait_allows_output_and_kill_on_the_same_connection() {
+async fn terminal_wait_cancellation_preserves_terminal_for_later_collection() {
     let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
     let (agent_read, client_write) = tokio::io::duplex(64 * 1024);
     let (connection_tx, connection_rx) = tokio::sync::oneshot::channel();
@@ -75,6 +75,27 @@ async fn terminal_wait_allows_output_and_kill_on_the_same_connection() {
         .unwrap()
         .terminal_id;
     let result = timeout(Duration::from_secs(10), async {
+        let cancelled_wait = connection.send_request(WaitForTerminalExitRequest::new(
+            "terminal-session",
+            terminal.clone(),
+        ));
+        // A round trip places cancellation after the wait's dispatch.
+        let output = connection
+            .send_request(TerminalOutputRequest::new(
+                "terminal-session",
+                terminal.clone(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+        assert!(output.exit_status.is_none());
+        cancelled_wait.cancel().unwrap();
+        let cancelled = cancelled_wait.block_task().await.unwrap_err();
+        assert_eq!(
+            cancelled.code,
+            agent_client_protocol::Error::request_cancelled().code
+        );
+
         let waiting = connection
             .send_request(WaitForTerminalExitRequest::new(
                 "terminal-session",
@@ -121,5 +142,5 @@ async fn terminal_wait_allows_output_and_kill_on_the_same_connection() {
     provider.stop_background(terminal.0.as_ref());
     drop(provider);
     agent.abort();
-    result.expect("terminal wait deadlocked output/kill delivery");
+    result.expect("terminal wait deadlocked cancellation or output/kill delivery");
 }

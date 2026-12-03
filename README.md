@@ -56,6 +56,9 @@ Router sessions pin the current account on the left of the header and fleet stat
 on the right. The current account shows session-cap consumption when available,
 otherwise weekly consumption: `claude: zane@chordzy.com (45%)`. A matching capacity
 reserve adds the consumption ceiling: `(45%/80%)` means a 20% session reserve.
+Fleet status groups available and paused accounts separately per provider:
+`● claude ⏸ claude x3` shows one available account in green and three paused accounts
+in amber. Signed-out accounts remain individually named in red.
 The header reads router-acp's normalized account usage; model-scoped and spend caps
 are excluded, and multiple pools use the highest consumption for the selected window
 kind. Missing usage stays blank. Account data refreshes every ten seconds, with the

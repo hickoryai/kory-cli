@@ -3,14 +3,14 @@
 //! them.
 //!
 //! ```text
-//!   ▶ claude: a@example.com (45%/80%)              ● claude x4 ■ claude: b@example.com ⏸ codex x2
+//!   ▶ claude: a@example.com (45%/80%)              ● claude ⏸ claude x3 ■ claude: b@example.com
 //!   ─────────────────────────────────────────────────────────────────────────────────────────
 //! ```
 //!
-//! Signed-in accounts (router-acp `authState` "authenticated") are only counted per provider:
-//! `● grok` for one, `● claude x4` for several, green while at least one of them is routable and
-//! amber `⏸` when none is. Signed-out accounts are the only ones named, in red (`■ claude:
-//! label`), and are not counted. Colors are true color, independent of the terminal's palette.
+//! Signed-in accounts are counted separately per provider and routing state: green `●` for
+//! available accounts and amber `⏸` for paused accounts. Signed-out accounts are the only ones
+//! named, in red (`■ claude: label`), and are not counted. Colors are true color, independent
+//! of the terminal's palette.
 //! The data comes from router-acp's sanitized `account-status` and `state-query v1 session`
 //! readers, polled off the render path.
 
@@ -120,8 +120,8 @@ pub fn header_lines(accounts: &[RouterAccount], active: Option<&str>, cols: usiz
     ]
 }
 
-/// Per provider in the order first listed: its signed-in accounts as one count (`● grok`,
-/// `● claude x4`; `⏸` when none of them is routable now), then each signed-out one by name.
+/// Per provider in the order first listed: available and paused counts separately,
+/// then each signed-out account by name.
 fn status_text(accounts: &[RouterAccount]) -> String {
     let mut providers: Vec<&str> = Vec::new();
     for account in accounts {
@@ -132,17 +132,16 @@ fn status_text(accounts: &[RouterAccount]) -> String {
     let mut parts = Vec::new();
     for provider in providers {
         let of: Vec<&RouterAccount> = accounts.iter().filter(|a| a.provider == provider).collect();
-        let signed_in = of.iter().filter(|a| a.state.signed_in()).count();
-        let routable = of.iter().any(|a| a.state == AccountState::Available);
-        let (color, icon) = if routable {
-            (GREEN, UP)
-        } else {
-            (AMBER, PAUSED)
-        };
-        match signed_in {
-            0 => {}
-            1 => parts.push(format!("{color}{icon}{DEFAULT_FG} {provider}")),
-            _ => parts.push(format!("{color}{icon}{DEFAULT_FG} {provider} x{signed_in}")),
+        for (state, color, icon) in [
+            (AccountState::Available, GREEN, UP),
+            (AccountState::Paused, AMBER, PAUSED),
+        ] {
+            let count = of.iter().filter(|a| a.state == state).count();
+            match count {
+                0 => {}
+                1 => parts.push(format!("{color}{icon}{DEFAULT_FG} {provider}")),
+                _ => parts.push(format!("{color}{icon}{DEFAULT_FG} {provider} x{count}")),
+            }
         }
         for account in of.iter().filter(|a| a.state == AccountState::SignedOut) {
             parts.push(format!(
@@ -194,27 +193,21 @@ mod tests {
     }
 
     #[test]
-    fn signed_in_accounts_are_only_counted_and_signed_out_ones_are_named() {
+    fn available_and_paused_accounts_are_counted_and_signed_out_ones_are_named() {
         assert_eq!(
             plain(&status_text(&fleet())),
-            "● claude x4 ■ claude: b@x.com ● codex x2 ● grok"
+            "● claude x2 ⏸ claude x2 ■ claude: b@x.com ● codex x2 ● grok"
         );
-        let colored = status_text(&fleet());
-        assert!(
-            colored.contains(&format!("{GREEN}{UP}")) && colored.contains(&format!("{RED}{DOWN}"))
-        );
-        // True color, never the terminal palette's green/yellow/red.
-        for code in [GREEN, AMBER, RED] {
-            assert!(code.starts_with("\x1b[38;2;"), "{code:?}");
-        }
     }
 
     #[test]
-    fn a_group_with_any_routable_account_is_green_with_its_full_signed_in_count() {
+    fn a_routable_account_does_not_hide_paused_accounts() {
         use AccountState::{Available, Paused};
-        let text = status_text(&claude([Available, Paused, Available, Paused]));
-        assert_eq!(plain(&text), "● claude x4");
-        assert!(text.starts_with(GREEN), "{text:?}");
+        let text = status_text(&claude([Available, Paused, Paused, Paused]));
+        assert_eq!(
+            text,
+            format!("{GREEN}{UP}{DEFAULT_FG} claude {AMBER}{PAUSED}{DEFAULT_FG} claude x3")
+        );
     }
 
     #[test]

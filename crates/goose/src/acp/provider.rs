@@ -1914,13 +1914,19 @@ impl AcpClientLoop {
                         // The incoming actor must remain available for terminal/kill
                         // while this request waits for that terminal to exit.
                         cx.spawn(async move {
-                            match terminal_manager
-                                .wait_for_exit(
+                            let cancellation = responder.cancellation();
+                            let status = tokio::select! {
+                                _ = cancellation.cancelled() => {
+                                    return responder.respond_with_error(
+                                        agent_client_protocol::Error::request_cancelled(),
+                                    );
+                                }
+                                status = terminal_manager.wait_for_exit(
                                     request.session_id.0.as_ref(),
                                     request.terminal_id.0.as_ref(),
-                                )
-                                .await
-                            {
+                                ) => status,
+                            };
+                            match status {
                                 Some(status) => {
                                     responder.respond(WaitForTerminalExitResponse::new(status))
                                 }
