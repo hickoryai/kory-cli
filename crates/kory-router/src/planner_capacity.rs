@@ -1121,8 +1121,9 @@ pub(crate) fn recovery_prerequisite(
     if work.reconciliation.required {
         return Some("parent reconciliation required: record current scope and preserved source with planner_workflow reconcile".into());
     }
-    let workspace = work.workspace.as_ref()?;
-    if let Err(error) = planner_workflow::workspace_available(workspace) {
+    if let Some(workspace) = &work.workspace
+        && let Err(error) = planner_workflow::workspace_available(workspace)
+    {
         return Some(error);
     }
     planner_workflow::dependencies_ready(run, work).err()

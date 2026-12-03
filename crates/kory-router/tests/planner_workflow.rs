@@ -591,15 +591,23 @@ fn audit_dependency_readiness_follows_the_native_dependency_gate() {
     admit(&f.shared, dependent);
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let ready = |run: &planner_workflow::PlannerRun, id: &str| {
-        kory_router::planner_guard::works_json(run)
+        let row = kory_router::planner_guard::works_json(run)
             .into_iter()
             .find(|row| row["work_id"] == id)
-            .unwrap()["dependencies_ready"]
-            .as_bool()
+            .unwrap();
+        assert!(
+            row.get("dispatch_ready").is_none(),
+            "allocation eligibility is host-owned"
+        );
+        (
+            row["dependencies_ready"].as_bool(),
+            row["recovery_prerequisites_met"].as_bool(),
+        )
     };
-    assert_eq!(ready(&run, "base"), Some(true));
-    assert_eq!(ready(&run, "dependent"), Some(false));
+    assert_eq!(ready(&run, "base"), (Some(true), Some(true)));
+    assert_eq!(ready(&run, "dependent"), (Some(false), Some(false)));
     run.works.get_mut("base").unwrap().status = WorkStatus::Integrated;
+    assert_eq!(ready(&run, "dependent"), (Some(true), Some(true)));
     run.works
         .get_mut("dependent")
         .unwrap()
@@ -607,13 +615,13 @@ fn audit_dependency_readiness_follows_the_native_dependency_gate() {
         .required = true;
     assert_eq!(
         ready(&run, "dependent"),
-        Some(true),
+        (Some(true), Some(false)),
         "reconciliation is a separate prerequisite"
     );
     run.works.remove("base");
     assert_eq!(
         ready(&run, "dependent"),
-        Some(false),
+        (Some(false), Some(false)),
         "a missing dependency cannot enable dispatch"
     );
 }

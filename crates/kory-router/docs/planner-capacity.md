@@ -36,6 +36,14 @@ every `complete`), the router writes one JSON object to its stdin:
  "holds":[{"plan_id":"…","reason":"dependency","detail":"…","expires_at_ms":0}]}
 ```
 
+Each work also carries `recovery_prerequisites_met`: reconciliation is complete,
+any existing workspace is available, and dependencies are satisfied. It does not
+establish allocation eligibility. Hosts combine it with their own guide, identity,
+lease and resource rules, along with work status, attempts and holds, before
+recommending dispatch. The former `dispatch_ready` field represented only these
+native prerequisites and is no longer emitted. Hosts supporting older owners may
+read it as a fallback for `recovery_prerequisites_met`, never as an allocation verdict.
+
 The host answers on stdout with the admissible candidates, in priority order:
 
 ```json
