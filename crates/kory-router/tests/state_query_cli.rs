@@ -87,6 +87,7 @@ fn default_state_keeps_legacy_history_when_kory_also_has_sessions() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["session"].clone()
     };
     assert_eq!(default_session(&kory_id)["title"], "Kory history");
+    let runtime_root = kory_router::local_state::state_dir_for_home(&home);
 
     std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
     let legacy_id = {
@@ -99,6 +100,10 @@ fn default_state_keeps_legacy_history_when_kory_also_has_sessions() {
         id
     };
     assert_eq!(default_session(&legacy_id)["title"], "Original history");
+    assert_eq!(
+        kory_router::local_state::state_dir_for_home(&home),
+        runtime_root
+    );
 
     // Selecting the other store remains supported, without moving or merging
     // either history, including shards for the very same checkout.

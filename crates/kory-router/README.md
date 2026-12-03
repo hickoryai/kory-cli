@@ -674,7 +674,7 @@ JSON shapes are identical for legacy and sharded sessions.
 New installations default to `~/.local/state/kory/sessions.db`. When
 `~/.local/state/router-acp` already exists, that root remains the default,
 even if Kory has also created its own directory. This preserves existing
-session history and shared account locks across the upgrade. An explicit
+session history across the upgrade without relocating runtime/credential locks. An explicit
 `state_file` selects a different session store; neither store is moved or merged.
 
 Each checkout's sessions get their own SQLite file, so routers working in

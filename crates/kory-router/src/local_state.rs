@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 pub fn state_dir_for_base(base: &Path) -> PathBuf {
     let kory = base.join("kory");
     let legacy = base.join("router-acp");
-    // Kory creates its own directory for other local files too. Its presence
-    // must not move an existing router's sessions or split its account locks.
-    // Keep upgraded installations on their original root; state_file remains
-    // the explicit way to select a separate session store.
-    if legacy.exists() { legacy } else { kory }
+    if kory.exists() || !legacy.exists() {
+        kory
+    } else {
+        legacy
+    }
 }
 
 pub fn state_dir_for_home(home: &Path) -> PathBuf {
@@ -18,7 +18,19 @@ pub fn state_dir_for_home(home: &Path) -> PathBuf {
 
 pub fn default_state_file() -> PathBuf {
     match std::env::var_os("HOME") {
-        Some(home) => state_dir_for_home(Path::new(&home)).join("sessions.db"),
+        Some(home) => {
+            let home = Path::new(&home);
+            let legacy = home.join(".local/state/router-acp");
+            // Session stores are not migrated when Kory creates its directory
+            // for other files. Preserve the original default without changing
+            // the runtime/credential lock locations used by running processes.
+            let root = if legacy.exists() {
+                legacy
+            } else {
+                state_dir_for_home(home)
+            };
+            root.join("sessions.db")
+        }
         None => PathBuf::from("~/.local/state/kory/sessions.db"),
     }
 }
