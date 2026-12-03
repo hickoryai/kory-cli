@@ -60,7 +60,11 @@ fn default_state_keeps_legacy_history_when_kory_also_has_sessions() {
     let legacy_path = base.join("router-acp/sessions.db");
     let config = dir.path().join("router.yaml");
     std::fs::create_dir_all(kory_path.parent().unwrap()).unwrap();
-    std::fs::write(&config, "agents: []\n").unwrap();
+    write_config(&config, &kory_path);
+    let mut default_config: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    default_config.as_object_mut().unwrap().remove("state_file");
+    std::fs::write(&config, serde_json::to_vec(&default_config).unwrap()).unwrap();
 
     let kory_id = {
         let store = StateStore::load(&kory_path, Retention::default());
