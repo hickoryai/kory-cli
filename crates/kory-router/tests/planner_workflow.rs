@@ -10474,6 +10474,7 @@ async fn large_audit_bootstrap_is_bounded_and_findings_remain_losslessly_readabl
             .contains(&expected[0]),
         "a shortened preview must not claim full delivery"
     );
+    planner_guard::parent_turn_ended(&f.shared, SID, ended);
     planner_guard::gate_tick(&f.shared, SID, &run, ended + 120);
     let gate = wakes_with(&f.shared, "gate:").pop().unwrap().1;
     assert!(gate.reason.chars().count() < 15_000);
