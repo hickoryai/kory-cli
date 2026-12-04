@@ -121,6 +121,15 @@ delivery failures. The loop refreshes unchanged decisions every 30 seconds;
 missing or stale observations mean eligibility is unknown. Wake bodies and
 operator messages are excluded from this evidence.
 
+Audit and gate wakes use bounded finding previews, including the first wake after
+a hot handoff. Status also bounds audit details and retained audit/gate wake text;
+it reports the total and whether its preview is complete. Complete findings remain
+in durable audit state. Read them with `planner_workflow` action `audit-findings`,
+starting at `offset: 0`. Follow `next_offset`, `next_detail_offset` and the returned
+`revision` until `complete` is true. Offsets within a finding count Unicode characters;
+changed findings reject an old cursor, while an unchanged host refresh preserves it.
+These reads do not acknowledge findings or change release and completion gates.
+
 A model parked on a managed background terminal can receive due ordinary worker
 and observation wakes through the existing terminal-preserving continuation.
 Automatic wakes wait for a parked or ended model turn; adapter steering can

@@ -804,7 +804,8 @@ fn pending_steer_at_boundary(
         format!(
             "[Router steer] This is router text, not operator input. Pending wake `{id}` (work {}): {}. It is redelivered when this turn ends; a failed \
              CI job, release transition, release audit, ownership handoff or unfilled capacity is actionable now, in this turn.",
-            wake.work_id, wake.reason
+            wake.work_id,
+            crate::planner_guard::wake_preview(id, &wake.reason, 1)
         ),
     ))
 }
@@ -1374,7 +1375,7 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
-    let wakes = ids.iter().map(|id| json!({"wake_id":id,"work_id":run.wakes[id].work_id,"reason":run.wakes[id].reason})).collect::<Vec<_>>();
+    let wakes = ids.iter().map(|id| json!({"wake_id":id,"work_id":run.wakes[id].work_id,"reason":crate::planner_guard::wake_preview(id, &run.wakes[id].reason, ids.len())})).collect::<Vec<_>>();
     let input_ids = ids
         .iter()
         .filter_map(|id| id.strip_prefix("input:").map(str::to_string))

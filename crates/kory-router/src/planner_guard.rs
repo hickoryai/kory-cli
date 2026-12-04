@@ -564,10 +564,30 @@ pub struct AuditDelivered {
 
 /// Characters of an unchanged finding a repeated audit wake keeps.
 const AUDIT_REPEAT_CHARS: usize = 120;
+const AUDIT_PROMPT_CHARS: usize = 12_000;
+const AUDIT_FINDING_CHARS: usize = 1_200;
+const AUDIT_READ_NOTICE: &str = "Audit previews may be shortened or omitted. Read planner_workflow action audit-findings (offset 0); follow next_offset and next_detail_offset with the returned revision to retrieve complete findings. Omitted findings remain owed.\n";
+
+fn preview(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+pub(crate) fn wake_preview(id: &str, reason: &str, batch_size: usize) -> String {
+    if id.starts_with("audit:") || id.starts_with("gate:") {
+        let budget = AUDIT_PROMPT_CHARS / batch_size.max(1);
+        if reason.chars().count() > budget {
+            return format!("{}\n{AUDIT_READ_NOTICE}", preview(reason, budget));
+        }
+    }
+    reason.to_owned()
+}
 
 /// The finding lines of one audit wake, and how many were shortened. A finding the current parent
-/// context already received in full is cut to its first characters; new or changed findings stay
-/// whole and come first. Chordzy 2026-11-20: the whole list (about 27 kB, 36 of its lines unchanged
+/// context already received in full is cut to its first characters; new or changed findings
+/// come first, within a total budget even in a fresh context. Chordzy 2026-11-20: the whole list (about 27 kB, 36 of its lines unchanged
 /// flake findings) went out with every audit wake, roughly 900k tokens of router text in five hours,
 /// so the parent filled its 1M-token context and handed off about hourly.
 pub(crate) fn audit_wake_lines(
@@ -577,14 +597,78 @@ pub(crate) fn audit_wake_lines(
     let (seen, fresh): (Vec<&String>, Vec<&String>) = findings
         .iter()
         .partition(|finding| delivered.contains(*finding));
-    let mut lines: Vec<String> = fresh.into_iter().cloned().collect();
-    for finding in &seen {
-        lines.push(match finding.char_indices().nth(AUDIT_REPEAT_CHARS) {
-            Some((at, _)) => format!("{}… (unchanged)", &finding[..at]),
-            None => (*finding).clone(),
-        });
+    let mut lines = Vec::new();
+    let mut remaining = AUDIT_PROMPT_CHARS;
+    for finding in fresh.into_iter().chain(seen.iter().copied()) {
+        let repeated = delivered.contains(finding);
+        let line = if repeated && finding.chars().count() > AUDIT_REPEAT_CHARS {
+            format!("{} (unchanged)", preview(finding, AUDIT_REPEAT_CHARS))
+        } else {
+            preview(finding, AUDIT_FINDING_CHARS)
+        };
+        let cost = line.chars().count() + 3;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        lines.push(line);
     }
     (lines, seen.len())
+}
+
+/// A bounded, lossless read. Character offsets allow even one oversized Unicode finding
+/// to be drained. Content identity survives unrelated run updates and unchanged host audits.
+pub fn audit_findings_page(
+    run: &PlannerRun,
+    offset: usize,
+    detail_offset: usize,
+    revision: Option<&str>,
+) -> Result<Value, String> {
+    use sha2::{Digest, Sha256};
+    let findings = audit_findings(run);
+    let identity = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&findings).unwrap())
+    );
+    if revision.is_some_and(|expected| expected != identity) {
+        return Err("audit findings changed; restart at offset 0".into());
+    }
+    if (offset != 0 || detail_offset != 0) && revision.is_none() {
+        return Err("continuing audit findings requires the returned revision".into());
+    }
+    if offset > findings.len()
+        || (offset == findings.len() && detail_offset != 0)
+        || findings
+            .get(offset)
+            .is_some_and(|f| detail_offset > f.chars().count())
+    {
+        return Err("audit finding offset is out of range".into());
+    }
+    let mut entries = Vec::new();
+    let mut remaining = AUDIT_PROMPT_CHARS;
+    let (mut index, mut start) = (offset, detail_offset);
+    while index < findings.len() && remaining > 0 && entries.len() < 32 {
+        let text: String = findings[index]
+            .chars()
+            .skip(start)
+            .take(remaining)
+            .collect();
+        let end = start + text.chars().count();
+        let complete = end == findings[index].chars().count();
+        remaining -= text.chars().count();
+        entries.push(json!({"index":index,"detail_offset":start,"text":text,"complete":complete}));
+        if complete {
+            index += 1;
+            start = 0;
+        } else {
+            start = end;
+        }
+    }
+    Ok(
+        json!({"revision":identity,"total":findings.len(),"findings":entries,
+        "next_offset":(index < findings.len()).then_some(index),
+        "next_detail_offset":start,"complete":index == findings.len()}),
+    )
 }
 
 fn insert_wake(run: &mut PlannerRun, prefix: &str, sid: &str, reason: String) {
@@ -696,18 +780,14 @@ pub fn audit_wake(shared: &Shared, sid: &str, run: &PlannerRun, now: i64, last: 
         .filter(|delivered| !context.is_empty() && delivered.context == context)
         .map(|delivered| delivered.findings.clone())
         .unwrap_or_default();
-    let (lines, repeated) = audit_wake_lines(&findings, &delivered);
+    let (lines, _) = audit_wake_lines(&findings, &delivered);
     let compose = |lines: &[String], note: &str| {
         let reason = if unavailable {
             format!(
                 "audit: the audit host is UNAVAILABLE: {}. An unavailable audit is never a clean \
                  one: fix the host (its command, exit status and JSON) now; `complete` is refused \
                  until it answers. This wake repeats every {wait} s.",
-                run.capacity
-                    .audit
-                    .as_ref()
-                    .and_then(|a| a.error.as_deref())
-                    .unwrap_or("no answer")
+                lines.join("\n- ")
             )
         } else {
             format!(
@@ -731,18 +811,7 @@ pub fn audit_wake(shared: &Shared, sid: &str, run: &PlannerRun, now: i64, last: 
     // `key` is the unshortened notice: whether an audit is unchanged never depends on what
     // this context has already seen. `reason` is what the parent receives.
     let key = compose(&findings, "");
-    let reason = if repeated > 0 {
-        compose(
-            &lines,
-            &format!(
-                "{repeated} finding(s) marked unchanged were delivered in full earlier in this \
-                 context and are shortened here; planner_workflow status lists every finding \
-                 whole (capacity.audit_findings).\n"
-            ),
-        )
-    } else {
-        key.clone()
-    };
+    let reason = format!("{}\n{AUDIT_READ_NOTICE}", compose(&lines, ""));
     let unchanged = |run: &PlannerRun| {
         run.capacity
             .audit_delivered
@@ -792,7 +861,12 @@ pub fn audit_wake(shared: &Shared, sid: &str, run: &PlannerRun, now: i64, last: 
         run.capacity.last_audit_wake_at = now;
         let mut seen = delivered.clone();
         if !unavailable && !context.is_empty() {
-            seen.extend(findings.iter().cloned());
+            seen.extend(
+                findings
+                    .iter()
+                    .filter(|finding| lines.contains(finding))
+                    .cloned(),
+            );
         }
         let repeats = if same {
             run.capacity
@@ -876,7 +950,12 @@ pub fn gate_tick(shared: &Shared, sid: &str, run: &PlannerRun, now: i64) {
          guard never lets a parent stop on.\n",
     );
     if !findings.is_empty() {
-        text.push_str(&format!("Audit defects:\n- {}\n", findings.join("\n- ")));
+        let (lines, _) = audit_wake_lines(&findings, &BTreeSet::new());
+        text.push_str(&format!(
+            "Audit defects ({}):\n- {}\n{AUDIT_READ_NOTICE}",
+            findings.len(),
+            lines.join("\n- ")
+        ));
     }
     if let Some(notice) = &pending {
         text.push_str(notice);
@@ -1317,28 +1396,56 @@ pub fn census(shared: &Shared, run: &PlannerRun) -> String {
         None => " Audit: not run yet.".into(),
         Some(a) if !a.ok => format!(
             " Audit host UNAVAILABLE ({}): not a clean audit.",
-            a.error.as_deref().unwrap_or("no answer")
+            preview(
+                a.error.as_deref().unwrap_or("no answer"),
+                AUDIT_FINDING_CHARS
+            )
         ),
         Some(a) if a.defects.is_empty() => " Audit: no defects.".into(),
         Some(a) => format!(
             " Audit defects: {}.",
-            a.defects
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(", ")
+            preview(
+                &a.defects
+                    .iter()
+                    .map(|d| d.code.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                AUDIT_FINDING_CHARS
+            )
         ),
     }
 }
 
 /// The audit, gate and adoption part of `status`'s capacity block.
 pub fn status_fields(shared: &Shared, run: &PlannerRun) -> BTreeMap<&'static str, Value> {
+    let (findings, _) = audit_wake_lines(&audit_findings(run), &BTreeSet::new());
+    let audit = run.capacity.audit.as_ref().map(|audit| {
+        let mut remaining = AUDIT_PROMPT_CHARS;
+        let defects = audit
+            .defects
+            .iter()
+            .take_while(|defect| {
+                let size = defect.code.chars().count() + defect.detail.chars().count();
+                if size > remaining {
+                    return false;
+                }
+                remaining -= size;
+                true
+            })
+            .take(32)
+            .collect::<Vec<_>>();
+        json!({"at_ms":audit.at_ms,"ok":audit.ok,
+            "error":audit.error.as_ref().map(|error| preview(error, AUDIT_FINDING_CHARS)),
+            "defects":defects,"total_defects":audit.defects.len(),
+            "preview_complete":defects.len() == audit.defects.len(),
+            "read":AUDIT_READ_NOTICE})
+    });
     BTreeMap::from([
         ("audit_configured", json!(audit_configured(shared))),
-        ("audit", json!(run.capacity.audit)),
-        ("audit_findings", json!(audit_findings(run))),
+        ("audit", json!(audit)),
+        ("audit_findings", json!(findings)),
         ("gate", json!(run.capacity.gate)),
         ("native_adoption", json!(run.capacity.native_adoption)),
     ])
@@ -1352,7 +1459,7 @@ mod tests {
     fn audit_wake_shortens_only_findings_this_context_already_received() {
         let long = format!("FLAKE_UNPROVEN: staging build 12606 {}", "x".repeat(300));
         let findings = vec![long.clone(), "STAGING_IDLE: ready heads".to_string()];
-        // A fresh context (or one after a handoff) receives every finding whole.
+        // A small fresh audit (including after a handoff) retains complete findings.
         let (lines, repeated) = audit_wake_lines(&findings, &BTreeSet::new());
         assert_eq!((lines.clone(), repeated), (findings.clone(), 0));
         // The same context later: the unchanged long finding is cut, a new one is whole and first.
@@ -1367,5 +1474,26 @@ mod tests {
         let changed = format!("{long} 2 of 5");
         let (lines, repeated) = audit_wake_lines(std::slice::from_ref(&changed), &delivered);
         assert_eq!((lines, repeated), (vec![changed], 0));
+    }
+
+    #[test]
+    fn audit_previews_bound_fresh_repeated_and_retained_wakes() {
+        let findings = (0..1300)
+            .map(|i| format!("D{i}: {}", "é".repeat(600)))
+            .collect::<Vec<_>>();
+        for delivered in [BTreeSet::new(), findings.iter().cloned().collect()] {
+            let (lines, _) = audit_wake_lines(&findings, &delivered);
+            assert!(lines.join("\n- ").chars().count() <= AUDIT_PROMPT_CHARS);
+            assert!(lines.len() < findings.len());
+        }
+        let legacy = findings.join("\n");
+        for batch in [1, 32] {
+            let rendered = wake_preview("audit:legacy", &legacy, batch);
+            assert!(
+                rendered.chars().count()
+                    <= AUDIT_PROMPT_CHARS / batch + AUDIT_READ_NOTICE.chars().count() + 2
+            );
+        }
+        assert_eq!(wake_preview("input:operator", &legacy, 32), legacy);
     }
 }

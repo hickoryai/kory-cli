@@ -588,6 +588,14 @@ pub struct Wake {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Operation {
+    AuditFindings {
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        detail_offset: usize,
+        #[serde(default)]
+        revision: Option<String>,
+    },
     Status {
         #[serde(default)]
         offset: usize,
@@ -1739,6 +1747,7 @@ pub fn input_blocks(
 /// compares these names with serde's own field lists.
 pub const ACTION_FIELDS: &[(&str, &str)] = &[
     ("status", "offset?, work_id?, works_only?"),
+    ("audit-findings", "offset?, detail_offset?, revision?"),
     ("admit", "key, work{}"),
     ("reconcile", "key, work{}, source_revision, evidence[]"),
     ("retire", "key, work_id, reason, evidence{}"),
@@ -1785,7 +1794,8 @@ pub fn argument_error(arguments: &Value, error: &serde_json::Error) -> String {
 pub fn tool_definition() -> Value {
     json!({ "name": TOOL_NAME, "description": "Record durable planner work and revision-bound evidence. Parent actions include review, host-verified finalize, release checkpoints, integrate, disposition and complete. Workers report artifact/finished only for their assignment. Status accepts work_id for a compact targeted view. Works never own files: each worker reconciles its own branch with its base; ready_dependencies binds reviewed source SHAs, while dependencies requires integration. Artifact integration_requirements maps release-owned proof keys to recipes, all required at integration. Reconcile suspended recovery before retrying. Fill free slots with admissible independent work or record a supported hold; when the human has not authorized the work, hold `awaiting-human` with their quoted words instead of starting it. Every mutation requires a unique idempotency key. This tool never grants merge/deploy authority. Each action takes only its own fields ([] array of strings, {} object, ? optional): ".to_owned() + &action_fields_text(),
         "inputSchema": { "type": "object", "properties": {
-            "action": {"type":"string", "enum":["status","admit","reconcile","retire","artifact","review","finished","finalize","integrate","release","disposition","acknowledge-input","acknowledge-wake","hold","complete","record-continuation"]},
+            "action": {"type":"string", "enum":["status","audit-findings","admit","reconcile","retire","artifact","review","finished","finalize","integrate","release","disposition","acknowledge-input","acknowledge-wake","hold","complete","record-continuation"]},
+            "detail_offset":{"type":"integer","minimum":0,"description":"audit-findings: character offset inside the selected finding. Continue with returned next_offset, next_detail_offset and revision until complete."},
             "source_revision":{"type":"string", "description":"Full preserved source commit, already carried in the assigned worktree HEAD. Reconcile requires the complete current WorkSpec and parent evidence; it never expands operator authorization."},
             "release_id":{"type":"string"}, "checkpoint":{"type":"object", "description":"Release checkpoint {stage, revision, works, replaces?, evidence}. evidence is a map of key to value, or a list of {\"key\",\"value\"} entries for a runtime that cannot put `:` inside an object key (e.g. `plan-complete:<work>`)."},
             "works_only":{"type":"boolean", "description":"Status: read paged work records without repeating run-wide histories. Follow next_offset until null; matched_works counts only visible matching works."},
@@ -1920,6 +1930,23 @@ async fn operate_once(
     operation: Operation,
 ) -> Result<String, String> {
     let mut run = ensure(shared, sid)?;
+    if let Operation::AuditFindings {
+        offset,
+        detail_offset,
+        ref revision,
+    } = operation
+    {
+        if actor.is_some() {
+            return Err("audit findings are a parent read".into());
+        }
+        return crate::planner_guard::audit_findings_page(
+            &run,
+            offset,
+            detail_offset,
+            revision.as_deref(),
+        )
+        .and_then(|page| serde_json::to_string(&page).map_err(|error| error.to_string()));
+    }
     // Another session adopted this run (its owner's heartbeat went stale or
     // its router exited). A coordinator that resumes here afterwards must not
     // keep mutating the superseded record beside the live one.
@@ -1972,6 +1999,13 @@ async fn operate_once(
             .filter(|(id, w)| visible(&w.work_id) && !run.dormant_recovery_wake(id))
             .skip(offset)
             .take(32)
+            .map(|(id, wake)| {
+                let mut value = serde_json::to_value(wake).expect("wake is serializable");
+                let reason = crate::planner_guard::wake_preview(id, &wake.reason, 32);
+                value["reason_truncated"] = json!(reason != wake.reason);
+                value["reason"] = json!(reason);
+                (id, value)
+            })
             .collect::<BTreeMap<_, _>>();
         let mut capacity = crate::planner_capacity::status_block(
             shared,
@@ -2070,7 +2104,7 @@ async fn operate_once(
     }
     let mut next_role = None;
     match operation.clone() {
-        Operation::Status { .. } => unreachable!(),
+        Operation::Status { .. } | Operation::AuditFindings { .. } => unreachable!(),
         Operation::Retire {
             work_id,
             reason,

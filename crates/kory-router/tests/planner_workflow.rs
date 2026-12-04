@@ -10432,6 +10432,139 @@ async fn failed_environment_audit_reaches_a_continuously_busy_parent() {
 }
 
 #[tokio::test]
+async fn large_audit_bootstrap_is_bounded_and_findings_remain_losslessly_readable() {
+    use kory_router::planner_guard::{self, AuditSnapshot, Defect};
+    let f = fixture(|cfg| audit_host(cfg, String::new()));
+    planner_workflow::ensure(&f.shared, SID).unwrap();
+    pin_parent(&f.shared);
+    let ended = parent_turn_ended(&f.shared);
+    let mut defects = (0..1300)
+        .map(|i| Defect {
+            code: format!("FINDING_{i}"),
+            detail: format!("{} end-{i}", "evidence ".repeat(70)),
+            urgent: false,
+            blocks_acknowledgement: false,
+        })
+        .collect::<Vec<_>>();
+    defects[0].detail = "🦀é\n".repeat(8_000);
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.capacity.audit = Some(AuditSnapshot {
+            at_ms: (ended + 1) * 1000,
+            ok: true,
+            error: None,
+            defects: defects.clone(),
+            observed: Default::default(),
+            completed_guides: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    planner_guard::audit_wake(&f.shared, SID, &run, ended + 120, ended);
+    let wake = wakes_with(&f.shared, "audit:").pop().unwrap().1;
+    assert!(wake.reason.chars().count() < 15_000);
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let expected = planner_guard::audit_findings(&run);
+    assert!(
+        !run.capacity
+            .audit_delivered
+            .as_ref()
+            .unwrap()
+            .findings
+            .contains(&expected[0]),
+        "a shortened preview must not claim full delivery"
+    );
+    planner_guard::gate_tick(&f.shared, SID, &run, ended + 120);
+    let gate = wakes_with(&f.shared, "gate:").pop().unwrap().1;
+    assert!(gate.reason.chars().count() < 15_000);
+
+    // Retained pre-upgrade wakes must not refill the new parent's status response.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.wakes.insert(
+            "audit:legacy".into(),
+            planner_workflow::Wake {
+                work_id: SID.into(),
+                reason: expected.join("\n"),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let status = status_json(&f.shared).await;
+    assert!(status.to_string().chars().count() < 80_000);
+    assert_eq!(status["capacity"]["audit"]["total_defects"], 1300);
+    assert_eq!(status["capacity"]["audit"]["preview_complete"], false);
+    assert_eq!(status["wakes"]["audit:legacy"]["reason_truncated"], true);
+
+    let mut recovered = vec![String::new(); expected.len()];
+    let (mut offset, mut detail_offset, mut revision) = (0, 0, None);
+    for page_number in 0..200 {
+        let result = planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::AuditFindings {
+                offset,
+                detail_offset,
+                revision: revision.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.chars().count() < 40_000);
+        let page: serde_json::Value = serde_json::from_str(&result).unwrap();
+        for entry in page["findings"].as_array().unwrap() {
+            recovered[entry["index"].as_u64().unwrap() as usize]
+                .push_str(entry["text"].as_str().unwrap());
+        }
+        revision = Some(page["revision"].as_str().unwrap().to_owned());
+        if page["complete"] == true {
+            break;
+        }
+        offset = page["next_offset"].as_u64().unwrap() as usize;
+        detail_offset = page["next_detail_offset"].as_u64().unwrap() as usize;
+        // Ordinary audits refresh the timestamp while preserving the same evidence.
+        if page_number == 0 {
+            planner_workflow::mutate(&f.shared, SID, |run| {
+                run.capacity.audit.as_mut().unwrap().at_ms += 1000;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(recovered, expected);
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.capacity.audit.as_mut().unwrap().defects[0]
+            .detail
+            .push_str(" changed");
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::AuditFindings {
+                offset: 1,
+                detail_offset: 0,
+                revision,
+            }
+        )
+        .await
+        .is_err(),
+        "changed evidence cannot silently continue an old cursor"
+    );
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(run.capacity.audit.unwrap().defects.len(), 1300);
+    assert!(
+        !run.wakes["audit:legacy"].acknowledged,
+        "reading never clears custody"
+    );
+}
+
+#[tokio::test]
 async fn audit_defects_wake_the_idle_parent_whatever_the_free_slots_and_never_give_up() {
     let tmp = tempfile::tempdir().unwrap();
     let (reply, log) = (
