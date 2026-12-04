@@ -210,6 +210,43 @@ impl RouterStateSource {
         .map_err(|_| anyhow::anyhow!("kory account-status timed out"))??
     }
 
+    /// Every MCP server of `project`'s `.mcp.json` with the router's sign-in state for it.
+    pub async fn mcp_servers(
+        &self,
+        project: &Path,
+        timeout: Duration,
+    ) -> Result<Vec<RouterMcpServer>> {
+        let cfg = self.load().await?;
+        let status = tokio::time::timeout(
+            timeout,
+            kory_router::mcp_oauth::project_status_json(
+                project,
+                &kory_router::mcp_oauth::store_root(),
+                cfg.mcp_credential_command.as_ref(),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("kory mcp-status timed out"))?;
+        Ok(parse_mcp_servers(&status))
+    }
+
+    /// The share of its context window at which `agent`'s adapter compacts on its own, which
+    /// is also the budget a planner handoff is measured against.
+    pub async fn compaction_percent(&self, agent: &str) -> Result<Option<u8>> {
+        let cfg = self.load().await?;
+        Ok(cfg
+            .agents
+            .iter()
+            .find(|a| a.name == agent)
+            .and_then(|a| a.compaction_percent))
+    }
+
+    async fn load(&self) -> Result<kory_router::config::Config> {
+        let config_path = self.config.clone();
+        let explicit = self.explicit;
+        tokio::task::spawn_blocking(move || load_router_config(&config_path, explicit)).await?
+    }
+
     pub async fn session_agent(
         &self,
         session_id: &str,
@@ -238,6 +275,40 @@ impl RouterStateSource {
         .await
         .map_err(|_| anyhow::anyhow!("kory state-query timed out"))??
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterMcpServer {
+    pub name: String,
+    pub state: McpServerState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpServerState {
+    SignedIn,
+    SignedOut,
+    Degraded,
+    /// The router does not broker it (stdio, SSE or its own credential), so it has no sign-in.
+    PassThrough,
+}
+
+pub fn parse_mcp_servers(status: &serde_json::Value) -> Vec<RouterMcpServer> {
+    status["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(RouterMcpServer {
+                name: row["name"].as_str()?.to_string(),
+                state: match row["state"].as_str() {
+                    Some("signed-in") => McpServerState::SignedIn,
+                    Some("signed-out") => McpServerState::SignedOut,
+                    Some(_) => McpServerState::Degraded,
+                    None => McpServerState::PassThrough,
+                },
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]

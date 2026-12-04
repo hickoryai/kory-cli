@@ -1762,6 +1762,11 @@ impl CliSession {
         let mut background: Option<background_view::BackgroundView> = None;
         // A `/shutdown`'s progress, and its lines held while a full-screen view is open.
         let mut shutdown_rx = self.take_shutdown_notifications();
+        // An ACP agent says what a call it announced really runs in later updates.
+        let mut tool_updates = match self.agent.provider(&self.session_id).await {
+            Ok(provider) => provider.subscribe_extension_notifications(),
+            Err(_) => None,
+        };
         let mut held_status: Vec<String> = Vec::new();
         let show_cost = Config::global()
             .get_param::<bool>("GOOSE_CLI_SHOW_COST")
@@ -1961,6 +1966,16 @@ impl CliSession {
                         eprintln!("Error handling interruption: {}", e);
                     }
                     break;
+                }
+                notification = shutdown::next_notification(&mut tool_updates) => {
+                    // A full-screen view holds the transcript; the call's response settles it.
+                    if notification.method == goose::providers::base::TOOL_CALL_UPDATE_METHOD
+                        && !(children.is_open() || tool_view.is_some() || background.is_some())
+                        && !is_json_mode
+                        && !is_stream_json_mode
+                    {
+                        output::apply_tool_call_update(&notification.params);
+                    }
                 }
                 notification = shutdown::next_notification(&mut shutdown_rx) => {
                     let lines = self.take_shutdown_progress(&notification);

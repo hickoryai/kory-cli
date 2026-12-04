@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::time::Duration;
 
 use super::output::{kory_red, kory_yellow, sanitize_terminal_line};
 use super::tool_calls::CallStatus;
@@ -27,9 +26,9 @@ impl GroupKind {
     pub fn emoji(self) -> &'static str {
         match self {
             Self::Thinking => "🤔",
-            Self::Command => "🖥️",
+            Self::Command => "💻",
             Self::Explore => "🔍",
-            Self::Edit => "✏️",
+            Self::Edit => "📝",
             Self::Route => "🔀",
             Self::Web => "🌐",
             Self::Other => "🔧",
@@ -58,7 +57,17 @@ impl GroupKind {
 pub struct GroupItem {
     pub id: String,
     pub detail: String,
+    /// What the agent said the call is for (a shell tool's `description` argument).
+    pub description: Option<String>,
     pub status: CallStatus,
+}
+
+/// The agent's own one-line account of a call, when its arguments carry one.
+pub fn call_description(args: Option<&JsonObject>) -> Option<String> {
+    let text = args?.get("description")?.as_str()?;
+    let line = sanitize_terminal_line(text.trim().lines().next()?);
+    let line = line.trim().trim_end_matches('.');
+    (!line.is_empty()).then(|| console::truncate_str(line, 100, "…").into_owned())
 }
 
 pub fn thought_hash_id(text: &str) -> String {
@@ -344,7 +353,6 @@ pub fn aggregate_status(items: &[GroupItem]) -> CallStatus {
 pub fn format_group_parts(
     kind: GroupKind,
     items: &[GroupItem],
-    elapsed: Option<Duration>,
     intent: Option<&str>,
 ) -> (&'static str, String, Option<String>, CallStatus) {
     let emoji = kind.emoji();
@@ -353,15 +361,12 @@ pub fn format_group_parts(
 
     match kind {
         GroupKind::Thinking => {
-            let preview = items.first().and_then(|i| one_line_preview(&i.detail, 140));
-            let headline = if running {
-                "Thinking…".to_string()
-            } else if let Some(dur) = elapsed.filter(|d| d.as_millis() >= 100) {
-                format!("Thought for {:.1}s", dur.as_secs_f64())
-            } else {
-                "Thought".to_string()
-            };
-            (emoji, headline, preview, status)
+            // The emoji already says it is thinking, so the thought itself is the headline.
+            let headline = items
+                .first()
+                .and_then(|i| one_line_preview(&i.detail, 140))
+                .unwrap_or_else(|| "Thinking…".to_string());
+            (emoji, headline, None, status)
         }
         GroupKind::Command => {
             let headline = command_headline(items, running, intent);
@@ -482,9 +487,28 @@ pub fn command_label(command: &str) -> String {
 }
 
 fn command_group_preview(items: &[GroupItem]) -> Option<String> {
+    // One command with nothing saying what it is for: the command line says the most.
+    if let [item] = items {
+        let label = command_label(&item.detail);
+        if item.description.is_none()
+            && command_purpose(&item.detail).is_none()
+            && label != item.detail.trim()
+        {
+            let line = one_line_preview(&item.detail, 80)?;
+            return Some(match item.status {
+                CallStatus::Failed => format!("`{line}` failed"),
+                _ => format!("`{line}`"),
+            });
+        }
+    }
+    // Several commands: each by what the agent said it is for, else by its program.
+    let described = items.len() > 1;
     let mut labels: Vec<(String, bool)> = Vec::new();
     for item in items {
-        let label = command_label(&item.detail);
+        let label = match &item.description {
+            Some(description) if described => description.clone(),
+            _ => format!("`{}`", command_label(&item.detail)),
+        };
         let failed = item.status == CallStatus::Failed;
         match labels.iter_mut().find(|(l, _)| *l == label) {
             Some(existing) => existing.1 |= failed,
@@ -495,9 +519,9 @@ fn command_group_preview(items: &[GroupItem]) -> Option<String> {
         .iter()
         .map(|(label, failed)| {
             if *failed {
-                format!("`{label}` failed")
+                format!("{label} failed")
             } else {
-                format!("`{label}`")
+                label.clone()
             }
         })
         .collect();
@@ -548,13 +572,8 @@ fn join_labels(unique: &[(String, bool)]) -> Option<String> {
     }
 }
 
-pub fn render_group_line(
-    kind: GroupKind,
-    items: &[GroupItem],
-    elapsed: Option<Duration>,
-    width: Option<usize>,
-) -> String {
-    render_group_line_with_intent(kind, items, elapsed, width, None)
+pub fn render_group_line(kind: GroupKind, items: &[GroupItem], width: Option<usize>) -> String {
+    render_group_line_with_intent(kind, items, width, None)
 }
 
 /// `render_group_line`, headlining a command group with the assistant's stated intent when no
@@ -562,11 +581,10 @@ pub fn render_group_line(
 pub fn render_group_line_with_intent(
     kind: GroupKind,
     items: &[GroupItem],
-    elapsed: Option<Duration>,
     width: Option<usize>,
     intent: Option<&str>,
 ) -> String {
-    let (emoji, headline, detail, status) = format_group_parts(kind, items, elapsed, intent);
+    let (emoji, headline, detail, status) = format_group_parts(kind, items, intent);
     // A running command trails "...", so leave it room.
     let ellipsis = if kind == GroupKind::Command && status == CallStatus::Running {
         "..."
@@ -576,7 +594,7 @@ pub fn render_group_line_with_intent(
     let max_cols = width
         .and_then(|w| (w > 2).then_some(w - 1))
         .map(|limit| limit.saturating_sub(ellipsis.len()).max(1));
-    let line = group_line_parts(emoji, &headline, detail, kind, status, max_cols);
+    let line = group_line_parts(emoji, &headline, detail, status, max_cols);
     format!("{line}{ellipsis}")
 }
 
@@ -584,15 +602,10 @@ fn group_line_parts(
     emoji: &str,
     headline: &str,
     detail: Option<String>,
-    kind: GroupKind,
     status: CallStatus,
     max_cols: Option<usize>,
 ) -> String {
-    let gap = if kind == GroupKind::Command {
-        "  "
-    } else {
-        " "
-    };
+    let gap = " ";
     let prefix_plain = format!("{emoji}{gap}");
     let prefix_w = measure_text_width(&prefix_plain);
     let headline_shown = match max_cols {
@@ -719,30 +732,35 @@ pub fn narration_intent(text: &str) -> Option<String> {
     one_line_preview(sentence, 72)
 }
 
-/// A command group's headline: what a single command is for, else what the assistant said it
-/// was doing, else the command count.
+/// A command group's headline: what the agent said a single command is for, else what that
+/// command is known to do, else what the assistant said it was doing, else the command itself.
 fn command_headline(items: &[GroupItem], running: bool, intent: Option<&str>) -> String {
-    if items.len() <= 1 {
-        if let Some((doing, done)) = items.first().and_then(|i| command_purpose(&i.detail)) {
+    let verb = if running { "Running" } else { "Ran" };
+    if let [item] = items {
+        if let Some(description) = &item.description {
+            return description.clone();
+        }
+        if let Some((doing, done)) = command_purpose(&item.detail) {
             return capitalized(if running { doing } else { done });
         }
-        if let Some(intent) = intent {
-            return intent.to_string();
+    }
+    if let (true, Some(intent)) = (items.len() <= 1, intent) {
+        return intent.to_string();
+    }
+    if let [item] = items {
+        let label = command_label(&item.detail);
+        if label != item.detail.trim() {
+            return format!("{verb} {label}");
         }
     }
-    let verb = if running { "Running" } else { "Ran" };
     match items.len() {
         0 | 1 => format!("{verb} 1 command"),
         n => format!("{verb} {n} commands"),
     }
 }
 
-pub fn plain_group_summary(
-    kind: GroupKind,
-    items: &[GroupItem],
-    elapsed: Option<Duration>,
-) -> String {
-    let (emoji, headline, detail, _) = format_group_parts(kind, items, elapsed, None);
+pub fn plain_group_summary(kind: GroupKind, items: &[GroupItem]) -> String {
+    let (emoji, headline, detail, _) = format_group_parts(kind, items, None);
     match detail.filter(|d| !d.is_empty()) {
         Some(d) => format!("{emoji} {headline} ({d})"),
         None => format!("{emoji} {headline}"),
@@ -755,6 +773,7 @@ mod tests {
 
     fn command(detail: &str, status: CallStatus) -> GroupItem {
         GroupItem {
+            description: None,
             id: detail.to_string(),
             detail: detail.to_string(),
             status,
@@ -781,19 +800,19 @@ mod tests {
             command("aws s3 ls", CallStatus::Running),
         ];
         assert_eq!(
-            console::strip_ansi_codes(&render_group_line(GroupKind::Command, &running, None, None)),
-            "🖥️  Running 2 commands (`grep` and `aws s3`)..."
+            console::strip_ansi_codes(&render_group_line(GroupKind::Command, &running, None)),
+            "💻 Running 2 commands (`grep` and `aws s3`)..."
         );
         let many: Vec<GroupItem> = ["ls", "cat a", "git log", "jq .", "rg x"]
             .into_iter()
             .map(|c| command(c, CallStatus::Done))
             .collect();
         assert_eq!(
-            plain_group_summary(GroupKind::Command, &many, None),
-            "🖥️ Ran 5 commands (`ls`, `cat`, `git log` and 2 more)"
+            plain_group_summary(GroupKind::Command, &many),
+            "💻 Ran 5 commands (`ls`, `cat`, `git log` and 2 more)"
         );
         console::set_colors_enabled(true);
-        let done = render_group_line(GroupKind::Command, &many[..1], None, None);
+        let done = render_group_line(GroupKind::Command, &many[..1], None);
         console::set_colors_enabled(false);
         assert!(
             done.contains("Listed files") && !done.contains("129;199;132"),
@@ -817,7 +836,20 @@ mod tests {
             command_headline(&unknown, false, Some("Pulled the new commits")),
             "Pulled the new commits"
         );
-        assert_eq!(command_headline(&unknown, false, None), "Ran 1 command");
+        assert_eq!(command_headline(&unknown, false, None), "Ran whatever.sh");
+        let described = [GroupItem {
+            description: Some("Rebuild the search index".to_string()),
+            ..command("./scripts/whatever.sh --all", CallStatus::Done)
+        }];
+        assert_eq!(
+            plain_group_summary(GroupKind::Command, &described),
+            "💻 Rebuild the search index (`whatever.sh`)"
+        );
+        let argued = [command("./scripts/whatever.sh --all", CallStatus::Done)];
+        assert_eq!(
+            plain_group_summary(GroupKind::Command, &argued),
+            "💻 Ran whatever.sh (`./scripts/whatever.sh --all`)"
+        );
         let two = [
             command("rg foo", CallStatus::Done),
             command("rg bar", CallStatus::Done),

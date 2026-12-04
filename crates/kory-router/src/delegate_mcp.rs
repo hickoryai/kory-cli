@@ -178,6 +178,16 @@ pub struct McpToolsCallResult {
     pub is_error: bool,
 }
 
+/// ` · work <work_id> (<planner role>)` of the delegation notice, so a reader sees which plan
+/// work a routed delegate serves; empty for lightweight delegation.
+fn delegate_work_segment(args: &DelegateTaskArgs) -> String {
+    match (&args.work_id, args.planner_role) {
+        (Some(work), Some(role)) => format!(" · work {work} ({})", role.name()),
+        (Some(work), None) => format!(" · work {work}"),
+        (None, _) => String::new(),
+    }
+}
+
 /// `delegate_task` tool input.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DelegateTaskArgs {
@@ -2259,9 +2269,10 @@ async fn run_delegate_task_inner(
                     shared,
                     router_sid,
                     format!(
-                        "kory · delegate_task → {candidate} · task {} · {} · \"{}\"",
+                        "kory · delegate_task → {candidate} · task {} · {}{} · \"{}\"",
                         profile.class.as_str(),
                         rc.reason,
+                        delegate_work_segment(&args),
                         task_summary
                     ),
                 );
@@ -4009,6 +4020,19 @@ pub async fn run_helper(socket: &Path, token: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_delegation_notice_names_the_planner_work_it_serves() {
+        let mut args = DelegateTaskArgs::default();
+        assert_eq!(delegate_work_segment(&args), "");
+        args.work_id = Some("DEV-SPEEDUP".to_string());
+        assert_eq!(delegate_work_segment(&args), " · work DEV-SPEEDUP");
+        args.planner_role = Some(crate::planner_skills::PlannerRole::ImplementWork);
+        assert_eq!(
+            delegate_work_segment(&args),
+            " · work DEV-SPEEDUP (implement-work)"
+        );
+    }
 
     #[test]
     fn a_worker_keeps_its_tools_grace_for_the_whole_start_deadline() {
