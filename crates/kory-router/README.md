@@ -860,6 +860,9 @@ mode before replacing the parent. Cutover refreshes availability and re-prepares
 the winner changed after prewarming; failure leaves the parent and workers running.
 Opening a standby sends no LLM prompt. System/tool instructions may still incur
 provider input cost on the first new turn; cross-session cache reuse is not assumed.
+Backstop cancellation waits for either a router-owned or `/implement` command turn
+to finish before releasing the pending interruption. Transport acceptance alone
+does not complete it; an unresponsive turn retains the bounded cancellation timeout.
 
 At 65% the router opens an unprompted standby conversation on the selected
 adapter, verifies model/mode/effort, and gives it inactive router tool credentials.

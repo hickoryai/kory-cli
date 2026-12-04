@@ -17260,7 +17260,7 @@ async fn planner_handoff_backstop_interrupts_a_long_parent_turn() {
     let state = temp_state_file("planner-handoff-interrupt");
     let log = temp_log("planner-handoff-interrupt");
     let repo = planner_wire_repository();
-    let never = repo.path().join("never-released");
+    let release = repo.path().join("release-cancelled-turn");
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     let yaml = planner_gate_yaml(&state, &log, "").replace("  planner:\n",
         "  planner:\n    handoff:\n      enabled: true\n      opportunities:\n        operations: []\n        release_stages: []\n");
@@ -17278,13 +17278,31 @@ async fn planner_handoff_backstop_interrupts_a_long_parent_turn() {
             .with_session(&sid, |s| s.pin.clone())
             .flatten()
             .unwrap();
-        // The mock's turn would hold for 60 s; the backstop must not wait for it.
+        // Cancellation is accepted before the adapter completes the command turn.
         let long_turn = format!(
-            "TOOL:read\nTOOL:pending-edit\nCONTEXT:950/1000\nWAIT_FILE:{}",
-            never.display()
+            "/implement\nTOOL:read\nTOOL:pending-edit\nCONTEXT:950/1000\nWAIT_FILE_IGNORING_CANCEL:{}",
+            release.display()
         );
         let turn = prompt_text(&cx, &sid, &long_turn);
         let replaced = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let cancelled = read_log(&log).iter().any(|event| {
+                    event["event"] == "cancel" && event["sessionId"] == pin.downstream_sid
+                });
+                if cancelled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let text = planner_workflow::operate(
+                &shared, &sid, None,
+                Operation::Status { works_only: false, offset: 0, work_id: None },
+            ).await.unwrap();
+            let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(status["handoff"]["interrupting"], true,
+                "transport acceptance must not release the pending handoff");
+            assert_eq!(shared.with_session(&sid, |s| s.pin.as_ref().unwrap().downstream_sid.clone()).unwrap(), pin.downstream_sid);
+            std::fs::write(&release, "complete the cancelled turn").unwrap();
             loop {
                 if shared
                     .with_session(&sid, |s| {
@@ -17300,7 +17318,9 @@ async fn planner_handoff_backstop_interrupts_a_long_parent_turn() {
         let (reply, replaced) = tokio::join!(turn, replaced);
         replaced.expect("the backstop waited for the long turn instead of interrupting it");
         assert_eq!(reply?.stop_reason, StopReason::Cancelled);
-        assert!(!never.exists());
+        assert_eq!(read_log(&log).iter().filter(|event| {
+            event["event"] == "cancel" && event["sessionId"] == pin.downstream_sid
+        }).count(), 1, "one pending handoff sends one cancellation");
         let receipts = shared
             .state
             .lock()

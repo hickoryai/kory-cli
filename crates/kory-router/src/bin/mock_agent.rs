@@ -53,6 +53,7 @@
 //!   creating the file
 //! - `TEXT:<message>` — stream text before the remaining directives
 //! - `HANG_IGNORING_CANCEL` — go silent forever and ignore `session/cancel`
+//! - `WAIT_FILE_IGNORING_CANCEL:<path>` — delay cancellation completion until released
 //! - `DETACH_ON_CANCEL:<ms>` — go silent until `session/cancel`, answer the
 //!   prompt `cancelled`, then stream `detached-after-cancel` `<ms>` later
 //!   (claude-agent-acp finishing a cycle the cancel did not stop)
@@ -843,19 +844,23 @@ async fn run_prompt(
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             reply.push(format!("slept:{ms}"));
-        } else if let Some(path) = line.strip_prefix("WAIT_FILE:") {
+        } else if let Some(path) = line
+            .strip_prefix("WAIT_FILE:")
+            .or_else(|| line.strip_prefix("WAIT_FILE_IGNORING_CANCEL:"))
+        {
             // Hold the turn open until the test releases it, so a test can
             // observe "still active" without racing a fixed sleep.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
-                if mock
-                    .state
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .get(&session_id)
-                    .map(|s| s.cancelled)
-                    .unwrap_or(false)
+                if !line.starts_with("WAIT_FILE_IGNORING_CANCEL:")
+                    && mock
+                        .state
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .get(&session_id)
+                        .map(|s| s.cancelled)
+                        .unwrap_or(false)
                 {
                     return responder.respond(PromptResponse::new(StopReason::Cancelled));
                 }
@@ -863,6 +868,16 @@ async fn run_prompt(
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if mock
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&session_id)
+                .is_some_and(|s| s.cancelled)
+            {
+                return responder.respond(PromptResponse::new(StopReason::Cancelled));
             }
             reply.push(format!("released:{path}"));
         }

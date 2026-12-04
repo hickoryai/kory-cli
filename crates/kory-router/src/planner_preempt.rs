@@ -326,8 +326,8 @@ pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
         receipt = %detail,
         "router requested parent turn cancellation; reconcile interrupted tool effects"
     );
-    let started = std::time::Instant::now();
-    while router_turn_in_flight(shared, sid) {
+    let started = tokio::time::Instant::now();
+    while parent_turn_in_flight(shared, sid) {
         if started.elapsed() >= CANCEL_TIMEOUT {
             return false;
         }
@@ -338,7 +338,40 @@ pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::interruptible_turn;
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn preemption_waits_for_each_parent_owner_and_bounds_failed_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::from_yaml(&format!(
+            "state_file: {}\nagents:\n  - name: test\n    command:\n      type: stdio\n      command: /bin/true\n    model_selection:\n      type: config-option\n    models:\n      - id: model\n        cost_rank: 1\n",
+            serde_json::to_string(&tmp.path().join("state.db")).unwrap()
+        )).unwrap();
+        let shared = Shared::new(cfg).unwrap();
+        let sid = "preemption";
+        for command_owned in [false, true] {
+            with_runtime(&shared, sid, |rt| {
+                rt.router_turn = !command_owned;
+                rt.command_turn = command_owned;
+            });
+            let mut pending = Box::pin(preempt(&shared, sid, Reason::ContextHandoff));
+            assert!(futures::poll!(&mut pending).is_pending());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(futures::poll!(&mut pending).is_pending());
+            with_runtime(&shared, sid, |rt| {
+                rt.router_turn = false;
+                rt.command_turn = false;
+            });
+            assert!(pending.await, "completion releases the pending handoff");
+        }
+        assert!(preempt(&shared, sid, Reason::QueuedInput).await);
+        with_runtime(&shared, sid, |rt| rt.command_turn = true);
+        assert!(!preempt(&shared, sid, Reason::ContextHandoff).await);
+        assert!(
+            parent_turn_in_flight(&shared, sid),
+            "timeout retains ownership"
+        );
+    }
 
     #[test]
     fn a_declined_interrupt_may_cancel_a_router_or_implement_turn_only() {
