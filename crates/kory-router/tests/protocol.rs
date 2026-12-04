@@ -20105,10 +20105,9 @@ async fn adopt_run_moves_an_ownerless_run_into_a_live_session() {
 }
 
 /// `send-input` reaches a session that has no planner run. A busy turn is
-/// steered when the adapter accepts it; a declined steer waits for the turn
-/// to end and then gets its own router-owned turn, exactly once.
+/// left alone until its boundary unless the sender explicitly interrupts it.
 #[tokio::test]
-async fn send_input_cli_reaches_a_session_without_a_planner_run() {
+async fn session_input_cli_reaches_a_session_without_a_planner_run() {
     let state = temp_state_file("send-input-cli");
     let log = temp_log("send-input-cli");
     let release = std::env::temp_dir().join(format!("release-{}", uuid::Uuid::new_v4().simple()));
@@ -20116,9 +20115,11 @@ async fn send_input_cli_reaches_a_session_without_a_planner_run() {
     let hold = std::env::temp_dir().join(format!("hold-{}", uuid::Uuid::new_v4().simple()));
     let repo = preempt_repository(&release);
     let declined = repo.path().join("declined.txt");
-    std::fs::write(&declined, "TEXT:send-input-boundary DECLINED-STEER").unwrap();
+    std::fs::write(&declined, "TEXT:send-input-boundary").unwrap();
     let steered = repo.path().join("steered.txt");
     std::fs::write(&steered, "TEXT:send-input-steered").unwrap();
+    let cancelled = repo.path().join("cancelled.txt");
+    std::fs::write(&cancelled, "TEXT:send-input-interrupted DECLINED-STEER").unwrap();
     // An ordinary routed session: no `router: planner`, so no planner run is
     // ever created for it.
     let yaml = format!(
@@ -20152,11 +20153,14 @@ async fn send_input_cli_reaches_a_session_without_a_planner_run() {
             tokio::spawn(async move { prompt_text(&cx, &sid, &text).await })
         };
         wait_for_mock_prompt(&log, "busy operator turn").await;
-        let call = |id: &str, message: Option<&std::path::Path>| {
+        let call = |id: &str, message: Option<&std::path::Path>, interrupt: bool| {
             let mut cmd = std::process::Command::new(router_exe());
             cmd.args(["send-input", "--state"])
                 .arg(&state)
                 .args(["--session", &sid, "--id", id]);
+            if interrupt {
+                cmd.arg("--interrupt");
+            }
             match message {
                 Some(file) => {
                     cmd.arg("--cwd")
@@ -20180,51 +20184,65 @@ async fn send_input_cli_reaches_a_session_without_a_planner_run() {
             );
             serde_json::from_str::<serde_json::Value>(&stdout).unwrap()
         };
-        // Declined steer: the message waits for the boundary.
-        let first = call("boundary", Some(&declined));
+        // Even an adapter that accepts steering must not receive it without authority.
+        let first = call("boundary", Some(&declined), false);
         assert_eq!(first["planner"], false);
         assert_eq!(first["queued"], true);
-        assert_eq!(call("boundary", Some(&declined))["queued"], true);
-        for _ in 0..100 {
-            if read_log(&log).iter().any(|e| e["event"] == "steer") {
-                break;
+        assert_eq!(call("boundary", Some(&declined), false)["queued"], true);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .log_for_all(&sid)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.kind == "session_input_steer")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        })
+        .await
+        .expect("input delivery decision");
         assert!(
-            read_log(&log).iter().any(|e| {
-                e["event"] == "steer" && e["params"].to_string().contains("send-input-boundary")
-            }),
-            "the busy session was offered the message once by steering"
+            !read_log(&log)
+                .iter()
+                .any(|e| e["event"] == "steer" || e["event"] == "cancel"),
+            "ordinary input must not invoke cancelling adapter transports"
         );
         assert!(
             !busy.is_finished(),
             "send-input did not interrupt the active turn"
         );
         assert!(mock_prompts(&log, "send-input-boundary").is_empty());
-        // Accepted steer: delivered inside the running turn, no new turn.
-        assert_eq!(call("steered", Some(&steered))["queued"], true);
+        // Explicit interrupt: delivered inside the running turn, no new turn.
+        assert_eq!(call("steered", Some(&steered), true)["queued"], true);
         for _ in 0..100 {
-            if call("steered", None)["acknowledged"] == true {
+            if call("steered", None, false)["acknowledged"] == true {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let receipt = call("steered", None);
+        let receipt = call("steered", None, false);
         assert_eq!(receipt["delivered"], true);
         assert_eq!(receipt["acknowledged"], true);
         assert_eq!(receipt["delivery"], "steered");
         assert!(!busy.is_finished());
-        std::fs::write(&hold, "").unwrap();
-        busy.await.unwrap()?;
+        assert_eq!(call("cancelled", Some(&cancelled), true)["queued"], true);
+        assert_eq!(busy.await.unwrap()?.stop_reason, StopReason::Cancelled);
+        assert!(read_log(&log).iter().any(|e| e["event"] == "cancel"));
         wait_for_prompt_index(&log, "send-input-boundary").await;
+        wait_for_prompt_index(&log, "send-input-interrupted").await;
         for _ in 0..150 {
-            if call("boundary", None)["acknowledged"] == true {
+            if call("boundary", None, false)["acknowledged"] == true {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let receipt = call("boundary", None);
+        let receipt = call("boundary", None, false);
         assert_eq!(receipt["queued"], false);
         assert_eq!(receipt["delivered"], true);
         assert_eq!(receipt["acknowledged"], true);
@@ -20241,6 +20259,57 @@ async fn send_input_cli_reaches_a_session_without_a_planner_run() {
     .await;
     let _ = std::fs::remove_file(&release);
     let _ = std::fs::remove_file(&hold);
+}
+
+#[tokio::test]
+async fn session_input_preserves_parked_work_unless_explicitly_interrupting() {
+    // SAFETY: every helper-enabled test uses the same executable.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for interrupt in [false, true] {
+        let state = temp_state_file("session-input-parked");
+        let log = temp_log("session-input-parked");
+        let yaml = format!(
+            "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+            state.display(),
+            agent_yaml("mock", &[("m1", 1)], &[("MOCK_LOG", log.to_str().unwrap())])
+        );
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init_with_terminals(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "ready").await?;
+            let pending = park_on_managed_background(&cx, &observed, &sid).await?;
+            kory_router::session_input::send_from(
+                &shared.state.lock().unwrap(),
+                &sid,
+                &std::env::temp_dir(),
+                "parked-input",
+                "TEXT:parked-input-message",
+                None,
+                interrupt,
+            )
+            .unwrap();
+            wait_for_mock_prompt(&log, "parked-input-message").await;
+            if !interrupt {
+                assert!(!pending.is_finished());
+                assert!(observed.lock().unwrap().terminal_kills.is_empty());
+                assert!(observed.lock().unwrap().terminal_releases.is_empty());
+                observed.lock().unwrap().hang_terminal_waits = false;
+            }
+            let response = pending.await.expect("parked prompt")?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            let text = agent_text(&observed, &sid);
+            assert!(text.contains("parked-input-message"));
+            if interrupt {
+                assert_eq!(observed.lock().unwrap().terminal_kills.len(), 1);
+                assert!(text.contains("managed background interrupted"));
+            } else {
+                assert!(observed.lock().unwrap().terminal_kills.is_empty());
+                assert!(text.contains("watch-fired"));
+            }
+            Ok(())
+        })
+        .await;
+    }
 }
 
 /// `/shutdown` gives the router 15 seconds to answer, so the answer may never wait for the

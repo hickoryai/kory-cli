@@ -115,7 +115,7 @@ pub async fn send(shared: &Arc<Shared>, params: &Value) -> Result<Value, String>
         .and_then(Value::as_str)
         .ok_or("exact delegateSessionId required")?;
     let text = text(params)?;
-    deliver_text(shared, parent, child, text).await
+    deliver_text(shared, parent, child, text, true).await
 }
 
 fn log(shared: &Shared, child: &str, text: &str, delivery: &str) {
@@ -132,18 +132,18 @@ fn log(shared: &Shared, child: &str, text: &str, delivery: &str) {
     );
 }
 
-/// Deliver `text` to the child: steered into its running turn, else as durable input of an
-/// idle planner worker, else as a background follow-up turn. The answer's `delivery` says
-/// which.
+/// Deliver `text` as durable planner input or a background follow-up turn.
+/// Only interrupting callers may first steer the running adapter.
 pub(crate) async fn deliver_text(
     shared: &Arc<Shared>,
     parent: &str,
     child: &str,
     text: &str,
+    interrupt: bool,
 ) -> Result<Value, String> {
     let target = target(shared, parent, child)
         .ok_or("this child is not running in this router, so it takes no messages")?;
-    if steer(shared, &target, text).await {
+    if interrupt && steer(shared, &target, text).await {
         log(shared, child, text, "steered");
         return Ok(json!({"delivery": "steered"}));
     }

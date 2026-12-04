@@ -4,8 +4,8 @@
 //! wake loop of the router that has the session loaded delivers it as an
 //! explicitly agent-origin, router-owned turn.
 //!
-//! Delivery never takes the client's turn away: a busy session is steered
-//! once (`_session/steering`, when the adapter accepts it), otherwise the
+//! Delivery never takes the client's turn away: a parked session is woken
+//! without cancelling its managed work, otherwise the
 //! message waits for the next idle boundary. No adapter is spawned, no
 //! session is taken over, and no provider credential is read.
 //!
@@ -215,8 +215,8 @@ pub fn send(
     send_from(store, sid, cwd, id, message, None, false)
 }
 
-/// `send` naming its sender (`send-input --from`). A busy session is steered
-/// at once; with `interrupt`, a declined steer cancels the running turn so the
+/// `send` naming its sender (`send-input --from`). With `interrupt`, a busy session
+/// is steered and a declined steer cancels the running turn so the
 /// input is delivered as the next turn.
 pub fn send_from(
     store: &StateStore,
@@ -387,9 +387,8 @@ fn steer_due(input: &SessionInput, candidate: Option<&str>, now: i64) -> bool {
 }
 
 /// One wake-loop tick for a session without a planner run: deliver its
-/// oldest pending input when the session is idle, or steer it into a running
-/// turn (retried while declined; see `steer_due`). With `--interrupt`, a
-/// declined steer cancels the running turn instead of waiting for it.
+/// oldest pending input when the session is idle, or wake its parked model.
+/// Only `--interrupt` may steer an active adapter or cancel its running turn.
 pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
     let now = chrono::Utc::now().timestamp();
     let pending = {
@@ -411,7 +410,7 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
         return;
     }
     let Some(activity) = crate::planner_wake::PromptActivity::idle(shared, sid) else {
-        // Busy: steer the oldest input that is due. A declined input is tried
+        // Busy: deliver the oldest input that is due. A declined input is tried
         // again on the next model or after `STEER_RETRY_SECS`, and is
         // otherwise delivered at the boundary.
         let Some(candidate) = shared
@@ -437,7 +436,11 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
         let sid = sid.to_string();
         tokio::spawn(async move {
             let blocks = prompt_blocks(&id, &input);
-            let injected = crate::planner_preempt::steer(&shared, &sid, &blocks).await;
+            let injected = if input.interrupt {
+                crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
+            } else {
+                crate::planner_preempt::wake_background(&shared, &sid, &blocks, None)
+            };
             shared.state.lock().unwrap().log(
                 &sid,
                 &crate::state::LogEntry {
@@ -577,8 +580,8 @@ async fn deliver(
 // A delegate is not a router session of its own, so the wake loop never ticks
 // it. The router that runs the parent does (`tick_delegates`, called for every
 // loaded session), through `crate::delegate_message`'s targets and delivery:
-// a running child is steered; an idle one gets the input as planner worker
-// input or a follow-up turn; with `--interrupt`, a declined steer cancels the
+// an idle child gets the input as planner worker input or a follow-up turn;
+// only `--interrupt` steers a running child, and a declined steer cancels the
 // child's running turn and the input is delivered once that turn has ended.
 // A child this router does not run keeps its input queued.
 
@@ -631,7 +634,8 @@ impl DelegatePort for RouterPort {
             crate::delegate_message::worker_input(&self.0, parent, work_id, text).await?;
             return Ok("input".into());
         }
-        let reply = crate::delegate_message::deliver_text(&self.0, parent, child, text).await?;
+        let reply =
+            crate::delegate_message::deliver_text(&self.0, parent, child, text, false).await?;
         Ok(reply["delivery"].as_str().unwrap_or("turn").to_string())
     }
 }
@@ -655,7 +659,7 @@ fn delegate_step(input: &SessionInput, runs: bool, busy: bool, now: i64) -> Opti
     if !busy {
         return Some(DelegateStep::Deliver);
     }
-    if input.cancelled_turn {
+    if input.cancelled_turn || !input.interrupt {
         return None;
     }
     steer_due(input, None, now).then_some(DelegateStep::Steer)
@@ -1035,7 +1039,9 @@ mod tests {
 
     #[test]
     fn a_delegate_input_steers_a_running_child_and_waits_for_a_declined_steer() {
-        let input = pending(None);
+        let mut input = pending(None);
+        assert_eq!(delegate_step(&input, true, true, 1_000), None);
+        input.interrupt = true;
         assert_eq!(
             delegate_step(&input, true, true, 1_000),
             Some(DelegateStep::Steer)
@@ -1047,6 +1053,7 @@ mod tests {
         // Not this router's child: it stays queued.
         assert_eq!(delegate_step(&input, false, false, 1_000), None);
         let mut tried = pending(None);
+        tried.interrupt = true;
         tried.steer_attempted = true;
         tried.steer_attempted_at = 1_000;
         assert_eq!(delegate_step(&tried, true, true, 1_030), None);
@@ -1063,7 +1070,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_child_is_steered_with_the_sender_frame() {
         let (_dir, shared) = shared();
-        queue(&shared, "redirect-1", false);
+        queue(&shared, "redirect-1", true);
         assert_eq!(
             shared
                 .state
@@ -1122,25 +1129,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_declined_steer_without_interrupt_waits_for_the_boundary() {
+    async fn noninterrupting_input_waits_for_the_child_boundary_without_steering() {
         let (_dir, shared) = shared();
         queue(&shared, "redirect-3", false);
-        let child = FakeChild {
+        let mut child = FakeChild {
             runs: true,
             busy: true,
+            accepts_steer: true,
             ..Default::default()
         };
         assert_eq!(
             step_delegate(&shared, &child, PARENT, CHILD, || {}).await,
-            Some("declined")
-        );
-        // Not retried within the interval, never cancelled.
-        assert_eq!(
-            step_delegate(&shared, &child, PARENT, CHILD, || {}).await,
             None
         );
-        assert_eq!(child.calls().len(), 1);
+        assert!(child.calls().is_empty());
         assert!(receipt(&shared, "redirect-3").queued);
+        child.busy = false;
+        assert_eq!(
+            step_delegate(&shared, &child, PARENT, CHILD, || {}).await,
+            Some("delivered")
+        );
+        assert!(receipt(&shared, "redirect-3").acknowledged);
     }
 
     #[tokio::test]
