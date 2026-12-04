@@ -288,10 +288,10 @@ pub enum McpServerState {
     SignedIn,
     SignedOut,
     Degraded,
-    /// The router does not broker it (stdio, SSE or its own credential), so it has no sign-in.
-    PassThrough,
 }
 
+/// The servers the router brokers a sign-in for. One it only passes through (stdio, SSE or
+/// its own credential) has no state and cannot be signed in or out, so it is left out.
 pub fn parse_mcp_servers(status: &serde_json::Value) -> Vec<RouterMcpServer> {
     status["servers"]
         .as_array()
@@ -300,11 +300,10 @@ pub fn parse_mcp_servers(status: &serde_json::Value) -> Vec<RouterMcpServer> {
         .filter_map(|row| {
             Some(RouterMcpServer {
                 name: row["name"].as_str()?.to_string(),
-                state: match row["state"].as_str() {
-                    Some("signed-in") => McpServerState::SignedIn,
-                    Some("signed-out") => McpServerState::SignedOut,
-                    Some(_) => McpServerState::Degraded,
-                    None => McpServerState::PassThrough,
+                state: match row["state"].as_str()? {
+                    "signed-in" => McpServerState::SignedIn,
+                    "signed-out" => McpServerState::SignedOut,
+                    _ => McpServerState::Degraded,
                 },
             })
         })

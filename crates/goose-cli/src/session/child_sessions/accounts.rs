@@ -1,21 +1,22 @@
-//! The account bar pinned above a router session's transcript: the context window and the
-//! account the session runs on now on the left, MCP sign-ins and every router-acp account's
-//! status on the right, the context window's fill as the rule under them.
+//! The account bar pinned above a router session's transcript: the account the session runs on
+//! now on the left, MCP sign-ins and every router-acp account's status on the right, and under
+//! them the divider, which is the context window's figures and fill.
 //!
 //! ```text
-//!   25% (100k/400k) [1.0M]  ▶ claude: a@example.com (45%/80%)   ● datadog ■ buildkite  ● claude ⏸ claude x3
-//!   ━━━━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+//!   ▶ claude: a@example.com (45%/80%)                        ● datadog ■ buildkite  ● claude ⏸ claude x3
+//!   25% (100k/400k) [1.0M] ━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 //! ```
 //!
 //! The context figures are measured against the point where the adapter compacts or kory hands
 //! the context off (`agents[].compaction_percent` of the window), with the whole window in
-//! brackets when that point is short of it.
+//! brackets when that point is short of it. They turn amber at 80% and red at 99%, and can
+//! pass 100% when a handoff lands late.
 //!
 //! Signed-in accounts are counted separately per provider and routing state: green `●` for
 //! available accounts and amber `⏸` for paused accounts. Signed-out accounts are the only ones
-//! named, in red (`■ claude: label`), and are not counted. MCP servers are each named: green
-//! `●` signed in, red `■` signed out, amber `▲` degraded, gray `○` with no sign-in of the
-//! router's. They sit left of the accounts, or right-justified on a row of their own when the
+//! named, in red (`■ claude: label`), and are not counted. MCP servers the router
+//! signs in to are each named: green `●` signed in, red `■` signed out, amber `▲` degraded.
+//! Servers with no sign-in (stdio) are not shown. They sit left of the accounts, or right-justified on a row of their own when the
 //! first row has no room. Colors are true color, independent of the terminal's palette.
 //! The data comes from router-acp's sanitized `account-status`, `mcp-status` and
 //! `state-query v1 session` readers, polled off the render path.
@@ -40,7 +41,6 @@ const PAUSED: &str = "⏸";
 const DOWN: &str = "■";
 const ACTIVE: &str = "▶";
 const DEGRADED: &str = "▲";
-const NO_SIGN_IN: &str = "○";
 /// MCP sign-ins change rarely and reading them can run the host's credential helper.
 const MCP_EVERY: u32 = 3;
 
@@ -76,13 +76,13 @@ impl ContextUse {
         if self.budget == 0 {
             return 0;
         }
-        (((self.used as f64 / self.budget as f64) * 100.0).round() as usize).min(100)
+        ((self.used as f64 / self.budget as f64) * 100.0).round() as usize
     }
 
     fn color(&self) -> &'static str {
         match self.percent() {
-            0..=49 => GREEN,
-            50..=84 => AMBER,
+            0..=79 => GREEN,
+            80..=98 => AMBER,
             _ => RED,
         }
     }
@@ -116,6 +116,18 @@ impl ContextUse {
             "━".repeat(filled),
             "╌".repeat(width - filled)
         )
+    }
+
+    /// The divider `width` columns wide: the figures, then the fill over the rest of the row.
+    fn divider(&self, width: usize) -> String {
+        let text = console::truncate_str(&self.text(), width, "…").into_owned();
+        let bar = width.saturating_sub(console::measure_text_width(&text) + 1);
+        let rule = if self.limit == 0 {
+            "─".repeat(bar)
+        } else {
+            self.rule(bar)
+        };
+        format!("{text} {rule}")
     }
 }
 
@@ -221,11 +233,7 @@ pub fn header_lines(
                 account.provider, account.label
             )
         });
-    let left = [context.map(|context| context.text()), account]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("  ");
+    let left = account.unwrap_or_default();
     let measure = console::measure_text_width;
     let left_width = measure(&left);
     let lead = left_width + usize::from(!left.is_empty());
@@ -247,8 +255,8 @@ pub fn header_lines(
         let mcp = console::truncate_str(&mcp, width, "…").into_owned();
         lines.push(format!(" {}{mcp}", " ".repeat(width - measure(&mcp))));
     }
-    let rule = match context.filter(|context| context.limit > 0) {
-        Some(context) => context.rule(width),
+    let rule = match context {
+        Some(context) => context.divider(width),
         None => "─".repeat(width),
     };
     lines.push(format!("{GRAY} {rule}{DEFAULT_FG}"));
@@ -264,7 +272,6 @@ fn mcp_text(servers: &[RouterMcpServer]) -> String {
                 McpServerState::SignedIn => (GREEN, UP),
                 McpServerState::SignedOut => (RED, DOWN),
                 McpServerState::Degraded => (AMBER, DEGRADED),
-                McpServerState::PassThrough => (GRAY, NO_SIGN_IN),
             };
             format!("{color}{icon}{GRAY} {}", server.name)
         })
@@ -485,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn the_context_leads_the_row_and_its_fill_is_the_divider() {
+    fn the_context_and_its_fill_are_the_divider() {
         let accounts = goose::providers::router_acp::parse_accounts(
             br#"{"accounts":[{"id":"claude","label":"zane@chordzy.com","plan":"Personal Max",
              "routing":{"available":true},"reserveCapacity":{"session":20,"weekly":3},
@@ -496,13 +503,19 @@ mod tests {
         let lines = header_lines(&accounts, Some("claude"), &[], Some(context), 120);
         let top = plain(&lines[0]);
         assert!(
-            top.starts_with(
-                " 25% (100k/400k) [1.0M]  ▶ claude: zane@chordzy.com (Personal Max: 29%/80%) "
-            ),
+            top.starts_with(" ▶ claude: zane@chordzy.com (Personal Max: 29%/80%) "),
             "{top}"
         );
         let divider = plain(&lines[1]);
-        assert_eq!(divider, format!(" {}{}", "━".repeat(30), "╌".repeat(88)));
+        assert_eq!(
+            divider,
+            format!(
+                " 25% (100k/400k) [1.0M] {}{}",
+                "━".repeat(24),
+                "╌".repeat(71)
+            )
+        );
+        assert_eq!(console::measure_text_width(&divider), 119);
         assert!(lines[1].contains(&format!("{GREEN}━")), "{:?}", lines[1]);
     }
 
@@ -510,10 +523,21 @@ mod tests {
     fn a_window_with_no_earlier_compaction_point_is_not_repeated() {
         let context = ContextUse::new(232_000, 258_000, None);
         assert_eq!(plain(&context.text()), "90% (232k/258k)");
-        assert!(context.rule(10).starts_with(RED));
+        assert!(context.rule(10).starts_with(AMBER));
         assert_eq!(plain(&context.rule(10)), "━━━━━━━━━╌");
-        let over = ContextUse::new(500_000, 1_000_000, Some(40));
-        assert_eq!(plain(&over.text()), "100% (500k/400k) [1.0M]");
+    }
+
+    #[test]
+    fn the_fill_warns_near_the_compaction_point_and_counts_past_it() {
+        let at = |used| ContextUse::new(used, 1_000_000, Some(40));
+        assert!(at(316_000).rule(10).starts_with(GREEN));
+        assert!(at(320_000).rule(10).starts_with(AMBER));
+        assert!(at(392_000).rule(10).starts_with(AMBER));
+        assert!(at(396_000).rule(10).starts_with(RED));
+        // A handoff can land late, so use runs past the budget.
+        let over = at(500_000);
+        assert_eq!(plain(&over.text()), "125% (500k/400k) [1.0M]");
+        assert!(over.text().starts_with(RED));
         assert_eq!(plain(&over.rule(10)), "━━━━━━━━━━");
     }
 
@@ -527,15 +551,12 @@ mod tests {
     fn chordzy_mcp() -> Vec<RouterMcpServer> {
         vec![
             mcp("buildkite", McpServerState::SignedOut),
-            mcp("chrome-devtools", McpServerState::PassThrough),
             mcp("datadog", McpServerState::SignedIn),
-            mcp("google-analytics", McpServerState::PassThrough),
             mcp("search-console", McpServerState::Degraded),
         ]
     }
 
-    const CHORDZY_MCP: &str =
-        "■ buildkite ○ chrome-devtools ● datadog ○ google-analytics ▲ search-console";
+    const CHORDZY_MCP: &str = "■ buildkite ● datadog ▲ search-console";
 
     #[test]
     fn mcp_sign_ins_sit_left_of_the_accounts_when_the_row_has_room() {
@@ -556,18 +577,18 @@ mod tests {
 
     #[test]
     fn mcp_sign_ins_take_a_right_justified_row_of_their_own_when_the_first_is_full() {
-        let lines = header_lines(&fleet(), Some("claude@3"), &chordzy_mcp(), None, 120);
+        let lines = header_lines(&fleet(), Some("claude@3"), &chordzy_mcp(), None, 100);
         assert_eq!(lines.len(), 3, "accounts, MCP, then the rule");
         let top = plain(&lines[0]);
         assert!(top.ends_with("● grok") && !top.contains("datadog"), "{top}");
         let second = plain(&lines[1]);
         assert_eq!(second.trim_start(), CHORDZY_MCP);
-        assert_eq!(console::measure_text_width(&second), 119);
-        assert_eq!(console::measure_text_width(&lines[2]), 119);
+        assert_eq!(console::measure_text_width(&second), 99);
+        assert_eq!(console::measure_text_width(&lines[2]), 99);
     }
 
     #[test]
-    fn mcp_status_rows_without_a_state_have_no_sign_in() {
+    fn mcp_servers_with_no_sign_in_are_left_out() {
         let servers = goose::providers::router_acp::parse_mcp_servers(&serde_json::json!({
             "servers": [
                 {"name": "datadog", "state": "signed-in"},
@@ -575,9 +596,6 @@ mod tests {
                 {"name": "chrome-devtools", "handling": "pass-through (stdio)"},
             ]
         }));
-        assert_eq!(
-            plain(&mcp_text(&servers)),
-            "● datadog ■ buildkite ○ chrome-devtools"
-        );
+        assert_eq!(plain(&mcp_text(&servers)), "● datadog ■ buildkite");
     }
 }
