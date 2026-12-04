@@ -1490,6 +1490,36 @@ async fn ordinary_planner_wake_preserves_managed_work_and_collects_its_completio
         assert!(observed.lock().unwrap().terminal_kills.is_empty());
         assert!(observed.lock().unwrap().terminal_releases.is_empty());
         assert!(!pending.is_finished(), "the original work is still running");
+        // A monitor correction must arrive now without killing this proof.
+        // The same terminal has already survived an ordinary worker wake.
+        while !shared
+            .background_interrupts
+            .lock()
+            .unwrap()
+            .contains_key(&sid)
+        {
+            tokio::task::yield_now().await;
+        }
+        kory_router::planner_input::send_from(
+            &shared.state.lock().unwrap(),
+            &sid,
+            &repo.path().join("repo"),
+            "monitor-proof-correction",
+            "TEXT:monitor proof correction",
+            Some("monitor"),
+            true,
+        )
+        .unwrap();
+        wait_for_mock_prompt(&log, "monitor proof correction").await;
+        while !agent_text(&observed, &sid).contains("monitor proof correction") {
+            tokio::task::yield_now().await;
+        }
+        assert!(observed.lock().unwrap().terminal_kills.is_empty());
+        assert!(observed.lock().unwrap().terminal_releases.is_empty());
+        assert!(
+            !pending.is_finished(),
+            "the correction must retain the proof"
+        );
         // The terminal may now finish. The resumed parent must collect that
         // same operation, not start it again or lose its result after the wake.
         observed.lock().unwrap().hang_terminal_waits = false;
@@ -1514,6 +1544,12 @@ async fn ordinary_planner_wake_preserves_managed_work_and_collects_its_completio
             .expect("ordinary wake receipt");
         let receipt = &lifecycle[wake];
         assert_eq!(receipt["ordinary"], true);
+        let correction = lifecycle[wake + 1..]
+            .iter()
+            .find(|e| e["phase"] == "woken" && e["wake"] == "input:monitor-proof-correction")
+            .expect("monitor correction retains the same operation");
+        assert_eq!(correction["terminals"], receipt["terminals"]);
+        assert_eq!(correction["ordinary"], false);
         assert!(lifecycle[..wake].iter().any(|e| e["phase"] == "parked"
             && e["wait_id"] == receipt["wait_id"]
             && e["terminals"] == receipt["terminals"]));
