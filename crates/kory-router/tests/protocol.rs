@@ -17218,6 +17218,8 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
             });
             Ok(())
         }).unwrap();
+        prompt_text(&cx, &sid, "TEXT:Candidate fold proof is retained at proofs/candidate.pass.").await?;
+        prompt_text(&cx, &sid, "TEXT:Guide review is complete: open implementation prevents completion; the admission refusal supersedes the old build diagnosis.").await?;
         prompt_text(&cx, &sid, "CONTEXT:950/1000").await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
@@ -17246,6 +17248,21 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
             text.contains(&sid) && text.contains("transcript --state")
                 && text.contains("--kind managed_background_result")),
             "the successor needs a runnable lookup for results newer than its note");
+        let status = kory_router::planner_workflow::operate(
+            &shared, &sid, None,
+            kory_router::planner_workflow::Operation::Status {
+                works_only: false, offset: 0, work_id: None,
+            },
+        ).await.unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        let activity = &status["recent_parent_activity"];
+        assert_eq!(activity["available"], true);
+        assert!(activity["entries"].as_array().unwrap().iter().any(|entry|
+            entry["text"].as_str().is_some_and(|text| text.contains("proofs/candidate.pass"))),
+            "the successor's status read must retain the completed proof reference");
+        assert!(activity["entries"].as_array().unwrap().iter().any(|entry|
+            entry["text"].as_str().is_some_and(|text| text.contains("open implementation prevents completion"))),
+            "negative reviews newer than the saved note must survive the handoff");
         assert!(kory_router::planner_shutdown::progress(&shared, &sid).is_empty());
         std::fs::write(&release, "complete the original attempt").unwrap();
         Ok(())
