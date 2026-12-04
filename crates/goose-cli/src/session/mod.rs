@@ -1774,6 +1774,11 @@ impl CliSession {
 
         use futures::StreamExt;
         loop {
+            // The router has saved the run and stopped its workers. Its outstanding
+            // prompt response may never finish; return input to the idle /exit handler.
+            if self.shutdown_gate() == shutdown::Gate::ShutDown {
+                break;
+            }
             tokio::select! {
                 // Keys first: a key handed over holds back the ones typed after it until the
                 // next one is asked for here.
@@ -4859,6 +4864,9 @@ mod tests {
             goose::providers::base::MessageStream,
             goose_providers::errors::ProviderError,
         > {
+            if self.0 == "pending" {
+                return Ok(Box::pin(futures::stream::pending()));
+            }
             Ok(goose::providers::base::stream_from_single_message(
                 Message::assistant().with_text("stub reply"),
                 ProviderUsage::new(
@@ -4916,6 +4924,64 @@ mod tests {
             extension_loading,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn drained_shutdown_releases_pending_response_for_idle_exit() {
+        let mut session = session_with_loader(None, false).await;
+        session
+            .agent
+            .update_provider(
+                Arc::new(StubProvider("pending")),
+                goose_providers::model::ModelConfig::new("stub-model"),
+                &session.session_id,
+            )
+            .await
+            .unwrap();
+        session.push_message(Message::user().with_text("work"));
+        let (notifications, receiver) = tokio::sync::broadcast::channel(8);
+        *session.shutdown.lock().unwrap() = Some(shutdown::Run {
+            session_id: "owner".into(),
+            notifications: Some(receiver),
+            drained: false,
+        });
+        let cancel = CancellationToken::new();
+        let response = session.process_agent_response(false, cancel.clone());
+        tokio::pin!(response);
+        // Hang backstop only: all verdicts follow consumed notifications or loop completion.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (owner, phase) in [
+                ("owner", "saved"),
+                ("owner", "draining"),
+                ("other", "drained"),
+            ] {
+                notifications
+                    .send(goose::providers::base::ExtensionNotification {
+                        method: shutdown::PROGRESS.into(),
+                        params: serde_json::json!({"sessionId": owner, "phase": phase}),
+                    })
+                    .unwrap();
+                while !notifications.is_empty() {
+                    assert!(futures::poll!(&mut response).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(futures::poll!(&mut response).is_pending());
+            }
+            notifications
+                .send(goose::providers::base::ExtensionNotification {
+                    method: shutdown::PROGRESS.into(),
+                    params: serde_json::json!({"sessionId": "owner", "phase": "drained"}),
+                })
+                .unwrap();
+            response.await
+        })
+        .await
+        .expect("drained shutdown held the input prompt")
+        .unwrap();
+        assert!(
+            !cancel.is_cancelled(),
+            "drained workers need no interruption"
+        );
     }
 
     #[tokio::test]
