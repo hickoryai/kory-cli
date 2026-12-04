@@ -6837,7 +6837,15 @@ async fn send_primary_prompt(
                 return (quota_error().map_or(result, Err), None);
             },
             _ = tick.tick() => {
-                if cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) || shared.with_session(router_sid, |s| s.cancelled).unwrap_or(true) {
+                let (handoff_interrupting, cancelled) = shared
+                    .with_session(router_sid, |s| (s.parent_handoff.interrupting, s.cancelled))
+                    .unwrap_or((false, true));
+                // The handoff already sent session/cancel and must wait for the
+                // adapter's reply before cutting over to its standby.
+                if handoff_interrupting {
+                    continue;
+                }
+                if cancelled || cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) {
                     let _ = conn.send_notification(CancelNotification::new(down_sid.clone()));
                     return (Ok(PromptResponse::new(StopReason::Cancelled)), None);
                 }
