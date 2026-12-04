@@ -327,7 +327,15 @@ pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
         "router requested parent turn cancellation; reconcile interrupted tool effects"
     );
     let started = tokio::time::Instant::now();
-    while parent_turn_in_flight(shared, sid) {
+    // Handoff tick also interrupts ordinary parent prompts. Their activity guard,
+    // not the router/command ownership flags, records actual prompt completion.
+    // Keep queued-input cancellation authority limited to its existing owners.
+    while parent_turn_in_flight(shared, sid)
+        || matches!(reason, Reason::ContextHandoff)
+            && shared
+                .with_session(sid, |s| s.prompt_activity > 0)
+                .unwrap_or(false)
+    {
         if started.elapsed() >= CANCEL_TIMEOUT {
             return false;
         }
