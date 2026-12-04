@@ -17257,6 +17257,7 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
 /// replaced instead of waiting for a turn boundary that comes after the compaction.
 #[tokio::test]
 async fn planner_handoff_backstop_interrupts_a_long_parent_turn() {
+    use kory_router::planner_workflow::{self, Operation};
     let state = temp_state_file("planner-handoff-interrupt");
     let log = temp_log("planner-handoff-interrupt");
     let repo = planner_wire_repository();
