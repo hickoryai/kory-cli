@@ -95,7 +95,6 @@ pub async fn run_checks_in_parallel(
         let sem = semaphore.clone();
         let check = check.clone();
         let diff = diff.to_string();
-        let provider = opts.provider.clone();
         let model = resolve_check_model(&check, opts);
         let max_turns = check.resolved_turn_limit(opts.default_turn_limit);
         let quiet = opts.quiet;
@@ -108,7 +107,6 @@ pub async fn run_checks_in_parallel(
             let result = run_single_check_subprocess(
                 &check,
                 &diff,
-                provider.as_deref(),
                 model.as_deref(),
                 instructions.as_deref(),
                 Some(max_turns),
@@ -170,9 +168,6 @@ fn resolve_check_model(check: &Check, opts: &ReviewOptions) -> Option<String> {
     if let Some(o) = opts.override_model.as_deref() {
         return Some(o.to_string());
     }
-    if opts.provider.is_some() {
-        return opts.default_model.clone();
-    }
     if let Some(m) = check.model.as_deref() {
         return Some(m.to_string());
     }
@@ -192,7 +187,6 @@ fn resolve_main_turn_limit(default_turn_limit: Option<usize>) -> usize {
 async fn run_single_check_subprocess(
     check: &Check,
     diff: &str,
-    provider: Option<&str>,
     model: Option<&str>,
     instructions: Option<&str>,
     max_turns: Option<usize>,
@@ -202,7 +196,6 @@ async fn run_single_check_subprocess(
     let raw = run_subprocess_for_findings(
         &prompt,
         &format!("check '{}'", check.name),
-        provider,
         model,
         max_turns,
     )
@@ -228,11 +221,10 @@ async fn run_single_check_subprocess(
 async fn run_subprocess_for_findings(
     prompt: &str,
     label: &str,
-    provider: Option<&str>,
     model: Option<&str>,
     max_turns: Option<usize>,
 ) -> Result<Vec<RawFinding>> {
-    let goose_bin = std::env::current_exe().context("locate current goose binary")?;
+    let goose_bin = std::env::current_exe().context("locate current kory binary")?;
 
     let mut cmd = Command::new(&goose_bin);
     cmd.arg("run")
@@ -248,9 +240,6 @@ async fn run_subprocess_for_findings(
         // running (and racking up tokens) in the background.
         .kill_on_drop(true);
 
-    if let Some(p) = provider {
-        cmd.arg("--provider").arg(p);
-    }
     if let Some(m) = model {
         cmd.arg("--model").arg(m);
     }
@@ -322,7 +311,6 @@ pub async fn run_main_pass_in_parallel(
         let sem = semaphore.clone();
         let path = path.clone();
         let file_diff = file_diff.clone();
-        let provider = opts.provider.clone();
         let model = opts.default_model.clone();
         let quiet = opts.quiet;
         let instructions = opts.instructions.clone();
@@ -338,14 +326,9 @@ pub async fn run_main_pass_in_parallel(
                 max_turns,
             );
             let label = format!("main:{path}");
-            let result = run_subprocess_for_findings(
-                &prompt,
-                &label,
-                provider.as_deref(),
-                model.as_deref(),
-                Some(max_turns),
-            )
-            .await;
+            let result =
+                run_subprocess_for_findings(&prompt, &label, model.as_deref(), Some(max_turns))
+                    .await;
             (idx, path, result, quiet)
         });
     }
@@ -996,35 +979,6 @@ mod tests {
         assert_eq!(Severity::from_str("critical").unwrap(), Severity::Critical);
         assert!(Severity::from_str("info").is_err());
         assert!(Severity::from_str("").is_err());
-    }
-
-    #[test]
-    fn resolve_check_model_cli_provider_wins_over_per_check_model() {
-        let mut c = ck("perf");
-        c.model = Some("goose-claude-4-sonnet".into()); // wrong provider
-        let opts = ReviewOptions {
-            provider: Some("google".into()),
-            default_model: Some("gemini-3.1-pro-preview".into()),
-            ..ReviewOptions::default()
-        };
-        assert_eq!(
-            resolve_check_model(&c, &opts).as_deref(),
-            Some("gemini-3.1-pro-preview")
-        );
-    }
-
-    #[test]
-    fn resolve_check_model_cli_provider_alone_drops_per_check_model() {
-        // `--provider google` without `--model`: a per-check model pinned
-        // to a Claude/Databricks model would 404 against Google. Drop it.
-        let mut c = ck("perf");
-        c.model = Some("goose-claude-4-sonnet".into());
-        let opts = ReviewOptions {
-            provider: Some("google".into()),
-            default_model: None,
-            ..ReviewOptions::default()
-        };
-        assert_eq!(resolve_check_model(&c, &opts), None);
     }
 
     #[test]

@@ -259,7 +259,7 @@ fn build_authorization_request(
     mcp_server_url: &str,
     previously_granted_scopes: &[String],
 ) -> AuthorizationRequest {
-    let mut request = AuthorizationRequest::new(redirect_uri).with_client_name("goose");
+    let mut request = AuthorizationRequest::new(redirect_uri).with_client_name("kory");
     match static_client {
         Some(client) => {
             request = request.with_preregistered_client(client.client_id.clone());

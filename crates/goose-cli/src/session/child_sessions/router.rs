@@ -347,6 +347,9 @@ pub fn transcript(log: &[RouterDelegateLog]) -> (Vec<TranscriptLine>, Vec<ToolCa
                             error: None,
                             status: CallStatus::Running,
                             notice: false,
+                            group_kind: None,
+                            children: Vec::new(),
+                            match_ids: Vec::new(),
                         };
                         update_call(&mut call, title, status, entry);
                         calls.push((lines.len() - 1, call));

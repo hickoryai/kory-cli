@@ -10,7 +10,7 @@ version = "1.55.0"
 rust-version = "1.94.1"
 authors = ["AAIF <ai-oss-tools@block.xyz>"]
 license = "Apache-2.0"
-repository = "https://github.com/aaif-goose/goose"
+repository = "https://github.com/hickoryai/kory-cli"
 description = "An AI agent"
 
 [workspace.lints.clippy]

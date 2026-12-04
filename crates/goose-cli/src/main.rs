@@ -4,26 +4,13 @@ use anyhow::Result;
 use goose_cli::cli::cli;
 
 /// Enable ANSI/VT escape sequence processing on Windows Console Host.
-///
-/// Without this, spinners and progress bars from cliclack/indicatif render as
-/// repeated new lines instead of updating in place, because Windows Console Host
-/// does not process ANSI escapes by default.
 #[cfg(windows)]
 fn enable_windows_vt_processing() {
-    // colors_supported() has the side effect of calling SetConsoleMode with
-    // ENABLE_VIRTUAL_TERMINAL_PROCESSING on the underlying console handle.
     let _ = console::Term::stdout().features().colors_supported();
     let _ = console::Term::stderr().features().colors_supported();
 }
 
 async fn run() -> Result<()> {
-    if let Err(e) = goose_cli::logging::setup_logging(None) {
-        eprintln!("Warning: Failed to initialize logging: {}", e);
-    }
-
-    #[cfg(feature = "online-model-meta")]
-    goose::model_catalog::initialize();
-
     let result = cli().await;
 
     #[cfg(feature = "otel")]
@@ -35,11 +22,41 @@ async fn run() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(result) = kory_router::resource_guard::internal_entry(&args) {
+        return result.map_err(Into::into);
+    }
+
+    if let Some(stem) = args
+        .first()
+        .and_then(|arg0| std::path::Path::new(arg0).file_stem())
+        .and_then(|stem| stem.to_str())
+    {
+        if stem == "router-acp" {
+            return kory_router::cli::main_entry();
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if stem == "router-resource-run" {
+            let mut rest = args;
+            let inherit_group = rest.get(1).map(String::as_str) == Some("--inherit-group");
+            if inherit_group {
+                rest.remove(1);
+            }
+            if rest.get(1).map(String::as_str) != Some("--") || rest.len() < 3 {
+                anyhow::bail!("usage: router-resource-run [--inherit-group] -- <command> [args]");
+            }
+            return kory_router::resource_guard::run_subcommand(inherit_group, &rest[2..])
+                .map_err(Into::into);
+        }
+    }
+
     #[cfg(windows)]
     enable_windows_vt_processing();
 
     let handle = std::thread::Builder::new()
-        .name("goose-cli-main".to_string())
+        .name("kory-cli-main".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -47,15 +64,12 @@ fn main() -> Result<()> {
                 .build()
                 .expect("Failed to build Tokio runtime");
             let result = runtime.block_on(run());
-            // Dropping a runtime waits for every blocking task without limit, so one stuck
-            // task (a read that never returns, a provider that never closes) kept the
-            // process alive after "session closed". Leftover work gets a moment, not forever.
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             result
         })
-        .map_err(|e| anyhow::anyhow!("Failed to spawn goose-cli main thread: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to spawn kory main thread: {}", e))?;
 
     handle
         .join()
-        .map_err(|_| anyhow::anyhow!("goose-cli main thread panicked"))?
+        .map_err(|_| anyhow::anyhow!("kory main thread panicked"))?
 }

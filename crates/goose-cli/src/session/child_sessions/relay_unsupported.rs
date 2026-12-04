@@ -16,16 +16,17 @@ pub fn remove_painter() {}
 
 pub fn set_header(_header: Option<Painter>) {}
 
-pub fn show_child(_source: &Arc<str>, _painter: Painter) -> bool {
+pub fn show_child(_source: &Arc<str>, _painter: Painter, _tasks: Vec<String>) -> bool {
     false
 }
+
+pub fn set_tasks(_tasks: Vec<String>) {}
 
 pub fn hide_child() {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     ToolCall(String),
-    Child(usize),
 }
 
 pub fn take_activation() -> Option<Target> {
@@ -36,13 +37,11 @@ pub fn tool_call_mark(_id: &str) -> String {
     String::new()
 }
 
-pub fn child_row_mark(_index: usize) -> String {
-    String::new()
-}
-
 pub fn is_active() -> bool {
     false
 }
+
+pub fn clear_transcript() {}
 
 pub fn repaint() {}
 

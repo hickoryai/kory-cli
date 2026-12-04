@@ -5,6 +5,7 @@ mod completion;
 pub mod editor;
 mod elicitation;
 mod history;
+mod history_groups;
 mod input;
 mod output;
 mod paste;
@@ -60,7 +61,7 @@ use goose::conversation::message::{
     ActionRequiredData, Message, MessageContent, ToolConfirmationRequest,
 };
 use goose::providers::inventory::ProviderInventoryService;
-use goose::providers::router_acp::{is_router_acp, RouterStateSource};
+use goose::providers::router_acp::{is_kory_router, is_router_acp, RouterStateSource};
 use goose::session::SessionManager;
 use rustyline::EditMode;
 use serde::{Deserialize, Serialize};
@@ -884,7 +885,26 @@ impl CliSession {
             }
             InputResult::Model(options) => {
                 history.save(editor);
-                self.handle_model(options).await?;
+                let provider_name = self
+                    .agent
+                    .provider(&self.session_id)
+                    .await
+                    .map(|p| p.get_name().to_string())
+                    .unwrap_or_default();
+                if options.provider.is_none() && is_kory_router(&provider_name) {
+                    let cmd = match options
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                    {
+                        Some(model) => format!("/model {model}"),
+                        None => "/model".to_string(),
+                    };
+                    self.handle_message_input(&cmd, history, editor).await?;
+                } else {
+                    self.handle_model(options).await?;
+                }
             }
             InputResult::Clear => {
                 history.save(editor);
@@ -900,7 +920,24 @@ impl CliSession {
             }
             InputResult::Compact => {
                 history.save(editor);
-                self.handle_compact().await?;
+                let provider_name = self
+                    .agent
+                    .provider(&self.session_id)
+                    .await
+                    .map(|p| p.get_name().to_string())
+                    .unwrap_or_default();
+                if is_kory_router(&provider_name) {
+                    if let Some(dock) = self.dock() {
+                        dock.begin_turn();
+                    }
+                    self.handle_message_input("/compact", history, editor)
+                        .await?;
+                    if let Some(dock) = self.dock() {
+                        dock.update_context(self.agent.clone(), self.session_id.clone());
+                    }
+                } else {
+                    self.handle_compact().await?;
+                }
             }
             InputResult::Children => {
                 history.save(editor);
@@ -933,9 +970,7 @@ impl CliSession {
                     }
                     None => {
                         output::render_error(
-                            "No editor found. Set one with:\n  \
-                                 kory configure set goose_prompt_editor \"vim\"\n  \
-                                 or set $VISUAL or $EDITOR in your shell.",
+                            "No editor found. Set $VISUAL or $EDITOR in your shell (e.g. export EDITOR=\"vim\").",
                         );
                     }
                 }
@@ -963,22 +998,57 @@ impl CliSession {
         editor: &mut rustyline::Editor<GooseCompleter, rustyline::history::DefaultHistory>,
     ) -> Result<()> {
         history.save(editor);
-        let _provider = self.agent.provider(&self.session_id).await?;
+        let provider = self.agent.provider(&self.session_id).await?;
+        let ctx_before = provider.context_tokens();
+        let router_sid_before = self.router_session_id().await;
+        let router_before = router_sid_before
+            .as_deref()
+            .and_then(read_router_session_tokens);
         self.sync_unsolicited(Some(editor)).await;
         self.settle_unsolicited().await;
         self.push_message(Message::user().with_text(content));
+        let msg_count_before = self.messages.len();
 
-        println!();
         output::run_status_hook("thinking");
         output::show_thinking();
         let start_time = Instant::now();
-        self.process_agent_response(true, CancellationToken::default())
+        let usage_tokens = self
+            .process_agent_response(true, CancellationToken::default())
             .await?;
         output::hide_thinking();
 
+        let turn_tokens = if usage_tokens > 0 {
+            usage_tokens
+        } else {
+            let router_sid_after = self.router_session_id().await.or(router_sid_before);
+            let router_after = router_sid_after
+                .as_deref()
+                .and_then(read_router_session_tokens);
+            let router_delta = match (router_before, router_after) {
+                (Some((b, _)), Some((a, _))) => a.saturating_sub(b) as usize,
+                (None, Some((a, _))) => a as usize,
+                _ => 0,
+            };
+            let ctx_delta = provider
+                .context_tokens()
+                .unwrap_or(0)
+                .saturating_sub(ctx_before.unwrap_or(0));
+            if router_delta > 0 {
+                router_delta
+            } else if ctx_delta > 0 {
+                ctx_delta
+            } else if !is_local_router_slash_command(content)
+                && self.messages.len() > msg_count_before
+            {
+                estimate_turn_message_tokens(content, &self.messages.messages()[msg_count_before..])
+            } else {
+                0
+            }
+        };
+
         let elapsed = start_time.elapsed();
         let elapsed_str = format_elapsed_time(elapsed);
-        println!("{}", console::style(format!("  ⏱ {}", elapsed_str)).dim());
+        output::print_turn_stopwatch(&elapsed_str, turn_tokens);
         Ok(())
     }
 
@@ -1059,7 +1129,7 @@ impl CliSession {
         }
         self.agent.update_goose_mode(mode, &self.session_id).await?;
         config.set_goose_mode(mode)?;
-        output::goose_mode_message(&format!("Goose mode set to '{mode}'"));
+        output::goose_mode_message(&format!("Kory mode set to '{mode}'"));
         Ok(())
     }
 
@@ -1243,58 +1313,130 @@ impl CliSession {
     async fn handle_clear(&mut self) -> Result<()> {
         let provider = self.agent.provider(&self.session_id).await?;
         if provider.manages_own_context() {
-            output::render_error(&context_management_unsupported_message(
-                "clear",
-                provider.get_name(),
-            ));
-            return Ok(());
+            if let Err(e) = provider.start_new_session().await {
+                output::render_error(&format!("Failed to clear session: {}", e));
+                return Ok(());
+            }
+
+            let new_session_id = match self.prepare_successor_session().await {
+                Ok(id) => id,
+                Err(e) => {
+                    output::render_error(&format!("Failed to clear session: {}", e));
+                    return Ok(());
+                }
+            };
+
+            let old_session_id = self.session_id.clone();
+            let has_extensions = !self
+                .agent
+                .get_extension_configs(&old_session_id)
+                .await?
+                .is_empty();
+
+            self.agent
+                .emit_hook(goose::hooks::HookEvent::SessionEnd, &old_session_id)
+                .await;
+            self.agent.discard_pending_steers(&old_session_id).await;
+            self.agent.extension_manager.release(&old_session_id).await;
+            self.agent
+                .config
+                .providers
+                .set_provider(&new_session_id, provider.clone())
+                .await;
+            self.agent.config.providers.release(&old_session_id);
+
+            self.session_id = new_session_id;
+            self.messages.clear();
+            self.unsolicited = None;
+            self.typing = None;
+            self.dock = None;
+            self.planner_auto = false;
+            *self.shutdown.lock().unwrap() = None;
+            if let Some(guard) = self.completion_cache.write().unwrap().planner_quit.as_mut() {
+                *guard = Default::default();
+            }
+            tool_calls::set_available(false);
+
+            if has_extensions {
+                for result in self
+                    .agent
+                    .extension_manager
+                    .current_lease(&self.session_id)
+                    .await?
+                    .start()
+                    .await
+                {
+                    if let Some(error) = result.error {
+                        output::render_extension_error(&result.name, &error);
+                    }
+                }
+                let _ = self.update_completion_cache().await;
+            }
+        } else {
+            if let Err(e) = self
+                .agent
+                .config
+                .session_manager
+                .replace_conversation(&self.session_id, &Conversation::default())
+                .await
+            {
+                output::render_error(&format!("Failed to clear session: {}", e));
+                return Ok(());
+            }
+
+            if let Err(e) = self
+                .agent
+                .config
+                .session_manager
+                .update(&self.session_id)
+                .usage(goose_providers::conversation::token_usage::Usage::new(
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                ))
+                .apply()
+                .await
+            {
+                output::render_error(&format!("Failed to reset token counts: {}", e));
+                return Ok(());
+            }
+
+            self.messages.clear();
+            tool_calls::set_available(false);
         }
 
-        if let Err(e) = self
+        let model_name = self
             .agent
-            .config
-            .session_manager
-            .replace_conversation(&self.session_id, &Conversation::default())
+            .model_config_for_session(&self.session_id)
             .await
-        {
-            output::render_error(&format!("Failed to clear session: {}", e));
-            return Ok(());
-        }
-
-        if let Err(e) = self
-            .agent
-            .config
-            .session_manager
-            .update(&self.session_id)
-            .usage(goose_providers::conversation::token_usage::Usage::new(
-                Some(0),
-                Some(0),
-                Some(0),
-            ))
-            .apply()
-            .await
-        {
-            output::render_error(&format!("Failed to reset token counts: {}", e));
-            return Ok(());
-        }
-
-        self.messages.clear();
-        tracing::info!("Chat context cleared by user.");
-        output::render_message(
-            &Message::assistant().with_text("Chat context cleared.\n"),
-            self.debug,
+            .map(|m| m.model_name)
+            .unwrap_or_default();
+        output::clear_screen();
+        output::display_session_info(
+            false,
+            provider.get_name(),
+            &model_name,
+            &Some(self.session_id.clone()),
+            None,
         );
+        let banners = self.agent.emit_session_start(&self.session_id).await?;
+        if !banners.is_empty() {
+            output::display_banner(&banners);
+        }
+        self.sync_dock(true).await;
+        self.sync_unsolicited(None).await;
+        tracing::info!("Chat context cleared by user.");
         Ok(())
     }
 
     async fn handle_new(&mut self) -> Result<()> {
         let provider = self.agent.provider(&self.session_id).await?;
-        if provider.manages_own_context() {
-            output::render_error(&format!(
-                "Starting a new session is not supported for provider '{}' because it manages its own conversation context.",
-                provider.get_name()
-            ));
-            return Ok(());
+        let owns_context = provider.manages_own_context();
+        if owns_context {
+            if let Err(e) = provider.start_new_session().await {
+                output::render_error(&format!("Failed to start a new session: {}", e));
+                return Ok(());
+            }
         }
 
         // The background loader pins the session id it was spawned with, and the
@@ -1322,10 +1464,22 @@ impl CliSession {
 
         self.agent.discard_pending_steers(&self.session_id).await;
         self.agent.extension_manager.release(&self.session_id).await;
+        if owns_context {
+            self.agent
+                .config
+                .providers
+                .set_provider(&new_session_id, provider.clone())
+                .await;
+        }
         self.agent.config.providers.release(&self.session_id);
 
         self.session_id = new_session_id;
         self.messages.clear();
+        self.unsolicited = None;
+        self.typing = None;
+        self.dock = None;
+        self.planner_auto = false;
+        *self.shutdown.lock().unwrap() = None;
 
         let mode = self.agent.goose_mode(&self.session_id).await?;
         if let Err(e) = self.agent.update_goose_mode(mode, &self.session_id).await {
@@ -1495,7 +1649,7 @@ impl CliSession {
         if !self.planner_auto && !opted_in {
             return Ok(());
         }
-        if self.agent.provider(&self.session_id).await?.get_name() != "router-acp" {
+        if !is_kory_router(self.agent.provider(&self.session_id).await?.get_name()) {
             return Ok(());
         }
         let current = self.agent.goose_mode(&self.session_id).await?;
@@ -1513,7 +1667,7 @@ impl CliSession {
         &mut self,
         interactive: bool,
         cancel_token: CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.enforce_planner_mode().await?;
         let is_json_mode = self.output_format == "json";
         let is_stream_json_mode = self.output_format == "stream-json";
@@ -1570,6 +1724,7 @@ impl CliSession {
         let run_started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
         let mut last_usage: Option<ProviderUsage> = None;
+        let mut turn_usage_tokens: usize = 0;
         let mut stream_error = None;
         let mut input_failed = false;
         let mut children = self
@@ -1719,12 +1874,13 @@ impl CliSession {
                                     None
                                 }
                                 Key::Open => {
-                                    children.handle_key(key, true);
+                                    if !dock.complete_slash_on_tab() {
+                                        children.handle_key(key, true);
+                                    }
                                     None
                                 }
-                                // A click on a child row or a tool-call line.
+                                // Enter on a tool-call line chosen from the keyboard.
                                 Key::Activate => match child_sessions::take_activation() {
-                                    Some(child_sessions::Target::Child(index)) => dock.row(index),
                                     Some(child_sessions::Target::ToolCall(id)) => {
                                         output::hide_thinking();
                                         let _ = progress_bars.hide();
@@ -1740,16 +1896,7 @@ impl CliSession {
                                 }
                                 Key::Up if dock.move_vertical(-1) => None,
                                 Key::Down if !dock.is_selecting() && dock.move_vertical(1) => None,
-                                // ↑ reaches the goal first, then the tool calls.
-                                Key::Up
-                                    if !dock.has_queued()
-                                        && dock.input_text().is_empty()
-                                        && dock.select_goal() =>
-                                {
-                                    None
-                                }
-                                // Nothing queued to take back: ↑ moves into the tool calls.
-                                Key::Up if !dock.has_queued() => {
+                                Key::ShiftUp => {
                                     output::hide_thinking();
                                     let _ = progress_bars.hide();
                                     tool_view = self.open_tool_calls(None);
@@ -1849,7 +1996,7 @@ impl CliSession {
                     if let Some(view) = tool_view.as_mut() {
                         view.show_older();
                         if std::mem::take(&mut tools_stale) {
-                            view.refresh(tool_calls::collect(self.messages.messages()));
+                            view.refresh(tool_calls::collect_groups(self.messages.messages()));
                         }
                     }
                 }
@@ -2038,6 +2185,8 @@ impl CliSession {
                             }
                         }
                         Some(Ok(AgentEvent::Usage(usage))) => {
+                            turn_usage_tokens =
+                                turn_usage_tokens.saturating_add(provider_usage_total(&usage));
                             last_usage = Some(usage);
                             // The pane's context bar follows the turn as it goes.
                             if let Some(dock) = self.dock() {
@@ -2152,6 +2301,8 @@ impl CliSession {
 
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+            output::finish_live_history_group();
+            output::end_reply();
         }
 
         if is_json_mode {
@@ -2226,7 +2377,7 @@ impl CliSession {
                 cost_usd,
             });
         } else if !is_stream_json_mode {
-            println!();
+            output::ensure_line_start();
             if self.stats {
                 print_run_stats(run_started, first_token_at, last_usage.as_ref());
             }
@@ -2265,7 +2416,13 @@ impl CliSession {
             return Err(error);
         }
 
-        Ok(())
+        if turn_usage_tokens == 0 {
+            if let Some(usage) = &last_usage {
+                turn_usage_tokens = provider_usage_total(usage);
+            }
+        }
+
+        Ok(turn_usage_tokens)
     }
 
     async fn handle_interrupted_messages(&mut self, interrupt: bool) -> Result<()> {
@@ -2817,20 +2974,9 @@ impl CliSession {
         self.browse_tool_calls_at(None).await;
     }
 
-    /// A click at the prompt: the child row or tool-call line it landed on opens, as the
-    /// arrow keys and Enter would open it.
+    /// Enter on a tool-call line chosen from the keyboard opens that call.
     async fn open_clicked(&mut self) {
         match child_sessions::take_activation() {
-            Some(child_sessions::Target::Child(index)) => {
-                let Some(row) = self.dock().and_then(|dock| dock.row(index)) else {
-                    return;
-                };
-                if background_view::task_id(&row).is_some() {
-                    self.view_background(&row).await;
-                } else {
-                    self.child_navigator(true).await.browse_at(&row).await;
-                }
-            }
             Some(child_sessions::Target::ToolCall(id)) => {
                 self.browse_tool_calls_at(Some(&id)).await
             }
@@ -3173,7 +3319,9 @@ impl CliSession {
             .iter()
             .rev()
             .find_map(|message| message.metadata.inference.as_ref())
-            .filter(|inference| inference.provider == provider_name)
+            .filter(|inference| {
+                inference.provider == provider_name || is_kory_router(&inference.provider)
+            })
             .and_then(|inference| inference.provider_session_id.clone());
         match recorded {
             Some(id) => Some(id),
@@ -3394,6 +3542,71 @@ fn erase_accepted_prompt_line() {
     }
 }
 
+fn provider_usage_total(usage: &ProviderUsage) -> usize {
+    usage
+        .usage
+        .total_tokens
+        .unwrap_or_else(|| {
+            usage.usage.input_tokens.unwrap_or(0) + usage.usage.output_tokens.unwrap_or(0)
+        })
+        .max(0) as usize
+}
+
+fn read_router_session_tokens(router_sid: &str) -> Option<(u64, u64)> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let state_file = goose::providers::router_acp::resolve_router_config(Config::global(), &cwd)
+        .and_then(|(path, explicit)| {
+            goose::providers::router_acp::load_router_config(&path, explicit)
+        })
+        .map_or_else(
+            |_| kory_router::local_state::default_state_file(),
+            |cfg| cfg.state_file,
+        );
+    if kory_router::state::StateStore::state_absent(&state_file) {
+        return None;
+    }
+    let store = kory_router::state::StateStore::open_readonly(
+        &state_file,
+        kory_router::state::Retention::default(),
+    )
+    .ok()?;
+    store
+        .get(router_sid)
+        .map(|s| (s.tokens_total, s.context_used))
+}
+
+fn is_local_router_slash_command(content: &str) -> bool {
+    let cmd = content
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        cmd.as_str(),
+        "/model" | "/effort" | "/usage" | "/help" | "/?" | "/login" | "/mcp" | "/shutdown"
+    )
+}
+
+fn estimate_turn_message_tokens(prompt: &str, new_messages: &[Message]) -> usize {
+    let mut total = kory_router::state::estimate_tokens(prompt) as usize;
+    for msg in new_messages {
+        for item in &msg.content {
+            match item {
+                goose::conversation::message::MessageContent::Text(t) => {
+                    total =
+                        total.saturating_add(kory_router::state::estimate_tokens(&t.text) as usize);
+                }
+                goose::conversation::message::MessageContent::Thinking(t) => {
+                    total = total
+                        .saturating_add(kory_router::state::estimate_tokens(&t.thinking) as usize);
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
 fn render_deferred(
     messages: &mut Vec<Message>,
     markdown_buffer: &mut streaming_buffer::MarkdownBuffer,
@@ -3544,7 +3757,7 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
     let prompt = if request.prompt.is_some() {
         "Do you allow this tool call?".to_string()
     } else {
-        "Goose would like to call the above tool, do you allow?".to_string()
+        "Kory would like to call the above tool, do you allow?".to_string()
     };
 
     let permission_result = if request.prompt.is_none() {
@@ -4696,7 +4909,7 @@ mod tests {
         session
             .agent
             .update_provider(
-                Arc::new(StubProvider("router-acp")),
+                Arc::new(StubProvider("kory")),
                 goose_providers::model::ModelConfig::new("stub-model"),
                 &session.session_id,
             )

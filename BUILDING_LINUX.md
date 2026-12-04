@@ -33,7 +33,7 @@ The `download_cli.sh` installer detects Termux and automatically selects the
 musl portable build (`GOOSE_LINUX_VARIANT=musl`). To install:
 
 ```bash
-curl -fsSL https://github.com/hickoryai/goose/releases/download/stable/download_cli.sh | bash
+curl -fsSL https://github.com/hickoryai/kory-cli/releases/download/stable/download_cli.sh | bash
 ```
 
 To build from source in Termux:

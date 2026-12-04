@@ -11,11 +11,12 @@ mod accounts;
 pub mod dock;
 mod keys;
 #[cfg(unix)]
-mod relay;
+pub(crate) mod relay;
 #[cfg(not(unix))]
 #[path = "relay_unsupported.rs"]
-mod relay;
+pub(crate) mod relay;
 pub mod router;
+mod task_panel;
 #[cfg(unix)]
 mod terminal;
 #[cfg(not(unix))]
@@ -195,7 +196,12 @@ impl ChildScreen {
             return;
         }
         if let Some((_, text)) = &self.rendered {
-            relay::show_child(text, self.pane.painter());
+            let running = self
+                .row
+                .as_ref()
+                .is_some_and(|row| row.status == ChildStatus::Running);
+            let tasks = task_panel::panel_lines(&task_panel::latest_tasks(&self.calls), running);
+            relay::show_child(text, self.pane.painter(), tasks);
         }
     }
 
@@ -532,8 +538,7 @@ impl ChildSessionNavigator {
             }
             match key {
                 Key::Open => return self.close(),
-                // ↑ on an empty input box, as in the session: the child's tool calls.
-                Key::Up if child.pane.input_is_empty() => {
+                Key::ShiftUp if child.pane.input_is_empty() => {
                     child.open_tools(None);
                     return;
                 }
@@ -776,11 +781,11 @@ async fn load_snapshot(
     let delegates = match router.latest() {
         router::Fetched::Ready(delegates) => delegates,
         router::Fetched::Pending => {
-            snapshot.notice = Some("Loading router-acp delegates…".to_string());
+            snapshot.notice = Some("Loading Kory delegates…".to_string());
             return Ok(snapshot);
         }
         router::Fetched::Failed(error) => {
-            snapshot.notice = Some(format!("router-acp delegates unavailable: {error}"));
+            snapshot.notice = Some(format!("Kory delegates unavailable: {error}"));
             return Ok(snapshot);
         }
     };
@@ -795,7 +800,7 @@ async fn load_snapshot(
                 Some(delegate) => {
                     snapshot.transcript = Some(router::transcript_lines(&delegate.log))
                 }
-                None => snapshot.notice = Some("router-acp no longer lists this delegate".into()),
+                None => snapshot.notice = Some("Kory no longer lists this delegate".into()),
             }
         }
         Some(_) => {}
@@ -830,16 +835,16 @@ async fn load_child(
                             (&last.kind, &last.summary, last.ts).hash(&mut hasher);
                         }
                     }
-                    None => loaded.notice = Some("router-acp no longer lists this delegate".into()),
+                    None => loaded.notice = Some("Kory no longer lists this delegate".into()),
                 }
             }
             Some(router::Fetched::Pending) => {
-                loaded.notice = Some("Loading router-acp delegates…".into())
+                loaded.notice = Some("Loading Kory delegates…".into())
             }
             Some(router::Fetched::Failed(error)) => {
-                loaded.notice = Some(format!("router-acp delegates unavailable: {error}"))
+                loaded.notice = Some(format!("Kory delegates unavailable: {error}"))
             }
-            None => loaded.notice = Some("router-acp delegates unavailable".into()),
+            None => loaded.notice = Some("Kory delegates unavailable".into()),
         }
     } else {
         match session_manager.get_session(id, true).await {
@@ -1125,7 +1130,7 @@ mod tests {
         let text = console::strip_ansi_codes(&child.rendered.as_ref().unwrap().1).into_owned();
         assert!(text.contains("child session · running"), "{text}");
         assert!(text.contains("child-1 · jam-packet-map"), "{text}");
-        assert!(text.contains("\n› Map the packets\n"), "{text}");
+        assert!(text.contains("\n💬 Map the packets\n"), "{text}");
         assert!(text.contains("Mapped."), "{text}");
 
         let pane: Vec<String> = (child.pane.painter())(100, 30)

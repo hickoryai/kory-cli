@@ -31,7 +31,9 @@ fn router_owns_goals(session: &Session) -> bool {
         .provider_name
         .clone()
         .or_else(|| crate::config::Config::global().get_goose_provider().ok());
-    provider.as_deref() == Some(crate::providers::router_acp::ROUTER_ACP_PROVIDER_NAME)
+    provider
+        .as_deref()
+        .is_some_and(crate::providers::router_acp::is_kory_router)
 }
 
 pub struct RetryOperation {

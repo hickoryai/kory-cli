@@ -175,9 +175,7 @@ pub struct SessionBuilderConfig {
     pub recipe: Option<Recipe>,
     /// Any additional system prompt to append to the default
     pub additional_system_prompt: Option<String>,
-    /// Provider override from CLI arguments
-    pub provider: Option<String>,
-    /// Model override from CLI arguments
+    /// Model / candidate override from CLI arguments
     pub model: Option<String>,
     /// Enable debug printing
     pub debug: bool,
@@ -214,7 +212,6 @@ impl Default for SessionBuilderConfig {
             no_profile: false,
             recipe: None,
             additional_system_prompt: None,
-            provider: None,
             model: None,
             debug: false,
             max_tool_repetitions: None,
@@ -260,152 +257,82 @@ struct ResolvedProviderConfig {
     model_config: goose_providers::model::ModelConfig,
 }
 
-fn validate_provider_override_context(
-    session_config: &SessionBuilderConfig,
-    saved_provider: Option<&str>,
-    saved_model: Option<&str>,
-    provider_name: &str,
-    model_name: &str,
-    provider_manages_own_context: bool,
-) -> anyhow::Result<()> {
-    let provider_changed = saved_provider
-        .map(|saved| saved != provider_name)
-        .unwrap_or_else(|| session_config.provider.is_some());
-    let model_changed = saved_model
-        .map(|saved| saved != model_name)
-        .unwrap_or_else(|| session_config.model.is_some());
-
-    if session_config.resume && provider_manages_own_context && (provider_changed || model_changed)
-    {
-        anyhow::bail!(
-            "Cannot resume with provider or model changes because provider '{}' manages its own conversation context. Start a new session to use this provider or model.",
-            provider_name
-        );
-    }
-
-    Ok(())
-}
-
 async fn resolve_provider_and_model(
     session_config: &SessionBuilderConfig,
     config: &Config,
     saved_provider: Option<String>,
     saved_model_config: Option<goose_providers::model::ModelConfig>,
 ) -> ResolvedProviderConfig {
+    use goose::acp::ACP_CURRENT_MODEL;
+    use goose::providers::router_acp::{is_kory_router, KORY_PROVIDER_NAME};
+
+    let provider_name = KORY_PROVIDER_NAME.to_string();
     let recipe_settings = session_config
         .recipe
         .as_ref()
         .and_then(|r| r.settings.as_ref());
     let configured_provider = config.get_goose_provider().ok();
+    let configured_is_kory = configured_provider.as_deref().is_none_or(is_kory_router);
+    let saved_is_kory = saved_provider.as_deref().is_some_and(is_kory_router);
 
-    let provider_name = session_config
-        .provider
-        .clone()
-        .or_else(|| saved_provider.clone())
-        .or_else(|| recipe_settings.and_then(|s| s.goose_provider.clone()))
-        .or_else(|| configured_provider.clone())
-        .unwrap_or_else(|| {
-            output::render_error("No provider configured. Run 'kory configure' first.");
-            process::exit(1);
-        });
-
-    let saved_provider_matches = saved_provider.as_deref() == Some(provider_name.as_str());
-    let provider_overridden = session_config.provider.is_some();
-    let matching_recipe_model = recipe_settings.and_then(|settings| {
-        let recipe_provider_matches = settings
-            .goose_provider
-            .as_deref()
-            .is_none_or(|provider| provider == provider_name);
-
-        if provider_overridden && recipe_provider_matches {
-            settings.goose_model.clone()
-        } else {
+    let normalize_kory_model = |m: String| {
+        let trimmed = m.trim();
+        if trimmed.is_empty() || trimmed == "default" {
             None
+        } else {
+            Some(trimmed.to_string())
         }
-    });
-    let matching_environment_model =
-        if provider_overridden && configured_provider.as_deref() == Some(provider_name.as_str()) {
-            std::env::var("GOOSE_MODEL").ok()
-        } else {
-            None
-        };
-    let matching_config_model =
-        if provider_overridden && configured_provider.as_deref() == Some(provider_name.as_str()) {
-            config.get_goose_model().ok()
-        } else {
-            None
-        };
-    let configured_provider_model = session_config.provider.as_ref().and_then(|_| {
-        goose::config::get_provider_entry(config, &provider_name)
-            .map(|entry| entry.model)
-            .filter(|model| !model.is_empty())
-    });
-    let target_provider_default = if provider_overridden
-        && session_config.model.is_none()
-        && matching_recipe_model.is_none()
-        && matching_environment_model.is_none()
-        && matching_config_model.is_none()
-        && configured_provider_model.is_none()
-    {
-        Some(
-            goose::providers::get_from_registry(&provider_name)
-                .await
-                .unwrap_or_else(|e| {
-                    output::render_error(&e.to_string());
-                    process::exit(1);
-                })
-                .metadata()
-                .default_model
-                .clone(),
-        )
-        .filter(|model| !model.is_empty())
-    } else {
-        None
     };
+
+    let recipe_model = recipe_settings
+        .and_then(|settings| {
+            settings
+                .goose_provider
+                .as_deref()
+                .is_none_or(is_kory_router)
+                .then(|| settings.goose_model.clone())
+                .flatten()
+        })
+        .and_then(normalize_kory_model);
+    let env_model = std::env::var("KORY_MODEL")
+        .ok()
+        .or_else(|| {
+            configured_is_kory
+                .then(|| std::env::var("GOOSE_MODEL").ok())
+                .flatten()
+        })
+        .and_then(normalize_kory_model);
+    let config_model = config
+        .get_param::<String>("KORY_MODEL")
+        .ok()
+        .or_else(|| {
+            configured_is_kory
+                .then(|| config.get_goose_model().ok())
+                .flatten()
+        })
+        .and_then(normalize_kory_model);
 
     let model_name = session_config
         .model
         .clone()
+        .and_then(normalize_kory_model)
+        .or_else(|| session_config.resume.then(|| env_model.clone()).flatten())
         .or_else(|| {
-            if session_config.resume {
-                matching_environment_model.clone()
-            } else {
-                None
-            }
+            saved_is_kory
+                .then(|| {
+                    saved_model_config
+                        .as_ref()
+                        .and_then(|mc| normalize_kory_model(mc.model_name.clone()))
+                })
+                .flatten()
         })
-        .or_else(|| {
-            if saved_provider_matches {
-                saved_model_config.as_ref().map(|mc| mc.model_name.clone())
-            } else {
-                None
-            }
-        })
-        .or(matching_recipe_model)
-        .or(matching_environment_model)
-        .or(matching_config_model)
-        .or(configured_provider_model)
-        .or(target_provider_default)
-        .or_else(|| {
-            if provider_overridden {
-                None
-            } else {
-                recipe_settings.and_then(|s| s.goose_model.clone())
-            }
-        })
-        .or_else(|| {
-            if provider_overridden {
-                None
-            } else {
-                config.get_goose_model().ok()
-            }
-        })
-        .unwrap_or_else(|| {
-            output::render_error("No model configured. Run 'kory configure' first.");
-            process::exit(1);
-        });
+        .or(recipe_model)
+        .or(env_model)
+        .or(config_model)
+        .unwrap_or_else(|| ACP_CURRENT_MODEL.to_string());
 
     let mut model_config = if session_config.resume
-        && saved_provider_matches
+        && saved_is_kory
         && saved_model_config
             .as_ref()
             .is_some_and(|mc| mc.model_name == model_name)
@@ -422,11 +349,10 @@ async fn resolve_provider_and_model(
         config
     } else {
         let mut config =
-            goose::model_config::model_config_from_user_config(&provider_name, &model_name)
-                .unwrap_or_else(|e| {
-                    output::render_error(&format!("Failed to create model configuration: {}", e));
-                    process::exit(1);
-                });
+            model_config_from_user_config(&provider_name, &model_name).unwrap_or_else(|e| {
+                output::render_error(&format!("Failed to create model configuration: {}", e));
+                process::exit(1);
+            });
         if let Some(temp) = recipe_settings.and_then(|s| s.temperature) {
             config = config.with_temperature(Some(temp));
         }
@@ -645,40 +571,56 @@ async fn configure_session_prompts(
     Ok(())
 }
 
-/// The agent's startup progress, on one line refreshed in place: amber while it waits, red when
-/// a provider failed to start, dim when it is done.
+static STARTUP_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn show_startup_progress(progress: goose::acp::startup_progress::Progress) {
-    use std::io::Write;
-    let cols = console::Term::stderr().size().1 as usize;
-    let line = startup_progress_line(&progress, cols);
-    let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(line.as_bytes());
-    let _ = stderr.flush();
+    use goose::acp::startup_progress::Progress;
+    match progress {
+        Progress::Waiting(text) => {
+            output::display_loading_splash(Some(&text));
+        }
+        Progress::Failed(text) => {
+            if let Ok(mut failures) = STARTUP_FAILURES.lock() {
+                if !failures.contains(&text) {
+                    failures.push(text.clone());
+                }
+            }
+            output::display_loading_splash(Some(&text));
+        }
+        Progress::Done(_) => {}
+    }
 }
 
+#[cfg(test)]
 fn startup_progress_line(progress: &goose::acp::startup_progress::Progress, cols: usize) -> String {
     use goose::acp::startup_progress::Progress;
     const AMBER: &str = "\x1b[38;2;210;153;34m";
     const RED: &str = "\x1b[38;2;229;72;77m";
-    const DIM: &str = "\x1b[2m";
     match progress {
         Progress::Waiting(text) => {
             let text = format!("⏳ {text}");
             let text = console::truncate_str(&text, cols.saturating_sub(1), "");
             format!("\r\x1b[2K{AMBER}{text}\x1b[0m")
         }
-        // CRLF: the terminal may be in raw output mode, where a bare LF keeps its column.
         Progress::Failed(text) => format!("\r\x1b[2K{RED}✗ {text}\x1b[0m\r\n"),
-        Progress::Done(text) => format!("\r\x1b[2K{DIM}{text}\x1b[0m\r\n"),
+        Progress::Done(_) => String::new(),
     }
 }
 
 pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
-    // The pane's relay owns the terminal from the first line, so the session header is in the
-    // transcript rather than left behind on the screen the session then switches away from.
+    let startup_started = std::time::Instant::now();
+    if let Ok(mut failures) = STARTUP_FAILURES.lock() {
+        failures.clear();
+    }
+    let show_interactive_splash = session_config.interactive
+        && session_config.output_format == "text"
+        && !session_config.quiet;
     if session_config.interactive && session_config.output_format == "text" {
         super::child_sessions::dock::begin_session();
-        goose::acp::startup_progress::set_hook(show_startup_progress);
+        if show_interactive_splash {
+            output::display_loading_splash(None);
+            goose::acp::startup_progress::set_hook(show_startup_progress);
+        }
     }
     #[cfg(feature = "telemetry")]
     goose::posthog::set_session_context("cli", session_config.resume);
@@ -701,10 +643,6 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
         (None, None)
     };
 
-    let saved_provider_for_validation = saved_provider.clone();
-    let saved_model_for_validation = saved_model_config
-        .as_ref()
-        .map(|model_config| model_config.model_name.clone());
     let resolved =
         resolve_provider_and_model(&session_config, config, saved_provider, saved_model_config)
             .await;
@@ -758,7 +696,7 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
         process::exit(1);
     }
 
-    let (new_provider, effective_provider_name, effective_model_name, effective_model_config) =
+    let (_new_provider, effective_provider_name, effective_model_name, effective_model_config) =
         match session_provider(
             &agent,
             &session_id,
@@ -773,91 +711,16 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
                 resolved.model_name.clone(),
                 resolved.model_config.clone(),
             ),
-            Err(e)
-                if session_config.resume
-                    && session_config.provider.is_none()
-                    && is_provider_unavailable_error(&e) =>
-            {
-                let fallback_provider = config.get_goose_provider().unwrap_or_else(|_| {
-                    output::render_error("No provider configured. Run 'kory configure' first.");
-                    process::exit(1);
-                });
-                let fallback_model = config.get_goose_model().unwrap_or_else(|_| {
-                    output::render_error("No model configured. Run 'kory configure' first.");
-                    process::exit(1);
-                });
-                eprintln!(
-                    "{}",
-                    style(format!(
-                        "Warning: Could not create the session's original provider '{}' ({}). \
-                    Falling back to the default provider '{}'.",
-                        resolved.provider_name, e, fallback_provider
-                    ))
-                    .yellow()
-                );
-                let mut fallback_model_config =
-                    model_config_from_user_config(fallback_provider.as_str(), &fallback_model)
-                        .unwrap_or_else(|e| {
-                            output::render_error(&format!(
-                                "Failed to create model configuration: {}",
-                                e
-                            ));
-                            process::exit(1);
-                        });
-                if !session_config.interactive {
-                    fallback_model_config = fallback_model_config.with_cache_ttl_clamped();
-                }
-                match session_provider(
-                    &agent,
-                    &session_id,
-                    &fallback_provider,
-                    &fallback_model_config,
-                )
-                .await
-                {
-                    Ok(provider) => (
-                        provider,
-                        fallback_provider,
-                        fallback_model,
-                        fallback_model_config,
-                    ),
-                    Err(e2) => {
-                        output::render_error(&format!(
-                        "Error {}.\n\
-                        Please check your system keychain and run 'kory configure' again.\n\
-                        If your system is unable to use the keyring, please try setting secret key(s) via environment variables.\n\
-                        For more info, see: https://goose-docs.ai/docs/troubleshooting/#keychainkeyring-errors",
-                        e2
-                    ));
-                        process::exit(1);
-                    }
-                }
-            }
             Err(e) => {
                 output::render_error(&format!(
-                "Error {}.\n\
-                Please check your system keychain and run 'kory configure' again.\n\
-                If your system is unable to use the keyring, please try setting secret key(s) via environment variables.\n\
-                For more info, see: https://goose-docs.ai/docs/troubleshooting/#keychainkeyring-errors",
-                e
-            ));
+                    "Error: {}.\n\
+                     Run 'kory configure' to connect or repair your provider accounts.",
+                    e
+                ));
                 process::exit(1);
             }
         };
     tracing::info!("🤖 Using model: {}", effective_model_name);
-
-    validate_provider_override_context(
-        &session_config,
-        saved_provider_for_validation.as_deref(),
-        saved_model_for_validation.as_deref(),
-        &effective_provider_name,
-        &effective_model_name,
-        new_provider.manages_own_context(),
-    )
-    .unwrap_or_else(|e| {
-        output::render_error(&e.to_string());
-        process::exit(1);
-    });
 
     agent
         .switch_provider(
@@ -939,27 +802,28 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     .await;
 
     if !session_config.quiet {
+        if show_interactive_splash {
+            output::clear_screen();
+        }
         output::display_session_info(
             session_config.resume,
             &effective_provider_name,
             &effective_model_name,
             &Some(session_id),
+            Some(startup_started.elapsed()),
         );
+        if let Ok(mut failures) = STARTUP_FAILURES.lock() {
+            for failure in failures.drain(..) {
+                eprintln!("  {} {}", style("✗").red(), style(failure).red());
+            }
+        }
     }
     session
-}
-
-fn is_provider_unavailable_error(e: &anyhow::Error) -> bool {
-    let msg = e.to_string();
-    msg.contains("is not set")
-        || msg.contains("not configured")
-        || msg.contains("Configuration value not found")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose::config::{set_provider_entry, ProviderEntry};
 
     #[test]
     fn startup_progress_rewrites_one_amber_line_then_ends_it() {
@@ -975,7 +839,7 @@ mod tests {
         );
         let failed = startup_progress_line(&Progress::Failed("codex failed".into()), 80);
         assert!(failed.contains("\x1b[38;2;229;72;77m✗ codex failed") && failed.ends_with("\r\n"));
-        assert!(startup_progress_line(&Progress::Done("started".into()), 80).ends_with("\r\n"));
+        assert!(startup_progress_line(&Progress::Done("started".into()), 80).is_empty());
     }
 
     #[cfg(unix)]
@@ -1204,7 +1068,6 @@ mod tests {
             no_profile: false,
             recipe: None,
             additional_system_prompt: Some("Test prompt".to_string()),
-            provider: None,
             model: None,
             debug: true,
             max_tool_repetitions: Some(5),
@@ -1251,277 +1114,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_provider_override_uses_target_provider_model() {
-        let _guard = clear_provider_env();
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        set_provider_entry(
-            &config,
-            "openai",
-            &ProviderEntry {
-                enabled: true,
-                model: "gpt-5.4".to_string(),
-                configured: true,
-            },
-        )
-        .unwrap();
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                resume: true,
-                provider: Some("openai".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            Some("anthropic".to_string()),
-            Some(goose_providers::model::ModelConfig::new(
-                "claude-sonnet-4-6",
-            )),
-        )
-        .await;
-
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, "gpt-5.4");
-        assert_eq!(resolved.model_config.model_name, "gpt-5.4");
-    }
-
-    #[tokio::test]
-    async fn matching_provider_override_preserves_configured_model() {
-        let _guard = clear_provider_env();
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        config.set_param("GOOSE_PROVIDER", "openai").unwrap();
-        config.set_param("GOOSE_MODEL", "my-custom-model").unwrap();
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                provider: Some("openai".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            None,
-            None,
-        )
-        .await;
-
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, "my-custom-model");
-        assert_eq!(resolved.model_config.model_name, "my-custom-model");
-    }
-
-    #[tokio::test]
-    async fn matching_environment_model_overrides_saved_model() {
+    async fn always_resolves_to_kory_even_when_legacy_provider_is_configured() {
         let _guard = env_lock::lock_env([
+            ("KORY_MODEL", None::<&str>),
             ("GOOSE_PROVIDER", Some("openai")),
-            ("GOOSE_MODEL", Some("environment-model")),
+            ("GOOSE_MODEL", Some("gpt-4o")),
         ]);
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        set_provider_entry(
-            &config,
-            "openai",
-            &ProviderEntry {
-                enabled: true,
-                model: "configured-model".to_string(),
-                configured: true,
-            },
-        )
-        .unwrap();
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                resume: true,
-                provider: Some("openai".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            Some("openai".to_string()),
-            Some(goose_providers::model::ModelConfig::new("saved-model")),
-        )
-        .await;
-
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, "environment-model");
-        assert_eq!(resolved.model_config.model_name, "environment-model");
-    }
-
-    #[tokio::test]
-    async fn matching_provider_override_preserves_saved_model_over_configured_model() {
-        let _guard = clear_provider_env();
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        config.set_param("active_provider", "openai").unwrap();
-        set_provider_entry(
-            &config,
-            "openai",
-            &ProviderEntry {
-                enabled: true,
-                model: "configured-model".to_string(),
-                configured: true,
-            },
-        )
-        .unwrap();
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                resume: true,
-                provider: Some("openai".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            Some("openai".to_string()),
-            Some(goose_providers::model::ModelConfig::new("saved-model")),
-        )
-        .await;
-
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, "saved-model");
-        assert_eq!(resolved.model_config.model_name, "saved-model");
-    }
-
-    #[tokio::test]
-    async fn matching_provider_override_preserves_recipe_model() {
-        let _guard = clear_provider_env();
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        config.set_param("GOOSE_PROVIDER", "openai").unwrap();
-        config.set_param("GOOSE_MODEL", "configured-model").unwrap();
-        let recipe = serde_json::from_value(serde_json::json!({
-            "version": "1.0.0",
-            "title": "test recipe",
-            "description": "test recipe",
-            "instructions": "test",
-            "settings": {
-                "goose_provider": "openai",
-                "goose_model": "recipe-model"
-            }
-        }))
-        .unwrap();
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                provider: Some("openai".to_string()),
-                recipe: Some(recipe),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            None,
-            None,
-        )
-        .await;
-
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, "recipe-model");
-        assert_eq!(resolved.model_config.model_name, "recipe-model");
-    }
-
-    #[tokio::test]
-    async fn conflicting_recipe_model_is_ignored_for_provider_override() {
-        let _guard = clear_provider_env();
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        set_provider_entry(
-            &config,
-            "openai",
-            &ProviderEntry {
-                enabled: true,
-                model: "openai-model".to_string(),
-                configured: true,
-            },
-        )
-        .unwrap();
-        let recipe = serde_json::from_value(serde_json::json!({
-            "version": "1.0.0",
-            "title": "test recipe",
-            "description": "test recipe",
-            "instructions": "test",
-            "settings": {
-                "goose_provider": "anthropic",
-                "goose_model": "claude-model"
-            }
-        }))
-        .unwrap();
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                provider: Some("openai".to_string()),
-                recipe: Some(recipe),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            None,
-            None,
-        )
-        .await;
-
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, "openai-model");
-    }
-
-    #[tokio::test]
-    async fn resume_provider_override_uses_target_provider_default_instead_of_active_model() {
-        let _guard = clear_provider_env();
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
         config.set_param("GOOSE_PROVIDER", "anthropic").unwrap();
         config
             .set_param("GOOSE_MODEL", "claude-sonnet-4-6")
             .unwrap();
-        let expected_model = goose::providers::get_from_registry("openai")
-            .await
-            .unwrap()
-            .metadata()
-            .default_model
-            .clone();
 
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                resume: true,
-                provider: Some("openai".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            Some("anthropic".to_string()),
-            Some(goose_providers::model::ModelConfig::new(
-                "claude-sonnet-4-6",
-            )),
-        )
-        .await;
+        let resolved =
+            resolve_provider_and_model(&SessionBuilderConfig::default(), &config, None, None).await;
 
-        assert_eq!(resolved.provider_name, "openai");
-        assert_eq!(resolved.model_name, expected_model);
-        assert_ne!(resolved.model_name, "claude-sonnet-4-6");
+        assert_eq!(resolved.provider_name, "kory");
+        assert_eq!(resolved.model_name, "current");
     }
 
     #[tokio::test]
-    async fn resume_provider_override_rebuilds_same_named_model_config() {
+    async fn cli_model_override_pins_candidate_on_kory() {
         let _guard = clear_provider_env();
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
-        let saved_model_config = saved_model_config("current");
 
         let resolved = resolve_provider_and_model(
             &SessionBuilderConfig {
-                resume: true,
-                provider: Some("openai".to_string()),
-                model: Some("current".to_string()),
+                model: Some("claude/opus[1m]".to_string()),
                 ..SessionBuilderConfig::default()
             },
             &config,
-            Some("anthropic".to_string()),
-            Some(saved_model_config),
+            None,
+            None,
         )
         .await;
 
-        assert!(!resolved
-            .model_config
-            .request_params
-            .as_ref()
-            .is_some_and(|params| params.contains_key("anthropic_beta")));
+        assert_eq!(resolved.provider_name, "kory");
+        assert_eq!(resolved.model_name, "claude/opus[1m]");
+        assert_eq!(resolved.model_config.model_name, "claude/opus[1m]");
     }
 
     #[tokio::test]
-    async fn resume_same_provider_reuses_saved_model_config() {
+    async fn resume_legacy_router_acp_session_preserves_saved_model_config() {
         let _guard = clear_provider_env();
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
@@ -1533,11 +1169,13 @@ mod tests {
                 ..SessionBuilderConfig::default()
             },
             &config,
-            Some("anthropic".to_string()),
+            Some("router-acp".to_string()),
             Some(saved_model_config),
         )
         .await;
 
+        assert_eq!(resolved.provider_name, "kory");
+        assert_eq!(resolved.model_name, "current");
         assert!(resolved
             .model_config
             .request_params
@@ -1548,14 +1186,14 @@ mod tests {
     #[tokio::test]
     async fn resume_rederives_cache_ttl_from_config_not_session() {
         let _guard = env_lock::lock_env([
+            ("KORY_MODEL", None::<&str>),
             ("GOOSE_PROVIDER", None::<&str>),
             ("GOOSE_MODEL", None::<&str>),
             ("GOOSE_CACHE_TTL", Some("1h")),
         ]);
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
-        let saved =
-            goose_providers::model::ModelConfig::new("claude-sonnet-4-6").with_cache_ttl("5m");
+        let saved = goose_providers::model::ModelConfig::new("current").with_cache_ttl("5m");
 
         let resolved = resolve_provider_and_model(
             &SessionBuilderConfig {
@@ -1564,7 +1202,7 @@ mod tests {
                 ..SessionBuilderConfig::default()
             },
             &config,
-            Some("anthropic".to_string()),
+            Some("kory".to_string()),
             Some(saved),
         )
         .await;
@@ -1573,42 +1211,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_drops_saved_cache_ttl_when_config_absent() {
-        let _guard = env_lock::lock_env([
-            ("GOOSE_PROVIDER", None::<&str>),
-            ("GOOSE_MODEL", None::<&str>),
-            ("GOOSE_CACHE_TTL", None::<&str>),
-        ]);
-        let temp_dir = TempDir::new().unwrap();
-        let config = test_config(&temp_dir);
-        let saved =
-            goose_providers::model::ModelConfig::new("claude-sonnet-4-6").with_cache_ttl("1h");
-
-        let resolved = resolve_provider_and_model(
-            &SessionBuilderConfig {
-                resume: true,
-                interactive: true,
-                ..SessionBuilderConfig::default()
-            },
-            &config,
-            Some("anthropic".to_string()),
-            Some(saved),
-        )
-        .await;
-
-        assert!(resolved.model_config.cache_ttl().is_none());
-    }
-
-    #[tokio::test]
     async fn headless_resume_clamps_rederived_cache_ttl() {
         let _guard = env_lock::lock_env([
+            ("KORY_MODEL", None::<&str>),
             ("GOOSE_PROVIDER", None::<&str>),
             ("GOOSE_MODEL", None::<&str>),
             ("GOOSE_CACHE_TTL", Some("1h")),
         ]);
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
-        let saved = goose_providers::model::ModelConfig::new("claude-sonnet-4-6");
+        let saved = goose_providers::model::ModelConfig::new("current");
 
         let resolved = resolve_provider_and_model(
             &SessionBuilderConfig {
@@ -1617,104 +1229,12 @@ mod tests {
                 ..SessionBuilderConfig::default()
             },
             &config,
-            Some("anthropic".to_string()),
+            Some("kory".to_string()),
             Some(saved),
         )
         .await;
 
         assert_eq!(resolved.model_config.cache_ttl().as_deref(), Some("5m"));
-    }
-
-    #[test]
-    fn resumed_provider_override_rejects_context_owning_provider() {
-        let error = validate_provider_override_context(
-            &SessionBuilderConfig {
-                resume: true,
-                provider: Some("claude-code".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            Some("openai"),
-            Some("gpt-5.4"),
-            "claude-code",
-            "claude-sonnet-4-6",
-            true,
-        )
-        .expect_err("context-owning replacement provider should be rejected");
-
-        assert_eq!(
-            error.to_string(),
-            "Cannot resume with provider or model changes because provider 'claude-code' manages its own conversation context. Start a new session to use this provider or model."
-        );
-    }
-
-    #[test]
-    fn resumed_same_context_owning_provider_override_is_allowed() {
-        let result = validate_provider_override_context(
-            &SessionBuilderConfig {
-                resume: true,
-                provider: Some("claude-code".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            Some("claude-code"),
-            Some("current"),
-            "claude-code",
-            "current",
-            true,
-        );
-
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn resumed_context_owning_provider_rejects_model_change() {
-        let result = validate_provider_override_context(
-            &SessionBuilderConfig {
-                resume: true,
-                model: Some("new-model".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            Some("claude-code"),
-            Some("current"),
-            "claude-code",
-            "new-model",
-            true,
-        );
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn new_session_provider_override_allows_context_owning_provider() {
-        let result = validate_provider_override_context(
-            &SessionBuilderConfig {
-                provider: Some("claude-code".to_string()),
-                ..SessionBuilderConfig::default()
-            },
-            None,
-            None,
-            "claude-code",
-            "current",
-            true,
-        );
-
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn resumed_session_without_provider_override_allows_context_owning_provider() {
-        let result = validate_provider_override_context(
-            &SessionBuilderConfig {
-                resume: true,
-                ..SessionBuilderConfig::default()
-            },
-            Some("claude-code"),
-            Some("current"),
-            "claude-code",
-            "current",
-            true,
-        );
-
-        assert!(result.is_ok());
     }
 
     #[tokio::test]

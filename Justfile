@@ -44,12 +44,12 @@ release-intel:
 
 copy-binary BUILD_MODE="release":
     @rm -f ./ui/desktop/src/bin/goosed
-    @if [ -f ./target/{{BUILD_MODE}}/goose ]; then \
-        echo "Copying goose CLI binary from target/{{BUILD_MODE}}..."; \
+    @if [ -f ./target/{{BUILD_MODE}}/kory ]; then \
+        echo "Copying kory CLI binary from target/{{BUILD_MODE}}..."; \
         rm -f ./ui/desktop/src/bin/kory; \
-        cp -p ./target/{{BUILD_MODE}}/goose ./ui/desktop/src/bin/; \
+        cp -p ./target/{{BUILD_MODE}}/kory ./ui/desktop/src/bin/; \
     else \
-        echo "goose CLI binary not found in target/{{BUILD_MODE}}"; \
+        echo "kory CLI binary not found in target/{{BUILD_MODE}}"; \
         exit 1; \
     fi
 
@@ -177,14 +177,18 @@ build-lean:
 # table of relative relocations that Mach-O encodes as LINKEDIT rebase opcodes.
 # A single cross-platform number would either be unreachable on Linux or
 # useless as a regression signal on macOS.
+#
+# Kory's session router is linked into every binary, the lean one included. It
+# added about 6 MiB on Linux (28435760 bytes measured in CI). The macOS number
+# grew by the same allowance and has not been measured.
 
 # Enforce the lean binary's size budget (override with GOOSE_LEAN_MAX_BYTES)
 check-lean-size: build-lean
     #!/usr/bin/env bash
     set -euo pipefail
     case "$(uname -s)" in
-      Darwin) default_max_bytes=17825792 ;;
-      *) default_max_bytes=23068672 ;;
+      Darwin) default_max_bytes=25165824 ;;
+      *) default_max_bytes=30408704 ;;
     esac
     max_bytes="${GOOSE_LEAN_MAX_BYTES:-$default_max_bytes}"
 
@@ -498,3 +502,6 @@ build-test-tools:
 record-mcp-tests: build-test-tools
   GOOSE_RECORD_MCP=1 cargo test --package goose --test mcp_integration_test
   git add crates/goose/tests/mcp_replays/
+
+update-models *ARGS:
+  ./crates/kory-router/scripts/update_models.py {{ARGS}}

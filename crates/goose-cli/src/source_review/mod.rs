@@ -1,6 +1,6 @@
 //! `/review`: a Kory Source review of one pull request, run from the terminal. Kory Source
 //! runs no model inference, so this client answers each `pending_work` item on the
-//! engineer's own router-acp seats. Nothing is ever written to GitHub.
+//! engineer's own Kory seats. Nothing is ever written to GitHub.
 
 pub mod client;
 mod render;
@@ -87,8 +87,8 @@ pub struct Review {
     limits: SeatLimits,
 }
 
-/// Runs `/review <argument>` with goose's configuration, the engineer's `gh` login, and
-/// router-acp seats, then prints the result.
+/// Runs `/review <argument>` with Kory's configuration, the engineer's `gh` login, and
+/// Kory's built-in router seats, then prints the result.
 pub async fn run_command(
     argument: &str,
     cwd: &Path,

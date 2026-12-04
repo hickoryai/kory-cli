@@ -6,10 +6,262 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Context, Helper, Result};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use strum::VariantNames;
 
 use super::{CompletionCache, HintStatus};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashEntry {
+    pub command: String,
+    pub description: String,
+}
+
+const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/model", "Select account, model family, and version"),
+    ("/effort", "Select reasoning effort for the active model"),
+    ("/usage", "Show account usage, limits, and reset timers"),
+    ("/login", "Manage provider accounts and drain priority"),
+    ("/mcp", "Manage MCP server sign-ins"),
+    ("/plan", "Enter the planning workflow"),
+    (
+        "/implement",
+        "Run or resume a multi-agent implementation plan",
+    ),
+    ("/goal", "Keep working until an objective is met"),
+    ("/grind", "Keep working until an objective is met"),
+    ("/review", "Run a local pull request review"),
+    ("/clear", "Clear context and return to the starting screen"),
+    ("/new", "Start a fresh session"),
+    ("/compact", "Compact conversation history"),
+    ("/status", "Show session status and token usage"),
+    ("/children", "Browse subagent sessions"),
+    ("/shutdown", "Save an /implement run and exit cleanly"),
+    ("/skills", "List available skills or load skills by name"),
+    ("/prompts", "List extension prompts"),
+    ("/prompt", "Run an extension prompt"),
+    ("/mode", "Set approval mode"),
+    ("/edit", "Compose a prompt in $VISUAL / $EDITOR"),
+    ("/extension", "Add a stdio MCP extension"),
+    ("/builtin", "Add built-in extensions"),
+    ("/r", "Toggle full tool output display"),
+    ("/t", "Cycle or select color theme"),
+    ("/help", "Show all Kory commands"),
+    ("/?", "Show all Kory commands"),
+    ("/exit", "Exit kory"),
+    ("/quit", "Exit kory"),
+];
+
+pub const KORY_MODEL_SHORTHANDS: &[&str] = &[
+    "auto", "opus", "sonnet", "haiku", "fable", "astra", "sol", "luna", "neon", "hydrogen",
+    "helium", "mercury", "flash", "pro", "grok", "gemini", "kimi", "hard", "easy",
+];
+
+pub const KORY_EFFORT_LEVELS: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
+
+type SkillCacheState = (Instant, PathBuf, Vec<(String, String)>);
+static SKILL_CACHE: OnceLock<Mutex<Option<SkillCacheState>>> = OnceLock::new();
+
+pub fn cached_installed_skills(cwd: Option<&Path>) -> Vec<(String, String)> {
+    let dir = cwd
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let lock = SKILL_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap();
+        if let Some((at, cached_dir, entries)) = guard.as_ref() {
+            if cached_dir == &dir && at.elapsed() < Duration::from_secs(2) {
+                return entries.clone();
+            }
+        }
+    }
+    let loaded: Vec<(String, String)> = goose::skills::list_installed_skills(Some(&dir))
+        .into_iter()
+        .map(|s| (s.name, s.description))
+        .collect();
+    *lock.lock().unwrap() = Some((Instant::now(), dir, loaded.clone()));
+    loaded
+}
+
+pub fn slash_command_catalog(cwd: Option<&Path>) -> Vec<SlashEntry> {
+    let mut entries: Vec<SlashEntry> = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|(cmd, desc)| SlashEntry {
+            command: (*cmd).to_string(),
+            description: (*desc).to_string(),
+        })
+        .collect();
+
+    for cmd in list_commands() {
+        let slash = format!("/{}", cmd.name);
+        if !entries.iter().any(|e| e.command == slash) {
+            entries.push(SlashEntry {
+                command: slash,
+                description: cmd.description.to_string(),
+            });
+        }
+    }
+
+    for (name, desc) in cached_installed_skills(cwd) {
+        let slash = format!("/{name}");
+        if !entries.iter().any(|e| e.command == slash) {
+            entries.push(SlashEntry {
+                command: slash,
+                description: if desc.is_empty() {
+                    "Skill".to_string()
+                } else {
+                    desc
+                },
+            });
+        }
+    }
+
+    entries
+}
+
+/// Character span `(start, end)` of a recognized leading `/command`, `/skill`, `$skill`,
+/// or `<model>:` shorthand so the input box can highlight it in Kory green.
+pub fn recognized_highlight_span(chars: &[char]) -> Option<(usize, usize)> {
+    let start = chars.iter().position(|c| !c.is_whitespace())?;
+    let end = chars[start..]
+        .iter()
+        .position(|c| c.is_whitespace())
+        .map_or(chars.len(), |off| start + off);
+    if end <= start {
+        return None;
+    }
+    let token: String = chars[start..end].iter().collect();
+    if token.starts_with('/') {
+        let catalog = slash_command_catalog(None);
+        if catalog
+            .iter()
+            .any(|e| e.command.eq_ignore_ascii_case(&token))
+        {
+            return Some((start, end));
+        }
+        return None;
+    }
+    if let Some(skill_name) = token.strip_prefix('$') {
+        if !skill_name.is_empty()
+            && cached_installed_skills(None)
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(skill_name))
+        {
+            return Some((start, end));
+        }
+    }
+    if let Some(prefix) = token.strip_suffix(':') {
+        if !prefix.is_empty() {
+            let fam = prefix
+                .rsplit_once('/')
+                .map_or(prefix, |(_, f)| f)
+                .to_ascii_lowercase();
+            if KORY_MODEL_SHORTHANDS.contains(&fam.as_str())
+                || matches!(
+                    prefix
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "claude" | "codex" | "grok" | "kimi" | "gemini"
+                )
+            {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
+/// Live autocomplete suggestions `(token, description)` for a partial `/` or `$` input line.
+pub fn live_suggestions(input: &str, limit: usize) -> Vec<(String, String)> {
+    if limit == 0 || input.contains('\n') {
+        return Vec::new();
+    }
+    let trimmed_start = input.trim_start();
+    if let Some(after) = trimmed_start.strip_prefix("/effort ") {
+        let partial = after.trim().to_ascii_lowercase();
+        if partial.contains(' ') {
+            return Vec::new();
+        }
+        return KORY_EFFORT_LEVELS
+            .iter()
+            .filter(|lvl| lvl.starts_with(&partial) && **lvl != partial)
+            .take(limit)
+            .map(|lvl| {
+                let desc = match *lvl {
+                    "auto" => "Automatic reasoning effort",
+                    "low" => "Fast, minimal reasoning budget",
+                    "medium" => "Balanced reasoning effort",
+                    "high" => "Deep reasoning effort",
+                    "xhigh" => "Extra-high reasoning effort",
+                    "max" => "Maximum reasoning effort",
+                    _ => "Reasoning effort",
+                };
+                (format!("/effort {lvl}"), desc.to_string())
+            })
+            .collect();
+    }
+    if let Some(after) = trimmed_start.strip_prefix("/model ") {
+        let partial = after.trim().to_ascii_lowercase();
+        if partial.contains(' ') || partial.starts_with('-') {
+            return Vec::new();
+        }
+        return KORY_MODEL_SHORTHANDS
+            .iter()
+            .filter(|m| m.starts_with(&partial) && **m != partial)
+            .take(limit)
+            .map(|m| {
+                let desc = match *m {
+                    "auto" => "Reset to automatic model routing",
+                    "hard" => "Planner hard pool (astra / fable)",
+                    "easy" => "Planner easy pool (opus / sol)",
+                    _ => "Switch session to this model family",
+                };
+                (format!("/model {m}"), desc.to_string())
+            })
+            .collect();
+    }
+    if trimmed_start.starts_with('/') && !trimmed_start.contains(char::is_whitespace) {
+        let lower = trimmed_start.to_ascii_lowercase();
+        let catalog = slash_command_catalog(None);
+        if catalog
+            .iter()
+            .any(|e| e.command.eq_ignore_ascii_case(&lower))
+            && catalog
+                .iter()
+                .filter(|e| e.command.to_ascii_lowercase().starts_with(&lower))
+                .count()
+                == 1
+        {
+            return Vec::new();
+        }
+        return catalog
+            .into_iter()
+            .filter(|e| e.command.to_ascii_lowercase().starts_with(&lower))
+            .take(limit)
+            .map(|e| (e.command, e.description))
+            .collect();
+    }
+    if let Some(skill_partial) = trimmed_start.strip_prefix('$') {
+        if !skill_partial.contains(char::is_whitespace) {
+            let lower = skill_partial.to_ascii_lowercase();
+            return cached_installed_skills(None)
+                .into_iter()
+                .filter(|(name, _)| {
+                    name.to_ascii_lowercase().starts_with(&lower)
+                        && !name.eq_ignore_ascii_case(&lower)
+                })
+                .take(limit)
+                .map(|(name, desc)| (format!("${name}"), desc))
+                .collect();
+        }
+    }
+    Vec::new()
+}
 
 /// Completer for goose CLI commands
 pub struct GooseCompleter {
@@ -205,7 +457,69 @@ impl GooseCompleter {
                 cache.current_session_provider.clone()
             }
         };
+        let cache_has_custom_models = {
+            let cache = self.completion_cache.read().unwrap();
+            cache
+                .provider_models
+                .get(&current_provider)
+                .is_some_and(|m| !m.is_empty() && m.as_slice() != ["current"])
+        };
+        if !cache_has_custom_models
+            || goose::providers::router_acp::is_kory_router(&current_provider)
+        {
+            let partial = after_cmd.to_ascii_lowercase();
+            if !partial.contains(' ') {
+                let candidates: Vec<Pair> = KORY_MODEL_SHORTHANDS
+                    .iter()
+                    .filter(|name| name.starts_with(&partial))
+                    .map(|name| Pair {
+                        display: (*name).to_string(),
+                        replacement: format!("{name} "),
+                    })
+                    .collect();
+                let pos = line.len() - after_cmd.len();
+                return Ok((pos, candidates));
+            }
+        }
         self.models_completion_from_cache(&current_provider, after_cmd, line)
+    }
+
+    fn complete_effort_levels(&self, line: &str) -> Result<(usize, Vec<Pair>)> {
+        let after_cmd = line.strip_prefix("/effort").unwrap_or("").trim_start();
+        if after_cmd.contains(' ') {
+            return Ok((line.len(), vec![]));
+        }
+        let partial = after_cmd.to_ascii_lowercase();
+        let candidates: Vec<Pair> = KORY_EFFORT_LEVELS
+            .iter()
+            .filter(|lvl| lvl.starts_with(&partial))
+            .map(|lvl| Pair {
+                display: (*lvl).to_string(),
+                replacement: format!("{lvl} "),
+            })
+            .collect();
+        let pos = line.len() - after_cmd.len();
+        Ok((pos, candidates))
+    }
+
+    fn complete_dollar_skills(&self, line: &str) -> Result<(usize, Vec<Pair>)> {
+        let last = line
+            .rsplit_once(char::is_whitespace)
+            .map_or(line, |(_, w)| w);
+        let Some(partial) = last.strip_prefix('$') else {
+            return Ok((line.len(), vec![]));
+        };
+        let lower = partial.to_ascii_lowercase();
+        let pos = line.len() - last.len();
+        let candidates: Vec<Pair> = cached_installed_skills(None)
+            .into_iter()
+            .filter(|(name, _)| name.to_ascii_lowercase().starts_with(&lower))
+            .map(|(name, _)| Pair {
+                display: format!("${name}"),
+                replacement: format!("${name} "),
+            })
+            .collect();
+        Ok((pos, candidates))
     }
 
     fn models_completion_from_cache(
@@ -233,34 +547,20 @@ impl GooseCompleter {
 
     /// Complete slash commands
     fn complete_slash_commands(&self, line: &str) -> Result<(usize, Vec<Pair>)> {
-        let mut commands = vec![
-            "/exit".to_string(),
-            "/quit".to_string(),
-            "/help".to_string(),
-            "/?".to_string(),
-            "/t".to_string(),
-            "/extension".to_string(),
-            "/builtin".to_string(),
-            "/mode".to_string(),
-            "/model".to_string(),
-            "/new".to_string(),
-            "/review".to_string(),
-        ];
-        commands.extend(
-            list_commands()
-                .iter()
-                .map(|command| format!("/{}", command.name)),
-        );
+        let mut commands: Vec<String> = slash_command_catalog(None)
+            .into_iter()
+            .map(|e| e.command)
+            .collect();
         commands.sort();
         commands.dedup();
 
-        // Find commands that match the prefix
+        let lower = line.to_ascii_lowercase();
         let matching_commands: Vec<Pair> = commands
             .iter()
-            .filter(|cmd| cmd.starts_with(line))
+            .filter(|cmd| cmd.to_ascii_lowercase().starts_with(&lower))
             .map(|cmd| Pair {
                 display: cmd.to_string(),
-                replacement: format!("{} ", cmd), // Add a space after the command
+                replacement: format!("{} ", cmd),
             })
             .collect();
 
@@ -268,7 +568,6 @@ impl GooseCompleter {
             return Ok((0, matching_commands));
         }
 
-        // No command completions available
         Ok((line.len(), vec![]))
     }
 
@@ -490,6 +789,10 @@ impl Completer for GooseCompleter {
                 return self.complete_model_names(line);
             }
 
+            if line.starts_with("/effort") {
+                return self.complete_effort_levels(line);
+            }
+
             if line.starts_with("/mode") {
                 return self.complete_mode_flags(line);
             }
@@ -499,6 +802,14 @@ impl Completer for GooseCompleter {
             }
 
             return Ok((pos, vec![]));
+        }
+
+        if line
+            .rsplit_once(char::is_whitespace)
+            .map_or(line, |(_, w)| w)
+            .starts_with('$')
+        {
+            return self.complete_dollar_skills(line);
         }
 
         // For normal text (not slash commands), try file path completion
@@ -561,11 +872,23 @@ impl Highlighter for GooseCompleter {
     }
 
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-        Cow::Borrowed(line)
+        let chars: Vec<char> = line.chars().collect();
+        let Some((start, end)) = recognized_highlight_span(&chars) else {
+            return Cow::Borrowed(line);
+        };
+        if !console::colors_enabled() {
+            return Cow::Borrowed(line);
+        }
+        let prefix: String = chars[..start].iter().collect();
+        let highlighted: String = chars[start..end].iter().collect();
+        let suffix: String = chars[end..].iter().collect();
+        Cow::Owned(format!(
+            "{prefix}\x1b[38;2;129;199;132m\x1b[1m{highlighted}\x1b[22m\x1b[39m{suffix}"
+        ))
     }
 
-    fn highlight_char(&self, _line: &str, _pos: usize, _cmd_kind: CmdKind) -> bool {
-        false
+    fn highlight_char(&self, line: &str, _pos: usize, _cmd_kind: CmdKind) -> bool {
+        line.trim_start().starts_with('/') || line.contains(':') || line.contains('$')
     }
 }
 
@@ -905,5 +1228,29 @@ mod tests {
             .complete_argument_keys("/prompt nonexistent")
             .unwrap();
         assert_eq!(candidates.len(), 0);
+    }
+
+    #[test]
+    fn highlights_and_completes_kory_commands_and_shorthands() {
+        let cache = create_test_cache();
+        cache.write().unwrap().current_session_provider = "kory".to_string();
+        let completer = GooseCompleter::new(cache);
+
+        let (_pos, effort) = completer.complete_effort_levels("/effort h").unwrap();
+        assert_eq!(effort.len(), 1);
+        assert_eq!(effort[0].display, "high");
+
+        let (_pos, models) = completer.complete_model_names("/model op").unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].display, "opus");
+
+        let chars: Vec<char> = "/model opus".chars().collect();
+        assert_eq!(recognized_highlight_span(&chars), Some((0, 6)));
+        let shorthand: Vec<char> = "opus: fix bug".chars().collect();
+        assert_eq!(recognized_highlight_span(&shorthand), Some((0, 5)));
+        if console::colors_enabled() {
+            let highlighted = completer.highlight("/model opus", 11);
+            assert!(highlighted.contains("\x1b[38;2;129;199;132m"));
+        }
     }
 }

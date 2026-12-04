@@ -262,11 +262,14 @@ pub(crate) async fn stream_response_from_provider(
             .cloned(),
     )
     .agent_visible_messages();
-    let (filtered_messages, _) =
-        fix_conversation(Conversation::new_unvalidated(projected_messages));
-    let filtered_messages = Conversation::new_unvalidated(merge_consecutive_messages_for_request(
-        filtered_messages.messages().clone(),
-    ));
+    let filtered_messages = if provider.manages_own_context() {
+        Conversation::new_unvalidated(projected_messages)
+    } else {
+        let (fixed, _) = fix_conversation(Conversation::new_unvalidated(projected_messages));
+        Conversation::new_unvalidated(merge_consecutive_messages_for_request(
+            fixed.messages().clone(),
+        ))
+    };
 
     // Convert tool messages to text if toolshim is enabled
     let messages_for_provider = if config.toolshim {
@@ -641,6 +644,33 @@ mod tests {
                 !owns_context
             );
         }
+    }
+
+    #[tokio::test]
+    async fn context_owning_provider_keeps_cancelled_turn_separate_from_next_slash_command() {
+        let messages = vec![
+            Message::user().with_text("/effort"),
+            Message::user().with_text("/usage"),
+        ];
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CapturingProvider {
+            messages: captured.clone(),
+            owns_context: true,
+        });
+        let _stream = stream_response_from_provider(
+            provider,
+            ModelConfig::new("test-model"),
+            "test-session",
+            "system",
+            &messages,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1].as_concat_text(), "/usage");
     }
 
     #[tokio::test]

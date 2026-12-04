@@ -34,6 +34,7 @@ pub type Painter = Arc<dyn Fn(usize, usize) -> Vec<String> + Send + Sync>;
 const MARKER: &[u8] = b"7799";
 const SUSPEND: &str = "\x1b]7799;kory-pane;suspend\x07";
 const RESUME: &str = "\x1b]7799;kory-pane;resume\x07";
+const CLEAR: &str = "\x1b]7799;kory-pane;clear\x07";
 /// Transcript lines kept above the screen.
 const SCROLLBACK: usize = 20_000;
 /// Ctrl-C this many times within the window ends the process even when the session does not
@@ -52,16 +53,51 @@ const IDLE_POLL_MS: i32 = 200;
 const FRAME: Duration = Duration::from_millis(16);
 /// An escape sequence typed in pieces waits this long for its rest.
 const HELD_INPUT: Duration = Duration::from_millis(30);
-// Any-motion mouse tracking (1003), so what can be clicked lights up under the pointer.
-const ENTER: &str = "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[H\x1b[2J";
+// Button-event mouse tracking (1002): presses, drags and the wheel, for scrolling and
+// selecting text. Nothing on screen opens on a click.
+const ENTER: &str = "\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[H\x1b[2J";
 const LEAVE: &str =
     "\x1b[?2026l\x1b[0m\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?2004l\x1b[<u\x1b[?25h\x1b[?1049l";
 const PILL: &str = " Jump to bottom (click) ↓ ";
-/// What can be clicked is drawn white under the pointer.
-const HOVER: &str = "\x1b[0m\x1b[97m";
+const SELECTED_TOOL: &str = "\x1b[0m\x1b[38;2;129;199;132m\x1b[1m";
 /// The whole screen's background (header, transcript, input and pane): pure black, whatever
 /// the terminal's own theme background is.
 const BAR: &str = "\x1b[48;2;0;0;0m";
+
+/// The narrowest terminal that leaves the transcript room beside the task list.
+const TASK_COLUMN_MIN_COLS: usize = 72;
+
+/// The task list over the right of the transcript's top rows, after a rule. Its last row says
+/// how many tasks did not fit.
+fn task_column(
+    tasks: &[String],
+    cols: usize,
+    rows: usize,
+    place: impl Fn(usize) -> usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if tasks.is_empty() || cols < TASK_COLUMN_MIN_COLS {
+        return out;
+    }
+    let width = (cols / 3).clamp(24, 48);
+    let left = cols - width;
+    let shown = rows.min(tasks.len());
+    for (row, line) in tasks.iter().take(shown).enumerate() {
+        let hidden = tasks.len() - shown;
+        let line = if hidden > 0 && row + 1 == shown {
+            console::style(format!("+{} more", hidden + 1))
+                .dim()
+                .to_string()
+        } else {
+            line.clone()
+        };
+        // Clear of the last column, as every row is.
+        let text = console::truncate_str(&line, width.saturating_sub(3), "…");
+        out.extend(format!("\x1b[{};{}H\x1b[0m{BAR}\x1b[K", place(row), left + 1).into_bytes());
+        out.extend(on_bar(&format!("{} {text}", console::style("│").dim())).into_bytes());
+    }
+    out
+}
 
 /// `line` kept on black through its own resets, to the end of the row.
 fn on_bar(line: &str) -> String {
@@ -133,29 +169,25 @@ fn sgr_resets_background(params: &[u8]) -> bool {
     }
     default_bg
 }
-/// SGR mouse button code for motion with no button held.
-const MOTION: u16 = 35;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 
-/// Something on screen a click opens, as the arrow keys and Enter would.
+/// A tool-call line chosen from the keyboard, opened as Enter would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// A tool-call line in the transcript, by its tool call id.
     ToolCall(String),
-    /// A child row in the pane, by its index in the pane's list of children.
-    Child(usize),
 }
 
-/// The last thing clicked; the session takes it on `Key::Activate`.
+/// The last tool call chosen; the session takes it on `Key::Activate`.
 static ACTIVATED: Mutex<Option<Target>> = Mutex::new(None);
 
-/// What the click behind the latest `Key::Activate` landed on.
+/// The tool call behind the latest `Key::Activate`.
 pub fn take_activation() -> Option<Target> {
     ACTIVATED.lock().unwrap().take()
 }
 
-/// Printed just before a tool-call line, so a click on the line opens that call. Nothing
+/// Printed just before a tool-call line, so the keyboard can step to that call. Nothing
 /// when no relay hosts the terminal.
 pub fn tool_call_mark(id: &str) -> String {
     if active().is_none() {
@@ -166,25 +198,6 @@ pub fn tool_call_mark(id: &str) -> String {
         .filter(|c| !c.is_control() && *c != ';')
         .collect();
     format!("\x1b]7799;kory-pane;tool;{id}\x07")
-}
-
-/// Leads a pane line that is child `index`'s row, so a click on it opens that child. The
-/// relay takes it off before the line is drawn.
-pub fn child_row_mark(index: usize) -> String {
-    format!("{CHILD_MARK}{index}\x07")
-}
-
-const CHILD_MARK: &str = "\x1b]7799;kory-pane;child;";
-
-/// A pane line's child mark, taken off: the line and the child it is the row of.
-fn take_child_mark(line: &str) -> (&str, Option<usize>) {
-    let Some(rest) = line.strip_prefix(CHILD_MARK) else {
-        return (line, None);
-    };
-    match rest.split_once('\x07') {
-        Some((index, line)) => (line, index.parse().ok()),
-        None => (line, None),
-    }
 }
 
 struct Relay {
@@ -200,6 +213,8 @@ struct Relay {
     header: Mutex<Option<Painter>>,
     /// A child session shown in place of the session's own transcript and pane.
     child: Mutex<Option<ChildFeed>>,
+    /// The session's task list, drawn on the right of its transcript.
+    tasks: Mutex<Vec<String>>,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -211,6 +226,8 @@ struct ChildFeed {
     source: Arc<str>,
     transcript: Arc<Vec<u8>>,
     painter: Painter,
+    /// The child's own task list, drawn where the session's would be.
+    tasks: Vec<String>,
 }
 
 /// The child session on screen: its own emulator, so it scrolls, selects and rewraps exactly
@@ -242,9 +259,11 @@ impl ChildView {
                 Some(more) => self.view.output(more),
                 None => {
                     let scroll_up = self.view.scroll_up;
+                    let selected_tool = self.view.selected_tool.clone();
                     self.view = View::new(self.view.size().0, self.view.size().1);
                     self.view.output(&feed.transcript);
                     self.view.scroll_up = scroll_up;
+                    self.view.selected_tool = selected_tool;
                 }
             }
             self.fed = feed.transcript.clone();
@@ -291,7 +310,7 @@ pub fn remove_painter() {
 /// Shows child session output (`transcript`, as the session itself would have printed it) and
 /// `painter`'s pane in place of the session's own, until `hide_child`. Called again as the
 /// child goes on. False when no relay hosts the terminal.
-pub fn show_child(source: &Arc<str>, painter: Painter) -> bool {
+pub fn show_child(source: &Arc<str>, painter: Painter, tasks: Vec<String>) -> bool {
     let Some(relay) = active() else {
         return false;
     };
@@ -312,9 +331,22 @@ pub fn show_child(source: &Arc<str>, painter: Painter) -> bool {
         source: source.clone(),
         transcript,
         painter,
+        tasks,
     });
     relay.wake();
     true
+}
+
+/// The session's task list (lines already styled), or none.
+pub fn set_tasks(tasks: Vec<String>) {
+    if let Some(relay) = active() {
+        let mut shown = relay.tasks.lock().unwrap();
+        if *shown != tasks {
+            *shown = tasks;
+            drop(shown);
+            relay.wake();
+        }
+    }
 }
 
 /// Back to the session's own transcript and pane.
@@ -362,6 +394,12 @@ pub fn suspend() {
 pub fn resume() {
     if active().is_some() {
         write_stdout(RESUME);
+    }
+}
+
+pub fn clear_transcript() {
+    if active().is_some() {
+        write_stdout(CLEAR);
     }
 }
 
@@ -448,6 +486,7 @@ fn start() -> Option<Arc<Relay>> {
             painter: Mutex::new(None),
             header: Mutex::new(None),
             child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
         });
@@ -648,7 +687,7 @@ impl Relay {
                             None => child.insert(ChildView::new(view.size())),
                         };
                         dirty |= shown.update(feed);
-                        Some(feed.painter.clone())
+                        Some((feed.painter.clone(), feed.tasks.clone()))
                     }
                 }
             };
@@ -727,7 +766,13 @@ impl Relay {
                 return;
             }
             if dirty && last_frame.elapsed() >= FRAME {
-                let painter = child_painter.or_else(|| self.painter.lock().unwrap().clone());
+                let (painter, tasks) = match child_painter {
+                    Some((painter, tasks)) => (Some(painter), tasks),
+                    None => (
+                        self.painter.lock().unwrap().clone(),
+                        self.tasks.lock().unwrap().clone(),
+                    ),
+                };
                 let pane = painter
                     .map(|painter| painter(size.0, size.1))
                     .unwrap_or_default();
@@ -741,9 +786,9 @@ impl Relay {
                 let mut out = view.forwarded();
                 match child.as_mut() {
                     Some(shown) => {
-                        out.extend_from_slice(&shown.view.frame_with(&header, &pane));
+                        out.extend_from_slice(&shown.view.frame_with(&header, &pane, &tasks));
                     }
-                    None => out.extend_from_slice(&view.frame_with(&header, &pane)),
+                    None => out.extend_from_slice(&view.frame_with(&header, &pane, &tasks)),
                 }
                 write_fd(self.real_out, &out);
                 last_frame = Instant::now();
@@ -927,12 +972,28 @@ struct View {
     log: Vec<u8>,
     /// The transcript rows that are tool-call lines, and their call ids.
     tool_rows: std::collections::HashMap<usize, String>,
-    /// The child rows of the pane at the last frame: (screen row, child index).
-    pane_children: Vec<(usize, usize)>,
-    /// Where the pointer is, as (col, row) on the screen.
-    hover: Option<(u16, u16)>,
+    /// A tool-call row highlighted in green via Shift+Up / Up / Down: (transcript row, call id).
+    selected_tool: Option<(usize, String)>,
     /// A click on a target, waiting for `input` to report it.
     clicked: Option<Target>,
+}
+
+fn is_history_row(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('▸')
+        || trimmed.starts_with('🤔')
+        || trimmed.starts_with("🖥️")
+        || trimmed.starts_with('🔍')
+        || trimmed.starts_with('✏')
+        || trimmed.starts_with('🔀')
+        || trimmed.starts_with('🌐')
+        || trimmed.starts_with('🔧')
+        || trimmed.starts_with('🤖')
+        || trimmed.starts_with('🌱')
+        || trimmed.starts_with('●')
+        || trimmed.starts_with('◐')
+        || trimmed.starts_with('○')
+        || trimmed.starts_with('✗')
 }
 
 impl View {
@@ -958,8 +1019,7 @@ impl View {
             paste_mode: false,
             log: Vec::new(),
             tool_rows: Default::default(),
-            pane_children: Vec::new(),
-            hover: None,
+            selected_tool: None,
             clicked: None,
         }
     }
@@ -970,35 +1030,42 @@ impl View {
         self.tool_rows.extend(marks);
     }
 
-    /// What a click at (col, row) on the screen would open: a tool-call line of the
-    /// transcript, or a child row of the pane.
-    fn target_at(&mut self, row: u16) -> Option<Target> {
-        let row = row as usize;
-        if row < self.transcript_rows {
-            let at = self.view_start + row;
-            let id = self.tool_rows.get(&at)?.clone();
-            // A mark from before the scrollback dropped its oldest rows names another row now.
-            let (cols, _) = self.size();
-            let (text, _) = self.row_text(at, 0, cols);
-            return text
-                .trim_start()
-                .starts_with('▸')
-                .then_some(Target::ToolCall(id));
-        }
-        self.pane_children
-            .iter()
-            .find(|(screen_row, _)| *screen_row == row)
-            .map(|(_, index)| Target::Child(*index))
-    }
-
     fn size(&self) -> (usize, usize) {
         let (rows, cols) = self.parser.screen().size();
         (cols as usize, rows as usize)
     }
 
-    fn output(&mut self, bytes: &[u8]) {
+    fn output(&mut self, mut bytes: &[u8]) {
+        if let Some(pos) = bytes
+            .windows(CLEAR.len())
+            .rposition(|window| window == CLEAR.as_bytes())
+        {
+            let size = self.size();
+            *self = Self::new(size.0, size.1);
+            bytes = &bytes[pos + CLEAR.len()..];
+            if bytes.is_empty() {
+                return;
+            }
+        }
         let fed = self.feed(bytes);
-        self.log.extend_from_slice(&fed);
+        if bytes.starts_with(b"\x1b[1A\r\x1b[2K") {
+            if let Some(stripped) = self.log.strip_suffix(b"\r\n") {
+                let prev_end = stripped
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |idx| idx + 1);
+                self.log.truncate(prev_end);
+                if let Some(rest) = fed.strip_prefix(b"\x1b[1A\r\x1b[2K") {
+                    self.log.extend_from_slice(rest);
+                } else {
+                    self.log.extend_from_slice(&fed);
+                }
+            } else {
+                self.log.extend_from_slice(&fed);
+            }
+        } else {
+            self.log.extend_from_slice(&fed);
+        }
         if self.log.len() > LOG_LIMIT {
             // Keep the newer half, from a line start.
             let cut = self.log.len() - LOG_LIMIT / 2;
@@ -1095,10 +1162,87 @@ impl View {
         let tools = std::mem::take(&mut parser.callbacks_mut().tools);
         // What replaying asked of the real terminal was done the first time.
         *parser.callbacks_mut() = Sink::default();
+        let prev_selected = self.selected_tool.as_ref().map(|(_, id)| id.clone());
         self.parser = parser;
         self.tool_rows = tools.into_iter().collect();
         self.selection = None;
         self.last_end = self.end();
+        if let Some(id) = prev_selected {
+            self.selected_tool = self
+                .valid_tool_rows()
+                .into_iter()
+                .rfind(|(_, row_id)| *row_id == id);
+        }
+    }
+
+    fn valid_tool_rows(&mut self) -> Vec<(usize, String)> {
+        let end = self.end();
+        let (cols, _) = self.size();
+        let mut rows: Vec<(usize, String)> = self
+            .tool_rows
+            .iter()
+            .filter(|(&at, _)| at < end)
+            .map(|(&at, id)| (at, id.clone()))
+            .collect();
+        rows.sort_by_key(|(at, _)| *at);
+        rows.retain(|(at, _)| is_history_row(&self.row_text(*at, 0, cols).0));
+        rows
+    }
+
+    fn reveal_row(&mut self, at: usize) {
+        if self.transcript_rows == 0 {
+            return;
+        }
+        let end = self.end();
+        let rows = self.transcript_rows;
+        let view_end = end.saturating_sub(self.scroll_up);
+        let view_start = view_end.saturating_sub(rows);
+        if at < view_start {
+            let target_end = (at + rows).min(end);
+            self.scroll_up = end.saturating_sub(target_end);
+        } else if at >= view_end {
+            let target_end = (at + 1).min(end);
+            self.scroll_up = end.saturating_sub(target_end);
+        }
+    }
+
+    fn select_or_step_tool(&mut self, delta: isize) -> bool {
+        let valid = self.valid_tool_rows();
+        if valid.is_empty() {
+            return self.selected_tool.take().is_some();
+        }
+        match self.selected_tool.clone() {
+            None if delta < 0 => {
+                let (at, id) = valid[valid.len() - 1].clone();
+                self.selected_tool = Some((at, id));
+                self.reveal_row(at);
+                true
+            }
+            None => false,
+            Some((cur_at, cur_id)) => {
+                let idx = valid
+                    .iter()
+                    .position(|(at, id)| *at == cur_at && *id == cur_id)
+                    .or_else(|| valid.iter().rposition(|(_, id)| *id == cur_id))
+                    .unwrap_or(valid.len() - 1);
+                if delta < 0 {
+                    let next = idx.saturating_sub(1);
+                    let (at, id) = valid[next].clone();
+                    self.selected_tool = Some((at, id));
+                    self.reveal_row(at);
+                    true
+                } else if idx + 1 >= valid.len() {
+                    self.selected_tool = None;
+                    self.follow();
+                    true
+                } else {
+                    let (at, id) = valid[idx + 1].clone();
+                    self.selected_tool = Some((at, id));
+                    self.reveal_row(at);
+                    true
+                }
+            }
+        }
     }
 
     fn holding_input(&self) -> bool {
@@ -1124,6 +1268,15 @@ impl View {
                             return input;
                         }
                         // A lone ESC or a sequence that never completed.
+                        if rest == [0x1b]
+                            && !full_screen
+                            && !self.question
+                            && self.selected_tool.take().is_some()
+                        {
+                            self.follow();
+                            input.scrolled = true;
+                            break;
+                        }
                         input.forward.extend_from_slice(rest);
                         break;
                     }
@@ -1155,7 +1308,51 @@ impl View {
                             }
                             // A key release the protocol reports separately means nothing here.
                             sequence if is_kitty_release(sequence) => {}
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && is_shift_up_sequence(sequence) =>
+                            {
+                                input.scrolled |= self.select_or_step_tool(-1);
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_up_sequence(sequence) =>
+                            {
+                                input.scrolled |= self.select_or_step_tool(-1);
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_down_sequence(sequence) =>
+                            {
+                                input.scrolled |= self.select_or_step_tool(1);
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_kitty_escape(sequence) =>
+                            {
+                                self.selected_tool = None;
+                                self.follow();
+                                input.scrolled = true;
+                            }
+                            sequence
+                                if !full_screen
+                                    && !self.question
+                                    && self.selected_tool.is_some()
+                                    && is_kitty_plain_enter(sequence) =>
+                            {
+                                if let Some((_, ref id)) = self.selected_tool {
+                                    self.clicked = Some(Target::ToolCall(id.clone()));
+                                }
+                            }
                             _ => {
+                                self.selected_tool = None;
                                 input.scrolled |= self.follow();
                                 input.forward.extend_from_slice(sequence);
                             }
@@ -1165,9 +1362,19 @@ impl View {
                 }
             }
             if rest[0] == 0x03 {
+                self.selected_tool = None;
                 input.interrupt += 1;
                 input.interrupts.push(vec![0x03]);
+            } else if rest[0] == b'\r'
+                && !full_screen
+                && !self.question
+                && self.selected_tool.is_some()
+            {
+                if let Some((_, ref id)) = self.selected_tool {
+                    self.clicked = Some(Target::ToolCall(id.clone()));
+                }
             } else {
+                self.selected_tool = None;
                 input.scrolled |= self.follow();
                 input.forward.push(rest[0]);
             }
@@ -1199,12 +1406,12 @@ impl View {
 
     fn mouse(&mut self, (button, col, row, pressed): (u16, u16, u16, bool)) -> bool {
         // Everything below the header bar counts its rows from the bar's bottom. On the bar a
-        // click or hover does nothing; a drag or release there acts at the first row under it.
+        // press does nothing; a drag or release there acts at the first row under it.
         let top = self.top as u16;
         let on_bar = row < top;
         let row = row.saturating_sub(top);
-        if on_bar && ((button == 0 && pressed) || button == MOTION) {
-            return std::mem::take(&mut self.hover).is_some();
+        if on_bar && button == 0 && pressed {
+            return false;
         }
         match button {
             64 => self.scroll(WHEEL_ROWS as isize),
@@ -1218,21 +1425,7 @@ impl View {
             {
                 self.follow()
             }
-            // A tool call or a child opens, as Enter would.
-            0 if pressed => match self.target_at(row) {
-                Some(target) => {
-                    self.selection = None;
-                    self.clicked = Some(target);
-                    false
-                }
-                None => self.begin_selection(col, row),
-            },
-            // The pointer moved: what it is over lights up.
-            MOTION => {
-                let before = self.hovered();
-                self.hover = Some((col, row));
-                self.hovered() != before
-            }
+            0 if pressed => self.begin_selection(col, row),
             // Motion with the left button held.
             32 => self.drag_selection(col, row),
             0 => self.end_selection(col, row),
@@ -1245,12 +1438,6 @@ impl View {
             }
             _ => false,
         }
-    }
-
-    /// The target under the pointer, and the screen row it is on.
-    fn hovered(&mut self) -> Option<(usize, Target)> {
-        let (_, row) = self.hover?;
-        self.target_at(row).map(|target| (row as usize, target))
     }
 
     /// The transcript position under the mouse, held inside the transcript's rows.
@@ -1421,12 +1608,12 @@ impl View {
     /// One frame with no header bar.
     #[cfg(test)]
     fn frame(&mut self, pane: &[String]) -> Vec<u8> {
-        self.frame_with(&[], pane)
+        self.frame_with(&[], pane, &[])
     }
 
-    /// One frame: the header bar, the transcript's rows down to the pane, the pill when
-    /// scrolled up, the pane. Every row is drawn on black.
-    fn frame_with(&mut self, header: &[String], pane: &[String]) -> Vec<u8> {
+    /// One frame: the header bar, the transcript's rows down to the pane with the task list
+    /// on their right, the pill when scrolled up, the pane. Every row is drawn on black.
+    fn frame_with(&mut self, header: &[String], pane: &[String], tasks: &[String]) -> Vec<u8> {
         let (cols, lines) = self.size();
         let mut out = b"\x1b[?2026h\x1b[?25l".to_vec();
         if self.parser.screen().alternate_screen() {
@@ -1446,18 +1633,10 @@ impl View {
             return out;
         }
 
-        let mut children = Vec::new();
         let pane: Vec<String> = pane
             .iter()
             .take(lines.saturating_sub(1))
-            .enumerate()
-            .map(|(index, line)| {
-                let (line, child) = take_child_mark(line);
-                if let Some(child) = child {
-                    children.push((index, child));
-                }
-                console::truncate_str(line, cols.saturating_sub(1), "").into_owned()
-            })
+            .map(|line| console::truncate_str(line, cols.saturating_sub(1), "").into_owned())
             .collect();
         // The header takes the top rows only while at least one transcript row remains.
         let top = header.len().min(lines.saturating_sub(pane.len() + 1));
@@ -1475,10 +1654,6 @@ impl View {
         let place = |row: usize| row + top + 1;
         let lines = lines - top;
         let rows = lines - pane.len();
-        self.pane_children = children
-            .into_iter()
-            .map(|(index, child)| (rows + index, child))
-            .collect();
         let end = self.end();
         if self.scroll_up > 0 {
             // A scrolled view stays on the rows it shows while output arrives.
@@ -1513,13 +1688,24 @@ impl View {
                 );
             }
         }
-        // The tool call or child under the pointer, in white.
-        let hovered = self.hovered().map(|(row, _)| row);
-        if let Some(row) = hovered.filter(|row| *row < rows) {
-            let (text, _) = self.row_text(view_start + row, 0, cols);
-            out.extend(format!("\x1b[{};1H\x1b[0m{BAR}\x1b[2K", place(row)).into_bytes());
-            out.extend(on_bar(&format!("{HOVER}{}", text.trim_end())).into_bytes());
+        if let Some((sel_at, ref sel_id)) = self.selected_tool.clone() {
+            let actual_at = if self.tool_rows.get(&sel_at) == Some(sel_id) {
+                Some(sel_at)
+            } else {
+                self.tool_rows
+                    .iter()
+                    .filter(|(_, id)| *id == sel_id)
+                    .map(|(r, _)| *r)
+                    .max()
+            };
+            if let Some(at) = actual_at.filter(|at| (view_start..view_end).contains(at)) {
+                let row = at - view_start;
+                let (text, _) = self.row_text(at, 0, cols);
+                out.extend(format!("\x1b[{};1H\x1b[0m{BAR}\x1b[2K", place(row)).into_bytes());
+                out.extend(on_bar(&format!("{SELECTED_TOOL}{}", text.trim_end())).into_bytes());
+            }
         }
+        out.extend(task_column(tasks, cols, rows, place));
         if self.scroll_up > 0 && rows > 0 {
             let (start, _) = pill_columns(cols);
             out.extend(
@@ -1533,13 +1719,7 @@ impl View {
         }
         for (index, line) in pane.iter().enumerate() {
             out.extend(format!("\x1b[{};1H{BAR}\x1b[2K", place(rows + index)).into_bytes());
-            if hovered == Some(rows + index) {
-                out.extend(
-                    on_bar(&format!("{HOVER}{}", console::strip_ansi_codes(line))).into_bytes(),
-                );
-            } else {
-                out.extend(on_bar(line).into_bytes());
-            }
+            out.extend(on_bar(line).into_bytes());
         }
         out.extend_from_slice(b"\x1b[0m");
         // While a question in the transcript waits for an answer, the cursor is its.
@@ -1590,6 +1770,44 @@ fn is_kitty_ctrl_c(sequence: &[u8]) -> bool {
 
 fn is_kitty_release(sequence: &[u8]) -> bool {
     sequence.starts_with(b"\x1b[") && sequence.ends_with(b":3u")
+}
+
+fn parse_kitty_key(sequence: &[u8]) -> Option<(u32, u32)> {
+    let body = sequence.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?;
+    let text = std::str::from_utf8(body).ok()?;
+    let mut fields = text.split(';');
+    let code = fields.next()?.split(':').next()?.parse::<u32>().ok()?;
+    let mut modifier = fields.next().unwrap_or("1").split(':');
+    let mods = modifier.next()?.parse::<u32>().ok().unwrap_or(1);
+    if modifier.next() == Some("3") {
+        return None;
+    }
+    Some((code, mods.saturating_sub(1) & !(64 | 128)))
+}
+
+fn is_shift_up_sequence(sequence: &[u8]) -> bool {
+    matches!(sequence, b"\x1b[1;2A" | b"\x1b[1;2:1A" | b"\x1b[1;2:2A")
+        || matches!(parse_kitty_key(sequence), Some((57352, 1)))
+}
+
+fn is_up_sequence(sequence: &[u8]) -> bool {
+    matches!(sequence, b"\x1b[A" | b"\x1bOA")
+        || matches!(parse_kitty_key(sequence), Some((57352, 0)))
+}
+
+fn is_down_sequence(sequence: &[u8]) -> bool {
+    matches!(
+        sequence,
+        b"\x1b[B" | b"\x1bOB" | b"\x1b[1;2B" | b"\x1b[1;2:1B" | b"\x1b[1;2:2B"
+    ) || matches!(parse_kitty_key(sequence), Some((57353, 0 | 1)))
+}
+
+fn is_kitty_escape(sequence: &[u8]) -> bool {
+    matches!(parse_kitty_key(sequence), Some((27, 0)))
+}
+
+fn is_kitty_plain_enter(sequence: &[u8]) -> bool {
+    matches!(parse_kitty_key(sequence), Some((13 | 57414, 0)))
 }
 
 /// The pill's first and last column (0-based), centered.
@@ -1694,6 +1912,7 @@ mod tests {
             source: text.into(),
             transcript: Arc::new(crlf(text)),
             painter: Arc::new(|_, _| Vec::new()),
+            tasks: Vec::new(),
         }
     }
 
@@ -1732,66 +1951,68 @@ mod tests {
         );
         let pane = vec![
             "── rule".to_string(),
-            format!("{}\x1b[2m  child row\x1b[0m", child_row_mark(3)),
+            "\x1b[2m  child row\x1b[0m".to_string(),
         ];
         view.frame(&pane);
         (view, pane)
     }
 
     #[test]
-    fn a_tool_call_line_lights_up_under_the_pointer_and_a_click_opens_it() {
+    fn a_click_on_a_tool_call_line_selects_text_and_opens_nothing() {
         let (mut view, pane) = clickable_view();
-        // Over plain output nothing lights up.
-        assert!(!view.input(b"\x1b[<35;3;1M", Instant::now()).scrolled);
-        assert!(!String::from_utf8_lossy(&view.frame(&pane)).contains(HOVER));
-
-        let input = view.input(b"\x1b[<35;5;2M", Instant::now());
-        assert!(input.scrolled && input.forward.is_empty());
+        let input = view.input(b"\x1b[<0;5;2M\x1b[<32;9;2M\x1b[<0;9;2m", Instant::now());
+        assert!(input.activate.is_none() && input.forward.is_empty());
+        assert!(view.selection.is_some());
         let frame = String::from_utf8_lossy(&view.frame(&pane)).into_owned();
-        assert!(
-            frame.contains(&on_bar(&format!("{HOVER}  ▸ Read file"))),
-            "{frame:?}"
-        );
-
-        let input = view.input(b"\x1b[<0;5;2M\x1b[<0;5;2m", Instant::now());
-        assert_eq!(input.activate, Some(Target::ToolCall("call-1".into())));
-        assert!(input.forward.is_empty() && view.selection.is_none());
+        assert!(frame.contains("\x1b[7m"), "{frame:?}");
     }
 
     #[test]
-    fn a_child_row_lights_up_and_opens_and_its_mark_never_reaches_the_screen() {
+    fn a_click_on_a_child_row_opens_nothing() {
         let (mut view, pane) = clickable_view();
         let frame = view.frame(&pane);
         assert!(!String::from_utf8_lossy(&frame).contains("kory-pane"));
         assert_eq!(screen(&frame, 60, 8)[7], "  child row");
-
-        view.input(b"\x1b[<35;4;8M", Instant::now());
-        let frame = String::from_utf8_lossy(&view.frame(&pane)).into_owned();
-        assert!(
-            frame.contains(&on_bar(&format!("{HOVER}  child row"))),
-            "{frame:?}"
-        );
-        let input = view.input(b"\x1b[<0;4;8M", Instant::now());
-        assert_eq!(input.activate, Some(Target::Child(3)));
+        let input = view.input(b"\x1b[<0;4;8M\x1b[<0;4;8m", Instant::now());
+        assert!(input.activate.is_none() && input.forward.is_empty());
     }
 
     #[test]
     fn the_header_bar_sits_above_the_transcript_on_black_and_takes_no_clicks() {
         let (mut view, pane) = clickable_view();
         let header = vec!["● 2 claude".to_string(), "────".to_string()];
-        let frame = view.frame_with(&header, &pane);
+        let frame = view.frame_with(&header, &pane, &[]);
         let rows = screen(&frame, 60, 8);
         assert_eq!(&rows[..3], ["● 2 claude", "────", "intro"]);
         assert_eq!(rows[7], "  child row");
         let text = String::from_utf8_lossy(&frame).into_owned();
         assert!(text.contains(&on_bar("● 2 claude")) && text.contains(&on_bar("────")));
 
-        // The tool call is now on screen row 4 (1-based): the click finds it there.
-        let input = view.input(b"\x1b[<0;5;4M\x1b[<0;5;4m", Instant::now());
-        assert_eq!(input.activate, Some(Target::ToolCall("call-1".into())));
-        // A click on the bar opens nothing and starts no selection.
+        // A press on the bar starts no selection.
         let input = view.input(b"\x1b[<0;5;1M", Instant::now());
         assert!(input.activate.is_none() && view.selection.is_none());
+    }
+
+    #[test]
+    fn the_task_list_sits_on_the_right_of_the_transcript() {
+        let mut view = View::new(90, 8);
+        view.output(b"history line\r\n");
+        let tasks = vec![
+            "Tasks 1/2".to_string(),
+            "● Read".to_string(),
+            "◐ Fix".to_string(),
+        ];
+        let rows = screen(&view.frame_with(&[], &pane(), &tasks), 90, 8);
+        assert!(rows[0].starts_with("history line"), "{rows:?}");
+        assert!(rows[0].ends_with("│ Tasks 1/2"), "{rows:?}");
+        assert!(rows[2].trim_start().starts_with("│ ◐ Fix"), "{rows:?}");
+        // The pane stays the full width below it, and a narrow terminal shows no column.
+        assert_eq!(rows[6], "── rule");
+        let narrow = screen(&View::new(40, 8).frame_with(&[], &pane(), &tasks), 40, 8);
+        assert!(
+            !narrow.iter().any(|row| row.contains("Tasks")),
+            "{narrow:?}"
+        );
     }
 
     #[test]
@@ -1834,7 +2055,7 @@ mod tests {
     fn the_whole_screen_is_drawn_on_black() {
         let (mut view, pane) = clickable_view();
         let header = vec!["● claude".to_string(), "────".to_string()];
-        let frame = String::from_utf8_lossy(&view.frame_with(&header, &pane)).into_owned();
+        let frame = String::from_utf8_lossy(&view.frame_with(&header, &pane, &[])).into_owned();
         // Every row the frame positions (header, transcript, pane) is cleared in black, and the
         // transcript's own resets cannot bring back the terminal's background.
         for row in 1..=8 {
@@ -1896,7 +2117,7 @@ mod tests {
         // Full-width header rows, as an account bar on a narrow terminal could produce.
         let header = vec!["●".repeat(60), "─".repeat(60)];
         let without = screen(&plain.frame(&pane()), 60, 12);
-        let frame = headed.frame_with(&header, &pane());
+        let frame = headed.frame_with(&header, &pane(), &[]);
         let with = screen(&frame, 60, 12);
         assert_eq!(
             headed.top,
@@ -1911,7 +2132,7 @@ mod tests {
         assert_eq!(with[1].chars().count(), 59);
         // A full-screen program draws over the whole screen with no offset.
         headed.output(b"\x1b[?1049h");
-        headed.frame_with(&header, &pane());
+        headed.frame_with(&header, &pane(), &[]);
         assert_eq!(headed.top, 0);
     }
 
@@ -1920,7 +2141,8 @@ mod tests {
         let (mut view, pane) = clickable_view();
         view.resize((30, 8));
         view.frame(&pane);
-        let input = view.input(b"\x1b[<0;5;2M", Instant::now());
+        view.input(b"\x1b[1;2A", Instant::now());
+        let input = view.input(b"\r", Instant::now());
         assert_eq!(input.activate, Some(Target::ToolCall("call-1".into())));
     }
 
@@ -2203,5 +2425,72 @@ mod tests {
         assert_eq!(rows[rows.len() - 1], "line 7", "{rows:?}");
         let transcript = plain(&view.transcript());
         assert!(transcript.starts_with("line 0\r\n"), "{transcript}");
+    }
+
+    #[test]
+    fn clear_marker_resets_transcript_and_preserves_following_bytes() {
+        let mut view = View::new(60, 8);
+        view.output(b"old splash line 1\r\nold splash line 2\r\n");
+        view.output(format!("{CLEAR}fresh header line\r\n").as_bytes());
+        let transcript = plain(&view.transcript());
+        assert!(!transcript.contains("old splash"), "{transcript:?}");
+        assert!(transcript.contains("fresh header line"), "{transcript:?}");
+    }
+
+    #[test]
+    fn shift_up_highlights_last_tool_call_in_green_and_arrows_navigate_in_place() {
+        let mut view = View::new(60, 10);
+        let mark1 = "\x1b]7799;kory-pane;tool;call-1\x07";
+        let mark2 = "\x1b]7799;kory-pane;tool;call-2\x07";
+        view.output(
+            format!(
+                "intro\r\n{mark1}🤔 Thought (checking build)\r\nmiddle\r\n{mark2}🔀 kory · CodingGeneral → opus\r\n"
+            )
+            .as_bytes(),
+        );
+        let p = pane();
+        view.frame(&p);
+
+        // Plain Up is NOT intercepted before Shift+Up: it goes to the session for input history.
+        let plain_up = view.input(b"\x1b[A", Instant::now());
+        assert_eq!(plain_up.forward, b"\x1b[A");
+        assert!(view.selected_tool.is_none());
+
+        // Shift+Up selects the last tool call right inside the transcript in green.
+        let step1 = view.input(b"\x1b[1;2A", Instant::now());
+        assert!(step1.forward.is_empty());
+        assert_eq!(
+            view.selected_tool.as_ref().map(|(_, id)| id.as_str()),
+            Some("call-2")
+        );
+        let painted = String::from_utf8_lossy(&view.frame(&p)).into_owned();
+        assert!(
+            painted.contains(&on_bar(&format!(
+                "{SELECTED_TOOL}🔀 kory · CodingGeneral → opus"
+            ))),
+            "{painted:?}"
+        );
+
+        // Once selected, normal Up moves to the previous tool call without holding Shift.
+        let step2 = view.input(b"\x1b[A", Instant::now());
+        assert!(step2.forward.is_empty());
+        assert_eq!(
+            view.selected_tool.as_ref().map(|(_, id)| id.as_str()),
+            Some("call-1")
+        );
+
+        // Enter on a selected tool call activates it directly.
+        let enter = view.input(b"\r", Instant::now());
+        assert!(enter.forward.is_empty());
+        assert_eq!(enter.activate, Some(Target::ToolCall("call-1".into())));
+
+        // Normal Down moves forward, and Down past the last clears selection back to input.
+        view.input(b"\x1b[B", Instant::now());
+        assert_eq!(
+            view.selected_tool.as_ref().map(|(_, id)| id.as_str()),
+            Some("call-2")
+        );
+        view.input(b"\x1b[B", Instant::now());
+        assert!(view.selected_tool.is_none());
     }
 }

@@ -70,7 +70,7 @@ pub fn is_up() -> bool {
 }
 
 /// Enter in a child session's input box.
-const CHILD_TAKES_NO_MESSAGES: &str = "goose subagents take no messages · Esc returns";
+const CHILD_TAKES_NO_MESSAGES: &str = "kory subagents take no messages · Esc returns";
 
 /// The live pane, so a full-screen view or child process can hand the screen back and forth.
 static ACTIVE: OnceLock<Mutex<Weak<Shared>>> = OnceLock::new();
@@ -222,12 +222,13 @@ impl Dock {
             }),
         });
         let weak = Arc::downgrade(&shared);
+        let header_context = sources.router.is_some();
         let painter: relay::Painter = Arc::new(move |cols, lines| match weak.upgrade() {
             Some(shared) => {
                 let mut state = shared.state.lock().unwrap();
                 state.size = (cols, lines);
                 follow_selection(&mut state);
-                pane(&state, cols, lines)
+                pane(&state, cols, lines, header_context)
             }
             None => Vec::new(),
         });
@@ -235,10 +236,12 @@ impl Dock {
             return None;
         }
         write_raw(BRACKETED_PASTE_ON);
-        let accounts = sources
-            .router
-            .clone()
-            .map(|(source, session_id)| super::accounts::AccountBar::start(source, session_id));
+        let accounts = sources.router.clone().map(|(source, session_id)| {
+            let context_shared = shared.clone();
+            super::accounts::AccountBar::start(source, session_id, move || {
+                context_shared.state.lock().unwrap().context
+            })
+        });
         *ACTIVE.get_or_init(Mutex::default).lock().unwrap() = Arc::downgrade(&shared);
         let painter = shared.clone();
         let ticking = Arc::downgrade(&shared);
@@ -297,6 +300,8 @@ impl Dock {
             loop {
                 let turn_active = painter.state.lock().unwrap().working();
                 let goal = load_goal(&sources).await;
+                let plan = load_plan(&sources).await;
+                let loaded_children = load_rows(&sources, turn_active).await;
                 {
                     let mut state = painter.state.lock().unwrap();
                     if goal.is_none() {
@@ -304,7 +309,8 @@ impl Dock {
                     }
                     state.goal = goal;
                 }
-                painter.update(load_rows(&sources, turn_active).await);
+                relay::set_tasks(super::task_panel::panel_lines(&plan, turn_active));
+                painter.update(loaded_children);
                 tokio::time::sleep(REPAINT).await;
             }
         });
@@ -502,12 +508,7 @@ fn direct_key(state: &mut State, key: Key) -> Option<Key> {
                 return None;
             }
             Key::Up if turn && move_vertical(state, -1) => return None,
-            // ↑ reaches the goal first; the tool calls after it are the session's.
-            Key::Up if turn && state.queued.is_empty() && empty && state.goal.is_some() => {
-                state.goal_selected = true;
-                return None;
-            }
-            Key::Up if turn && !state.queued.is_empty() => {}
+            Key::Up if turn && !state.queued.is_empty() && empty => {}
             Key::Down if turn && state.selected.is_none() && move_vertical(state, 1) => {
                 return None
             }
@@ -660,7 +661,9 @@ fn type_into(state: &mut State, key: Key) -> Typed {
                         state.queued.push(text.trim().to_string());
                     }
                     match key {
-                        Key::SendNow if !state.queued.is_empty() => Typed::SendNow,
+                        Key::SendNow if !state.queued.is_empty() || state.steering.is_some() => {
+                            Typed::SendNow
+                        }
                         _ if text.trim().is_empty() => Typed::Ignored,
                         _ => Typed::Queued,
                     }
@@ -724,9 +727,18 @@ impl Dock {
             .and_then(|index| state.rows.get(index).cloned())
     }
 
-    /// Child `index` of the pane's list (a clicked row).
-    pub fn row(&self, index: usize) -> Option<ChildRow> {
-        self.shared.state.lock().unwrap().rows.get(index).cloned()
+    pub fn complete_slash_on_tab(&self) -> bool {
+        let mut state = self.shared.state.lock().unwrap();
+        let text: String = state.input.text.iter().collect();
+        let matches = super::super::completion::live_suggestions(&text, 1);
+        let Some((cmd, _)) = matches.into_iter().next() else {
+            return false;
+        };
+        let completed = format!("{cmd} ");
+        state.input.set(&completed);
+        drop(state);
+        relay::repaint();
+        true
     }
 
     pub fn is_selecting(&self) -> bool {
@@ -745,7 +757,7 @@ impl Dock {
         selecting
     }
 
-    /// ↑ on an empty input box: selects the goal when there is one.
+    #[cfg(test)]
     pub fn select_goal(&self) -> bool {
         let selected = {
             let mut state = self.shared.state.lock().unwrap();
@@ -773,7 +785,7 @@ impl Dock {
             let action = match (key, objective) {
                 (Key::Enter, Some(objective)) => GoalKey::Edit(objective),
                 (Key::Backspace | Key::Delete, Some(_)) => GoalKey::Remove,
-                (Key::Up, _) => GoalKey::ToolCalls,
+                (Key::ShiftUp | Key::Up, _) => GoalKey::ToolCalls,
                 (Key::Down | Key::Escape, _) | (_, None) => GoalKey::Back,
                 _ => GoalKey::Stay,
             };
@@ -1005,14 +1017,56 @@ fn next_selection(selected: Option<usize>, rows: usize, delta: isize) -> Option<
     }
 }
 
+const MAX_SUGGESTIONS: usize = 5;
+
+fn suggestion_rows(state: &State, width: usize) -> Vec<String> {
+    if state.question || state.input.paste.is_some() {
+        return Vec::new();
+    }
+    let text: String = state.input.text.iter().collect();
+    let matches = super::super::completion::live_suggestions(&text, MAX_SUGGESTIONS);
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let cmd_col = matches
+        .iter()
+        .map(|(cmd, _)| cmd.len())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 24);
+    matches
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (cmd, desc))| {
+            let plain = format!("  {cmd:<cmd_col$}  {desc}");
+            let truncated = console::truncate_str(&plain, width.saturating_sub(1), "…");
+            if idx == 0 {
+                if console::colors_enabled() {
+                    let prefix_len = (2 + cmd.len()).min(truncated.len());
+                    let (head, tail) = truncated.split_at(prefix_len);
+                    format!(
+                        "\x1b[38;2;129;199;132m\x1b[1m{head}\x1b[22m\x1b[39m{}",
+                        style(tail).dim()
+                    )
+                } else {
+                    truncated.into_owned()
+                }
+            } else {
+                style(truncated.into_owned()).dim().to_string()
+            }
+        })
+        .collect()
+}
+
 /// Child rows that fit under the input box in a terminal `lines` tall.
 fn child_slots(state: &State, cols: usize, lines: usize) -> usize {
     let input = layout(&state.input.text, state.input.cursor, input_width(cols))
         .rows
         .len()
         .min(MAX_INPUT_ROWS);
+    let suggestions = suggestion_rows(state, cols.saturating_sub(1)).len();
     // Two rules, the input, the children's summary, and two rows of output.
-    let fixed = 2 + input + 1 + 2 + usize::from(state.notice.is_some());
+    let fixed = 2 + input + 1 + 2 + usize::from(state.notice.is_some()) + suggestions;
     lines.saturating_sub(fixed).min(MAX_ROWS)
 }
 
@@ -1043,9 +1097,10 @@ fn follow_selection(state: &mut State) {
 }
 
 /// Every line of the pane, top first, for a terminal `cols` wide and `lines` tall.
-fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
+fn pane(state: &State, cols: usize, lines: usize, header_context: bool) -> Vec<String> {
     let width = cols.saturating_sub(1);
-    let mut out = input_box(state, cols);
+    let mut out = input_box(state, cols, header_context);
+    out.extend(suggestion_rows(state, width));
     if let Some(notice) = &state.notice {
         out.push(style(format!("  {notice}")).yellow().to_string());
     }
@@ -1057,8 +1112,7 @@ fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
         if let Some(child) = state.rows.get(index) {
             let selected = state.selected == Some(index);
             let row = view::child_row(child, selected, width);
-            // Gray until selected or under the pointer (the relay draws that white); a click
-            // opens it.
+            // Gray until selected.
             let row = if selected {
                 row
             } else {
@@ -1066,7 +1120,7 @@ fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
                     .dim()
                     .to_string()
             };
-            out.push(format!("{}{row}", relay::child_row_mark(index)));
+            out.push(row);
         }
     }
     if overflow && slots > 0 {
@@ -1086,9 +1140,9 @@ fn pane(state: &State, cols: usize, lines: usize) -> Vec<String> {
 }
 
 /// The input box between its two rules, the upper one carrying the status and context bar.
-fn input_box(state: &State, cols: usize) -> Vec<String> {
+fn input_box(state: &State, cols: usize, header_context: bool) -> Vec<String> {
     let width = cols.saturating_sub(1);
-    let mut out = vec![top_rule(state, width)];
+    let mut out = vec![top_rule(state, width, header_context)];
     if state.question {
         out.push(format!(
             "{} {}",
@@ -1135,7 +1189,7 @@ impl ChildPane {
             Some(pane) => {
                 let mut state = pane.state.lock().unwrap();
                 state.size = (cols, lines);
-                input_box(&state, cols)
+                input_box(&state, cols, false)
             }
             None => Vec::new(),
         })
@@ -1218,7 +1272,7 @@ fn goal_label(goal: &goose::providers::base::SessionGoal, selected: bool) -> Str
 
 /// The rule over the input box: what the session is doing on its left, the context window on
 /// its right.
-fn top_rule(state: &State, width: usize) -> String {
+fn top_rule(state: &State, width: usize, header_context: bool) -> String {
     let mut left = Vec::new();
     if let Some(status) = &state.status {
         left.push(style(status.clone()).yellow().to_string());
@@ -1236,7 +1290,7 @@ fn top_rule(state: &State, width: usize) -> String {
     if let Some(started) = started {
         let status = match state.paused() {
             Some(reason) => style(format!("⏸ {reason}")).yellow().to_string(),
-            None => super::super::output::sapling_green(format!(
+            None => super::super::output::kory_yellow(format!(
                 "{} working",
                 spinner_frame(started.elapsed())
             )),
@@ -1247,11 +1301,7 @@ fn top_rule(state: &State, width: usize) -> String {
         ));
     } else if let Some(finished) = finished {
         // The last turn's length and end, where `working` was.
-        left.push(format!(
-            "{} {}",
-            super::super::output::sapling_green("⏹"),
-            style(finished).dim()
-        ));
+        left.push(format!("{} {}", style("⏹").white(), style(finished).dim()));
     }
     let queued = state.queued.len() + usize::from(state.steering.is_some());
     if queued > 0 {
@@ -1264,12 +1314,12 @@ fn top_rule(state: &State, width: usize) -> String {
     let left = if left.is_empty() {
         left
     } else {
-        format!("  {left} ")
+        format!("{left} ")
     };
-    let right = state
-        .context
-        .map(|(used, limit)| format!(" {}", context_bar(used, limit)))
-        .unwrap_or_default();
+    let right = match state.context {
+        Some((used, limit)) if !header_context => format!(" {}", context_bar(used, limit)),
+        _ => String::new(),
+    };
     let right_width = console::measure_text_width(&right);
     // The status gives way to the bar, and always leaves a stretch of rule between them.
     let room = width.saturating_sub(right_width + MIN_RULE);
@@ -1354,18 +1404,15 @@ fn children_summary(state: &State, width: usize) -> String {
     let keys = if state.question {
         String::new()
     } else if state.goal_selected {
-        "goal: Enter edit · Delete remove · ↑ tool calls · Esc back".to_string()
+        "goal: Enter edit · Delete remove · Esc back".to_string()
     } else if state.selected.is_some() {
         "↑↓ select · Enter open · Esc back".to_string()
     } else {
-        let mut keys = vec![if state.turn_started.is_some() {
-            "Enter queues · Ctrl+Enter interrupts"
-        } else {
-            "Enter sends · Ctrl+J newline"
-        }];
+        let mut keys = Vec::new();
         if !state.rows.is_empty() {
             keys.push("↓ children");
         }
+        keys.push("Ctrl+Enter Interrupts · Ctrl+J Newline");
         keys.join(" · ")
     };
     spread(
@@ -1439,6 +1486,8 @@ fn layout(text: &[char], cursor: usize, width: usize) -> InputLayout {
 fn input_rows(state: &State, cols: usize) -> Vec<String> {
     let input = &state.input;
     let layout = layout(&input.text, input.cursor, input_width(cols));
+    let highlight = super::super::completion::recognized_highlight_span(&input.text);
+    let color_on = console::colors_enabled();
     let (caret_row, caret_offset) = layout.caret;
     let total = layout.rows.len();
     let shown = total.min(MAX_INPUT_ROWS);
@@ -1455,9 +1504,19 @@ fn input_rows(state: &State, cols: usize) -> Vec<String> {
                 " ".repeat(GUTTER)
             };
             for (offset, c) in input.text[start..end].iter().enumerate() {
+                let char_idx = start + offset;
                 let c = if *c == '\t' { ' ' } else { *c };
+                let in_green = color_on
+                    && highlight
+                        .is_some_and(|(h_start, h_end)| char_idx >= h_start && char_idx < h_end);
                 if row == caret_row && offset == caret_offset {
-                    text.push_str(&style(c).reverse().to_string());
+                    if in_green {
+                        text.push_str(&format!("\x1b[38;2;129;199;132m\x1b[7m{c}\x1b[27m\x1b[39m"));
+                    } else {
+                        text.push_str(&style(c).reverse().to_string());
+                    }
+                } else if in_green {
+                    text.push_str(&format!("\x1b[38;2;129;199;132m\x1b[1m{c}\x1b[22m\x1b[39m"));
                 } else {
                     text.push(c);
                 }
@@ -1500,6 +1559,16 @@ async fn load_goal(sources: &Sources) -> Option<goose::providers::base::SessionG
     let agent = sources.agent.as_ref()?;
     let provider = agent.provider(&sources.session_id).await.ok()?;
     provider.session_goal()
+}
+
+async fn load_plan(sources: &Sources) -> Vec<goose::providers::base::PlanTask> {
+    let Some(agent) = sources.agent.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(provider) = agent.provider(&sources.session_id).await else {
+        return Vec::new();
+    };
+    provider.session_plan()
 }
 
 /// Background work as rows of the children list: its kind where a child shows its model,
@@ -1693,12 +1762,12 @@ mod tests {
             router_activity: routed(Some("usage cap"), started),
             ..State::default()
         };
-        let line = pane(&state, 100, 20)[0].clone();
+        let line = pane(&state, 100, 20, false)[0].clone();
         let yellow = style("⏸ usage cap").yellow().to_string();
         assert!(line.contains(&yellow), "{line:?}");
         let plain_line = console::strip_ansi_codes(&line).into_owned();
         assert!(
-            plain_line.starts_with("  ⏸ usage cap 1m 12s ─") && !plain_line.contains("working"),
+            plain_line.starts_with("⏸ usage cap 1m 12s ─") && !plain_line.contains("working"),
             "{plain_line}"
         );
         assert!(
@@ -1760,7 +1829,7 @@ mod tests {
     }
 
     fn painted(state: &State, cols: usize, lines: usize) -> Vec<String> {
-        plain(&pane(state, cols, lines))
+        plain(&pane(state, cols, lines, false))
     }
 
     fn input(text: &str, cursor: usize) -> InputLine {
@@ -1792,12 +1861,14 @@ mod tests {
         assert!(lines[2].starts_with("───"), "{lines:?}");
         assert_eq!(lines[1], "› hi");
         assert!(
-            lines[3].contains("2 running") && lines[3].ends_with("↓ children"),
+            lines[3].contains("2 running")
+                && lines[3].contains("↓ children")
+                && lines[3].ends_with("Ctrl+Enter Interrupts · Ctrl+J Newline"),
             "{lines:?}"
         );
         assert!(lines[4].contains("opus 5.5") && lines[5].contains("opus 5.5"));
         assert_eq!(lines.len(), 6);
-        let styled = pane(&state, 80, 40);
+        let styled = pane(&state, 80, 40, false);
         assert!(
             styled
                 .iter()
@@ -1828,7 +1899,7 @@ mod tests {
         dock.end_turn();
         let lines = painted(&dock.shared.state.lock().unwrap(), 100, 40);
         assert!(
-            lines[0].starts_with("  ⏹ 0s (") && !lines[0].contains("working"),
+            lines[0].starts_with("⏹ 0s (") && !lines[0].contains("working"),
             "{lines:?}"
         );
         // Ending again (the prompt loop does at every prompt) keeps the turn's stamp.
@@ -1852,18 +1923,19 @@ mod tests {
     }
 
     #[test]
-    fn working_and_the_selected_child_are_the_saplings_green() {
+    fn working_is_yellow_and_the_selected_child_is_saplings_green() {
         let green = |text: &str| super::super::super::output::sapling_green(text);
+        let yellow = |text: &str| super::super::super::output::kory_yellow(text);
         let state = State {
             rows: vec![row("a", ChildStatus::Running)],
             selected: Some(0),
             turn_started: Some(Instant::now()),
             ..State::default()
         };
-        let lines = pane(&state, 80, 40);
+        let lines = pane(&state, 80, 40, false);
         let working = SPINNER
             .iter()
-            .any(|frame| lines[0].contains(&green(&format!("{frame} working"))));
+            .any(|frame| lines[0].contains(&yellow(&format!("{frame} working"))));
         assert!(working && !lines[0].contains('✻'), "{lines:?}");
         assert!(lines[1].contains(&green("›")), "{lines:?}");
         let selected = lines.iter().find(|line| line.contains("opus 5.5")).unwrap();
@@ -1946,7 +2018,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[3].ends_with("Enter queues · Ctrl+Enter interrupts"),
+            lines[3].ends_with("Ctrl+Enter Interrupts · Ctrl+J Newline"),
             "{lines:?}"
         );
         // A status too long for the row gives way; the bar and some rule stay.
@@ -1956,7 +2028,7 @@ mod tests {
             "{narrow:?}"
         );
         state.turn_started = None;
-        assert!(painted(&state, 120, 40)[3].ends_with("Enter sends · Ctrl+J newline"));
+        assert!(painted(&state, 120, 40)[3].ends_with("Ctrl+Enter Interrupts · Ctrl+J Newline"));
     }
 
     #[test]
@@ -2178,12 +2250,10 @@ mod tests {
         assert_eq!(press(&mut state, Key::Enter), Some(Key::Enter));
         assert_eq!(press(&mut state, Key::Up), None);
         assert_eq!(state.selected, None);
-        // A goal takes the keys once ↑ reached it.
+        // Plain Up during a turn with no queued messages passes through rather than hijacking input.
         state.goal = Some(goal("active"));
-        assert_eq!(press(&mut state, Key::Up), None);
-        assert!(state.goal_selected);
-        assert_eq!(press(&mut state, Key::Delete), Some(Key::Delete));
-        state.goal_selected = false;
+        assert_eq!(press(&mut state, Key::Up), Some(Key::Up));
+        assert!(!state.goal_selected);
         // While nothing can be sent, Enter keeps the text for the session to answer.
         state.closed = true;
         press(&mut state, Key::Char('x'));

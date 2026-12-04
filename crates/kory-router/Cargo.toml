@@ -1,0 +1,67 @@
+[package]
+name = "kory-router"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Built-in Kory ACP session router over (agent, model) candidates, with bounded in-session delegation"
+publish = false
+autobins = false
+
+[lib]
+name = "kory_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kory-router-test-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "mock-agent"
+path = "src/bin/mock_agent.rs"
+
+[[bin]]
+name = "router-resource-run"
+path = "src/bin/router-resource-run.rs"
+
+[lints.clippy]
+uninlined_format_args = "allow"
+string_slice = "allow"
+
+[dependencies]
+agent-client-protocol = { workspace = true, features = [
+    "default",
+    "unstable",
+] }
+agent-client-protocol-schema = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["compat"] }
+futures = { workspace = true, features = ["async-await"] }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_yaml = { workspace = true }
+toml = "0.8"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "ansi"] }
+uuid = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+regex = { workspace = true, features = ["default"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+sha2 = "0.10"
+axum = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+async-stream = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+base64 = "0.22"
+getrandom = "0.2"
+zstd = "0.14"
+flate2 = "1"
+
+[dev-dependencies]
+axum = { workspace = true, features = ["form"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

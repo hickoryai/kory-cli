@@ -39,12 +39,13 @@ impl Shell {
 
 static BASH_CONFIG: ShellConfig = ShellConfig {
     script_template: r#"export AGENT_SESSION_ID="{session_id}"
+alias @kory='{goose_bin} term run'
 alias @goose='{goose_bin} term run'
 alias @g='{goose_bin} term run'
 
 goose_preexec() {
-    [[ "$1" =~ ^goose\ term ]] && return
-    [[ "$1" =~ ^(@goose|@g)($|[[:space:]]) ]] && return
+    [[ "$1" =~ ^(kory|goose)\ term ]] && return
+    [[ "$1" =~ ^(@kory|@goose|@g)($|[[:space:]]) ]] && return
     ('{goose_bin}' term log "$1" &) 2>/dev/null
 }
 
@@ -65,12 +66,13 @@ command_not_found_handle() {
 
 static ZSH_CONFIG: ShellConfig = ShellConfig {
     script_template: r#"export AGENT_SESSION_ID="{session_id}"
+alias @kory='{goose_bin} term run'
 alias @goose='{goose_bin} term run'
 alias @g='{goose_bin} term run'
 
 goose_preexec() {
-    [[ "$1" =~ ^goose\ term ]] && return
-    [[ "$1" =~ ^(@goose|@g)($|[[:space:]]) ]] && return
+    [[ "$1" =~ ^(kory|goose)\ term ]] && return
+    [[ "$1" =~ ^(@kory|@goose|@g)($|[[:space:]]) ]] && return
     ('{goose_bin}' term log "$1" &) 2>/dev/null
 }
 
@@ -89,12 +91,13 @@ command_not_found_handler() {
 
 static FISH_CONFIG: ShellConfig = ShellConfig {
     script_template: r#"set -gx AGENT_SESSION_ID "{session_id}"
+function @kory; {goose_bin} term run $argv; end
 function @goose; {goose_bin} term run $argv; end
 function @g; {goose_bin} term run $argv; end
 
 function goose_preexec --on-event fish_preexec
     string match -q -r '^kory term' -- $argv[1]; and return
-    string match -q -r '^(@goose|@g)($|\s)' -- $argv[1]; and return
+    string match -q -r '^(@kory|@goose|@g)($|\s)' -- $argv[1]; and return
     {goose_bin} term log "$argv[1]" 2>/dev/null &
 end"#,
     command_not_found: None,
@@ -102,6 +105,7 @@ end"#,
 
 static NU_CONFIG: ShellConfig = ShellConfig {
     script_template: r#"$env.AGENT_SESSION_ID = "{session_id}"
+def --wrapped @kory [...args] { run-external "{goose_bin}" "term" "run" ...$args }
 def --wrapped @goose [...args] { run-external "{goose_bin}" "term" "run" ...$args }
 def --wrapped @g [...args] { run-external "{goose_bin}" "term" "run" ...$args }
 
@@ -117,7 +121,7 @@ if (($env | get -o GOOSE_NU_PREEXEC_INSTALLED | default false) != true) {
             if ($line =~ '^kory term(\s|$)') {
                 return
             }
-            if ($line =~ '^(@goose|@g)(\s|$)') {
+            if ($line =~ '^(@kory|@goose|@g)(\s|$)') {
                 return
             }
             job spawn { run-external "{goose_bin}" "term" "log" $line | complete | ignore } | ignore
@@ -138,13 +142,14 @@ $env.config.hooks.command_not_found = {|command_name|
 
 static POWERSHELL_CONFIG: ShellConfig = ShellConfig {
     script_template: r#"$env:AGENT_SESSION_ID = "{session_id}"
+function @kory {{ & '{goose_bin}' term run @args }}
 function @goose {{ & '{goose_bin}' term run @args }}
 function @g {{ & '{goose_bin}' term run @args }}
 
 Set-PSReadLineKeyHandler -Chord Enter -ScriptBlock {{
     $line = $null
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$null)
-    if ($line -notmatch '^kory term' -and $line -notmatch '^(@goose|@g)($|\s)') {{
+    if ($line -notmatch '^kory term' -and $line -notmatch '^(@kory|@goose|@g)($|\s)') {{
         Start-Job -ScriptBlock {{ & '{goose_bin}' term log $using:line }} | Out-Null
     }}
     [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
@@ -198,7 +203,7 @@ pub async fn handle_term_init(
             let session = session_manager
                 .create_session(
                     working_dir,
-                    "Goose Term Session".to_string(),
+                    "Kory Term Session".to_string(),
                     SessionType::Terminal,
                     Config::global().get_goose_mode().unwrap_or_default(),
                 )

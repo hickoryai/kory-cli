@@ -1,9 +1,9 @@
-//! router-acp's own notices. router-acp speaks to the user inside the agent's reply text, as
-//! a markdown blockquote: a `> router-acp · <headline>` line, then `> ` continuation lines with
+//! Kory's own notices. The router speaks to the user inside the agent's reply text, as
+//! a markdown blockquote: a `> kory · <headline>` line, then `> ` continuation lines with
 //! the details. The transcript shows each notice as one `▸` line, like a tool call, with a short
 //! summary of the headline; the tool-call list (↑) holds the full text.
 
-/// A run of reply text: ordinary prose, or one router-acp notice.
+/// A run of reply text: ordinary prose, or one router notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
     Text(String),
@@ -11,12 +11,19 @@ pub enum Segment {
     Notice(String),
 }
 
-const PREFIX: &str = "router-acp ·";
+const PREFIX: &str = "kory ·";
+const LEGACY_PREFIX: &str = "router-acp ·";
+
+fn strip_notice_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix(PREFIX)
+        .or_else(|| text.strip_prefix(LEGACY_PREFIX))
+        .map(str::trim_start)
+}
 
 /// Completed context/model transitions get a visible transcript boundary. A
 /// preparation, deferral or quota warning alone has not changed the context.
 pub fn context_boundary(notice: &str) -> Option<String> {
-    let headline = notice.lines().next()?.strip_prefix(PREFIX)?.trim_start();
+    let headline = strip_notice_prefix(notice.lines().next()?)?;
     if headline.starts_with("parent context refreshed") {
         Some(format!("CONTEXT HANDOFF · {}", plain(headline)))
     } else if headline.starts_with("failover:")
@@ -31,7 +38,9 @@ pub fn context_boundary(notice: &str) -> Option<String> {
     } else if headline.starts_with("switched ") {
         Some(format!(
             "MODEL HANDOFF · {}",
-            summary(notice).trim_start_matches(PREFIX).trim()
+            strip_notice_prefix(&summary(notice))
+                .unwrap_or_default()
+                .trim()
         ))
     } else {
         None
@@ -41,7 +50,7 @@ pub fn context_boundary(notice: &str) -> Option<String> {
 /// The notice text of a quoted line that starts a notice, if it does.
 fn notice_start(line: &str) -> Option<&str> {
     let quoted = line.strip_prefix('>')?.trim_start();
-    quoted.starts_with(PREFIX).then_some(quoted)
+    (quoted.starts_with(PREFIX) || quoted.starts_with(LEGACY_PREFIX)).then_some(quoted)
 }
 
 /// A quoted continuation line's text (`> detail` or a bare `>`).
@@ -50,10 +59,10 @@ fn continuation(line: &str) -> Option<&str> {
     Some(quoted.strip_prefix(' ').unwrap_or(quoted))
 }
 
-/// Splits reply text into prose and the router-acp notices quoted in it, in order. Blank lines
+/// Splits reply text into prose and the router notices quoted in it, in order. Blank lines
 /// that only separated a notice from the prose around it go with the notice.
 pub fn split(text: &str) -> Vec<Segment> {
-    if !text.contains(PREFIX) {
+    if !text.contains(PREFIX) && !text.contains(LEGACY_PREFIX) {
         return vec![Segment::Text(text.to_string())];
     }
     let mut segments = Vec::new();
@@ -110,13 +119,20 @@ fn push_prose(segments: &mut Vec<Segment>, prose: &mut String) {
     }));
 }
 
-/// The one-line summary of a notice: `router-acp · ` and the short form of its headline.
+/// Deterministic identifier for a router notice so transcript marks and `tool_calls` match.
+pub fn notice_id(notice: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in notice.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("router-notice-{hash:016x}")
+}
+
+/// The one-line summary of a notice: `kory · ` and the short form of its headline.
 pub fn summary(notice: &str) -> String {
     let headline = notice.lines().next().unwrap_or_default();
-    let headline = headline
-        .strip_prefix(PREFIX)
-        .map(str::trim_start)
-        .unwrap_or(headline);
+    let headline = strip_notice_prefix(headline).unwrap_or(headline);
     let short = SUMMARIZERS
         .iter()
         .find_map(|(matches, summarize)| matches(headline).then(|| summarize(headline)))
@@ -128,8 +144,8 @@ pub fn summary(notice: &str) -> String {
 type Matcher = fn(&str) -> bool;
 type Summarizer = fn(&str) -> Option<String>;
 
-/// A message another agent sent this session through `router-acp send-input`, as the router
-/// announces it on delivery: `router-acp · external message from <sender> · <input id>
+/// A message another agent sent this session through `kory send-input`, as the router
+/// announces it on delivery: `kory · external message from <sender> · <input id>
 /// (<delivery>)`, then the message as quoted lines (on its first delivery only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalMessage {
@@ -146,9 +162,7 @@ const EXTERNAL: &str = "external message from ";
 /// The external message a notice announces, if it is one.
 pub fn external_message(notice: &str) -> Option<ExternalMessage> {
     let (headline, body) = notice.split_once('\n').unwrap_or((notice, ""));
-    let rest = headline
-        .strip_prefix(PREFIX)
-        .map(str::trim_start)
+    let rest = strip_notice_prefix(headline)
         .unwrap_or(headline)
         .strip_prefix(EXTERNAL)?;
     let (sender, tail) = rest.rsplit_once(" · ")?;
@@ -191,7 +205,7 @@ const SUMMARIZERS: &[(Matcher, Summarizer)] = &[
 ];
 
 /// `delegate_task → <candidate> · task <class> · <strategy> → <candidate> · … · "<task>"`
-/// becomes `delegate_task <class> · <strategy> → <model>`.
+/// becomes `<class> → <model>`.
 fn delegate_task(headline: &str) -> Option<String> {
     let parts: Vec<&str> = headline.split(" · ").collect();
     let class = parts
@@ -206,15 +220,16 @@ fn delegate_task(headline: &str) -> Option<String> {
     let to = parts
         .first()
         .and_then(|first| first.split_once(" → "))
-        .map(|(_, candidate)| shorten_ids(candidate));
-    Some(match (strategy, to) {
-        (Some(strategy), _) if strategy.contains(" → ") => {
-            format!("delegate_task {class} · {strategy}")
-        }
-        (Some(strategy), Some(to)) => format!("delegate_task {class} · {strategy} → {to}"),
-        (None, Some(to)) => format!("delegate_task {class} → {to}"),
-        (Some(strategy), None) => format!("delegate_task {class} · {strategy}"),
-        (None, None) => format!("delegate_task {class}"),
+        .map(|(_, candidate)| shorten_ids(candidate))
+        .or_else(|| {
+            strategy
+                .as_deref()
+                .and_then(|s| s.rsplit_once(" → "))
+                .map(|(_, candidate)| candidate.to_string())
+        });
+    Some(match to {
+        Some(to) => format!("{class} → {to}"),
+        None => class.to_string(),
     })
 }
 
@@ -390,7 +405,7 @@ mod tests {
 
     /// The block router-acp's `external_message::block` emits for a `send-input --from`.
     const EXTERNAL: &str = "Checking the build.\n\n\
-        > router-acp · external message from repair agent · repair-hold:x:2026-11-01 (interrupt)\n\
+        > kory · external message from repair agent · repair-hold:x:2026-11-01 (interrupt)\n\
         > Stop run 7 now.\n>\n> Then report.\n\nStopping run 7.";
 
     #[test]
@@ -411,25 +426,28 @@ mod tests {
         );
         assert_eq!(
             summary(notice),
-            "router-acp · ✉ from repair agent · repair-hold:x:2026-11-01"
+            "kory · ✉ from repair agent · repair-hold:x:2026-11-01"
         );
         let redelivery = external_message(
-            "router-acp · external message from an external agent · kill-7 (turn, delivery 2)",
+            "kory · external message from an external agent · kill-7 (turn, delivery 2)",
         )
         .unwrap();
         assert_eq!(redelivery.sender, "an external agent");
         assert_eq!(redelivery.delivery, "turn, delivery 2");
         assert!(redelivery.body.is_empty());
-        assert!(external_message("router-acp · switched a → b").is_none());
+        assert!(external_message("kory · switched a → b").is_none());
     }
 
-    const DELEGATE: &str = r#"router-acp · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[router-acp planner role: implement-work] Policy identity...""#;
+    const DELEGATE: &str = r#"kory · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[kory planner role: implement-work] Policy identity...""#;
 
     #[test]
-    fn delegate_task_keeps_class_strategy_and_model_family() {
+    fn delegate_task_keeps_class_and_model_family() {
+        assert_eq!(summary(DELEGATE), "kory · Feature → opus");
         assert_eq!(
-            summary(DELEGATE),
-            "router-acp · delegate_task Feature · planner → opus"
+            summary(
+                "router-acp · delegate_task → claude@0746/opus[1m] · task CodingGeneral · planner → claude@0746/opus[1m]"
+            ),
+            "kory · CodingGeneral → opus"
         );
     }
 
@@ -437,40 +455,44 @@ mod tests {
     fn each_notice_kind_has_a_short_form() {
         let cases = [
             (
-                "router-acp · switched codex@9f2c/gpt-6.1-sol → claude@0746/opus[1m] — usage cordon; resets 2026-10-17",
-                "router-acp · switched sol → opus · usage cordon",
+                "kory · switched codex@9f2c/gpt-6.1-sol → claude@0746/opus[1m] — usage cordon; resets 2026-10-17",
+                "kory · switched sol → opus · usage cordon",
             ),
             (
-                "router-acp · Reserve reached: switching to GPT-6.1 Sol",
-                "router-acp · Reserve reached · switching to GPT-6.1 Sol",
+                "kory · Reserve reached: switching to GPT-6.1 Sol",
+                "kory · Reserve reached · switching to GPT-6.1 Sol",
             ),
             (
-                "router-acp · note: summarized by the previous model; the new model does not see the earlier transcript verbatim",
-                "router-acp · handoff summarized by the previous model",
+                "kory · note: summarized by the previous model; the new model does not see the earlier transcript verbatim",
+                "kory · handoff summarized by the previous model",
             ),
             (
-                "router-acp · failover: cordon → grok@ab12/grok-4 · task Bugfix (usage limit, resets 2026-10-17)",
-                "router-acp · failover → grok · Bugfix · usage limit",
+                "kory · failover: cordon → grok@ab12/grok-4 · task Bugfix (usage limit, resets 2026-10-17)",
+                "kory · failover → grok · Bugfix · usage limit",
             ),
             (
-                "router-acp · planner → claude@0746/opus[1m] · task Feature (complexity 0.62)",
-                "router-acp · planner → opus · Feature",
+                "kory · planner → claude@0746/opus[1m] · task Feature (complexity 0.62)",
+                "kory · planner → opus · Feature",
             ),
             (
-                "router-acp · escalating to claude@0746/opus[1m] for the next turn — repeated tool failures",
-                "router-acp · escalating to opus · repeated tool failures",
+                "kory · escalating to claude@0746/opus[1m] for the next turn — repeated tool failures",
+                "kory · escalating to opus · repeated tool failures",
             ),
             (
-                "router-acp · GPT-6.1 Sol outage: no other model can serve; retrying GPT-6.1 Sol in 4m (at 2026-10-16T12:00:00Z)",
-                "router-acp · GPT-6.1 Sol outage · no other model can serve",
+                "kory · GPT-6.1 Sol outage: no other model can serve; retrying GPT-6.1 Sol in 4m (at 2026-10-16T12:00:00Z)",
+                "kory · GPT-6.1 Sol outage · no other model can serve",
             ),
             (
-                "router-acp · pre-class · evaluator=haiku · 412ms",
-                "router-acp · pre-class",
+                "kory · pre-class · evaluator=haiku · 412ms",
+                "kory · pre-class",
             ),
             (
-                "router-acp · planner: skill `implement-work` → implementation phase",
-                "router-acp · planner: skill implement-work → implementation",
+                "kory · planner: skill `implement-work` → implementation phase",
+                "kory · planner: skill implement-work → implementation",
+            ),
+            (
+                "router-acp · switched codex@9f2c/gpt-6.1-sol → claude@0746/opus[1m] — usage cordon",
+                "kory · switched sol → opus · usage cordon",
             ),
         ];
         for (notice, expected) in cases {
@@ -481,13 +503,13 @@ mod tests {
     #[test]
     fn unknown_notices_fall_back_to_their_first_clause() {
         assert_eq!(
-            summary("router-acp · loaded ticket ABC-12 into context (4120 chars) · extra"),
-            "router-acp · loaded ticket ABC-12 into context (4120 chars)"
+            summary("kory · loaded ticket ABC-12 into context (4120 chars) · extra"),
+            "kory · loaded ticket ABC-12 into context (4120 chars)"
         );
-        let long = format!("router-acp · {}", "word ".repeat(30));
+        let long = format!("kory · {}", "word ".repeat(30));
         let short = summary(&long);
         assert!(short.ends_with('…'), "{short}");
-        assert!(short.chars().count() <= "router-acp · ".len() + FALLBACK_CHARS);
+        assert!(short.chars().count() <= "kory · ".len() + FALLBACK_CHARS);
     }
 
     #[test]
@@ -516,9 +538,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            split("> router-acp · one\n> router-acp · two\n"),
+            split("> kory · one\n> router-acp · two\n"),
             [
-                Segment::Notice("router-acp · one".into()),
+                Segment::Notice("kory · one".into()),
                 Segment::Notice("router-acp · two".into()),
             ]
         );

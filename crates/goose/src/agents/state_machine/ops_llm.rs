@@ -150,6 +150,30 @@ impl Provider for GooseInferenceProvider {
         self.inner.resume(session_id).await
     }
 
+    async fn start_new_session(&self) -> Result<(), ProviderError> {
+        self.inner.start_new_session().await
+    }
+
+    fn session_goal(&self) -> Option<goose_providers::base::SessionGoal> {
+        self.inner.session_goal()
+    }
+
+    fn session_plan(&self) -> Vec<goose_providers::base::PlanTask> {
+        self.inner.session_plan()
+    }
+
+    fn background_tasks(&self) -> Vec<goose_providers::base::BackgroundTask> {
+        self.inner.background_tasks()
+    }
+
+    fn background_output(&self, id: &str) -> Option<String> {
+        self.inner.background_output(id)
+    }
+
+    fn stop_background(&self, id: &str) -> bool {
+        self.inner.stop_background(id)
+    }
+
     async fn stream(
         &self,
         model_config: &ModelConfig,

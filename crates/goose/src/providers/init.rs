@@ -29,7 +29,7 @@ use super::{
     nanogpt::NanoGptProvider,
     pi_acp::PiAcpProvider,
     provider_registry::ProviderRegistry,
-    router_acp::RouterAcpProvider,
+    router_acp::{KoryProvider, RouterAcpProvider},
     snowflake_def::SnowflakeProviderDef,
     tetrate::TetrateProvider,
     xai::XaiProvider,
@@ -175,6 +175,8 @@ async fn init_registry() -> RwLock<ProviderRegistry> {
             false,
             Some(registrations::pi_acp_inventory()),
         );
+        registry
+            .register_with_inventory::<KoryProvider>(true, Some(registrations::kory_inventory()));
         registry.register_with_inventory::<RouterAcpProvider>(
             false,
             Some(registrations::router_acp_inventory()),

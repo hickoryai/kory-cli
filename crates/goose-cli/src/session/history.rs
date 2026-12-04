@@ -253,10 +253,9 @@ mod tests {
                 usize::from(history.iter().any(shutdown::starts_planner))
             });
             timed("  planner flag", &|| usize::from(history.is_planner()));
-            timed(
-                "  tool calls (↑, click, each message while listed)",
-                &|| tool_calls::collect(history.messages()).len(),
-            );
+            timed("  tool calls (↑, each message while listed)", &|| {
+                tool_calls::collect(history.messages()).len()
+            });
             timed("  whether there are tool calls", &|| {
                 usize::from(tool_calls::has_tool_calls(history.messages()))
             });

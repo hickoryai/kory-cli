@@ -368,7 +368,7 @@ pub async fn get_input(
     );
 
     editor.bind_sequence(
-        rustyline::KeyEvent(rustyline::KeyCode::Up, rustyline::Modifiers::NONE),
+        rustyline::KeyEvent(rustyline::KeyCode::Up, rustyline::Modifiers::SHIFT),
         rustyline::EventHandler::Conditional(Box::new(ToolFocusHandler)),
     );
 
@@ -644,13 +644,12 @@ async fn read_keys_in_pane(
             Key::Eof if empty => return Ok(PaneRead::Result(InputResult::Exit)),
             // A click opens a child or tool call; what was typed stays in the box.
             Key::Activate => return Ok(PaneRead::Result(InputResult::Activate)),
-            Key::Up if pane.move_vertical(-1) => {}
-            Key::Down if pane.move_vertical(1) => {}
-            Key::Up if empty && walk.back.is_none() && pane.select_goal() => {}
-            Key::Up if empty && walk.back.is_none() && super::tool_calls::request_focus() => {
+            Key::ShiftUp if super::tool_calls::request_focus() => {
                 super::tool_calls::take_focus_request();
                 return Ok(PaneRead::Result(InputResult::ToolFocus));
             }
+            Key::Up if pane.move_vertical(-1) => {}
+            Key::Down if pane.move_vertical(1) => {}
             Key::Down if empty && walk.back.is_none() && pane.has_rows() => {
                 return Ok(PaneRead::Result(InputResult::DockFocus));
             }
@@ -729,7 +728,6 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
         "/exit" | "/quit" => Some(InputResult::Exit),
         "/?" | "/help" => {
             print_help();
-            print_editor_help();
             Some(InputResult::Retry)
         }
         "/t" => Some(InputResult::ToggleTheme),
@@ -908,59 +906,66 @@ fn help_text() -> String {
     let additional_builtin_help = if additional_builtin_help.is_empty() {
         String::new()
     } else {
-        format!("{additional_builtin_help}\n")
+        format!("\n{additional_builtin_help}")
     };
 
     format!(
-        "Available commands:
-/exit or /quit - Exit the session
-/t - Toggle Light/Dark/Ansi theme
-/t <name> - Set theme directly (light, dark, ansi)
-/r - Toggle full tool output display (show complete tool parameters without truncation)
-/extension <command> - Add a stdio extension (format: ENV1=val1 command args...)
-/builtin <names> - Add builtin extensions by name (comma-separated)
-/prompts [--extension <name>] - List all available prompts, optionally filtered by extension
-/prompt <n> [--info] [key=value...] - Get prompt info or execute a prompt
-/mode <name> - Set the goose mode to use ({modes})
-/model [name] - Show the current model, or switch models for this session while keeping the same provider
-/model --provider <name> [model] - Switch to a different provider (optionally specifying a model)
-/compact - Compact the current conversation to reduce context length while preserving key information.
-{additional_builtin_help}/status - Show session status: model, provider, mode, and token usage.
-/edit [text] - Open your prompt editor to compose a message. Optionally pre-fill with text.
-               Uses $GOOSE_PROMPT_EDITOR, $VISUAL, or $EDITOR (in that order).
-/skills - List available skills or enable skills by name (usage: /skills [<name>...])
-/? or /help - Display this help message
-/clear - Clears the current chat history
-/new - Start a fresh session in this process, keeping the current provider, model and extensions
-/children - Browse this session's subagent sessions (read-only)
-/review <#123 | owner/repo#123> - Get a Kory Source review of a PR here; nothing is posted to GitHub
-/shutdown - In an /implement session: save the run's resume state, drain its workers, and end
-            the session gracefully; /implement in a new session resumes (also mid-turn)
+        "Kory Commands
 
-Navigation:
-Enter or Ctrl+Enter - Send message (during a turn: Enter queues it, Ctrl+Enter interrupts and sends)
-Ctrl+{newline_key} - Add a newline (configurable via GOOSE_CLI_NEWLINE_KEY)
-Ctrl+C - Clear current line if text is entered, otherwise exit the session
-Up on an empty prompt - Select the session's tool calls (Up/Down move, Enter shows one, Esc returns)
-Ctrl+P/Ctrl+N - Navigate through command history (also Up/Down while the prompt has text)
-Down on an empty prompt - Select a running child session in the dock
-/goal <objective> - Keep working until the objective is met; /goal shows it, /goal clear drops it
-Up on an empty prompt, with a goal - Select the goal (Enter edits, Delete removes, Up moves on)
-Wheel or PageUp/PageDown - Scroll the transcript; typing or the Jump to bottom pill returns
-Shift+drag - Select text while the wheel scrolls the transcript
-Tab (while subagents run) - Open the read-only child session navigator; Tab, q or Esc closes it
-GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs approval"
+Models & Accounts:
+  /model [shorthand]       Select account, model family, and version (e.g. /model opus, /model fable 5.2, /model auto)
+  <model>: <prompt>        Inline model shorthand for a turn (e.g. opus: fix this bug)
+  /effort [level]          Select reasoning effort for the active model (auto, low, medium, high, xhigh, max)
+  /usage                   Show account usage, limits, and reset timers
+  /login                   Add or manage provider accounts and drain priority
+  /mcp                     Manage MCP server sign-ins
+
+Workflows & Skills:
+  /plan [request]          Enter the planning workflow
+  /implement [request]     Run or resume a multi-agent implementation plan
+  /goal [objective|clear]  Keep working until an objective is met, view it, or clear it
+  /grind [objective|clear] Pursue a goal relentlessly until max_turns, or clear it
+  /review <#pr>            Run a local pull request review (#123 or owner/repo#123)
+  /skills [<name>...]      List available skills or load skills by name
+  /prompts                 List available extension prompts (/prompt <name> to run)
+  /shutdown                Save an /implement run's state, drain workers, and exit cleanly
+
+Session & UI:
+  /clear                   Clear context and return to the starting screen
+  /new                     Start a fresh session keeping current extensions
+  /compact                 Compact conversation history
+  /status                  Show session status, mode, and token usage
+  /doctor                  Check that your Kory setup is working
+  /children                Browse subagent sessions
+  /mode <name>             Set approval mode ({modes})
+  /edit [text]             Compose a prompt in $VISUAL / $EDITOR
+  /r                       Toggle full tool output display
+  /t [light|dark|ansi]     Cycle or select color theme
+  /help, /?                Show this command reference
+  /exit, /quit             Exit kory{additional_builtin_help}
+
+Shortcuts:
+  Enter                    Send message (queues during an active turn)
+  Ctrl+Enter / Cmd+Enter   Interrupt active turn and send immediately
+  Ctrl+{newline_key}                   Insert a newline
+  Up / Down                Cycle through prior sent messages
+  Shift+Up                 Select history items in-place (Up/Down move, Enter expands, Esc returns)
+  Down (empty prompt)      Select active tasks or child sessions in the bottom dock"
     )
 }
 
 fn additional_builtin_help() -> String {
-    const DOCUMENTED_BUILTINS: &[&str] =
-        &["prompts", "prompt", "compact", "clear", "skills", "status"];
+    const DOCUMENTED_BUILTINS: &[&str] = &[
+        "prompts", "prompt", "compact", "clear", "skills", "status", "doctor", "goal", "grind",
+    ];
 
     goose::agents::execute_commands::list_commands()
         .iter()
         .filter(|command| !DOCUMENTED_BUILTINS.contains(&command.name))
-        .map(|command| format!("/{} - {}", command.name, command.description))
+        .map(|command| {
+            let label = format!("/{}", command.name);
+            format!("  {label:<25}{}", command.description)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -984,20 +989,6 @@ pub(super) fn conversation_strings(conversation: &Conversation) -> Vec<String> {
             format!("## {}: {}", role, message.as_concat_text())
         })
         .collect()
-}
-
-/// Print help information about editor input
-fn print_editor_help() {
-    println!(
-        "Editor Input:
-  /edit opens your configured editor for composing prompts.
-  Use '/edit some text' to pre-fill the editor with initial text.
-  Previous conversation is included as markdown headings for context.
-  Configure editor: kory configure set goose_prompt_editor \"vim\"
-  Falls back to $VISUAL or $EDITOR if goose_prompt_editor is not set.
-  When goose_prompt_editor is set, the editor is used for every prompt by default.
-  To use inline prompts with on-demand /edit: kory configure set goose_prompt_editor_always false"
-    );
 }
 
 #[cfg(test)]
@@ -1483,5 +1474,30 @@ mod tests {
             handle_slash_command("/skills   "),
             Some(InputResult::ListSkills)
         ));
+    }
+
+    #[test]
+    fn help_text_is_aligned_and_free_of_goose_references() {
+        let rendered = help_text();
+        assert!(
+            !rendered.to_ascii_lowercase().contains("goose"),
+            "help text still mentions goose:\n{rendered}"
+        );
+        for line in rendered.lines() {
+            if line.is_empty()
+                || line == "Kory Commands"
+                || (line.ends_with(':') && !line.starts_with(' '))
+            {
+                continue;
+            }
+            assert!(
+                line.starts_with("  "),
+                "unindented line in /help: {line:?}\n{rendered}"
+            );
+            assert!(
+                !line.trim_start().contains(" - "),
+                "legacy dash-formatted entry in /help: {line:?}"
+            );
+        }
     }
 }

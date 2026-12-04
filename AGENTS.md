@@ -1,6 +1,6 @@
 # AGENTS Instructions
 
-goose is an AI agent framework in Rust with CLI and Electron desktop interfaces.
+`kory-cli` (`kory`, Hickory AI's fork of `goose`) is an AI agent framework in Rust with CLI and Electron desktop interfaces and a built-in ACP session router (`crates/kory-router`).
 
 ## Contribution Workflow
 
@@ -42,6 +42,8 @@ source bin/activate-hermit
 cargo build
 ```
 
+On macOS, set `OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"` before cargo builds so llama.cpp does not pick up OpenSSL 4 headers (see CONTRIBUTING.md, "macOS: point the llama.cpp build at OpenSSL 3").
+
 ## Commands
 
 ### Build
@@ -55,9 +57,12 @@ just release-binary           # release binary
 ```bash
 export GOOSE_DISABLE_KEYRING=1  # avoid system keyring prompts
 cargo test                   # all tests
-cargo test -p goose          # specific crate
+cargo test -p kory-router    # router unit + protocol + planner tests
+cargo test -p goose          # core agent crate
+cargo test -p goose-cli      # CLI + unified router integration tests
 cargo test --package goose --test mcp_integration_test
 just record-mcp-tests        # record MCP
+just update-models --validate-only  # validate router model catalogs
 ```
 
 ### Lint/Format
@@ -75,9 +80,10 @@ cd ui/desktop && pnpm test   # test UI
 
 ## Structure
 ```
-crates/       # Rust workspace members — see root Cargo.toml (`members = ["crates/*"]`)
-ui/desktop/   # Electron app
-ui/text/      # deprecated ACP TUI (see ui/text/README.md)
+crates/             # Rust workspace members — see root Cargo.toml (`members = ["crates/*"]`)
+crates/kory-router/ # Built-in ACP session router (see crates/kory-router/AGENTS.md for router invariants)
+ui/desktop/         # Electron app
+ui/text/            # deprecated ACP TUI (see ui/text/README.md)
 ```
 
 Some workspace crates, including those that make up the GDK, are published to crates.io and expose public APIs. The authoritative list of GDK crates is the `release = true`, `version_group = "gdk"` package set in `release-plz.toml`, which drives the GDK release; run `python3 crates/goose-sdk/scripts/gdk-release.py crates` to print it. Other crates, such as `goose` and `goose-cli`, do not provide stable public APIs; their `pub` items are internal implementation details and may change without notice.
@@ -127,6 +133,8 @@ Some workspace crates, including those that make up the GDK, are published to cr
 - Never: Overwrite a live binary in place (e.g. `cp`/`fs.copyFileSync` onto an existing executable) - unlink or atomic-rename the destination first, otherwise macOS SIGKILLs running processes with "Code Signature Invalid"
 
 ## Entry Points
-- CLI: crates/goose-cli/src/main.rs
+- CLI: crates/goose-cli/src/main.rs (`kory`, sole CLI binary; exposes router commands directly and under `kory router`)
+- Router: crates/kory-router/src/session.rs (`serve_shared`, run in-process by `crates/goose/src/providers/router_acp.rs`)
+- Credentials: crates/kory-router/src/credentials.rs (sole canonical writer for provider seat credentials)
 - UI: ui/desktop/src/main.ts
 - Agent: crates/goose/src/agents/agent.rs
