@@ -153,7 +153,10 @@ pub(crate) async fn hold(
 
 /// Copy across filesystems without replacing a newer local record. Never
 /// expose file contents or permissions while migrating private OAuth state.
-pub(crate) fn move_file(from: &Path, to: &Path) -> Result<(), String> {
+/// Copy a legacy file into local state when local state has none, and keep
+/// the original. Operator rule: legacy credential and configuration records
+/// stay readable at their old paths so an older router or tool still finds them.
+pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
     let mut input = match std::fs::File::open(from) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -181,6 +184,11 @@ pub(crate) fn move_file(from: &Path, to: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(temp);
         result.map_err(|_| "Could not migrate local state")?;
     }
+    Ok(())
+}
+
+pub(crate) fn move_file(from: &Path, to: &Path) -> Result<(), String> {
+    copy_file(from, to)?;
     match std::fs::remove_file(from) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -309,7 +317,11 @@ mod tests {
             std::fs::read_to_string(local.join("auth.json")).unwrap(),
             "old-record"
         );
-        assert!(!dir.join(".router-acp-auth.json").exists());
+        // The legacy record stays readable where older routers look for it.
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".router-acp-auth.json")).unwrap(),
+            "stale-copy"
+        );
     }
 
     #[test]
@@ -365,7 +377,11 @@ mod tests {
         migrate_account(&dir).unwrap();
         let kept = std::fs::read_to_string(local.join("auth.json")).unwrap();
         assert!(kept.contains("Repaired"), "{kept}");
-        assert!(!dir.join(".router-acp-auth.json").exists());
+        assert!(
+            std::fs::read_to_string(dir.join(".router-acp-auth.json"))
+                .unwrap()
+                .contains("Rejected")
+        );
     }
 
     #[tokio::test]

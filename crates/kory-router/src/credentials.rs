@@ -1297,6 +1297,7 @@ async fn lock_at(dir: &Path) -> Result<crate::local_state::HeldLocks, String> {
 /// Fold an older router's in-place repair record into local state. Older
 /// routers can still write it after an upgrade, so a later attempt wins; a
 /// record copied in with portable configuration is older and never does.
+/// The legacy record is copied, never removed: it stays readable at its old path.
 pub(crate) fn migrate_record(dir: &Path) -> Result<(), String> {
     let legacy = dir.join(".router-acp-auth.json");
     let parse = |path: &Path| -> Option<(Record, chrono::DateTime<chrono::FixedOffset>)> {
@@ -1310,7 +1311,7 @@ pub(crate) fn migrate_record(dir: &Path) -> Result<(), String> {
     {
         write_record(dir, &older_router)?;
     }
-    crate::local_state::move_file(&legacy, &local)
+    crate::local_state::copy_file(&legacy, &local)
 }
 
 fn write_private(path: &Path, value: &impl Serialize) -> Result<(), String> {
