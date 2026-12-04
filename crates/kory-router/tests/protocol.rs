@@ -17322,6 +17322,15 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
 /// replaced instead of waiting for a turn boundary that comes after the compaction.
 #[tokio::test]
 async fn planner_handoff_backstop_interrupts_a_long_parent_turn() {
+    assert_handoff_waits_for_cancelled_parent("/implement\n").await;
+}
+
+#[tokio::test]
+async fn planner_handoff_waits_for_cancelled_ordinary_parent_prompt() {
+    assert_handoff_waits_for_cancelled_parent("").await;
+}
+
+async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
     use kory_router::planner_workflow::{self, Operation};
     let state = temp_state_file("planner-handoff-interrupt");
     let log = temp_log("planner-handoff-interrupt");
@@ -17344,9 +17353,9 @@ async fn planner_handoff_backstop_interrupts_a_long_parent_turn() {
             .with_session(&sid, |s| s.pin.clone())
             .flatten()
             .unwrap();
-        // Cancellation is accepted before the adapter completes the command turn.
+        // Cancellation is accepted before the adapter completes the parent prompt.
         let long_turn = format!(
-            "/implement\nTOOL:read\nTOOL:pending-edit\nCONTEXT:950/1000\nWAIT_FILE_IGNORING_CANCEL:{}",
+            "{command}TOOL:read\nTOOL:pending-edit\nCONTEXT:950/1000\nWAIT_FILE_IGNORING_CANCEL:{}",
             release.display()
         );
         let turn = prompt_text(&cx, &sid, &long_turn);
