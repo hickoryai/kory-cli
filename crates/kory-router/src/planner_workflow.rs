@@ -1995,9 +1995,17 @@ async fn operate_once(
                 .contains(&key.as_str())
             });
         }
+        let recent_parent_activity = (actor.is_none() && work_id.is_none() && offset == 0).then(|| {
+            let since = run.continuation.as_ref().map_or(0, |note| note.saved_at_ms);
+            shared.state.lock().unwrap().parent_activity(sid, since).unwrap_or_else(|_| json!({
+                "available":false,"complete":false,
+                "authority":"Parent history could not be read. The saved note may omit later findings; retrieve the session transcript before repeating work.",
+            }))
+        });
         return serde_json::to_string(&json!({"revision":run.revision,"policy":run.policy.identity,"phase":run.phase,"status":run.status,
             "handoff":actor.is_none().then(|| crate::planner_handoff::status(shared, sid)),
             "continuation":actor.is_none().then_some(run.continuation.as_ref()).flatten(),
+            "recent_parent_activity":recent_parent_activity,
             "checkpoint":actor.is_none().then_some(run.checkpoint.as_ref()).flatten(),
             "works":works,"inputs":inputs,"wakes":wakes,"approval_waits":run.approval_waits,
             "execution":actor.is_none().then(|| execution_context(&run)).flatten(),

@@ -848,6 +848,17 @@ managed_background_result --limit 20` lookup for those results; the filter appli
 before the limit, so streaming updates cannot hide a completed diagnostic. A failed
 journal write keeps the terminal owned for collection. Results remain historical
 evidence and do not establish current release readiness.
+The parent's first-page, untargeted `planner_workflow status` read also returns
+`recent_parent_activity`: timestamped message and thought chunks recorded since
+the saved resume note (including its timestamp's second). This retrieves completed
+diagnoses and negative reviews that terminal results alone cannot represent.
+Adjacent retrieved chunks of the same kind and timestamp are grouped, so token
+streaming does not crowd out earlier conclusions. Reads retain up to 16,384 text
+characters, 128 groups and 8,192 chunks, with truncation and incomplete reads
+explicit. Tool bodies and other sessions are excluded. These
+are historical statements to reconcile with current evidence, not verified outcomes;
+an unavailable or partial read requires a targeted transcript lookup. They are
+retrieved by the status tool, never replayed into the replacement prompt.
 
 Native `/compact` remains available through supporting adapters. This automatic
 mechanism uses a deterministic replacement because native compaction summarizes

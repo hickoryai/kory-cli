@@ -17263,6 +17263,18 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
         assert!(activity["entries"].as_array().unwrap().iter().any(|entry|
             entry["text"].as_str().is_some_and(|text| text.contains("open implementation prevents completion"))),
             "negative reviews newer than the saved note must survive the handoff");
+        assert!(seeded.iter().filter_map(|event| event["text"].as_str())
+            .filter(|text| text.contains("Router-owned hot handoff"))
+            .all(|text| !text.contains("proofs/candidate.pass")),
+            "history belongs in explicit tool reads, not replayed successor prompts");
+        let targeted = kory_router::planner_workflow::operate(
+            &shared, &sid, None,
+            kory_router::planner_workflow::Operation::Status {
+                works_only: false, offset: 0, work_id: Some("work-1".into()),
+            },
+        ).await.unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&targeted).unwrap()["recent_parent_activity"].is_null(),
+            "targeted work reads must not include unrelated parent conversation");
         assert!(kory_router::planner_shutdown::progress(&shared, &sid).is_empty());
         std::fs::write(&release, "complete the original attempt").unwrap();
         Ok(())
