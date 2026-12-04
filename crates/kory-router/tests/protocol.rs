@@ -17370,13 +17370,28 @@ async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let text = planner_workflow::operate(
-                &shared, &sid, None,
-                Operation::Status { works_only: false, offset: 0, work_id: None },
-            ).await.unwrap();
+                &shared,
+                &sid,
+                None,
+                Operation::Status {
+                    works_only: false,
+                    offset: 0,
+                    work_id: None,
+                },
+            )
+            .await
+            .unwrap();
             let status: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(status["handoff"]["interrupting"], true,
-                "transport acceptance must not release the pending handoff");
-            assert_eq!(shared.with_session(&sid, |s| s.pin.as_ref().unwrap().downstream_sid.clone()).unwrap(), pin.downstream_sid);
+            assert_eq!(
+                status["handoff"]["interrupting"], true,
+                "transport acceptance must not release the pending handoff"
+            );
+            assert_eq!(
+                shared
+                    .with_session(&sid, |s| s.pin.as_ref().unwrap().downstream_sid.clone())
+                    .unwrap(),
+                pin.downstream_sid
+            );
             std::fs::write(&release, "complete the cancelled turn").unwrap();
             loop {
                 if shared
@@ -17393,9 +17408,16 @@ async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
         let (reply, replaced) = tokio::join!(turn, replaced);
         replaced.expect("the backstop waited for the long turn instead of interrupting it");
         assert_eq!(reply?.stop_reason, StopReason::Cancelled);
-        assert_eq!(read_log(&log).iter().filter(|event| {
-            event["event"] == "cancel" && event["sessionId"] == pin.downstream_sid
-        }).count(), 1, "one pending handoff sends one cancellation");
+        assert_eq!(
+            read_log(&log)
+                .iter()
+                .filter(|event| {
+                    event["event"] == "cancel" && event["sessionId"] == pin.downstream_sid
+                })
+                .count(),
+            1,
+            "one pending handoff sends one cancellation"
+        );
         let receipts = shared
             .state
             .lock()
