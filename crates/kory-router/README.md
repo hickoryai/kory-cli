@@ -125,7 +125,10 @@ A model parked on a managed background terminal can receive due ordinary worker
 and observation wakes through the existing terminal-preserving continuation.
 Automatic wakes wait for a parked or ended model turn; adapter steering can
 cancel tools that start after the router's latest tool update. Explicit operator
-input and interrupting messages retain steering authority. Backoff, live delivery custody,
+input and interrupting messages retain steering authority. A planner's agent-origin
+interrupting input resumes a parked parent immediately while retaining its managed
+terminals and their eventual results; it does not cancel a running proof or install.
+Explicit user cancellation still stops those terminals. Backoff, live delivery custody,
 dormant recovery exclusions and per-turn deduplication still apply. If the terminal
 finishes before delivery, an ordinary wake remains queued for the next boundary;
 it does not interrupt the newly active model or restart the terminal.

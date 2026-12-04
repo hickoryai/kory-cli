@@ -517,12 +517,22 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
             return;
         }
         let blocks = vec![ContentBlock::from(text.clone())];
-        let injected = if interrupt {
+        // Agent-origin corrections redirect the parent, not its already-owned
+        // proof or install. A parked parent can read them immediately through
+        // the same terminal-preserving boundary as an ordinary wake.
+        let injected = if crate::planner_preempt::wake_background(
+            &shared,
+            &sid,
+            &blocks,
+            Some((&key, ordinary)),
+        ) {
+            true
+        } else if interrupt {
             crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
         } else {
             // If the parked wait settled after selection, do not fall through
             // to adapter steering or cancellation of the newly active turn.
-            crate::planner_preempt::wake_background(&shared, &sid, &blocks, Some((&key, ordinary)))
+            false
         };
         crate::planner_guard::with_runtime(&shared, &sid, |rt| {
             rt.steering = false;
