@@ -11348,6 +11348,291 @@ async fn terminal_correction_refuses_invalid_custody(version: Option<u32>) {
     assert!(error.contains("changed bounded scope"), "{error}");
 }
 
+/// Review Mode's accepted owner was Watching. Reconcile refused that state, and a
+/// second admission refused the same guide. A verified proof wait reopens only for
+/// new implementation on the preserved source; the accepted proofs stay.
+#[tokio::test]
+async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identity() {
+    use kory_router::planner_release::{Checkpoint, Release, Stage};
+
+    let fixture = trusted_finish_fixture();
+    let shared = &fixture.shared;
+    let (identity, revision) = prepared_work(shared, Some(2)).await;
+    finish_prepared_work(shared, &identity, &revision)
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(shared, SID, &identity, None, "finished".into(), false)
+        .unwrap();
+    planner_workflow::mutate(shared, SID, |run| {
+        let artifact = run.works["work-1"].artifact.as_mut().unwrap();
+        artifact.integration_requirements.insert(
+            "review-listen-web".into(),
+            "signed-in web listen still owed".into(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    planner_workflow::operate(
+        shared,
+        SID,
+        None,
+        Operation::Disposition {
+            key: "proof-wait".into(),
+            work_id: "work-1".into(),
+            status: WorkStatus::Watching,
+            reason: "release proof remains owed".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut same = work("work-1");
+    same.completion_contract_version = Some(2);
+    let error = planner_workflow::operate(
+        shared,
+        SID,
+        None,
+        Operation::Reconcile {
+            key: "unchanged-proof-wait".into(),
+            work: same.clone(),
+            source_revision: revision.clone(),
+            evidence: vec!["Docs/Plans/REVIEW-MODE-FOLLOWUP-20261124.md#r-review-web-check".into()],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("cannot rewrite finished work or a frozen release"),
+        "{error}"
+    );
+
+    let mut duplicate = work("review-mode-again");
+    duplicate.completion_contract_version = Some(2);
+    let error = planner_workflow::operate(
+        shared,
+        SID,
+        None,
+        Operation::Admit {
+            key: "duplicate-guide".into(),
+            work: duplicate,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("already has work identity work-1"),
+        "{error}"
+    );
+
+    let mut correction = same.clone();
+    correction.scope = "add the signed-in web listen check".into();
+    let reopen = |key: &str, work: WorkSpec, source: String, evidence: Vec<String>| {
+        planner_workflow::operate(
+            shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work,
+                source_revision: source,
+                evidence,
+            },
+        )
+    };
+    let evidence = vec!["Docs/Plans/REVIEW-MODE-FOLLOWUP-20261124.md#r-review-web-check".into()];
+    let error = reopen(
+        "pending-evidence",
+        correction.clone(),
+        revision.clone(),
+        vec!["pending".into()],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("cannot rewrite finished work or a frozen release"),
+        "{error}"
+    );
+    let mut other_guide = correction.clone();
+    other_guide.external_id = Some("Docs/Plans/OTHER.md".into());
+    let error = reopen(
+        "other-guide",
+        other_guide,
+        revision.clone(),
+        evidence.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("cannot rewrite finished work or a frozen release"),
+        "{error}"
+    );
+    let error = reopen(
+        "other-source",
+        correction.clone(),
+        "0123456789abcdef0123456789abcdef01234567".into(),
+        evidence.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("cannot rewrite finished work or a frozen release"),
+        "{error}"
+    );
+
+    planner_workflow::mutate(shared, SID, |run| {
+        run.works["work-1"].attempt.as_mut().unwrap().ended = false;
+        Ok(())
+    })
+    .unwrap();
+    let error = reopen(
+        "live-owner",
+        correction.clone(),
+        revision.clone(),
+        evidence.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("owning attempt to stop first"), "{error}");
+    planner_workflow::mutate(shared, SID, |run| {
+        run.works["work-1"].attempt.as_mut().unwrap().ended = true;
+        let checkpoint = Checkpoint {
+            stage: Stage::StagingPassed,
+            revision: revision.clone(),
+            works: BTreeMap::from([("work-1".into(), revision.clone())]),
+            replaces: None,
+            evidence: BTreeMap::from([("staging-smoke".into(), "preserved-evidence.md".into())]),
+        };
+        run.releases.insert(
+            "frozen".into(),
+            Release {
+                candidate: revision.clone(),
+                works: BTreeMap::from([("work-1".into(), revision.clone())]),
+                checkpoints: vec![checkpoint],
+                superseded_by: None,
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let frozen_before = planner_workflow::load(shared, SID)
+        .unwrap()
+        .unwrap()
+        .releases;
+    let error = reopen(
+        "frozen-release",
+        correction.clone(),
+        revision.clone(),
+        evidence.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("cannot rewrite finished work or a frozen release"),
+        "{error}"
+    );
+    let frozen_after = planner_workflow::load(shared, SID).unwrap().unwrap();
+    assert_eq!(frozen_after.works["work-1"].status, WorkStatus::Watching);
+    assert_eq!(frozen_after.releases, frozen_before);
+    assert_eq!(
+        frozen_after.works["work-1"]
+            .artifact
+            .as_ref()
+            .unwrap()
+            .integration_requirements["review-listen-web"],
+        "signed-in web listen still owed"
+    );
+
+    planner_workflow::mutate(shared, SID, |run| {
+        run.releases.get_mut("frozen").unwrap().superseded_by = Some("later-round".into());
+        Ok(())
+    })
+    .unwrap();
+    let historical = planner_workflow::load(shared, SID)
+        .unwrap()
+        .unwrap()
+        .releases;
+    reopen(
+        "runnable-scope",
+        correction,
+        revision.clone(),
+        evidence.clone(),
+    )
+    .await
+    .unwrap();
+
+    let run = planner_workflow::load(shared, SID).unwrap().unwrap();
+    let reopened = &run.works["work-1"];
+    assert_eq!(reopened.status, WorkStatus::Admitted);
+    assert_eq!(reopened.spec.scope, "add the signed-in web listen check");
+    assert!(reopened.attempt.is_none());
+    assert_eq!(reopened.artifact.as_ref().unwrap().revision, revision);
+    assert_eq!(
+        reopened.artifact.as_ref().unwrap().integration_requirements["review-listen-web"],
+        "signed-in web listen still owed"
+    );
+    assert!(reopened.review.as_ref().unwrap().accepted);
+    assert_eq!(reopened.review.as_ref().unwrap().revision, revision);
+    assert_eq!(reopened.finish.as_ref().unwrap().revision, revision);
+    assert_eq!(reopened.reconciliation.prior_completions.len(), 1);
+    assert_eq!(
+        reopened.reconciliation.prior_completions[0].status,
+        WorkStatus::Watching
+    );
+    assert_eq!(
+        reopened.reconciliation.prior_completions[0]
+            .artifact
+            .as_ref()
+            .unwrap()
+            .revision,
+        revision
+    );
+    assert_eq!(reopened.reconciliation.evidence, evidence);
+    assert_eq!(run.releases, historical);
+    assert_eq!(run.releases["frozen"].checkpoints[0].revision, revision);
+    assert_eq!(run.releases["frozen"].works["work-1"], revision);
+
+    let error = planner_workflow::operate(
+        shared,
+        SID,
+        None,
+        Operation::Admit {
+            key: "duplicate-after-reopen".into(),
+            work: {
+                let mut duplicate = work("review-mode-again");
+                duplicate.completion_contract_version = Some(2);
+                duplicate
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("already has work identity work-1"),
+        "{error}"
+    );
+
+    let (resumed, _, _, instructions) = planner_workflow::begin_work(shared, SID, "work-1")
+        .await
+        .unwrap();
+    assert!(instructions.contains("[kory planner role: implement-work]"));
+    assert!(instructions.contains("add the signed-in web listen check"));
+    assert!(!instructions.contains("[kory planner role: finish-work]"));
+    let resumed_work = &planner_workflow::load(shared, SID).unwrap().unwrap().works["work-1"];
+    assert_eq!(resumed_work.status, WorkStatus::Running);
+    assert_eq!(
+        resumed_work.attempt.as_ref().unwrap().id,
+        resumed.attempt_id
+    );
+    assert_eq!(
+        resumed_work
+            .artifact
+            .as_ref()
+            .unwrap()
+            .integration_requirements["review-listen-web"],
+        "signed-in web listen still owed"
+    );
+}
+
 #[test]
 fn v2_admission_refuses_a_second_work_id_for_the_same_plan_and_external_guide() {
     let fixture = fixture(|_| {});
