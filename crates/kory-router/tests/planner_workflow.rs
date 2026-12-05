@@ -11364,7 +11364,13 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     planner_workflow::attempt_ended(shared, SID, &identity, None, "finished".into(), false)
         .unwrap();
     planner_workflow::mutate(shared, SID, |run| {
-        let artifact = run.works["work-1"].artifact.as_mut().unwrap();
+        let artifact = run
+            .works
+            .get_mut("work-1")
+            .unwrap()
+            .artifact
+            .as_mut()
+            .unwrap();
         artifact.integration_requirements.insert(
             "review-listen-web".into(),
             "signed-in web listen still owed".into(),
@@ -11480,7 +11486,13 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     );
 
     planner_workflow::mutate(shared, SID, |run| {
-        run.works["work-1"].attempt.as_mut().unwrap().ended = false;
+        run.works
+            .get_mut("work-1")
+            .unwrap()
+            .attempt
+            .as_mut()
+            .unwrap()
+            .ended = false;
         Ok(())
     })
     .unwrap();
@@ -11494,7 +11506,13 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     .unwrap_err();
     assert!(error.contains("owning attempt to stop first"), "{error}");
     planner_workflow::mutate(shared, SID, |run| {
-        run.works["work-1"].attempt.as_mut().unwrap().ended = true;
+        run.works
+            .get_mut("work-1")
+            .unwrap()
+            .attempt
+            .as_mut()
+            .unwrap()
+            .ended = true;
         let checkpoint = Checkpoint {
             stage: Stage::StagingPassed,
             revision: revision.clone(),
