@@ -157,6 +157,11 @@ pub struct ToolChainSummary {
 /// executed externally; the agent loop must skip redispatch.
 pub const TOOL_META_EXTERNAL_DISPATCH_KEY: &str = "goose.external_dispatch";
 
+/// On a tool response's metadata: the title an ACP agent gave the call after announcing it.
+pub const TOOL_RESPONSE_TITLE_KEY: &str = "goose.acp.title";
+/// On a tool response's metadata: the input an ACP agent sent after announcing the call.
+pub const TOOL_RESPONSE_RAW_INPUT_KEY: &str = "goose.acp.rawInput";
+
 /// Key under `ToolRequest.tool_meta` storing the LLM-generated short title
 /// for this tool call. Used to make the title survive session reload.
 pub const TOOL_META_TITLE_KEY: &str = "goose.toolSummary.title";

@@ -54,7 +54,6 @@ impl LiveGroup {
         let line = render_group_line_with_intent(
             self.kind,
             &self.items,
-            None,
             terminal_width(),
             self.intent.as_deref(),
         );
@@ -314,11 +313,13 @@ fn emit_tool_group_item(
     id: &str,
     kind: super::history_groups::GroupKind,
     detail: String,
+    description: Option<String>,
     initial_status: super::tool_calls::CallStatus,
 ) {
     set_reply_open(false);
     let narration = NARRATION.with(|narration| std::mem::take(&mut *narration.borrow_mut()));
     let item = super::history_groups::GroupItem {
+        description,
         id: id.to_string(),
         detail,
         status: initial_status,
@@ -358,6 +359,97 @@ fn emit_tool_group_item(
     let mark = super::child_sessions::tool_call_mark(id);
     outln!("{mark}{}", group.line());
     LIVE_GROUP.with(|g| *g.borrow_mut() = Some(group));
+}
+
+/// A call an ACP agent announced, kept until its response so a later `tool_call_update` can
+/// say what it really is. Agents such as claude-agent-acp announce `Terminal` with no input
+/// and send the command and its description afterwards.
+#[derive(Default)]
+struct AnnouncedCall {
+    /// The request as rendered; `None` while only an update has arrived.
+    request: Option<(Option<String>, String)>,
+    arguments: Option<JsonObject>,
+}
+
+const ANNOUNCED_CALLS_KEPT: usize = 512;
+
+thread_local! {
+    static ANNOUNCED_CALLS: RefCell<HashMap<String, AnnouncedCall>> = RefCell::new(HashMap::new());
+}
+
+/// The arguments an ACP agent settled on for a call after announcing it, from the metadata of
+/// the call's response or the params of a `_goose/tool_call_update` notification.
+pub(super) fn settled_arguments(details: &serde_json::Map<String, Value>) -> Option<JsonObject> {
+    details
+        .get(goose::conversation::message::TOOL_RESPONSE_RAW_INPUT_KEY)
+        .and_then(Value::as_object)
+        .filter(|arguments| !arguments.is_empty())
+        .cloned()
+}
+
+/// An agent revised a call it already announced: the line showing it says the new details.
+pub fn apply_tool_call_update(params: &Value) {
+    let (Some(id), Some(arguments)) = (
+        params.get("toolCallId").and_then(Value::as_str),
+        params.as_object().and_then(settled_arguments),
+    ) else {
+        return;
+    };
+    revise_announced_call(id, arguments);
+}
+
+fn revise_announced_call(id: &str, arguments: JsonObject) {
+    let request = ANNOUNCED_CALLS.with(|calls| {
+        let mut calls = calls.borrow_mut();
+        if calls.len() >= ANNOUNCED_CALLS_KEPT && !calls.contains_key(id) {
+            calls.clear();
+        }
+        let call = calls.entry(id.to_string()).or_default();
+        if call.arguments.as_ref() == Some(&arguments) {
+            return None;
+        }
+        call.arguments = Some(arguments.clone());
+        call.request.clone()
+    });
+    let Some((acp_kind, name)) = request else {
+        return;
+    };
+    let call = CallToolRequestParams::new(name).with_arguments(arguments);
+    let Some((kind, detail, description)) = classify_call(acp_kind.as_deref(), &call, false) else {
+        return;
+    };
+    let updated = LIVE_GROUP.with(|g| {
+        let mut borrow = g.borrow_mut();
+        let existing = borrow.as_mut().filter(|group| group.kind == kind)?;
+        let found = existing.items.iter_mut().find(|i| i.id == id)?;
+        if found.detail == detail && found.description == description {
+            return None;
+        }
+        found.detail = detail;
+        found.description = description;
+        Some(existing.clone())
+    });
+    if let Some(group) = updated {
+        redraw_group_in_place(&group);
+    }
+}
+
+fn classify_call(
+    acp_kind: Option<&str>,
+    call: &CallToolRequestParams,
+    debug: bool,
+) -> Option<(super::history_groups::GroupKind, String, Option<String>)> {
+    let summary = tool_call_summary(call, debug)?;
+    let (kind, detail) = super::history_groups::classify_tool_call(
+        acp_kind,
+        call.name.as_ref(),
+        call.arguments.as_ref(),
+        &summary,
+    );
+    let description = (kind == super::history_groups::GroupKind::Command)
+        .then(|| super::history_groups::call_description(call.arguments.as_ref()))
+        .flatten();
+    Some((kind, detail, description))
 }
 
 fn update_live_group_status(id: &str, status: super::tool_calls::CallStatus) {
@@ -1160,7 +1252,6 @@ fn should_show_thinking() -> bool {
 #[derive(Default)]
 pub struct ThinkingBlock {
     open: bool,
-    started_at: Option<std::time::Instant>,
     last_paint: Option<std::time::Instant>,
     width: Option<usize>,
     raw_text: String,
@@ -1184,7 +1275,6 @@ impl ThinkingBlock {
                 outln!();
             }
             self.capture_offset = current_capture_offset();
-            self.started_at = Some(std::time::Instant::now());
             self.open = true;
         }
         if !is_capturing()
@@ -1194,6 +1284,7 @@ impl ThinkingBlock {
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
         {
             let items = [super::history_groups::GroupItem {
+                description: None,
                 id: "thought-live".to_string(),
                 detail: self.raw_text.clone(),
                 status: super::tool_calls::CallStatus::Running,
@@ -1202,7 +1293,6 @@ impl ThinkingBlock {
             let line = super::history_groups::render_group_line(
                 super::history_groups::GroupKind::Thinking,
                 &items,
-                None,
                 self.width,
             );
             if !self.live_drawn {
@@ -1218,9 +1308,9 @@ impl ThinkingBlock {
     /// Ends the thinking block with its final collapsed summary line.
     pub fn close(&mut self) {
         if self.open && !self.raw_text.trim().is_empty() {
-            let elapsed = self.started_at.map(|s| s.elapsed());
             let id = super::history_groups::thought_hash_id(&self.raw_text);
             let items = [super::history_groups::GroupItem {
+                description: None,
                 id: id.clone(),
                 detail: self.raw_text.clone(),
                 status: super::tool_calls::CallStatus::Done,
@@ -1230,7 +1320,6 @@ impl ThinkingBlock {
             let line = super::history_groups::render_group_line(
                 super::history_groups::GroupKind::Thinking,
                 &items,
-                elapsed,
                 width,
             );
             if is_capturing() {
@@ -1290,24 +1379,29 @@ fn render_thinking_streaming(
 fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
     match &req.tool_call {
         Ok(call) => {
-            let Some(summary) = tool_call_summary(call, debug) else {
-                return;
-            };
             let acp_kind = req
                 .tool_meta
                 .as_ref()
                 .and_then(|meta| meta.get("goose.acp.kind"))
                 .and_then(Value::as_str);
-            let (kind, detail) = super::history_groups::classify_tool_call(
-                acp_kind,
-                call.name.as_ref(),
-                call.arguments.as_ref(),
-                &summary,
-            );
+            // An update that outran the request already says what the call is.
+            let revised = ANNOUNCED_CALLS.with(|calls| {
+                let kind = acp_kind?;
+                let mut calls = calls.borrow_mut();
+                let announced = calls.entry(req.id.clone()).or_default();
+                announced.request = Some((Some(kind.to_string()), call.name.to_string()));
+                announced.arguments.clone()
+            });
+            let revised = revised.map(|arguments| call.clone().with_arguments(arguments));
+            let call = revised.as_ref().unwrap_or(call);
+            let Some((kind, detail, description)) = classify_call(acp_kind, call, debug) else {
+                return;
+            };
             emit_tool_group_item(
                 &req.id,
                 kind,
                 detail,
+                description,
                 super::tool_calls::CallStatus::Running,
             );
             if debug {
@@ -1354,7 +1448,7 @@ pub(super) fn tool_call_summary(call: &CallToolRequestParams, debug: bool) -> Op
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
             match count {
-                0 => tool_display_name(name),
+                0 => tool_display_name(name, call.arguments.as_ref()),
                 1 => "execute 1 tool call".to_string(),
                 n => format!("execute {n} tool calls"),
             }
@@ -1365,7 +1459,7 @@ pub(super) fn tool_call_summary(call: &CallToolRequestParams, debug: bool) -> Op
                 .or_else(|| arg("instructions"))
                 .map(first_line),
         ),
-        _ => tool_display_name(name),
+        _ => tool_display_name(name, call.arguments.as_ref()),
     };
     Some(sanitize_terminal_line(&summary))
 }
@@ -1374,7 +1468,7 @@ fn first_line(text: &str) -> String {
     text.trim().lines().next().unwrap_or_default().to_string()
 }
 
-fn router_mcp_tool_label(name: &str) -> Option<String> {
+fn router_mcp_tool_label(name: &str, arguments: Option<&JsonObject>) -> Option<String> {
     let trimmed = name.strip_prefix("Tool: ").unwrap_or(name);
     let trimmed = trimmed.strip_suffix(" mcp").unwrap_or(trimmed);
     let (server, tool) = trimmed
@@ -1393,24 +1487,135 @@ fn router_mcp_tool_label(name: &str) -> Option<String> {
     ) {
         return None;
     }
+    let arg = |key: &str| {
+        arguments
+            .and_then(|arguments| arguments.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let delegates = || {
+        let ids = arguments?.get("delegate_ids")?.as_array()?;
+        let first = ids.first()?.as_str()?;
+        Some(match ids.len() {
+            1 => first.to_string(),
+            n => format!("{first} +{} more", n - 1),
+        })
+    };
+    let about = |action: &str, subject: Option<String>| match subject {
+        Some(subject) => format!("{action} {subject}"),
+        None => action.to_string(),
+    };
     let action = match tool {
-        "planner_workflow" => "planning".to_string(),
-        "delegate_task" => "delegating".to_string(),
-        "delegate_followup" => "follow-up".to_string(),
-        "delegate_await" => "awaiting".to_string(),
-        "delegate_result" => "result".to_string(),
-        "delegate_close" => "closing".to_string(),
-        "background_start" => "background".to_string(),
+        "planner_workflow" => planner_workflow_label(arguments),
+        "delegate_task" => match (arg("work_id"), arg("task")) {
+            (Some(work), _) => format!("delegating work for {work}"),
+            (None, Some(task)) => format!("delegating: {}", clip(&first_line(task), 60)),
+            (None, None) => "delegating".to_string(),
+        },
+        "delegate_followup" => about("follow-up to", arg("delegate_id").map(str::to_string)),
+        "delegate_await" => about(
+            "awaiting",
+            delegates().or_else(|| arg("delegate_id").map(str::to_string)),
+        ),
+        "delegate_result" => about("result of", arg("delegate_id").map(str::to_string)),
+        "delegate_close" => about("closing", arg("delegate_id").map(str::to_string)),
+        "background_start" => {
+            // `/bin/sh -c "<script>"`: the script is what runs.
+            let script = arguments
+                .and_then(|arguments| arguments.get("args"))
+                .and_then(Value::as_array)
+                .and_then(|args| args.last())
+                .and_then(Value::as_str)
+                .or(arg("command"));
+            match script {
+                Some(script) => format!(
+                    "background `{}`",
+                    super::history_groups::command_label(script)
+                ),
+                None => "background".to_string(),
+            }
+        }
         "worker_whoami" => "whoami".to_string(),
         "worker_handoff" => "handoff".to_string(),
         other => other.replace('_', " "),
     };
-    Some(format!("kory · {action} → mcp"))
+    Some(sanitize_terminal_line(&format!("kory · {action} → mcp")))
+}
+
+/// What a `planner_workflow` call does and to which work: `checking status of DEV-SPEEDUP`.
+fn planner_workflow_label(arguments: Option<&JsonObject>) -> String {
+    let get = |key: &str| {
+        arguments
+            .and_then(|arguments| arguments.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let Some(action) = get("action") else {
+        return "planning".to_string();
+    };
+    let work = get("work_id").or_else(|| {
+        arguments?
+            .get("work")?
+            .get("work_id")
+            .and_then(Value::as_str)
+    });
+    // A wake names what woke the parent ahead of its own id: `<work or source>:<uuid>`.
+    let wake = get("wake_id").map(|wake| {
+        wake.split(':')
+            .filter(|part| !is_uuid(part))
+            .collect::<Vec<_>>()
+            .join(":")
+    });
+    let (doing, subject) = match action {
+        "status" => ("checking status of", work.or(Some("the plan"))),
+        "audit-findings" => ("reading audit findings", None),
+        "admit" => ("admitting work", work),
+        "reconcile" => ("reconciling", work),
+        "retire" => ("retiring", work),
+        "artifact" => ("recording the artifact of", work),
+        "review" => ("reviewing", work),
+        "finished" => ("reporting finished", work),
+        "finalize" => ("finalizing", work),
+        "integrate" => ("integrating", work),
+        "release" => ("recording a release checkpoint", get("release_id")),
+        "disposition" => ("recording the disposition of", work),
+        "acknowledge-input" => ("acknowledging input for", get("owner").or(work)),
+        "acknowledge-wake" => (
+            "acknowledging the wake from",
+            wake.as_deref().filter(|wake| !wake.is_empty()),
+        ),
+        "hold" => ("holding", work),
+        "complete" => ("completing the run", None),
+        "record-continuation" => ("saving the resume point", None),
+        other => (other, work),
+    };
+    let doing = match (doing, subject) {
+        // The subject is still to come in a later update of the call's input.
+        (doing, None) => doing
+            .trim_end_matches(" of")
+            .trim_end_matches(" for")
+            .trim_end_matches(" from")
+            .to_string(),
+        (doing, Some(subject)) => format!("{doing} {subject}"),
+    };
+    format!("planning: {doing}")
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && text.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+}
+
+fn clip(text: &str, max: usize) -> String {
+    console::truncate_str(text, max, "…").into_owned()
 }
 
 /// `tool extension` for an extension's tool, else the name (an ACP agent's call title).
-fn tool_display_name(name: &str) -> String {
-    if let Some(label) = router_mcp_tool_label(name) {
+fn tool_display_name(name: &str, arguments: Option<&JsonObject>) -> String {
+    if let Some(label) = router_mcp_tool_label(name, arguments) {
         return label;
     }
     let parts = ToolNameParts::from(name);
@@ -1429,11 +1634,12 @@ fn tool_display_name(name: &str) -> String {
 pub(super) fn tool_call_line(summary: &str, width: Option<usize>) -> String {
     let (kind, detail) = super::history_groups::classify_tool_call(None, summary, None, summary);
     let items = [super::history_groups::GroupItem {
+        description: None,
         id: String::new(),
         detail,
         status: super::tool_calls::CallStatus::Done,
     }];
-    let rendered = super::history_groups::render_group_line(kind, &items, None, width);
+    let rendered = super::history_groups::render_group_line(kind, &items, width);
     console::strip_ansi_codes(&rendered).into_owned()
 }
 
@@ -1494,11 +1700,12 @@ fn print_marked_tool_call_line(summary: &str, id: Option<&str>) {
         .unwrap_or_default();
     let (kind, detail) = super::history_groups::classify_tool_call(None, summary, None, summary);
     let items = [super::history_groups::GroupItem {
+        description: None,
         id: id.unwrap_or_default().to_string(),
         detail,
         status: super::tool_calls::CallStatus::Done,
     }];
-    let line = super::history_groups::render_group_line(kind, &items, None, terminal_width());
+    let line = super::history_groups::render_group_line(kind, &items, terminal_width());
     outln!("{mark}{line}");
 }
 
@@ -1613,6 +1820,7 @@ fn print_external_message(message: &super::router_notices::ExternalMessage, noti
     }
     let mark = super::child_sessions::tool_call_mark(notice_id);
     let items = [super::history_groups::GroupItem {
+        description: None,
         id: message.sender.clone(),
         detail: message.body.clone(),
         status: super::tool_calls::CallStatus::Done,
@@ -1620,7 +1828,6 @@ fn print_external_message(message: &super::router_notices::ExternalMessage, noti
     let line = super::history_groups::render_group_line(
         super::history_groups::GroupKind::ExternalMessage,
         &items,
-        None,
         terminal_width(),
     );
     outln!("{mark}{line}");
@@ -1675,6 +1882,10 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
         Ok(_) => super::tool_calls::CallStatus::Done,
         Err(_) => super::tool_calls::CallStatus::Failed,
     };
+    if let Some(arguments) = resp.metadata.as_ref().and_then(settled_arguments) {
+        revise_announced_call(&resp.id, arguments);
+    }
+    ANNOUNCED_CALLS.with(|calls| calls.borrow_mut().remove(&resp.id));
     update_live_group_status(&resp.id, status);
     // Output stays out of the transcript unless asked for; the detail view has all of it.
     if !debug && !get_show_full_tool_output() && std::io::stdout().is_terminal() {
@@ -3197,6 +3408,15 @@ mod tests {
         Message::assistant().with_tool_request(id, Ok(tool_call("Terminal", Value::Null)))
     }
 
+    fn acp_terminal_request(id: &str) -> Message {
+        Message::assistant().with_tool_request_with_metadata(
+            id,
+            Ok(tool_call("Terminal", Value::Null)),
+            None,
+            Some(serde_json::json!({"goose.acp.kind": "execute"})),
+        )
+    }
+
     fn stream(messages: &[Message]) -> String {
         let printed = capture_output(|| {
             let mut buffer = MarkdownBuffer::new();
@@ -3236,16 +3456,16 @@ mod tests {
         );
         assert_eq!(
             console::strip_ansi_codes(&printed),
-            "🤔 Thought (Checking the build. Then the tests.)\n"
+            "🤔 Checking the build. Then the tests.\n"
         );
     }
 
     #[test]
-    fn thinking_truncates_with_balanced_parenthesis_at_terminal_width() {
+    fn thinking_truncates_at_terminal_width() {
         let printed = thinking_output(&["one two three four five six seven"], Some(30));
         let plain = console::strip_ansi_codes(&printed);
-        assert!(plain.starts_with("🤔 Thought ("), "{plain:?}");
-        assert!(plain.trim_end().ends_with("…)"), "{plain:?}");
+        assert!(plain.starts_with("🤔 one two"), "{plain:?}");
+        assert!(plain.trim_end().ends_with('…'), "{plain:?}");
         assert!(measure_text_width(plain.trim_end()) <= 29, "{plain:?}");
     }
 
@@ -3255,13 +3475,12 @@ mod tests {
     }
 
     #[test]
-    fn closed_thinking_is_white_with_a_dim_preview() {
+    fn closed_thinking_is_its_text_in_white() {
         console::set_colors_enabled(true);
         let printed = thinking_output(&["first line\n\nsecond line"], None);
         console::set_colors_enabled(false);
-        assert!(printed.contains("\u{1b}[38;5;15mThought"), "{printed:?}");
         assert!(
-            printed.contains("\u{1b}[2m(first line second line)"),
+            printed.contains("\u{1b}[38;5;15mfirst line second line"),
             "{printed:?}"
         );
     }
@@ -3290,7 +3509,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 First paragraph.\n\nSecond paragraph.\n🌱 Done. 🖥️  Second paragraph (`Terminal`) [T]\n"
+            "🌱 First paragraph.\n\nSecond paragraph.\n🌱 Done. 💻 Second paragraph (`Terminal`) [T]\n"
         );
     }
 
@@ -3310,7 +3529,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 The shorthand test passes.\nI'll add a regression test. 🖥️  Ran 2 commands (`grep` and `aws s3`) [T]\n"
+            "🌱 The shorthand test passes.\nI'll add a regression test. 💻 Ran 2 commands (`grep` and `aws s3`) [T]\n"
         );
     }
 
@@ -3325,7 +3544,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n🖥️  Ran 2 commands (`Terminal`) [T]\n"
+            "🌱 Now retrying the chord-spelling warm-up, which the memory guard deferred.\n💻 Ran 2 commands (`Terminal`) [T]\n"
         );
     }
 
@@ -3335,11 +3554,110 @@ mod tests {
             Message::assistant().with_text("Done.\n"),
             terminal_request("t1"),
         ]);
-        assert_eq!(printed, "🌱 Done.\n🖥️  Done (`Terminal`) [T]\n");
+        assert_eq!(printed, "🌱 Done.\n💻 Done (`Terminal`) [T]\n");
         let continued = capture_output_after(false, || print_tool_call_line("Edit main.rs"));
         assert_eq!(
             console::strip_ansi_codes(&continued),
-            "\n✏️ Edited 1 file (main.rs)\n"
+            "\n📝 Edited 1 file (main.rs)\n"
+        );
+    }
+
+    #[test]
+    fn a_call_revised_after_it_was_announced_says_what_it_does() {
+        let revised = |messages: &[Message]| {
+            let printed = capture_output(|| {
+                let mut buffer = MarkdownBuffer::new();
+                let mut thinking = ThinkingBlock::default();
+                for message in messages {
+                    render_message_streaming(message, &mut buffer, &mut thinking, false);
+                }
+                apply_tool_call_update(&serde_json::json!({
+                    "toolCallId": "t1",
+                    goose::conversation::message::TOOL_RESPONSE_RAW_INPUT_KEY: {
+                        "command": "./scripts/reindex.sh --all",
+                        "description": "Rebuild the search index.",
+                    },
+                }));
+            });
+            console::strip_ansi_codes(&printed).into_owned()
+        };
+        let live = revised(&[acp_terminal_request("t1")]);
+        assert!(
+            live.contains("💻 Rebuild the search index (`reindex.sh`)"),
+            "{live:?}"
+        );
+    }
+
+    #[test]
+    fn a_response_carrying_the_final_input_names_the_call() {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            goose::conversation::message::TOOL_RESPONSE_RAW_INPUT_KEY.to_string(),
+            serde_json::json!({"command": "cargo test -p goose", "description": "Run the core tests"}),
+        );
+        let mut response = Message::user();
+        response.add_tool_response_with_metadata(
+            "t1",
+            Ok(rmcp::model::CallToolResult::success(vec![])),
+            Some(&details),
+        );
+        let printed = stream(&[acp_terminal_request("t1"), response]);
+        assert!(
+            printed.contains("💻 Run the core tests (`cargo test`)"),
+            "{printed:?}"
+        );
+    }
+
+    #[test]
+    fn router_tool_calls_say_which_work_they_are_for() {
+        let label = |tool: &str, arguments: Value| {
+            router_mcp_tool_label(
+                &format!("mcp__router-delegate__{tool}"),
+                arguments.as_object(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            label(
+                "planner_workflow",
+                serde_json::json!({"action": "status", "work_id": "DEV-SPEEDUP"})
+            ),
+            "kory · planning: checking status of DEV-SPEEDUP → mcp"
+        );
+        assert_eq!(
+            label(
+                "planner_workflow",
+                serde_json::json!({
+                    "action": "acknowledge-wake",
+                    "wake_id": "DEV-SPEEDUP:0b8f6a52-3c1d-4e7f-9a2b-5d6c7e8f9a0b"
+                })
+            ),
+            "kory · planning: acknowledging the wake from DEV-SPEEDUP → mcp"
+        );
+        assert_eq!(
+            label(
+                "delegate_task",
+                serde_json::json!({"work_id": "DEV-SPEEDUP", "task": "long brief"})
+            ),
+            "kory · delegating work for DEV-SPEEDUP → mcp"
+        );
+        assert_eq!(
+            label(
+                "delegate_task",
+                serde_json::json!({"task": "Audit the flaky tests\nmore"})
+            ),
+            "kory · delegating: Audit the flaky tests → mcp"
+        );
+        assert_eq!(
+            label(
+                "delegate_await",
+                serde_json::json!({"delegate_ids": ["d-1", "d-2", "d-3"]})
+            ),
+            "kory · awaiting d-1 +2 more → mcp"
+        );
+        assert_eq!(
+            label("planner_workflow", Value::Null),
+            "kory · planning → mcp"
         );
     }
 
@@ -3354,7 +3672,7 @@ mod tests {
         ]);
         assert_eq!(
             printed,
-            "🖥️  Ran 1 command (`Terminal`) [T]\n🔀 kory · Feature → opus\n🌱 On it."
+            "💻 Ran 1 command (`Terminal`) [T]\n🔀 kory · implementing · Feature → opus\n🌱 On it."
         );
     }
 
@@ -3452,7 +3770,7 @@ mod tests {
         });
         let plain = console::strip_ansi_codes(&printed);
         assert!(
-            plain.starts_with("🖥️  Ran tests (`cargo test`) [") && plain.ends_with("s]\n"),
+            plain.starts_with("💻 Ran tests (`cargo test`) [") && plain.ends_with("s]\n"),
             "{plain:?}"
         );
     }
@@ -3507,7 +3825,7 @@ mod tests {
         assert!(line.starts_with("🔀 kory"));
         assert_eq!(
             tool_call_line("Terminal", None),
-            "🖥️  Ran 1 command (`Terminal`)"
+            "💻 Ran 1 command (`Terminal`)"
         );
     }
 

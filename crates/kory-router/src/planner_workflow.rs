@@ -2195,6 +2195,31 @@ async fn operate_once(
                 existing.status,
                 WorkStatus::Finished | WorkStatus::Integrated
             );
+            // A verified proof wait is finished custody parked on Watching. Reopen
+            // that same identity when the guide still has implementation work.
+            // Watching alone stays refused (Chordzy 2026-12-05:
+            // review-mode-followup-20261124 was restored at its accepted head and
+            // both reconcile and a second admission were refused). The accepted
+            // artifact, its release proofs and every release checkpoint stay put.
+            let verified_proof_wait = existing.status == WorkStatus::Watching
+                && existing
+                    .finish
+                    .as_ref()
+                    .is_some_and(|finish| finished_revision(&existing, &finish.revision));
+            let proof_wait_reopen = verified_proof_wait
+                && work.external_id == existing.spec.external_id
+                && work.plan_id == existing.spec.plan_id
+                && work.scope != existing.spec.scope
+                && existing
+                    .attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.ended)
+                && existing
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.revision == source_revision)
+                && !evidence.is_empty()
+                && evidence.iter().all(|item| valid_evidence(item));
             // The trusted allocator's existing lease is the other authority on
             // a contract: an unfinished work may be restated under the version
             // that lease holds (Chordzy 2026-11-21: session-insert-deadlock and
@@ -2265,17 +2290,21 @@ async fn operate_once(
                 .filter(|(_, active, stage, _, _)| *active && *stage == Stage::ProductionPassed)
                 .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
                 .collect();
-            let historical_custody = !terminal_correction && !memberships.is_empty();
+            let historical_custody =
+                !terminal_correction && !proof_wait_reopen && !memberships.is_empty();
+            let frozen_release = memberships
+                .iter()
+                .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
             if !terminal_correction
-                && (matches!(
-                    existing.status,
-                    WorkStatus::Finished
-                        | WorkStatus::Integrated
-                        | WorkStatus::Watching
-                        | WorkStatus::Retired
-                ) || memberships
-                    .iter()
-                    .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed))
+                && (frozen_release
+                    || (!proof_wait_reopen
+                        && matches!(
+                            existing.status,
+                            WorkStatus::Finished
+                                | WorkStatus::Integrated
+                                | WorkStatus::Watching
+                                | WorkStatus::Retired
+                        )))
             {
                 return Err("reconcile cannot rewrite finished work or a frozen release; use its owning repair".into());
             }
@@ -2441,7 +2470,7 @@ async fn operate_once(
                     .as_ref()
                     .is_some_and(|a| a.revision != source_revision);
             let current = run.works.get_mut(&work.work_id).unwrap();
-            if terminal_correction {
+            if terminal_correction || proof_wait_reopen {
                 current
                     .reconciliation
                     .prior_completions
@@ -2471,7 +2500,7 @@ async fn operate_once(
             current.handoff = None;
             current.reason = None;
             current.paused = false;
-            if changed {
+            if changed && !proof_wait_reopen {
                 current.artifact = None;
                 current.review = None;
                 current.finish = None;
@@ -2479,7 +2508,12 @@ async fn operate_once(
                     current.integration = None;
                 }
             }
-            current.status = if current.review.as_ref().is_some_and(|r| r.accepted) {
+            // The preserved acceptance would otherwise resume as finish-work.
+            // The reopened guide still has implementation, so the same identity
+            // continues as an implementer and keeps the accepted proofs.
+            current.status = if proof_wait_reopen {
+                WorkStatus::Admitted
+            } else if current.review.as_ref().is_some_and(|r| r.accepted) {
                 WorkStatus::Accepted
             } else {
                 WorkStatus::Admitted

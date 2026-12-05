@@ -116,7 +116,7 @@ pub struct Runtime {
     prepared: Option<Prepared>,
     pub(crate) cutting_over: bool,
     /// The backstop is cancelling the parent's running turn so the cutover can start.
-    interrupting: bool,
+    pub(crate) interrupting: bool,
     pub(crate) preemption: Option<crate::planner_preempt::Preemption>,
     retry_at: Option<Instant>,
     dirty: bool,

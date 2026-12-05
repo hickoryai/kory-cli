@@ -17369,6 +17369,14 @@ async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // Let the primary prompt's 250 ms cancellation poll run while the
+            // adapter is still holding its reply.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                shared
+                    .with_session(&sid, |s| s.prompt_activity > 0)
+                    .unwrap()
+            );
             let text = planner_workflow::operate(
                 &shared,
                 &sid,
