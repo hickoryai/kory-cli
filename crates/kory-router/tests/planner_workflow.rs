@@ -6692,6 +6692,15 @@ async fn targeted_status_keeps_worker_visibility_and_reports_outstanding_integra
     for n in 3..=40 {
         admit(shared, work(&format!("work-{n}")));
     }
+    planner_workflow::mutate(shared, SID, |run| {
+        for work in run.works.values_mut() {
+            let mut prior = work.spec.clone();
+            prior.scope = "historical assignment ".repeat(5_000);
+            work.reconciliation.prior_specs.push(prior);
+        }
+        Ok(())
+    })
+    .unwrap();
     let expected: std::collections::BTreeSet<_> = (1..=40).map(|n| format!("work-{n}")).collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut offset = 0;
@@ -6706,6 +6715,21 @@ async fn targeted_status_keeps_worker_visibility_and_reports_outstanding_integra
                 .unwrap(),
         )
         .unwrap();
+        assert!(
+            page.to_string().len() < 13_000,
+            "census must fit the tool-result allowance despite accumulated work history"
+        );
+        assert_eq!(page["matched_works"], expected.len());
+        let run = planner_workflow::load(shared, SID).unwrap().unwrap();
+        let persisted = planner_workflow::persisted_work_census(
+            run.revision,
+            serde_json::to_value(&run).unwrap(),
+            offset as usize,
+        )
+        .unwrap();
+        assert_eq!(persisted["works"], page["works"]);
+        assert_eq!(persisted["membership"], page["membership"]);
+        assert_eq!(persisted["owner"], serde_json::to_value(run.owner).unwrap());
         for field in ["inputs", "wakes", "capacity", "releases", "checkpoint"] {
             assert!(
                 page.get(field).is_none(),
@@ -6740,6 +6764,24 @@ async fn targeted_status_keeps_worker_visibility_and_reports_outstanding_integra
     assert_eq!(restricted["matched_works"], 1);
     assert_eq!(restricted["works"][0]["work_id"], "work-2");
     assert!(restricted["next_offset"].is_null());
+    assert!(restricted.to_string().len() < 13_000);
+    let run = planner_workflow::load(shared, SID).unwrap().unwrap();
+    let denied = planner_workflow::work_census(&run, 0, Some("work-1"), Some("work-2")).unwrap();
+    assert_eq!(denied["matched_works"], 0);
+    assert!(denied["works"].as_array().unwrap().is_empty());
+    assert!(denied["next_offset"].is_null());
+    let exhausted = planner_workflow::work_census(&run, 40, None, None).unwrap();
+    assert!(exhausted["works"].as_array().unwrap().is_empty());
+    assert!(exhausted["next_offset"].is_null());
+    let mut long_ids = run.clone();
+    for work in long_ids.works.values_mut() {
+        work.child_id = "é".repeat(1_000);
+    }
+    let bounded = planner_workflow::work_census(&long_ids, 0, None, None).unwrap();
+    assert!(bounded["works"].as_array().unwrap().len() < 32);
+    assert!(bounded.to_string().len() < 13_000);
+    long_ids.works.get_mut("work-1").unwrap().child_id = "é".repeat(12_000);
+    assert!(planner_workflow::work_census(&long_ids, 0, None, None).is_err());
 }
 
 // ---------------------------------------------------------------------------

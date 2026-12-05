@@ -651,12 +651,23 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 delegation-r
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 transcript --session rtr-…
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-works --session rtr-… --min-revision 42 --work work-a work-b
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-operations --session rtr-… --min-revision 42
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-census --session rtr-… --offset 0
 ```
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live
 custody before using these records to change worktrees; historical runs remain
 readable and do not authorize recovery.
+
+`planner-census` enumerates compact work summaries through `next_offset: null`.
+It uses the same projection as `planner_workflow status` with `works_only: true`:
+no work specifications, accumulated reconciliation history, proofs or handoffs.
+Pages contain at most 32 rows and 12,000 bytes of rows; an oversized identity is
+an explicit error. `matched_works` counts visible work, and `membership` identifies
+the ordered work IDs across pages. Restart a census if membership changes.
+The CLI also reports current owner and run status from each page's snapshot and
+works without replacing a running owner. Use targeted full status or
+`planner-works --work` for the selected work's detailed records.
 
 Every command prints one JSON object with `version: 1`, `command`, and `data`.
 `parent-operations` reads the current planner revision, release/observation identities and states, and

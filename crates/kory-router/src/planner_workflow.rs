@@ -18,6 +18,71 @@ use crate::state::StateStore;
 
 pub const TOOL_NAME: &str = "planner_workflow";
 
+/// Inventory rows exclude accumulated handoffs, proofs and prior assignments. Those
+/// remain available through a targeted full status read. Even one reconciled work
+/// can otherwise exceed an adapter's entire tool-result allowance.
+pub fn work_census(
+    run: &PlannerRun,
+    offset: usize,
+    work_id: Option<&str>,
+    actor: Option<&str>,
+) -> Result<Value, String> {
+    let visible: Vec<_> = run
+        .works
+        .iter()
+        .filter(|(id, _)| {
+            work_id.is_none_or(|wanted| wanted == id.as_str())
+                && actor.is_none_or(|owned| owned == id.as_str())
+        })
+        .collect();
+    let membership = content_hash(
+        &serde_json::to_string(&visible.iter().map(|(id, _)| id).collect::<Vec<_>>())
+            .expect("work ids serialize"),
+    );
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    for (id, work) in visible.iter().skip(offset).take(32) {
+        let row = json!({"work_id":id, "plan_id":work.spec.plan_id, "status":work.status,
+            "child_id":work.child_id, "attempt":work.attempt, "paused":work.paused,
+            "revision":work.artifact.as_ref().map(|artifact| &artifact.revision),
+            "accepted":work.review.as_ref().map(|review| review.accepted),
+            "reconciliation_required":work.reconciliation.required,
+            "ready_at_ms":work.ready_at_ms});
+        let size = row.to_string().len();
+        if size > 12_000 {
+            return Err("planner census identity exceeds page allowance".into());
+        }
+        if !rows.is_empty() && bytes + size > 12_000 {
+            break;
+        }
+        bytes += size;
+        rows.push(row);
+    }
+    let next = offset.saturating_add(rows.len());
+    Ok(
+        json!({"revision":run.revision, "works":rows, "offset":offset,
+        "next_offset":(next < visible.len()).then_some(next),
+        "matched_works":visible.len(), "membership":membership}),
+    )
+}
+
+/// The installed CLI can read the same census while an older owner keeps its
+/// workers running. Ownership and membership come from the same durable snapshot.
+pub fn persisted_work_census(
+    revision: u64,
+    document: Value,
+    offset: usize,
+) -> Result<Value, String> {
+    let mut run: PlannerRun =
+        serde_json::from_value(document).map_err(|_| "invalid planner run")?;
+    run.revision = revision;
+    let mut page = work_census(&run, offset, None, None)?;
+    page["run_status"] = json!(run.status);
+    page["owner"] = json!(run.owner);
+    page["superseded_by"] = json!(run.superseded_by);
+    Ok(page)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannerRun {
     #[serde(skip)]
@@ -1962,6 +2027,15 @@ async fn operate_once(
         works_only,
     } = operation
     {
+        if works_only {
+            return serde_json::to_string(&work_census(
+                &run,
+                offset,
+                work_id.as_deref(),
+                actor.map(|a| a.work_id.as_str()),
+            )?)
+            .map_err(|e| e.to_string());
+        }
         let visible = |id: &str| {
             actor.is_none_or(|a| a.work_id == id)
                 && work_id.as_ref().is_none_or(|wanted| wanted == id)
@@ -1980,15 +2054,6 @@ async fn operate_once(
                 "unresolved":work.artifact.as_ref().map(|a| &a.unresolved),
                 "integration_requirements":work.artifact.as_ref().map(|a| &a.integration_requirements),"integration":work.integration,
                 "reason":work.reason.as_ref().map(|s| s.chars().take(500).collect::<String>())})).collect::<Vec<_>>();
-        if works_only {
-            let next = offset.saturating_add(works.len());
-            return serde_json::to_string(&json!({
-                "revision": run.revision, "works": works, "offset": offset,
-                "next_offset": (next < matched_works).then_some(next),
-                "matched_works": matched_works,
-            }))
-            .map_err(|e| e.to_string());
-        }
         let inputs = run.inputs.iter().filter(|(_, input)| actor.is_none_or(|a| input.owner.as_deref() == Some(&a.work_id))
                 && work_id.as_ref().is_none_or(|wanted| input.owner.as_ref() == Some(wanted)))
             .skip(offset).take(32).map(|(id, input)| json!({"input_id":id,"origin":input.origin,"replayed_from":input.replayed_from,"owner":input.owner,"acknowledged":input.acknowledged && crate::planner_input::withdrawal(&run, id).is_none(),"withdrawn":crate::planner_input::withdrawal(&run, id),
