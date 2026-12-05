@@ -17024,105 +17024,120 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
     let state = temp_state_file("parent-rerank-prewarm");
     let log = temp_log("parent-rerank-prewarm");
     let repo = planner_wire_repository();
-    run_test_shared(
+    let scores = repo.path().join("handoff-scores.yaml");
+    std::fs::write(&scores, "models:\n  - { id: astra, default_quality: 3.22 }\n  - { id: opus, default_quality: 2.81 }\n").unwrap();
+    let yaml = format!(
+        "{}\nscore_table: {}\n",
         parent_reranking_yaml(&state, &log, true, "auto"),
-        async |cx, _, shared| {
-            init(&cx).await?;
-            let opus = CandidateId::new("other", "opus");
-            shared.headroom.lock().unwrap().set_usage_cordons(
-                [(opus.clone(), epic_cordon("temporarily unavailable"))]
-                    .into_iter()
-                    .collect(),
-            );
-            let sid = cx
-                .send_request(NewSessionRequest::new(repo.path().join("repo")))
-                .block_task()
-                .await?
-                .session_id
-                .0
-                .to_string();
-            prompt_text(&cx, &sid, "/implement retain the admitted scope").await?;
-            let old = shared
-                .with_session(&sid, |s| s.pin.clone())
-                .flatten()
+        scores.display()
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let opus = CandidateId::new("other", "opus");
+        shared.headroom.lock().unwrap().set_usage_cordons(
+            [(opus.clone(), epic_cordon("temporarily unavailable"))]
+                .into_iter()
+                .collect(),
+        );
+        let sid = cx
+            .send_request(NewSessionRequest::new(repo.path().join("repo")))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "/implement retain the admitted scope").await?;
+        let old = shared
+            .with_session(&sid, |s| s.pin.clone())
+            .flatten()
+            .unwrap();
+        let goal = kory_router::goals::Goal {
+            objective: "Retain the completed local review".into(),
+            status: kory_router::goals::Status::Met,
+            continuations: 0,
+            kickoff: false,
+        };
+        shared.with_session(&sid, |s| s.goal = Some(goal.clone()));
+        {
+            let state = shared.state.lock().unwrap();
+            let mut saved = state.get(&sid).unwrap();
+            saved.routing.as_mut().unwrap()["goal"] = serde_json::to_value(&goal).unwrap();
+            state.upsert_checked(sid.clone(), saved).unwrap();
+        }
+        prompt_text(&cx, &sid, "CONTEXT:700/1000").await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let status = kory_router::planner_workflow::operate(
+                    &shared,
+                    &sid,
+                    None,
+                    kory_router::planner_workflow::Operation::Status {
+                        works_only: false,
+                        offset: 0,
+                        work_id: None,
+                    },
+                )
+                .await
                 .unwrap();
-            let goal = kory_router::goals::Goal {
-                objective: "Retain the completed local review".into(),
-                status: kory_router::goals::Status::Met,
-                continuations: 0,
-                kickoff: false,
-            };
-            shared.with_session(&sid, |s| s.goal = Some(goal.clone()));
-            {
-                let state = shared.state.lock().unwrap();
-                let mut saved = state.get(&sid).unwrap();
-                saved.routing.as_mut().unwrap()["goal"] = serde_json::to_value(&goal).unwrap();
-                state.upsert_checked(sid.clone(), saved).unwrap();
+                let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+                if status["handoff"]["prepared"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            prompt_text(&cx, &sid, "CONTEXT:700/1000").await?;
-            tokio::time::timeout(Duration::from_secs(60), async {
-                loop {
-                    let status = kory_router::planner_workflow::operate(
-                        &shared,
-                        &sid,
-                        None,
-                        kory_router::planner_workflow::Operation::Status {
-                            works_only: false,
-                            offset: 0,
-                            work_id: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
-                    if status["handoff"]["prepared"] == true {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+        })
+        .await
+        .expect("standby never prewarmed");
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons(Default::default());
+        shared.with_session(&sid, |s| {
+            s.preclass_profile = Some(kory_router::classifier::TaskProfile {
+                class: kory_router::candidate::TaskClass::Research,
+                complexity: 1.0,
+                languages: vec![],
+                effort: None,
+            });
+        });
+        prompt_text(&cx, &sid, "CONTEXT:950/1000").await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if shared
+                    .with_session(&sid, |s| {
+                        s.pin.as_ref().unwrap().downstream_sid != old.downstream_sid
+                    })
+                    .unwrap()
+                {
+                    break;
                 }
-            })
-            .await
-            .expect("standby never prewarmed");
-            shared
-                .headroom
-                .lock()
-                .unwrap()
-                .set_usage_cordons(Default::default());
-            prompt_text(&cx, &sid, "CONTEXT:950/1000").await?;
-            tokio::time::timeout(Duration::from_secs(60), async {
-                loop {
-                    if shared
-                        .with_session(&sid, |s| {
-                            s.pin.as_ref().unwrap().downstream_sid != old.downstream_sid
-                        })
-                        .unwrap()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("handoff never completed");
-            assert_eq!(
-                pinned(&shared, &sid),
-                opus,
-                "cutover must use current availability, not prewarm's old winner"
-            );
-            let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
-            assert_eq!(
-                persisted.routing.as_ref().unwrap()["goal"],
-                serde_json::to_value(&goal).unwrap()
-            );
-            assert_eq!(persisted.agent, "other");
-            assert_eq!(persisted.model, "opus");
-            assert_eq!(
-                persisted.prior_session_id.as_deref(),
-                Some(old.downstream_sid.as_str())
-            );
-            Ok(())
-        },
-    )
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("handoff never completed");
+        assert_eq!(
+            pinned(&shared, &sid),
+            opus,
+            "cutover must use current availability, not prewarm's old winner"
+        );
+        let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
+        assert_eq!(
+            persisted.routing.as_ref().unwrap()["goal"],
+            serde_json::to_value(&goal).unwrap()
+        );
+        assert_eq!(persisted.agent, "other");
+        assert_eq!(persisted.model, "opus");
+        let routing = persisted.routing.as_ref().unwrap();
+        assert_eq!(routing["weights"]["selection_audit"]["complexity"], 1.0);
+        assert_eq!(routing["weights"]["selection_audit"]["phase"], "planning");
+        assert_eq!(
+            persisted.prior_session_id.as_deref(),
+            Some(old.downstream_sid.as_str())
+        );
+        Ok(())
+    })
     .await;
 }
 

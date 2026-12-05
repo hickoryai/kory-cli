@@ -14,8 +14,9 @@
 //! percentile quality score for the task class (among the surviving pool)
 //! are dropped first.
 
-use crate::candidate::{QUALITY_MAX, glob_match, quality_demand, quality_utility};
+use crate::candidate::{CandidateId, QUALITY_MAX, glob_match, quality_demand, quality_utility};
 use crate::config::AutoRouterConfig;
+use std::collections::HashMap;
 
 use super::{
     CandidateView, RankedCandidate, RouteContext, RouteError, RouterStrategy, sort_ranked,
@@ -71,6 +72,25 @@ impl RouterStrategy for AutoStrategy {
         ctx: &RouteContext,
         candidates: &[CandidateView],
     ) -> Result<Vec<RankedCandidate>, RouteError> {
+        self.rank_with_phase_boosts(ctx, candidates, &HashMap::new())
+    }
+}
+
+impl AutoStrategy {
+    pub(super) fn rank_with_phase_boosts(
+        &self,
+        ctx: &RouteContext,
+        candidates: &[CandidateView],
+        boosts: &HashMap<CandidateId, f64>,
+    ) -> Result<Vec<RankedCandidate>, RouteError> {
+        let candidates: Vec<_> = candidates
+            .iter()
+            .cloned()
+            .map(|mut view| {
+                view.preference += boosts.get(&view.id).copied().unwrap_or_default();
+                view
+            })
+            .collect();
         // 1. allowed_candidates globs.
         let mut pool: Vec<&CandidateView> = candidates
             .iter()
@@ -90,9 +110,12 @@ impl RouterStrategy for AutoStrategy {
 
         // 2-3. Complexity gate: drop candidates below the 75th percentile
         // quality for this task class among the surviving pool.
+        let audit_pool = pool.clone();
+        let mut threshold = None;
         let mut gate_note = None;
         if ctx.profile.complexity >= self.cfg.complexity_floor && pool.len() > 1 {
             let p75 = quality_p75(&pool);
+            threshold = Some(p75);
             let comparing_paid_overage = pool.iter().any(|candidate| candidate.on_overage);
             // Keep free-plan candidates in the comparison even when they sit
             // below p75. Otherwise the hard quality gate removes Grok before
@@ -101,7 +124,11 @@ impl RouterStrategy for AutoStrategy {
             let gated: Vec<&CandidateView> = pool
                 .iter()
                 .copied()
-                .filter(|c| c.quality >= p75 || (comparing_paid_overage && !c.on_overage))
+                .filter(|c| {
+                    c.quality >= p75
+                        || (comparing_paid_overage && !c.on_overage)
+                        || boosts.get(&c.id).is_some_and(|boost| *boost > 0.0)
+                })
                 .collect();
             if !gated.is_empty() {
                 if gated.len() != pool.len() {
@@ -185,7 +212,7 @@ impl RouterStrategy for AutoStrategy {
         } else {
             String::new()
         };
-        Ok(to_ranked(
+        let mut ranked = to_ranked(
             scored,
             move |utility, view| {
                 let pref = if view.preference > 0.0 {
@@ -242,7 +269,30 @@ impl RouterStrategy for AutoStrategy {
                     },
                 })
             },
-        ))
+        );
+        if let Some(phase) = ctx.planner_phase {
+            let audit = serde_json::json!({
+                "version": 1,
+                "phase": phase,
+                "complexity": ctx.profile.complexity,
+                "quality_p75": threshold,
+                "candidates": audit_pool.iter().map(|view| {
+                    let rank = ranked.iter().find(|rank| rank.candidate == view.id);
+                    serde_json::json!({
+                        "candidate": view.id.to_string(),
+                        "quality": view.quality,
+                        "preference": view.preference,
+                        "phase_boost": boosts.get(&view.id).copied().unwrap_or_default(),
+                        "disposition": if rank.is_some() { "ranked" } else { "quality-gate" },
+                        "score": rank.map(|rank| rank.score),
+                    })
+                }).collect::<Vec<_>>(),
+            });
+            for rank in &mut ranked {
+                rank.weights["selection_audit"] = audit.clone();
+            }
+        }
+        Ok(ranked)
     }
 }
 
