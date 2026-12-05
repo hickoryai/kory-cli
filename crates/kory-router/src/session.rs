@@ -5816,6 +5816,17 @@ fn plan_route(
         ranked.insert(0, rc);
     }
 
+    let (owner_pid, owner_started_at_ms) = crate::planner_workflow::process_identity();
+    for rank in &mut ranked {
+        if let Some(audit) = rank.weights.get_mut("selection_audit") {
+            audit["owner_pid"] = serde_json::json!(owner_pid);
+            audit["owner_started_at_ms"] = serde_json::json!(owner_started_at_ms);
+            audit["observed_at_ms"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
+            audit["preferred_candidate"] =
+                serde_json::json!(preferred.as_ref().map(ToString::to_string));
+        }
+    }
+
     Ok(RoutePlan {
         ranked,
         strategy_kind,
