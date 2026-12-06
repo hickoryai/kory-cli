@@ -863,8 +863,10 @@ Backstop cancellations retain a `planner_turn_preemption` log receipt with the c
 downstream session, active tool call IDs, and whether cancellation was sent. Queued-input
 and shutdown cancellations use the same receipt with their own causes. These receipts
 contain no tool arguments or results and do not prove whether an interrupted action took
-effect. The handoff briefing carries its cancellation receipt and requires reconciliation
-of actual results and current custody before retrying failed calls.
+effect. The handoff briefing retains its first cancellation and recent requests; a later
+empty request cannot erase the earlier call identities. Bounded omissions include a journal
+lookup. Saved claims of operator refusal require actual operator input, and failed calls
+require reconciliation of actual results and current custody before retrying.
 Managed terminal completion output and exit status are saved in the router journal
 before delivery. Hot handoffs include a standalone `transcript --kind
 managed_background_result --limit 20` lookup for those results; the filter applies
