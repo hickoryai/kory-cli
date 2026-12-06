@@ -2398,7 +2398,7 @@ async fn operate_once(
                     .ok_or("historical release custody requires the existing worktree")?;
                 workspace_available(workspace)?;
                 let path = workspace.path.clone();
-                verify_pushed_revision(&path, &source_revision).await?;
+                verify_resume_revision(&path, &source_revision).await?;
                 // An artifact the worker built on its pinned source is the newer
                 // custody head, not a competing claim (Chordzy 2026-11-28:
                 // affiliate-v3 and music-styles-v3 could never be handed back).
@@ -2447,7 +2447,7 @@ async fn operate_once(
                 } else {
                     pinned_source.or(artifact_claim)
                 };
-                // The pushed tip may move forward from recorded custody. It may
+                // The resumed tip may move forward from recorded custody. It may
                 // drop recorded custody only when no round ever deployed it.
                 let deployed = memberships.iter().any(|(_, _, _, deployed, _)| *deployed);
                 let carried = match recorded_source {
@@ -2466,7 +2466,7 @@ async fn operate_once(
                 };
                 if !carried && deployed {
                     return Err(
-                        "historical release custody requires the preserved source revision or a pushed descendant; a deployed revision cannot be rewound"
+                        "historical release custody requires the preserved source revision or a descendant; a deployed revision cannot be rewound"
                             .into(),
                     );
                 }
@@ -2483,7 +2483,7 @@ async fn operate_once(
                     })?;
                 }
             }
-            // A new pushed source answers the request; unchanged custody does not.
+            // A new source answers the request; unchanged custody does not.
             // Without recorded custody the stopped HEAD is the custody, so only a
             // move away from a recorded revision counts as new source.
             let new_source = (pinned_source.is_some() || artifact_revision.is_some())
@@ -2497,7 +2497,7 @@ async fn operate_once(
             }) && work == existing.spec
                 && !new_source
             {
-                return Err("resolve the ownership/reassignment request with a corrected scope, source ownership in WorkSpec or a new pushed source revision; unchanged custody evidence cannot resolve it".into());
+                return Err("resolve the ownership/reassignment request with a corrected scope, source ownership in WorkSpec or a new source revision; unchanged custody evidence cannot resolve it".into());
             }
             // An allocator refusal can leave an admitted identity without a workspace.
             // Validate the corrected brief first, then retry its supported allocator;
@@ -3169,9 +3169,10 @@ async fn verify_revision(path: &Path, revision: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn verify_pushed_revision(path: &Path, revision: &str) -> Result<(), String> {
+async fn verify_resume_revision(path: &Path, revision: &str) -> Result<(), String> {
     verify_revision(path, revision).await?;
-    const UNVERIFIED: &str = "historical release custody requires the exact origin branch tip";
+    const UNVERIFIED: &str =
+        "historical release custody requires HEAD to contain the actual origin branch tip";
     let branch = git(path, &["symbolic-ref", "--quiet", "HEAD"])
         .await
         .ok()
@@ -3189,7 +3190,10 @@ async fn verify_pushed_revision(path: &Path, revision: &str) -> Result<(), Strin
     .ok()
     .and_then(Result::ok)
     .ok_or(UNVERIFIED)?;
-    if tip.split_once('\t') != Some((revision, branch.as_str())) {
+    let (remote_revision, remote_branch) = tip.split_once('\t').ok_or(UNVERIFIED)?;
+    if remote_branch != branch
+        || (remote_revision != revision && !is_ancestor(path, remote_revision, revision).await)
+    {
         return Err(UNVERIFIED.into());
     }
     Ok(())

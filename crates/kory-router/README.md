@@ -999,6 +999,11 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   completed native adoption does not write planner state, so that allocation cannot invalidate
   its own reconciliation revision on every retry. First adoption still uses the existing claim.
 
+  Historical release custody permits an ended worker to resume on a clean local HEAD
+  descending from the actual origin branch tip. This preserves local repairs that still
+  need verification before pushing. Assignment, frozen-release and deployed-source checks
+  still apply; reconciliation neither publishes the local commits nor qualifies them for release.
+
   Worker assignment briefs carry the current scope, source revision and reconciliation
   evidence. Superseded specifications and completion records remain in the planner ledger;
   only their counts enter the brief. Resuming a repeatedly reconciled work therefore does

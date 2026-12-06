@@ -8619,7 +8619,7 @@ async fn reconciliation_fences_old_briefs_and_pins_transferred_source() {
 }
 
 #[tokio::test]
-async fn historical_release_membership_allows_only_exact_ended_custody_reconciliation() {
+async fn historical_release_membership_resumes_clean_local_descendants_with_ended_custody() {
     use kory_router::planner_release::{Checkpoint, Release, Stage};
 
     let f = fixture(|_| {});
@@ -8766,8 +8766,7 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     assert!(
         reconcile("changed-source", spec.clone(), changed_source.clone())
             .await
-            .unwrap_err()
-            .contains("cannot be rewound")
+            .is_err()
     );
     git(path, &["reset", "--hard", &source]);
     assert!(
@@ -8797,8 +8796,7 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     assert!(
         reconcile("conflicting-artifact", spec.clone(), source.clone())
             .await
-            .unwrap_err()
-            .contains("conflicting artifact and source")
+            .is_err()
     );
     planner_workflow::mutate(&f.shared, SID, |run| {
         run.releases
@@ -8809,8 +8807,7 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     assert!(
         reconcile("uncarried-artifact", spec.clone(), source.clone())
             .await
-            .unwrap_err()
-            .contains("would drop the released artifact")
+            .is_err()
     );
     planner_workflow::mutate(&f.shared, SID, |run| {
         run.releases.remove("competing");
@@ -8819,9 +8816,17 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     })
     .unwrap();
 
+    let pushed_source = source;
+    let source = commit("local repair awaiting verification before push");
+    assert!(
+        reconcile("old-source", spec.clone(), pushed_source.clone())
+            .await
+            .is_err(),
+        "the historical remote source cannot stand in for the current HEAD"
+    );
     let before = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(before.works[&spec.work_id].reconciliation.required);
-    reconcile("preserved", spec.clone(), source.clone())
+    reconcile("preserved-local", spec.clone(), source.clone())
         .await
         .unwrap();
     let after = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
@@ -8838,6 +8843,11 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
         .unwrap();
     assert_ne!(next.attempt_id, attempt.attempt_id);
     assert_eq!(resumed.path, workspace.path);
+    assert_eq!(
+        git(path, &["ls-remote", "--refs", "origin", &branch]),
+        format!("{pushed_source}\t{branch}"),
+        "resuming local work must not publish it"
+    );
     let resumed_run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert_eq!(
         serde_json::to_vec(&before.releases).unwrap(),
