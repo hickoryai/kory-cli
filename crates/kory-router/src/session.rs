@@ -764,6 +764,7 @@ pub struct Shared {
     /// delegate's state-session id. The LLM proxy reads it in place of the
     /// parent session's effort while that delegate runs.
     pub delegate_effort: Mutex<HashMap<String, crate::candidate::EffortLevel>>,
+    pub(crate) planner_receipt_turns: Mutex<std::collections::BTreeSet<(String, String)>>,
     pub planner_deliveries: Mutex<HashMap<String, crate::planner_workflow::PendingDelivery>>,
     /// In-process planner state by parent session: turn ends for the
     /// turn-end gate, child sessions and an active shutdown drain.
@@ -956,6 +957,7 @@ impl Shared {
             managed_backgrounds: Mutex::new(HashMap::new()),
             background_interrupts: Mutex::new(HashMap::new()),
             delegate_effort: Mutex::new(HashMap::new()),
+            planner_receipt_turns: Mutex::default(),
             planner_deliveries: Mutex::default(),
             planner_runtime: Mutex::default(),
             pause: crate::pause::PauseState::default(),
@@ -3758,7 +3760,7 @@ pub async fn open_downstream_session(
     result
 }
 
-async fn open_downstream_session_once(
+pub(crate) async fn open_downstream_session_once(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
     cwd: PathBuf,

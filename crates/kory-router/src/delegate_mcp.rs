@@ -275,6 +275,9 @@ pub struct DelegateFollowupArgs {
     pub message: String,
     #[serde(default)]
     pub input_ids: Vec<String>,
+    /// A receipt-only turn for a finished durable owner whose delegate is closed.
+    #[serde(default)]
+    pub delivery_only: bool,
     #[serde(skip)]
     pub planner_input_blocks: Vec<ContentBlock>,
     #[serde(skip)]
@@ -449,6 +452,10 @@ fn followup_tool_definition() -> Value {
                     "description": "The delegate_id returned by delegate_task."
                 },
                 "input_ids": {"type":"array","items":{"type":"string"},"description":"Original durable planner input receipts for this work owner."},
+                "delivery_only": {
+                    "type": "boolean",
+                    "description": "For a closed delegate of a finished planner work only: deliver the explicit original input_ids without a new assignment. Use an empty message and omit background. Then acknowledge the delivered originals separately."
+                },
                 "message": {
                     "type": "string",
                     "description": "Tell the worker what you want it to do next and what it should carry forward."
@@ -1199,6 +1206,9 @@ pub(crate) fn start_background_followup(
     router_sid: &str,
     args: DelegateFollowupArgs,
 ) -> Result<String, String> {
+    if args.delivery_only {
+        return Err("delivery-only follow-up must run in the foreground".into());
+    }
     if let Some(result) = queue_running_background_followup(shared, router_sid, &args) {
         return result;
     }
@@ -2105,6 +2115,7 @@ async fn run_delegate_task_inner(
                             "reason": rc.reason,
                             "parent": router_sid,
                             "worker_id": worker_id,
+                            "planner_attempt_id": args.planner_identity.as_ref().map(|identity| &identity.attempt_id),
                             "background_id": args.background_id,
                             "continued_from": args.resume.history,
                             "effort": resolution.as_ref().map(|r| json!({"requested":r.requested.as_str(),"resolved":r.resolved.map(EffortLevel::as_str),"provider_value":r.provider_value,"confirmed":r.confirmed})),
@@ -3583,6 +3594,18 @@ pub async fn run_delegate_followup(
     router_sid: &str,
     args: DelegateFollowupArgs,
 ) -> Result<String, String> {
+    if args.delivery_only {
+        if args.background || !args.message.trim().is_empty() || args.input_ids.is_empty() {
+            return Err("delivery-only follow-up requires explicit input_ids, empty message and no background".into());
+        }
+        return crate::planner_receipt_turn::deliver(
+            shared,
+            router_sid,
+            &args.delegate_id,
+            &args.input_ids,
+        )
+        .await;
+    }
     if let Some(result) = queue_running_background_followup(shared, router_sid, &args) {
         return result;
     }

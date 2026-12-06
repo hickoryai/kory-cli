@@ -15248,6 +15248,235 @@ async fn planner_worker_wire_delivers_attachment_and_fences_parent_actions() {
 }
 
 #[tokio::test]
+async fn closed_finished_owner_receives_originals_without_reopening_work() {
+    use kory_router::delegate_mcp::{DelegateFollowupArgs, run_delegate_followup};
+    use kory_router::planner_release::{Checkpoint, Release, Stage};
+    use kory_router::planner_workflow as workflow;
+
+    let state = temp_state_file("closed-owner");
+    let log = temp_log("closed-owner");
+    let repo = planner_wire_repository();
+    let owner_agent = agent_yaml(
+        "receipt-owner",
+        &[("sol", 3)],
+        &[
+            ("MOCK_LOG", log.to_str().unwrap()),
+            ("MOCK_CAPS_IMAGE", "1"),
+            ("MOCK_SESSION_MODES", "read-only"),
+        ],
+    )
+    .replace(
+        "    models:",
+        "    mode_map: { preclass: read-only }\n    models:",
+    );
+    let yaml = format!("{}{}", planner_wire_yaml(&state, &log), owner_agent);
+    run_test_shared(yaml, async |cx, _, shared| {
+        let sid = open_planner_parent(&cx, &repo).await?;
+        let artifact_revision = "a".repeat(40);
+        let image =
+            serde_json::to_value(ContentBlock::Image(ImageContent::new("aGk=", "image/png")))
+                .unwrap();
+        workflow::mutate(&shared, &sid, |run| {
+            let mut work: workflow::Work = serde_json::from_value(serde_json::json!({
+                "spec": {"work_id": "owner", "plan_id": "owner", "scope": "prior implementation"},
+                "child_id": "child-owner", "status": "finished",
+                "attempt": {"id": "closed-attempt", "delegate_id": "d-closed",
+                            "ended": true, "router_pid": 1, "router_started_at_ms": 1},
+                "artifact": {"revision": artifact_revision, "changed_paths": ["guide.md"],
+                             "checks": {"gate": "pass"}, "evidence": ["verified"]},
+                "finish": {"revision": artifact_revision, "evidence": {"proof": "retained"}}
+            }))
+            .unwrap();
+            run.works.insert("owner".into(), work.clone());
+            work.spec.work_id = "other".into();
+            work.child_id = "child-other".into();
+            work.attempt = None;
+            run.works.insert("other".into(), work);
+            let selection = Checkpoint {
+                stage: Stage::Selected,
+                revision: "b".repeat(40),
+                works: [("owner".into(), artifact_revision.clone())].into(),
+                replaces: None,
+                evidence: [("selection".into(), "frozen".into())].into(),
+            };
+            run.releases.insert(
+                "round".into(),
+                Release {
+                    candidate: selection.revision.clone(),
+                    works: selection.works.clone(),
+                    checkpoints: vec![selection],
+                    superseded_by: None,
+                },
+            );
+            for (id, owner, text, attachments) in [
+                (
+                    "original",
+                    "owner",
+                    "verbatim operator input",
+                    vec![image.clone()],
+                ),
+                ("another-owner", "other", "keep assigned to other", vec![]),
+                ("tool-attempt", "owner", "test denial\nTOOL:edit", vec![]),
+            ] {
+                run.inputs.insert(
+                    id.into(),
+                    workflow::InputReceipt {
+                        origin: "human".into(),
+                        replayed_from: None,
+                        text: text.into(),
+                        attachments,
+                        owner: Some(owner.into()),
+                        acknowledged: false,
+                        delivered_to: Default::default(),
+                    },
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        shared.state.lock().unwrap().upsert(
+            "old-owner-session".into(),
+            kory_router::state::PersistedSession {
+                parent_session_id: Some(sid.clone()),
+                kind: "delegate".into(),
+                agent: "receipt-owner".into(),
+                model: "sol".into(),
+                cwd: repo.path().join("repo"),
+                routing: Some(serde_json::json!({"worker_id":"child-owner"})),
+                ..Default::default()
+            },
+        );
+
+        let follow = |ids: &[&str]| DelegateFollowupArgs {
+            delegate_id: "d-closed".into(),
+            delivery_only: true,
+            input_ids: ids.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        };
+        let ack = |key: &str, owner: &str| workflow::Operation::AcknowledgeInput {
+            key: key.into(),
+            input_id: "original".into(),
+            owner: Some(owner.into()),
+        };
+        let read = || workflow::load(&shared, &sid).unwrap().unwrap();
+        assert!(
+            workflow::operate(&shared, &sid, None, ack("before-delivery", "owner"))
+                .await
+                .is_err()
+        );
+        assert!(
+            run_delegate_followup(&shared, &sid, follow(&["original", "another-owner"]))
+                .await
+                .is_err()
+        );
+        workflow::mutate(&shared, &sid, |run| {
+            run.works
+                .get_mut("owner")
+                .unwrap()
+                .attempt
+                .as_mut()
+                .unwrap()
+                .ended = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            run_delegate_followup(&shared, &sid, follow(&["original"]))
+                .await
+                .is_err()
+        );
+        assert!(read().inputs["original"].delivered_to.is_empty());
+        assert!(mock_prompts(&log, "[Router receipt-only turn").is_empty());
+        workflow::mutate(&shared, &sid, |run| {
+            run.works
+                .get_mut("owner")
+                .unwrap()
+                .attempt
+                .as_mut()
+                .unwrap()
+                .ended = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = read();
+
+        assert!(
+            run_delegate_followup(&shared, &sid, follow(&["tool-attempt"]))
+                .await
+                .is_err()
+        );
+        assert!(read().inputs["tool-attempt"].delivered_to.is_empty());
+        run_delegate_followup(&shared, &sid, follow(&["original", "original"]))
+            .await
+            .unwrap();
+        run_delegate_followup(&shared, &sid, follow(&["original"]))
+            .await
+            .unwrap();
+
+        let events = read_log(&log);
+        let served: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["event"] == "prompt"
+                    && event["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("verbatim operator input"))
+            })
+            .collect();
+        assert_eq!(
+            served.len(),
+            1,
+            "duplicates must not start another delivery"
+        );
+        let prompt = served[0];
+        assert_eq!(prompt["agent"], "receipt-owner");
+        assert_eq!(
+            prompt["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|block| **block == image)
+                .count(),
+            1
+        );
+        let native = &prompt["sessionId"];
+        assert!(events.iter().any(|event| event["event"] == "session_new"
+            && &event["sessionId"] == native
+            && event["mcpServers"] == serde_json::json!([])));
+        assert!(events.iter().any(|event| event["event"] == "set_mode"
+            && &event["sessionId"] == native
+            && event["modeId"] == "read-only"));
+        let after = read();
+        assert_eq!(
+            serde_json::to_value(&after.works).unwrap(),
+            serde_json::to_value(&before.works).unwrap()
+        );
+        assert_eq!(after.releases, before.releases);
+        assert_eq!(
+            after.inputs["original"]
+                .delivered_to
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["owner"]
+        );
+        assert!(!after.inputs["original"].acknowledged);
+        assert!(after.inputs["another-owner"].delivered_to.is_empty());
+        assert!(
+            workflow::operate(&shared, &sid, None, ack("wrong-owner", "other"))
+                .await
+                .is_err()
+        );
+        workflow::operate(&shared, &sid, None, ack("after-delivery", "owner"))
+            .await
+            .unwrap();
+        assert!(read().inputs["original"].acknowledged);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn planner_native_resume_restores_durable_role_before_lazy_pin() {
     let state = temp_state_file("planner-native-resume");
     let log = temp_log("planner-native-resume");

@@ -60,8 +60,8 @@ base64 = "0.22"
 getrandom = "0.2"
 zstd = "0.14"
 flate2 = "1"
+tempfile = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["form"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
