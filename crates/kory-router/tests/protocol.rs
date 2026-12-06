@@ -4186,9 +4186,9 @@ async fn workers_name_themselves_hand_off_and_are_followed_up_in_the_background(
     let state = temp_state_file("worker-tools");
     let events = temp_events("worker-tools");
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
-    run_test(
+    run_test_shared(
         hint_mode_yaml(&state, &recording_hook(&events, "")),
-        async |cx, observed| {
+        async |cx, observed, shared| {
             init(&cx).await?;
             let sid = new_session(&cx).await?.session_id.0.to_string();
             let task = "MCP_CALL:router-worker worker_whoami {}\n\
@@ -4261,6 +4261,26 @@ async fn workers_name_themselves_hand_off_and_are_followed_up_in_the_background(
             let stop = hook_events(&events, 4).await;
             assert_eq!(stop[3]["event"], "delegate_stop");
             assert_eq!(stop[3]["outcome"], "closed");
+
+            // A closed handle and its completed job must fail at admission, rather
+            // than promise a background turn that only later reports an error.
+            let jobs_before = shared.background_delegates.lock().unwrap().len();
+            let completed_job = shared.background_delegates.lock().unwrap()
+                .iter().find(|(_, job)| job.parent_sid == sid && job.result.is_some())
+                .map(|(id, _)| id.clone()).expect("collected follow-up job");
+            let acknowledgments_before = text.matches("mcp:delegate_followup:[background delegate b-").count();
+            for recipient in [&delegate_id, &completed_job] {
+                let closed = serde_json::json!({
+                    "delegate_id": recipient, "message": "later correction", "background": true,
+                });
+                prompt_text(&cx, &sid, &format!(
+                    "MCP_CALL:router-delegate delegate_followup {closed}"
+                )).await?;
+                let text = agent_text(&observed, &sid);
+                assert!(text.contains(&format!("unknown or closed delegate {recipient}")), "{text}");
+                assert_eq!(text.matches("mcp:delegate_followup:[background delegate b-").count(), acknowledgments_before);
+                assert_eq!(shared.background_delegates.lock().unwrap().len(), jobs_before);
+            }
             Ok(())
         },
     )

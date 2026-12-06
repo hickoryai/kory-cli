@@ -1217,7 +1217,7 @@ pub(crate) fn start_background_followup(
     let (planner, claim) = {
         let live = shared.live_delegates.lock().unwrap();
         match live.get(&args.delegate_id) {
-            Some(existing) => (
+            Some(existing) if existing.parent_sid == router_sid => (
                 existing.planner.is_some(),
                 existing
                     .planner
@@ -1228,7 +1228,13 @@ pub(crate) fn start_background_followup(
                         child_id: existing.worker_id.clone(),
                     }),
             ),
-            None => (false, None),
+            Some(_) => return Err("delegate_id does not belong to this session".into()),
+            None => {
+                return Err(format!(
+                    "unknown or closed delegate {}; no background follow-up was started. Use the current open delegate handle, or delivery_only with explicit input_ids for receipt delivery to a finished planner owner",
+                    args.delegate_id
+                ));
+            }
         }
     };
     let resume_of = Some(args.delegate_id.clone());
