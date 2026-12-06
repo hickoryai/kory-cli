@@ -178,7 +178,8 @@ pub(crate) async fn deliver(
         serde_json::to_value(&run.works[&owner.work_id]).map_err(|e| e.to_string())?;
     let releases_before = run.releases.clone();
     drop(run);
-    crate::pre_classifier::receive_originals(shared, sid, &candidate, blocks).await?;
+    let receipt_sid =
+        crate::pre_classifier::receive_originals(shared, sid, &candidate, blocks).await?;
 
     planner_workflow::mutate(shared, sid, |run| {
         if Owner::closed(run, delegate)? != owner {
@@ -212,6 +213,7 @@ pub(crate) async fn deliver(
             serde_json::json!({
                 "work_id": owner.work_id, "child_id": owner.child_id,
                 "attempt_id": owner.attempt_id, "delegate_id": delegate,
+                "work_status": "finished", "attempt_ended": true, "session_id": receipt_sid,
                 "input_ids": originals.keys().collect::<Vec<_>>(),
                 "candidate": candidate.to_string(),
                 "router_pid": native.pid, "router_started_at_ms": native.started_at_ms,

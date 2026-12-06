@@ -1360,11 +1360,21 @@ pub(crate) async fn receive_originals(
     sid: &str,
     candidate: &CandidateId,
     blocks: Vec<ContentBlock>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use agent_client_protocol::schema::v1::{CancelNotification, StopReason};
 
     if shared.interactive_only(candidate) {
         return Err("the recorded owner account does not permit delegation".into());
+    }
+    if !shared
+        .eligible_views(
+            &crate::candidate::RequiredCaps::default(),
+            TaskClass::Writing,
+        )
+        .iter()
+        .any(|view| &view.id == candidate)
+    {
+        return Err("the recorded owner account is currently unavailable".into());
     }
     let _account_slot = shared
         .agent_delegate_slots
@@ -1392,6 +1402,19 @@ pub(crate) async fn receive_originals(
     .await
     .map_err(|_| "receipt session did not open")?
     .map_err(|e| e.to_string())?;
+    let receipt_sid = format!("{sid}::receipt-{}", uuid::Uuid::new_v4());
+    shared.state.lock().unwrap().upsert(
+        receipt_sid.clone(),
+        crate::state::PersistedSession {
+            parent_session_id: Some(sid.to_string()),
+            kind: "receipt".into(),
+            agent: candidate.agent.clone(),
+            model: candidate.model.clone(),
+            downstream_session_id: opened.downstream_sid.clone(),
+            cwd: cwd.path().to_path_buf(),
+            ..Default::default()
+        },
+    );
     let result = async {
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1420,11 +1443,26 @@ pub(crate) async fn receive_originals(
         let _llm_turn = shared.llm_proxy.begin_turn(
             opened.process_key.clone(),
             sid.to_string(),
-            sid.to_string(),
+            receipt_sid.clone(),
             opened.downstream_sid.clone(),
             candidate.clone(),
             crate::candidate::TaskClass::Writing,
         );
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .log_checked(
+                &receipt_sid,
+                &crate::state::LogEntry {
+                    kind: "user_prompt".into(),
+                    role: "user".into(),
+                    summary: "Closed-owner original input delivery".into(),
+                    detail: Some(json!({"prompt": blocks})),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
         let request = PromptRequest::new(opened.downstream_sid.clone(), blocks);
         let response = guard_turn(
             shared,
@@ -1448,7 +1486,22 @@ pub(crate) async fn receive_originals(
         {
             return Err("receipt turn did not return a successful tool-free response".into());
         }
-        Ok(())
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .log_checked(
+                &receipt_sid,
+                &crate::state::LogEntry {
+                    kind: "agent_response".into(),
+                    role: "agent".into(),
+                    summary: "Closed-owner receipt response".into(),
+                    detail: Some(json!({"text": &*reply})),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(receipt_sid)
     }
     .await;
     if result.is_err() {

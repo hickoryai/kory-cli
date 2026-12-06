@@ -15411,6 +15411,13 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
         .unwrap();
         let before = read();
 
+        shared.headroom.lock().unwrap().set_usage_cordons(
+            [(CandidateId::new("receipt-owner", "sol"), far_cordon())].into());
+        assert!(run_delegate_followup(&shared, &sid, follow(&["original"])).await.is_err());
+        assert!(read().inputs["original"].delivered_to.is_empty());
+        assert!(mock_prompts(&log, "[Router receipt-only turn").is_empty());
+        shared.headroom.lock().unwrap().set_usage_cordons(Default::default());
+
         assert!(
             run_delegate_followup(&shared, &sid, follow(&["tool-attempt"]))
                 .await
@@ -15476,6 +15483,14 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
         assert_eq!(deliveries[0]["attempt_id"], "closed-attempt");
         assert_eq!(deliveries[0]["input_ids"], serde_json::json!(["original"]));
         assert_eq!(deliveries[0]["release_revisions"]["round"], artifact_revision);
+        assert_eq!(deliveries[0]["work_status"], "finished");
+        assert_eq!(deliveries[0]["attempt_ended"], true);
+        let receipt_sid = deliveries[0]["session_id"].as_str().unwrap();
+        assert_ne!(receipt_sid, sid);
+        let transcript = shared.state.lock().unwrap().log_for(receipt_sid, 10);
+        assert!(transcript.iter().any(|entry| entry.kind == "user_prompt"
+            && entry.detail.as_ref().is_some_and(|detail| detail.to_string().contains("verbatim operator input"))));
+        assert!(transcript.iter().any(|entry| entry.kind == "agent_response"));
         assert!(after.inputs["another-owner"].delivered_to.is_empty());
         assert!(
             workflow::operate(&shared, &sid, None, ack("wrong-owner", "other"))
