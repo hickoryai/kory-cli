@@ -4265,9 +4265,9 @@ async fn workers_name_themselves_hand_off_and_are_followed_up_in_the_background(
             // A closed handle and its completed job must fail at admission, rather
             // than promise a background turn that only later reports an error.
             let jobs_before = shared.background_delegates.lock().unwrap().len();
-            let completed_job = shared.background_delegates.lock().unwrap()
-                .iter().find(|(_, job)| job.parent_sid == sid && job.result.is_some())
-                .map(|(id, _)| id.clone()).expect("collected follow-up job");
+            let completed_job = regex::Regex::new(r"mcp:delegate_followup:\[background delegate (b-[0-9a-f]+)")
+                .unwrap().captures(&text).map(|c| c[1].to_string())
+                .expect("acknowledged follow-up job");
             let acknowledgments_before = text.matches("mcp:delegate_followup:[background delegate b-").count();
             for recipient in [&delegate_id, &completed_job] {
                 let closed = serde_json::json!({
