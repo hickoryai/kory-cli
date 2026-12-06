@@ -5840,6 +5840,18 @@ fn plan_route(
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
     for rank in &mut ranked {
         if let Some(audit) = rank.weights.get_mut("selection_audit") {
+            let mut eligibility = eligibility.clone();
+            if let Some(cohort) = audit["candidates"].as_array() {
+                for row in &mut eligibility {
+                    if row["disposition"] == "eligible"
+                        && !cohort
+                            .iter()
+                            .any(|candidate| candidate["candidate"] == row["candidate"])
+                    {
+                        row["disposition"] = json!("strategy-pool");
+                    }
+                }
+            }
             audit["owner_pid"] = serde_json::json!(owner_pid);
             audit["owner_started_at_ms"] = serde_json::json!(owner_started_at_ms);
             audit["observed_at_ms"] = json!(observed_at_ms);

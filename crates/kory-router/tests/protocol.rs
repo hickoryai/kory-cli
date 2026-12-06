@@ -17027,9 +17027,18 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
     let scores = repo.path().join("handoff-scores.yaml");
     std::fs::write(&scores, "models:\n  - { id: astra, default_quality: 3.22 }\n  - { id: opus, default_quality: 2.81 }\n").unwrap();
     let yaml = format!(
-        "{}{}\nscore_table: {}\n",
-        parent_reranking_yaml(&state, &log, true, "auto"),
+        "{}{}{}\nscore_table: {}\n",
+        parent_reranking_yaml(&state, &log, true, "auto")
+            .replace(
+                "routers:\n",
+                "routers:\n  auto: { allowed_candidates: ['plan/*', 'other/*', 'blocked/*'] }\n"
+            )
+            .replace(
+                "planning_candidates: ['plan/*', 'other/*']",
+                "planning_candidates: ['plan/*', 'other/*', 'filtered/*']"
+            ),
         agent_yaml("blocked", &[("opus", 1)], &[]),
+        agent_yaml("filtered", &[("opus", 1)], &[]),
         scores.display()
     );
     run_test_shared(yaml, async |cx, _, shared| {
@@ -17163,6 +17172,12 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
             );
         }
         let rows = eligibility["candidates"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row["candidate"] == "filtered/opus"
+                    && row["disposition"] == "strategy-pool"),
+            "strategy allowlists must account for candidates surviving hard eligibility"
+        );
         let winner = rows
             .iter()
             .find(|row| row["candidate"] == opus.to_string())
