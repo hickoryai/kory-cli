@@ -1047,12 +1047,16 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   `delegate_followup` with its closed `delegate_id`, `delivery_only: true`, an empty
   `message`, and the explicit `input_ids` already assigned to that work. Leave
   `background` unset. The same durable child receives the stored text and attachments
-  on its recorded account in a fresh receipt session. That account must advertise its
-  configured `preclass` mode as `read-only` or `plan`. The receipt session has no
+  on its recorded account in a fresh receipt session. When the adapter advertises modes,
+  its configured `preclass` mode must be `read-only` or `plan`. Mode-less adapters use
+  the existing tool-free evaluator boundary. The receipt session has no
   workspace or MCP tools, and tool calls and callbacks fail the receipt. If the owner,
   account, or mode cannot be verified, the originals stay queued. On success, use
   `acknowledge-input` separately with the original work as `owner`. Receipt delivery
-  leaves the finished attempt, accepted artifact and release records intact.
+  leaves the finished attempt, accepted artifact and release records intact and records
+  their identities alongside the delivered originals in the native receipt ledger.
+  Legacy attempts use the router's exact delegate/child result header to select the
+  recorded account; unrelated historical attempts cannot make that choice ambiguous.
 
   Ordinary parent wakes and parent `planner_workflow status` also carry the recorded human
   execution input id and original command arguments (or accepted-plan request), independently

@@ -15262,7 +15262,6 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
         &[
             ("MOCK_LOG", log.to_str().unwrap()),
             ("MOCK_CAPS_IMAGE", "1"),
-            ("MOCK_SESSION_MODES", "read-only"),
         ],
     )
     .replace(
@@ -15282,6 +15281,7 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
                 "child_id": "child-owner", "status": "finished",
                 "attempt": {"id": "closed-attempt", "delegate_id": "d-closed",
                             "ended": true, "router_pid": 1, "router_started_at_ms": 1},
+                "last_output": "[delegated to receipt-owner/sol, worker child-owner] [delegate_id: d-closed — retained result]",
                 "artifact": {"revision": artifact_revision, "changed_paths": ["guide.md"],
                              "checks": {"gate": "pass"}, "evidence": ["verified"]},
                 "finish": {"revision": artifact_revision, "evidence": {"proof": "retained"}}
@@ -15342,6 +15342,17 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
                 agent: "receipt-owner".into(),
                 model: "sol".into(),
                 cwd: repo.path().join("repo"),
+                routing: Some(serde_json::json!({"worker_id":"child-owner"})),
+                ..Default::default()
+            },
+        );
+        shared.state.lock().unwrap().upsert(
+            "unrelated-old-attempt".into(),
+            kory_router::state::PersistedSession {
+                parent_session_id: Some(sid.clone()),
+                kind: "delegate".into(),
+                agent: "other-account".into(),
+                model: "sol".into(),
                 routing: Some(serde_json::json!({"worker_id":"child-owner"})),
                 ..Default::default()
             },
@@ -15443,9 +15454,6 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
         assert!(events.iter().any(|event| event["event"] == "session_new"
             && &event["sessionId"] == native
             && event["mcpServers"] == serde_json::json!([])));
-        assert!(events.iter().any(|event| event["event"] == "set_mode"
-            && &event["sessionId"] == native
-            && event["modeId"] == "read-only"));
         let after = read();
         assert_eq!(
             serde_json::to_value(&after.works).unwrap(),
@@ -15461,6 +15469,13 @@ async fn closed_finished_owner_receives_originals_without_reopening_work() {
             ["owner"]
         );
         assert!(!after.inputs["original"].acknowledged);
+        let deliveries: Vec<serde_json::Value> = after.receipts.iter()
+            .filter(|(key, _)| key.starts_with("closed-owner-delivery:"))
+            .map(|(_, value)| serde_json::from_str(value).unwrap()).collect();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["attempt_id"], "closed-attempt");
+        assert_eq!(deliveries[0]["input_ids"], serde_json::json!(["original"]));
+        assert_eq!(deliveries[0]["release_revisions"]["round"], artifact_revision);
         assert!(after.inputs["another-owner"].delivered_to.is_empty());
         assert!(
             workflow::operate(&shared, &sid, None, ack("wrong-owner", "other"))

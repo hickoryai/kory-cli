@@ -16,6 +16,7 @@ struct Owner {
     work_id: String,
     child_id: String,
     attempt_id: String,
+    legacy_candidate: Option<String>,
 }
 
 impl Owner {
@@ -43,6 +44,14 @@ impl Owner {
             work_id: id.clone(),
             child_id: work.child_id.clone(),
             attempt_id: attempt.id.clone(),
+            // Older rows did not persist the attempt id. The router-generated
+            // result header binds the last result to this exact closed handle.
+            legacy_candidate: work.last_output.as_deref().and_then(|output| {
+                let header = output.strip_prefix("[delegated to ")?;
+                let (candidate, rest) = header.split_once(", worker ")?;
+                rest.starts_with(&format!("{}] [delegate_id: {delegate} —", work.child_id))
+                    .then(|| candidate.to_string())
+            }),
         })
     }
 
@@ -65,7 +74,9 @@ impl Owner {
                 // Old sessions lack an attempt tag. Only an unambiguous durable
                 // child account is usable; never use the parent's or guess.
                 None => {
-                    legacy.insert(candidate);
+                    if self.legacy_candidate.as_deref() == Some(candidate.to_string().as_str()) {
+                        legacy.insert(candidate);
+                    }
                 }
                 Some(_) => {}
             }
@@ -163,12 +174,21 @@ pub(crate) async fn deliver(
     }
 
     let candidate = owner.candidate(shared, sid)?;
+    let work_before =
+        serde_json::to_value(&run.works[&owner.work_id]).map_err(|e| e.to_string())?;
+    let releases_before = run.releases.clone();
     drop(run);
     crate::pre_classifier::receive_originals(shared, sid, &candidate, blocks).await?;
 
     planner_workflow::mutate(shared, sid, |run| {
         if Owner::closed(run, delegate)? != owner {
             return Err("closed owner changed during receipt turn".into());
+        }
+        if serde_json::to_value(&run.works[&owner.work_id]).map_err(|e| e.to_string())?
+            != work_before
+            || run.releases != releases_before
+        {
+            return Err("finished work or release custody changed during receipt turn".into());
         }
         for (id, sent) in &originals {
             let current = owner.original(run, id)?;
@@ -186,6 +206,20 @@ pub(crate) async fn deliver(
                 .delivered_to
                 .insert(owner.work_id.clone());
         }
+        let native = planner_workflow::RunOwner::current();
+        let work = &run.works[&owner.work_id];
+        run.receipts.insert(format!("closed-owner-delivery:{}", uuid::Uuid::new_v4()),
+            serde_json::json!({
+                "work_id": owner.work_id, "child_id": owner.child_id,
+                "attempt_id": owner.attempt_id, "delegate_id": delegate,
+                "input_ids": originals.keys().collect::<Vec<_>>(),
+                "candidate": candidate.to_string(),
+                "router_pid": native.pid, "router_started_at_ms": native.started_at_ms,
+                "artifact_revision": work.artifact.as_ref().map(|artifact| &artifact.revision),
+                "finish_revision": work.finish.as_ref().map(|finish| &finish.revision),
+                "release_revisions": run.releases.iter().filter_map(|(id, release)|
+                    release.works.get(&owner.work_id).map(|revision| (id, revision))).collect::<BTreeMap<_,_>>()
+            }).to_string());
         Ok(())
     })?;
     Ok(format!(

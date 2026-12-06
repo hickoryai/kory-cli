@@ -1219,6 +1219,9 @@ async fn guard_turn(
             biased;
             result = &mut turn => return result,
             _ = tokio::time::sleep(Duration::from_millis(GUARD_TICK_MS)) => {
+                if shared.with_session(router_sid, |parent| parent.cancelled).unwrap_or(true) {
+                    return Err(AcpError::internal_error().data("evaluator parent cancelled"));
+                }
                 // The peer died: shared state knows even though our future never woke.
                 if shared.target_conn(&opened.process_key).is_none() {
                     tracing::warn!(
@@ -1313,7 +1316,7 @@ async fn set_evaluator_mode(
                 .collect()
         })
         .unwrap_or_default();
-    if available_modes.is_empty() && !require_safe_mode {
+    if available_modes.is_empty() {
         tracing::info!(
             session = router_sid,
             candidate = %candidate,
@@ -1414,17 +1417,32 @@ pub(crate) async fn receive_originals(
                 "the recorded owner account does not accept all original attachments".into(),
             );
         }
+        let _llm_turn = shared.llm_proxy.begin_turn(
+            opened.process_key.clone(),
+            sid.to_string(),
+            sid.to_string(),
+            opened.downstream_sid.clone(),
+            candidate.clone(),
+            crate::candidate::TaskClass::Writing,
+        );
         let request = PromptRequest::new(opened.downstream_sid.clone(), blocks);
-        let response = tokio::time::timeout(
-            Duration::from_secs(120),
-            opened.conn.send_request(request).block_task(),
+        let response = guard_turn(
+            shared,
+            sid,
+            &candidate.to_string(),
+            &opened,
+            &capture,
+            request,
+            shared.cfg.pre_classifier.stall_timeout_ms,
         )
         .await
-        .map_err(|_| "receipt turn did not finish")?
         .map_err(|e| e.to_string())?;
         let reply = capture.lock().unwrap();
         if response.stop_reason != StopReason::EndTurn
             || violation.load(Ordering::Acquire)
+            || shared
+                .with_session(sid, |parent| parent.cancelled)
+                .unwrap_or(true)
             || reply.trim().is_empty()
             || crate::auth::response_is_auth_error(&reply)
         {
