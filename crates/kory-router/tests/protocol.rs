@@ -17107,10 +17107,12 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
                     .into_iter()
                     .collect(),
             );
-            headroom.set_polled_availability(
+            headroom.set_hinted_availability(
+                "other",
                 [(opus.clone(), plan_availability(0.4, false))]
                     .into_iter()
                     .collect(),
+                std::time::SystemTime::now() + Duration::from_secs(3600),
             );
         }
         shared.with_session(&sid, |s| {
