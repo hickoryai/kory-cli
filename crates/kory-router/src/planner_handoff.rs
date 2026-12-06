@@ -1068,6 +1068,21 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         &prepared.old.downstream_sid,
     );
     let (router_pid, router_started_at_ms) = crate::delegate_hook::process_identity();
+    shared.state.lock().unwrap().log(
+        sid,
+        &crate::state::LogEntry {
+            kind: "planner_handoff_cancellations".into(),
+            role: "router".into(),
+            summary: "cancellation receipts delivered in context handoff".into(),
+            detail: Some(json!({
+                "version": 1, "router_pid": router_pid, "router_started_at_ms": router_started_at_ms,
+                "previous_downstream_session_id": prepared.old.downstream_sid,
+                "downstream_session_id": prepared.opened.downstream_sid,
+                "history": preemptions,
+            })),
+            ..Default::default()
+        },
+    );
     crate::delegate_hook::deliver(
         shared,
         &crate::delegate_hook::RepinEvent {

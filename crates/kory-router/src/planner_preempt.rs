@@ -272,7 +272,7 @@ pub struct Preemption {
 
 /// Keep the first interruption and the most recent requests. Every request is
 /// also journaled, so a bounded briefing can disclose omitted middle receipts.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize)]
 pub(crate) struct HandoffPreemptions {
     receipts: Vec<Preemption>,
     omitted: usize,

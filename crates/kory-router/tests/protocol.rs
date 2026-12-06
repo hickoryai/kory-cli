@@ -17458,6 +17458,26 @@ async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
             serde_json::json!(["guarded-edit"])
         );
         assert_eq!(receipt["cancel_sent"], true);
+        let handoff_receipts = shared
+            .state
+            .lock()
+            .unwrap()
+            .try_log_for(&sid, 10, &["planner_handoff_cancellations"])
+            .unwrap()
+            .unwrap();
+        let delivered = handoff_receipts
+            .iter()
+            .find_map(|row| row.detail.as_ref())
+            .unwrap();
+        assert_eq!(
+            delivered["previous_downstream_session_id"],
+            pin.downstream_sid
+        );
+        assert_eq!(
+            delivered["history"]["receipts"],
+            serde_json::json!([receipt])
+        );
+        assert_eq!(delivered["history"]["omitted"], 0);
         let seeded = wait_for_mock_prompt(&log, "Router-owned hot handoff").await;
         assert!(
             seeded
