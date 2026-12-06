@@ -2608,13 +2608,24 @@ async fn operate_once(
                     return Err("work identity already names a different assignment".into());
                 }
             } else {
-                if let Some(existing) = run.works.values().find(|existing| {
-                    existing.spec.completion_contract_version == Some(2)
-                        && work.completion_contract_version == Some(2)
-                        && (existing.spec.plan_id == work.plan_id
-                            || (work.external_id.is_some()
-                                && existing.spec.external_id == work.external_id))
-                }) {
+                if let Some(existing) = run
+                    .works
+                    .values()
+                    .filter(|existing| {
+                        existing.spec.completion_contract_version == Some(2)
+                            && work.completion_contract_version == Some(2)
+                            && (existing.spec.plan_id == work.plan_id
+                                || (work.external_id.is_some()
+                                    && existing.spec.external_id == work.external_id))
+                    })
+                    .min_by_key(|existing| existing.status == WorkStatus::Retired)
+                {
+                    if existing.status == WorkStatus::Retired {
+                        return Err(format!(
+                            "v2 plan/external guide retains retired work identity {}; inspect its retirement and successor custody before admission",
+                            existing.spec.work_id
+                        ));
+                    }
                     return Err(format!(
                         "v2 plan/external guide already has work identity {}; reconcile or resume that identity instead",
                         existing.spec.work_id

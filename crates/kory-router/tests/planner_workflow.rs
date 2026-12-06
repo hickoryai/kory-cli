@@ -11227,6 +11227,33 @@ async fn terminal_correction_preserves_proof(version: Option<u32>) {
     })
     .unwrap();
 
+    if version == Some(2) {
+        planner_workflow::mutate(&fixture.shared, SID, |run| {
+            let mut predecessor = run.works["work-1"].clone();
+            predecessor.spec.work_id = "a-retired-predecessor".into();
+            predecessor.status = WorkStatus::Retired;
+            run.works
+                .insert(predecessor.spec.work_id.clone(), predecessor);
+            Ok(())
+        })
+        .unwrap();
+        let mut duplicate = work("new-repair");
+        duplicate.completion_contract_version = version;
+        let error = planner_workflow::operate(
+            &fixture.shared,
+            SID,
+            None,
+            Operation::Admit {
+                key: "correction-owner".into(),
+                work: duplicate,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("work-1"), "{error}");
+        assert!(!error.contains("a-retired-predecessor"), "{error}");
+    }
+
     let mut correction = work("work-1");
     correction.completion_contract_version = version;
     correction.scope = "fix the bounded regression found after the accepted release".into();
