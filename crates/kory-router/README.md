@@ -15,6 +15,13 @@ This repo:
 - Hands small subtasks to cheaper models, and can run whole task lists itself (plan → parallel subtasks → review by a different company's model)
 - Tells you what it picked, why, and what it skipped
 
+Planner selection audits retain decision-time eligibility alongside ranking. Each
+configured runtime candidate has a fixed exclusion disposition or `eligible`,
+with known plan headroom, overage status and usage-cordon reset time. These fields
+come from the selection's own capacity snapshot and share its owner and timestamp.
+Hot parent handoff persists the cutover decision's audit, replacing prewarm and
+previous-route evidence; later account status does not reconstruct old decisions.
+
 ## Contents
 
 - [How it fits together](#how-it-fits-together)

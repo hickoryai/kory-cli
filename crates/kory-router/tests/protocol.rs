@@ -17027,13 +17027,15 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
     let scores = repo.path().join("handoff-scores.yaml");
     std::fs::write(&scores, "models:\n  - { id: astra, default_quality: 3.22 }\n  - { id: opus, default_quality: 2.81 }\n").unwrap();
     let yaml = format!(
-        "{}\nscore_table: {}\n",
+        "{}{}\nscore_table: {}\n",
         parent_reranking_yaml(&state, &log, true, "auto"),
+        agent_yaml("blocked", &[("opus", 1)], &[]),
         scores.display()
     );
     run_test_shared(yaml, async |cx, _, shared| {
         init(&cx).await?;
         let opus = CandidateId::new("other", "opus");
+        let blocked = CandidateId::new("blocked", "opus");
         shared.headroom.lock().unwrap().set_usage_cordons(
             [(opus.clone(), epic_cordon("temporarily unavailable"))]
                 .into_iter()
@@ -17047,6 +17049,16 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
             .0
             .to_string();
         prompt_text(&cx, &sid, "/implement retain the admitted scope").await?;
+        let before = shared.state.lock().unwrap().get(&sid).unwrap();
+        let before_audit = &before.routing.as_ref().unwrap()["weights"]["selection_audit"];
+        assert!(
+            before_audit["eligibility"]["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["candidate"] == opus.to_string()
+                    && row["disposition"] == "usage-cordon")
+        );
         let old = shared
             .with_session(&sid, |s| s.pin.clone())
             .flatten()
@@ -17088,11 +17100,19 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
         })
         .await
         .expect("standby never prewarmed");
-        shared
-            .headroom
-            .lock()
-            .unwrap()
-            .set_usage_cordons(Default::default());
+        {
+            let mut headroom = shared.headroom.lock().unwrap();
+            headroom.set_usage_cordons(
+                [(blocked.clone(), epic_cordon("fresh reserve"))]
+                    .into_iter()
+                    .collect(),
+            );
+            headroom.set_polled_availability(
+                [(opus.clone(), plan_availability(0.4, false))]
+                    .into_iter()
+                    .collect(),
+            );
+        }
         shared.with_session(&sid, |s| {
             s.preclass_profile = Some(kory_router::classifier::TaskProfile {
                 class: kory_router::candidate::TaskClass::Research,
@@ -17132,6 +17152,41 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
         let routing = persisted.routing.as_ref().unwrap();
         assert_eq!(routing["weights"]["selection_audit"]["complexity"], 1.0);
         assert_eq!(routing["weights"]["selection_audit"]["phase"], "planning");
+        let audit = &routing["weights"]["selection_audit"];
+        let eligibility = &audit["eligibility"];
+        for identity in ["owner_pid", "owner_started_at_ms", "observed_at_ms"] {
+            assert_eq!(
+                eligibility[identity], audit[identity],
+                "evidence belongs to this decision"
+            );
+        }
+        let rows = eligibility["candidates"].as_array().unwrap();
+        let winner = rows
+            .iter()
+            .find(|row| row["candidate"] == opus.to_string())
+            .unwrap();
+        assert_eq!(
+            winner["disposition"], "eligible",
+            "the old cordon must not survive cutover"
+        );
+        assert_eq!(winner["plan_headroom"], 0.4);
+        assert!(
+            rows.iter()
+                .any(|row| row["candidate"] == blocked.to_string()
+                    && row["disposition"] == "usage-cordon"
+                    && row["resets_at"].is_string()),
+            "the new exclusion must survive cutover even though it was never ranked"
+        );
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons(Default::default());
+        assert_eq!(
+            shared.state.lock().unwrap().get(&sid).unwrap().routing,
+            persisted.routing,
+            "later account status must not rewrite decision evidence"
+        );
         assert_eq!(
             persisted.prior_session_id.as_deref(),
             Some(old.downstream_sid.as_str())
