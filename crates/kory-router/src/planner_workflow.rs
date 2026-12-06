@@ -381,6 +381,8 @@ pub struct Work {
 pub struct Reconciliation {
     pub required: bool,
     pub source_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_custody: Option<ResumeCustody>,
     pub evidence: Vec<String>,
     pub prior_specs: Vec<WorkSpec>,
     /// Terminal corrections retain the completed assignment's proof. A
@@ -398,6 +400,19 @@ pub struct Reconciliation {
     /// version. `reconcile` may restate the work under it; nothing else does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_contract_version: Option<u32>,
+}
+
+/// Facts verified by a successful historical reconciliation, retained even if
+/// the worker subsequently pushes its local source or ends its new attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeCustody {
+    pub key: String,
+    pub source_revision: String,
+    pub origin_revision: String,
+    pub prior_attempt_id: String,
+    pub release_revisions: BTreeMap<String, String>,
+    pub router_pid: u32,
+    pub router_started_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2386,6 +2401,7 @@ async fn operate_once(
                     "ownership_requested" | "reassignment_required"
                 )
             }) && work.external_id == existing.spec.external_id;
+            let mut resume_custody = None;
             if historical_custody {
                 if (!same_assignment && !rescoping_requested)
                     || !existing.attempt.as_ref().is_some_and(|a| a.ended)
@@ -2398,7 +2414,7 @@ async fn operate_once(
                     .ok_or("historical release custody requires the existing worktree")?;
                 workspace_available(workspace)?;
                 let path = workspace.path.clone();
-                verify_resume_revision(&path, &source_revision).await?;
+                let origin_revision = verify_resume_revision(&path, &source_revision).await?;
                 // An artifact the worker built on its pinned source is the newer
                 // custody head, not a competing claim (Chordzy 2026-11-28:
                 // affiliate-v3 and music-styles-v3 could never be handed back).
@@ -2482,6 +2498,19 @@ async fn operate_once(
                             .to_string()
                     })?;
                 }
+                let (router_pid, router_started_at_ms) = process_identity();
+                resume_custody = Some(ResumeCustody {
+                    key: key.to_string(),
+                    source_revision: source_revision.clone(),
+                    origin_revision,
+                    prior_attempt_id: existing.attempt.as_ref().unwrap().id.clone(),
+                    release_revisions: memberships
+                        .iter()
+                        .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
+                        .collect(),
+                    router_pid,
+                    router_started_at_ms,
+                });
             }
             // A new source answers the request; unchanged custody does not.
             // Without recorded custody the stopped HEAD is the custody, so only a
@@ -2558,6 +2587,7 @@ async fn operate_once(
             current.workspace = Some(workspace);
             current.reconciliation.required = false;
             current.reconciliation.source_revision = Some(source_revision);
+            current.reconciliation.resume_custody = resume_custody;
             current.reconciliation.evidence = evidence;
             current.reconciliation.released.extend(shipped);
             // Fence the prior child and its obsolete briefing. A fresh attempt receives the current spec.
@@ -3169,7 +3199,7 @@ async fn verify_revision(path: &Path, revision: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn verify_resume_revision(path: &Path, revision: &str) -> Result<(), String> {
+async fn verify_resume_revision(path: &Path, revision: &str) -> Result<String, String> {
     verify_revision(path, revision).await?;
     const UNVERIFIED: &str =
         "historical release custody requires HEAD to contain the actual origin branch tip";
@@ -3196,7 +3226,7 @@ async fn verify_resume_revision(path: &Path, revision: &str) -> Result<(), Strin
     {
         return Err(UNVERIFIED.into());
     }
-    Ok(())
+    Ok(remote_revision.to_owned())
 }
 
 pub(crate) fn process_identity() -> (u32, u64) {

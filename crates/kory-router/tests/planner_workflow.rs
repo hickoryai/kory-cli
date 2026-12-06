@@ -8826,6 +8826,12 @@ async fn historical_release_membership_resumes_clean_local_descendants_with_ende
     );
     let before = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     assert!(before.works[&spec.work_id].reconciliation.required);
+    assert!(
+        before.works[&spec.work_id]
+            .reconciliation
+            .resume_custody
+            .is_none()
+    );
     reconcile("preserved-local", spec.clone(), source.clone())
         .await
         .unwrap();
@@ -8833,7 +8839,16 @@ async fn historical_release_membership_resumes_clean_local_descendants_with_ende
     let work = &after.works[&spec.work_id];
     assert_eq!(work.spec, spec);
     assert!(!work.reconciliation.required);
-    assert_eq!(work.reconciliation.source_revision, Some(source));
+    assert_eq!(work.reconciliation.source_revision, Some(source.clone()));
+    let custody = work.reconciliation.resume_custody.as_ref().unwrap();
+    assert_eq!(custody.source_revision, source);
+    assert_eq!(custody.origin_revision, pushed_source);
+    assert_eq!(custody.prior_attempt_id, attempt.attempt_id);
+    assert!(after.receipts.contains_key(&custody.key));
+    assert_eq!(custody.release_revisions.len(), before.releases.len());
+    for (id, revision) in &custody.release_revisions {
+        assert_eq!(before.releases[id].works[&spec.work_id], *revision);
+    }
     assert!(
         work.artifact.is_none(),
         "the old artifact cannot qualify the new source"
@@ -8848,7 +8863,21 @@ async fn historical_release_membership_resumes_clean_local_descendants_with_ende
         format!("{pushed_source}\t{branch}"),
         "resuming local work must not publish it"
     );
+    git(
+        path,
+        &["push", "--quiet", "origin", &format!("HEAD:{branch}")],
+    );
     let resumed_run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(
+        resumed_run.works[&spec.work_id]
+            .reconciliation
+            .resume_custody
+            .as_ref()
+            .unwrap()
+            .origin_revision,
+        pushed_source,
+        "a later legitimate push must not erase the verified local-only resume"
+    );
     assert_eq!(
         serde_json::to_vec(&before.releases).unwrap(),
         serde_json::to_vec(&resumed_run.releases).unwrap(),

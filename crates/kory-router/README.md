@@ -1003,6 +1003,8 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   descending from the actual origin branch tip. This preserves local repairs that still
   need verification before pushing. Assignment, frozen-release and deployed-source checks
   still apply; reconciliation neither publishes the local commits nor qualifies them for release.
+  Its committed `resume_custody` records the verified source, actual origin tip, prior
+  attempt, native owner and existing release revisions for subsequent ordinary recovery audits.
 
   Worker assignment briefs carry the current scope, source revision and reconciliation
   evidence. Superseded specifications and completion records remain in the planner ledger;
