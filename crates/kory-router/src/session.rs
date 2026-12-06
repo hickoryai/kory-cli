@@ -764,6 +764,7 @@ pub struct Shared {
     /// delegate's state-session id. The LLM proxy reads it in place of the
     /// parent session's effort while that delegate runs.
     pub delegate_effort: Mutex<HashMap<String, crate::candidate::EffortLevel>>,
+    pub(crate) planner_receipt_turns: Mutex<std::collections::BTreeSet<(String, String)>>,
     pub planner_deliveries: Mutex<HashMap<String, crate::planner_workflow::PendingDelivery>>,
     /// In-process planner state by parent session: turn ends for the
     /// turn-end gate, child sessions and an active shutdown drain.
@@ -956,6 +957,7 @@ impl Shared {
             managed_backgrounds: Mutex::new(HashMap::new()),
             background_interrupts: Mutex::new(HashMap::new()),
             delegate_effort: Mutex::new(HashMap::new()),
+            planner_receipt_turns: Mutex::default(),
             planner_deliveries: Mutex::default(),
             planner_runtime: Mutex::default(),
             pause: crate::pause::PauseState::default(),
@@ -1202,21 +1204,6 @@ impl Shared {
             .unwrap()
             .iter()
             .filter(|c| c.status == CandidateStatus::Routeable)
-            .cloned()
-            .collect()
-    }
-
-    /// `include_down` also admits candidates whose process died (`Down`) —
-    /// only for an explicit pick, which revives the process before use.
-    fn routeable_candidates_inner(&self, include_down: bool) -> Vec<CandidateRuntime> {
-        self.candidates
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| {
-                c.status == CandidateStatus::Routeable
-                    || (include_down && matches!(c.status, CandidateStatus::Down(_)))
-            })
             .cloned()
             .collect()
     }
@@ -1590,6 +1577,7 @@ impl Shared {
             excluded,
             None,
             true,
+            None,
             matches,
         )
     }
@@ -1611,6 +1599,7 @@ impl Shared {
             excluded,
             None,
             false,
+            None,
             matches,
         )
     }
@@ -1631,6 +1620,7 @@ impl Shared {
             &[],
             Some(id),
             true,
+            None,
             |_| true,
         )
         .into_iter()
@@ -1664,70 +1654,76 @@ impl Shared {
         excluded: &[String],
         serving: Option<&CandidateId>,
         collapse_account_priority: bool,
+        mut evidence: Option<&mut Vec<Value>>,
         matches: impl Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
-        let candidates = self.routeable_candidates_inner(explicit_pick);
+        let candidates = self.candidates.lock().unwrap().clone();
         let cfg = self.runtime_config();
         let logging_in = self.account_login.lock().unwrap().clone();
         let mut headroom = self.headroom.lock().unwrap();
         let targets = self.targets.lock().unwrap();
         let mut views = Vec::new();
         for c in candidates {
-            if is_excluded(&c.id, excluded)
-                || logging_in.contains(&c.id.agent)
-                || cfg
-                    .agents
-                    .iter()
-                    .any(|a| a.name == c.id.agent && crate::accounts::routing_disabled(a))
+            let availability = headroom.availability(&c.id);
+            let mut row = json!({
+                "candidate": c.id.to_string(),
+                "disposition": "eligible",
+                "plan_headroom": availability.as_ref().map(|a| a.plan_headroom),
+                "on_overage": availability.as_ref().map(|a| a.on_overage),
+            });
+            // Record the very gate that rejects this candidate, while holding
+            // the same capacity/target snapshot used by the selection.
+            let rejected = if c.status != CandidateStatus::Routeable
+                && !(explicit_pick && matches!(c.status, CandidateStatus::Down(_)))
             {
-                continue;
-            }
-            // An explicit-only candidate stays out of the pool unless it IS
-            // the explicitly named candidate.
-            if !c.auto_eligible && admit != Some(&c.id) {
-                continue;
-            }
-            let Some(target) = targets.get(&c.process_key) else {
-                continue;
-            };
-            if target.conn.is_none() && !(explicit_pick && target.dead.is_some()) {
-                continue;
-            }
-            if self.auth_rejection(&c.id.agent).is_some() {
-                continue;
-            }
-            let caps_ok = target
-                .init
-                .as_ref()
-                .map(|i| required.satisfied_by(&i.agent_capabilities.prompt_capabilities))
-                .unwrap_or(false);
-            if !caps_ok || (!explicit_pick && headroom.is_quarantined(&c.id)) {
-                continue;
-            }
-            // Agents cordoned by a token/usage limit sit out until reset.
-            if headroom.cordon_active(&c.id.agent).is_some() {
-                continue;
-            }
-            // A usage/reserve cordon stops spending on this seat immediately.
-            let serving_this = serving == Some(&c.id);
-            if headroom.usage_cordon(&c.id).is_some() {
-                continue;
-            }
-            // A provider outage takes the model down on every account.
-            if !serving_this
+                Some("not-routeable")
+            } else if is_excluded(&c.id, excluded) {
+                Some("excluded")
+            } else if logging_in.contains(&c.id.agent) {
+                Some("login-in-progress")
+            } else if cfg
+                .agents
+                .iter()
+                .any(|a| a.name == c.id.agent && crate::accounts::routing_disabled(a))
+            {
+                Some("routing-disabled")
+            } else if !c.auto_eligible && admit != Some(&c.id) {
+                Some("explicit-only")
+            } else if !targets.get(&c.process_key).is_some_and(|target| {
+                target.conn.is_some() || (explicit_pick && target.dead.is_some())
+            }) {
+                Some("target-unavailable")
+            } else if self.auth_rejection(&c.id.agent).is_some() {
+                Some("authentication")
+            } else if !targets
+                .get(&c.process_key)
+                .and_then(|t| t.init.as_ref())
+                .is_some_and(|i| required.satisfied_by(&i.agent_capabilities.prompt_capabilities))
+            {
+                Some("capabilities")
+            } else if !explicit_pick && headroom.is_quarantined(&c.id) {
+                Some("quarantined")
+            } else if headroom.cordon_active(&c.id.agent).is_some() {
+                Some("agent-cordon")
+            } else if let Some(cordon) = headroom.usage_cordon(&c.id) {
+                row["resets_at"] = json!(cordon.resets_at_rfc3339);
+                Some("usage-cordon")
+            } else if serving != Some(&c.id)
                 && headroom
                     .model_outage(&cfg.lineage_of(&c.id.agent), &c.id.model)
                     .is_some()
             {
-                continue;
-            }
-            // Seat availability reporting an exhausted plan with no overage
-            // absorbing it means the same thing as a cordon: there is nothing
-            // left to spend on this candidate. Excluding it here — not merely
-            // scaling its preference to 0 below — is what stops a quality edge
-            // from winning the route while the cordon set is still stale (the
-            // poll fails open, and the first poll lands after startup).
-            if headroom.seat_exhausted(&c.id) {
+                Some("model-outage")
+            } else if headroom.seat_exhausted(&c.id) {
+                Some("seat-exhausted")
+            } else {
+                None
+            };
+            if let Some(reason) = rejected {
+                if let Some(evidence) = evidence.as_deref_mut() {
+                    row["disposition"] = json!(reason);
+                    evidence.push(row);
+                }
                 continue;
             }
             let scores = cfg
@@ -1751,7 +1747,6 @@ impl Shared {
             // aversion is applied by the auto strategy against task
             // complexity, where it can raise the difficulty bar without
             // making a frontier candidate impossible.
-            let availability = headroom.availability(&c.id);
             let seat_budget = availability.as_ref().map(|a| {
                 a.seat_budget_with_overage_weight(
                     self.cfg.availability_preference.headroom_scale_dollars,
@@ -1774,7 +1769,7 @@ impl Shared {
                 .filter(|_| self.cfg.availability_preference.enabled)
                 .map(|budget| local_headroom.min(budget))
                 .unwrap_or(local_headroom);
-            views.push(CandidateView {
+            let view = CandidateView {
                 headroom: effective_headroom,
                 plan_headroom,
                 quality: scores.quality(class),
@@ -1784,10 +1779,26 @@ impl Shared {
                 preference,
                 on_overage,
                 id: c.id,
-            });
+            };
+            if matches(&view) {
+                views.push(view);
+            } else {
+                row["disposition"] = json!("route-constraints");
+            }
+            if let Some(evidence) = evidence.as_deref_mut() {
+                evidence.push(row);
+            }
         }
-        views.retain(matches);
         crate::accounts::prioritize(&mut views, &cfg.agents, admit, collapse_account_priority);
+        if let Some(evidence) = evidence {
+            for row in evidence {
+                if row["disposition"] == "eligible"
+                    && !views.iter().any(|v| row["candidate"] == v.id.to_string())
+                {
+                    row["disposition"] = json!("account-priority-or-included-plan");
+                }
+            }
+        }
         if !self.cfg.availability_preference.enabled {
             for view in &mut views {
                 view.plan_headroom = None;
@@ -3749,7 +3760,7 @@ pub async fn open_downstream_session(
     result
 }
 
-async fn open_downstream_session_once(
+pub(crate) async fn open_downstream_session_once(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
     cwd: PathBuf,
@@ -5596,12 +5607,16 @@ fn plan_route(
                 .find(|agent| agent.name == candidate.agent)
                 .and_then(crate::accounts::provider)
         });
-    let mut pool = shared.eligible_views_filtered(
+    let mut eligibility = Vec::new();
+    let mut pool = shared.eligible_views_core(
         &required,
         profile.class,
         picked.as_ref(),
         false,
         &selection_exclusions,
+        None,
+        true,
+        Some(&mut eligibility),
         |view| {
             coordinator_admits(&view.id)
                 && auto_effort.is_none_or(|effort| {
@@ -5623,6 +5638,13 @@ fn plan_route(
     );
     if let Some(min) = larger_context_than {
         pool = prefer_larger_context(shared, router_sid, pool, min);
+        for row in &mut eligibility {
+            if row["disposition"] == "eligible"
+                && !pool.iter().any(|v| row["candidate"] == v.id.to_string())
+            {
+                row["disposition"] = json!("context-window");
+            }
+        }
     }
     shared.pause.set_unroutable(router_sid, None);
     if pool.is_empty() {
@@ -5814,6 +5836,33 @@ fn plan_route(
             None => "preferred candidate".to_string(),
         });
         ranked.insert(0, rc);
+    }
+
+    let (owner_pid, owner_started_at_ms) = crate::planner_workflow::process_identity();
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    for rank in &mut ranked {
+        if let Some(audit) = rank.weights.get_mut("selection_audit") {
+            let mut eligibility = eligibility.clone();
+            if let Some(cohort) = audit["candidates"].as_array() {
+                for row in &mut eligibility {
+                    if row["disposition"] == "eligible"
+                        && !cohort
+                            .iter()
+                            .any(|candidate| candidate["candidate"] == row["candidate"])
+                    {
+                        row["disposition"] = json!("strategy-pool");
+                    }
+                }
+            }
+            audit["owner_pid"] = serde_json::json!(owner_pid);
+            audit["owner_started_at_ms"] = serde_json::json!(owner_started_at_ms);
+            audit["observed_at_ms"] = json!(observed_at_ms);
+            audit["eligibility"] = json!({"version": 1, "owner_pid": owner_pid,
+                "owner_started_at_ms": owner_started_at_ms, "observed_at_ms": observed_at_ms,
+                "candidates": eligibility});
+            audit["preferred_candidate"] =
+                serde_json::json!(preferred.as_ref().map(ToString::to_string));
+        }
     }
 
     Ok(RoutePlan {
@@ -6837,7 +6886,15 @@ async fn send_primary_prompt(
                 return (quota_error().map_or(result, Err), None);
             },
             _ = tick.tick() => {
-                if cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) || shared.with_session(router_sid, |s| s.cancelled).unwrap_or(true) {
+                let (handoff_interrupting, cancelled) = shared
+                    .with_session(router_sid, |s| (s.parent_handoff.interrupting, s.cancelled))
+                    .unwrap_or((false, true));
+                // The handoff already sent session/cancel and must wait for the
+                // adapter's reply before cutting over to its standby.
+                if handoff_interrupting {
+                    continue;
+                }
+                if cancelled || cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) {
                     let _ = conn.send_notification(CancelNotification::new(down_sid.clone()));
                     return (Ok(PromptResponse::new(StopReason::Cancelled)), None);
                 }

@@ -1762,6 +1762,11 @@ impl CliSession {
         let mut background: Option<background_view::BackgroundView> = None;
         // A `/shutdown`'s progress, and its lines held while a full-screen view is open.
         let mut shutdown_rx = self.take_shutdown_notifications();
+        // An ACP agent says what a call it announced really runs in later updates.
+        let mut tool_updates = match self.agent.provider(&self.session_id).await {
+            Ok(provider) => provider.subscribe_extension_notifications(),
+            Err(_) => None,
+        };
         let mut held_status: Vec<String> = Vec::new();
         let show_cost = Config::global()
             .get_param::<bool>("GOOSE_CLI_SHOW_COST")
@@ -1769,6 +1774,11 @@ impl CliSession {
 
         use futures::StreamExt;
         loop {
+            // The router has saved the run and stopped its workers. Its outstanding
+            // prompt response may never finish; return input to the idle /exit handler.
+            if self.shutdown_gate() == shutdown::Gate::ShutDown {
+                break;
+            }
             tokio::select! {
                 // Keys first: a key handed over holds back the ones typed after it until the
                 // next one is asked for here.
@@ -1961,6 +1971,16 @@ impl CliSession {
                         eprintln!("Error handling interruption: {}", e);
                     }
                     break;
+                }
+                notification = shutdown::next_notification(&mut tool_updates) => {
+                    // A full-screen view holds the transcript; the call's response settles it.
+                    if notification.method == goose::providers::base::TOOL_CALL_UPDATE_METHOD
+                        && !(children.is_open() || tool_view.is_some() || background.is_some())
+                        && !is_json_mode
+                        && !is_stream_json_mode
+                    {
+                        output::apply_tool_call_update(&notification.params);
+                    }
                 }
                 notification = shutdown::next_notification(&mut shutdown_rx) => {
                     let lines = self.take_shutdown_progress(&notification);
@@ -4844,6 +4864,9 @@ mod tests {
             goose::providers::base::MessageStream,
             goose_providers::errors::ProviderError,
         > {
+            if self.0 == "pending" {
+                return Ok(Box::pin(futures::stream::pending()));
+            }
             Ok(goose::providers::base::stream_from_single_message(
                 Message::assistant().with_text("stub reply"),
                 ProviderUsage::new(
@@ -4901,6 +4924,64 @@ mod tests {
             extension_loading,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn drained_shutdown_releases_pending_response_for_idle_exit() {
+        let mut session = session_with_loader(None, false).await;
+        session
+            .agent
+            .update_provider(
+                Arc::new(StubProvider("pending")),
+                goose_providers::model::ModelConfig::new("stub-model"),
+                &session.session_id,
+            )
+            .await
+            .unwrap();
+        session.push_message(Message::user().with_text("work"));
+        let (notifications, receiver) = tokio::sync::broadcast::channel(8);
+        *session.shutdown.lock().unwrap() = Some(shutdown::Run {
+            session_id: "owner".into(),
+            notifications: Some(receiver),
+            drained: false,
+        });
+        let cancel = CancellationToken::new();
+        let response = session.process_agent_response(false, cancel.clone());
+        tokio::pin!(response);
+        // Hang backstop only: all verdicts follow consumed notifications or loop completion.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (owner, phase) in [
+                ("owner", "saved"),
+                ("owner", "draining"),
+                ("other", "drained"),
+            ] {
+                notifications
+                    .send(goose::providers::base::ExtensionNotification {
+                        method: shutdown::PROGRESS.into(),
+                        params: serde_json::json!({"sessionId": owner, "phase": phase}),
+                    })
+                    .unwrap();
+                while !notifications.is_empty() {
+                    assert!(futures::poll!(&mut response).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(futures::poll!(&mut response).is_pending());
+            }
+            notifications
+                .send(goose::providers::base::ExtensionNotification {
+                    method: shutdown::PROGRESS.into(),
+                    params: serde_json::json!({"sessionId": "owner", "phase": "drained"}),
+                })
+                .unwrap();
+            response.await
+        })
+        .await
+        .expect("drained shutdown held the input prompt")
+        .unwrap();
+        assert!(
+            !cancel.is_cancelled(),
+            "drained workers need no interruption"
+        );
     }
 
     #[tokio::test]

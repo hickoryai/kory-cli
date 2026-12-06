@@ -1,21 +1,30 @@
-//! The account bar pinned above a router session's transcript: every router-acp account's
-//! status on the right, the account the session runs on now on the left, a white rule under
-//! them.
+//! The account bar pinned above a router session's transcript: the account the session runs on
+//! now on the left, MCP sign-ins and every router-acp account's status on the right, and under
+//! them the divider, which is the context window's figures and fill.
 //!
 //! ```text
-//!   ▶ claude: a@example.com (45%/80%)              ● claude ⏸ claude x3 ■ claude: b@example.com
-//!   ─────────────────────────────────────────────────────────────────────────────────────────
+//!   ▶ claude: a@example.com (45%/80%)                        ● datadog ■ buildkite  ● claude ⏸ claude x3
+//!   25% (100k/400k) [1.0M] ━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 //! ```
+//!
+//! The context figures are measured against the point where the adapter compacts or kory hands
+//! the context off (`agents[].compaction_percent` of the window), with the whole window in
+//! brackets when that point is short of it. They turn amber at 80% and red at 99%, and can
+//! pass 100% when a handoff lands late.
 //!
 //! Signed-in accounts are counted separately per provider and routing state: green `●` for
 //! available accounts and amber `⏸` for paused accounts. Signed-out accounts are the only ones
-//! named, in red (`■ claude: label`), and are not counted. Colors are true color, independent
-//! of the terminal's palette.
-//! The data comes from router-acp's sanitized `account-status` and `state-query v1 session`
-//! readers, polled off the render path.
+//! named, in red (`■ claude: label`), and are not counted. MCP servers the router
+//! signs in to are each named: green `●` signed in, red `■` signed out, amber `▲` degraded.
+//! Servers with no sign-in (stdio) are not shown. They sit left of the accounts, or right-justified on a row of their own when the
+//! first row has no room. Colors are true color, independent of the terminal's palette.
+//! The data comes from router-acp's sanitized `account-status`, `mcp-status` and
+//! `state-query v1 session` readers, polled off the render path.
 
 use super::relay;
-use goose::providers::router_acp::{AccountState, RouterAccount, RouterStateSource};
+use goose::providers::router_acp::{
+    AccountState, McpServerState, RouterAccount, RouterMcpServer, RouterStateSource,
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::task::AbortOnDropHandle;
@@ -31,12 +40,95 @@ const UP: &str = "●";
 const PAUSED: &str = "⏸";
 const DOWN: &str = "■";
 const ACTIVE: &str = "▶";
+const DEGRADED: &str = "▲";
+/// MCP sign-ins change rarely and reading them can run the host's credential helper.
+const MCP_EVERY: u32 = 3;
 
 #[derive(Default)]
 struct Snapshot {
     accounts: Vec<RouterAccount>,
     /// The router agent (`claude@<id>`) the session is routed to.
     active: Option<String>,
+    mcp: Vec<RouterMcpServer>,
+    /// `agents[].compaction_percent` of the active agent.
+    compaction_percent: Option<u8>,
+}
+
+/// Tokens in the context, the point where it is compacted or handed off, and the whole window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    pub used: usize,
+    pub budget: usize,
+    pub limit: usize,
+}
+
+impl ContextUse {
+    pub fn new(used: usize, limit: usize, compaction_percent: Option<u8>) -> Self {
+        let percent = usize::from(compaction_percent.unwrap_or(100).clamp(1, 100));
+        Self {
+            used,
+            budget: limit.saturating_mul(percent) / 100,
+            limit,
+        }
+    }
+
+    fn percent(&self) -> usize {
+        if self.budget == 0 {
+            return 0;
+        }
+        ((self.used as f64 / self.budget as f64) * 100.0).round() as usize
+    }
+
+    fn color(&self) -> &'static str {
+        match self.percent() {
+            0..=79 => GREEN,
+            80..=98 => AMBER,
+            _ => RED,
+        }
+    }
+
+    /// `25% (100k/400k) [1.0M]`.
+    fn text(&self) -> String {
+        use super::dock::tokens;
+        if self.limit == 0 {
+            return format!("{GRAY}context unavailable");
+        }
+        let window = if self.budget < self.limit {
+            format!(" [{}]", tokens(self.limit))
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{}%{GRAY} ({}/{}){window}",
+            self.color(),
+            self.percent(),
+            tokens(self.used),
+            tokens(self.budget)
+        )
+    }
+
+    /// The fill as a rule `width` columns wide.
+    fn rule(&self, width: usize) -> String {
+        let filled = (self.percent() * width).div_ceil(100).min(width);
+        format!(
+            "{}{}{GRAY}{}",
+            self.color(),
+            "━".repeat(filled),
+            "╌".repeat(width - filled)
+        )
+    }
+
+    /// The divider `width` columns wide: the figures, then the fill over the rest of the row.
+    fn divider(&self, width: usize) -> String {
+        let text = console::truncate_str(&self.text(), width, "…").into_owned();
+        let bar = width.saturating_sub(console::measure_text_width(&text) + 1);
+        let rule = if self.limit == 0 {
+            "─".repeat(bar)
+        } else {
+            self.rule(bar)
+        };
+        format!("{text} {rule}")
+    }
 }
 
 /// Polls the accounts while alive and draws them as the relay's header.
@@ -55,24 +147,41 @@ impl AccountBar {
         relay::set_header(Some(Arc::new(move |cols, _lines| {
             let context = context();
             let snapshot = painted.lock().unwrap();
+            let context = context
+                .map(|(used, limit)| ContextUse::new(used, limit, snapshot.compaction_percent));
             header_lines(
                 &snapshot.accounts,
                 snapshot.active.as_deref(),
+                &snapshot.mcp,
                 context,
                 cols,
             )
         })));
         let poller = tokio::spawn(async move {
+            let project = std::env::current_dir().unwrap_or_default();
+            let mut polls = 0u32;
             loop {
-                // Both readers run on every refresh, so a sign-in, sign-out or limit anywhere
+                // Every reader runs on its refresh, so a sign-in, sign-out or limit anywhere
                 // shows within one interval. A failed read keeps the last known state rather
                 // than blanking the bar.
                 if let Ok(accounts) = source.accounts(QUERY_TIMEOUT).await {
                     latest.lock().unwrap().accounts = accounts;
                 }
                 if let Ok(active) = source.session_agent(&session_id, QUERY_TIMEOUT).await {
-                    latest.lock().unwrap().active = active;
+                    let compaction_percent = match &active {
+                        Some(agent) => source.compaction_percent(agent).await.ok().flatten(),
+                        None => None,
+                    };
+                    let mut latest = latest.lock().unwrap();
+                    latest.active = active;
+                    latest.compaction_percent = compaction_percent;
                 }
+                if polls.is_multiple_of(MCP_EVERY) {
+                    if let Ok(mcp) = source.mcp_servers(&project, QUERY_TIMEOUT).await {
+                        latest.lock().unwrap().mcp = mcp;
+                    }
+                }
+                polls = polls.wrapping_add(1);
                 relay::repaint();
                 tokio::time::sleep(POLL).await;
             }
@@ -89,13 +198,14 @@ impl Drop for AccountBar {
     }
 }
 
-/// The bar's two rows for a terminal `cols` wide; none before any account is known. Like the
-/// pane's rows, neither reaches the last column, so the terminal never wraps one. The divider
-/// row carries the context bar at its left.
+/// The bar's rows for a terminal `cols` wide; none before any account is known. Like the
+/// pane's rows, none reaches the last column, so the terminal never wraps one. The last row is
+/// the divider, which is the context window's fill once that is known.
 pub fn header_lines(
     accounts: &[RouterAccount],
     active: Option<&str>,
-    context: Option<(usize, usize)>,
+    mcp: &[RouterMcpServer],
+    context: Option<ContextUse>,
     cols: usize,
 ) -> Vec<String> {
     if accounts.is_empty() || cols < 4 {
@@ -104,7 +214,8 @@ pub fn header_lines(
     // One leading space and the last column kept free.
     let width = cols - 2;
     let right = status_text(accounts);
-    let left = active
+    let mcp = mcp_text(mcp);
+    let account = active
         .and_then(|id| accounts.iter().find(|account| account.id == id))
         .map(|account| {
             let figures = account.usage.as_ref().map(|usage| match usage.max_percent {
@@ -121,25 +232,51 @@ pub fn header_lines(
                 "{GREEN}{ACTIVE}{GRAY} {}: {}{detail}",
                 account.provider, account.label
             )
-        })
-        .unwrap_or_default();
-    let left_width = console::measure_text_width(&left);
+        });
+    let left = account.unwrap_or_default();
+    let measure = console::measure_text_width;
+    let left_width = measure(&left);
+    let lead = left_width + usize::from(!left.is_empty());
+    let mcp_fits = !mcp.is_empty() && lead + measure(&mcp) + 2 + measure(&right) <= width;
+    let right = if mcp_fits {
+        format!("{mcp}  {right}")
+    } else {
+        right
+    };
     let line = if left_width >= width {
         console::truncate_str(&left, width, "…").into_owned()
     } else {
-        let room = width - left_width - usize::from(!left.is_empty());
-        let right = console::truncate_str(&right, room, "…").into_owned();
-        let gap = width - left_width - console::measure_text_width(&right);
+        let right = console::truncate_str(&right, width - lead, "…").into_owned();
+        let gap = width - left_width - measure(&right);
         format!("{left}{}{right}", " ".repeat(gap))
     };
-    let bar = context
-        .map(|(used, limit)| format!("{} ", super::dock::context_bar(used, limit)))
-        .unwrap_or_default();
-    let dashes = (cols - 1).saturating_sub(1 + console::measure_text_width(&bar));
-    vec![
-        format!(" {line}"),
-        format!("{GRAY} {bar}{}{DEFAULT_FG}", "─".repeat(dashes)),
-    ]
+    let mut lines = vec![format!(" {line}")];
+    if !mcp.is_empty() && !mcp_fits {
+        let mcp = console::truncate_str(&mcp, width, "…").into_owned();
+        lines.push(format!(" {}{mcp}", " ".repeat(width - measure(&mcp))));
+    }
+    let rule = match context {
+        Some(context) => context.divider(width),
+        None => "─".repeat(width),
+    };
+    lines.push(format!("{GRAY} {rule}{DEFAULT_FG}"));
+    lines
+}
+
+/// Every MCP server by name behind its sign-in state.
+fn mcp_text(servers: &[RouterMcpServer]) -> String {
+    servers
+        .iter()
+        .map(|server| {
+            let (color, icon) = match server.state {
+                McpServerState::SignedIn => (GREEN, UP),
+                McpServerState::SignedOut => (RED, DOWN),
+                McpServerState::Degraded => (AMBER, DEGRADED),
+            };
+            format!("{color}{icon}{GRAY} {}", server.name)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Per provider in the order first listed: available and paused counts separately,
@@ -253,7 +390,7 @@ mod tests {
 
     #[test]
     fn the_active_account_is_on_the_left_and_status_is_right_justified() {
-        let lines = header_lines(&fleet(), Some("claude@3"), None, 120);
+        let lines = header_lines(&fleet(), Some("claude@3"), &[], None, 120);
         assert_eq!(lines.len(), 2, "one text row and the rule, nothing more");
         let top = console::strip_ansi_codes(&lines[0]).into_owned();
         assert!(top.starts_with(" ▶ claude: d@x.com"), "{top}");
@@ -267,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_narrow_terminal_shortens_the_status_and_keeps_the_active_account() {
-        let lines = header_lines(&fleet(), Some("claude@3"), None, 40);
+        let lines = header_lines(&fleet(), Some("claude@3"), &[], None, 40);
         let top = console::strip_ansi_codes(&lines[0]).into_owned();
         assert!(console::measure_text_width(&top) < 40, "{top}");
         assert!(
@@ -281,7 +418,7 @@ mod tests {
             AccountState::Available,
         )];
         for cols in [40, 41] {
-            let lines = header_lines(&accounts, Some("claude@1"), None, cols);
+            let lines = header_lines(&accounts, Some("claude@1"), &[], None, cols);
             let top = plain(&lines[0]);
             assert!(
                 top.starts_with(" ▶ claude: alexandra.morris@company.com"),
@@ -289,7 +426,7 @@ mod tests {
             );
             assert!(console::measure_text_width(&top) < cols);
         }
-        let lines = header_lines(&accounts, Some("claude@1"), None, 20);
+        let lines = header_lines(&accounts, Some("claude@1"), &[], None, 20);
         let top = plain(&lines[0]);
         assert!(top.starts_with(" ▶ claude:") && top.ends_with('…'), "{top}");
         assert!(console::measure_text_width(&top) < 20);
@@ -297,9 +434,9 @@ mod tests {
 
     #[test]
     fn an_unrouted_session_shows_only_the_fleet_status() {
-        assert!(header_lines(&[], Some("claude@1"), None, 80).is_empty());
+        assert!(header_lines(&[], Some("claude@1"), &[], None, 80).is_empty());
         for active in [None, Some("claude@9")] {
-            let lines = header_lines(&fleet(), active, None, 80);
+            let lines = header_lines(&fleet(), active, &[], None, 80);
             let top = console::strip_ansi_codes(&lines[0]).into_owned();
             assert!(!top.contains('▶'), "{top}");
             assert!(console::measure_text_width(&top) < 80, "{top}");
@@ -314,7 +451,7 @@ mod tests {
             {"id":"gemini@b","provider":"gemini","label":"b@x.com","routing":{"available":true}}]}"#,
         )
         .unwrap();
-        let top = plain(&header_lines(&accounts, Some("antigravity@a"), None, 120)[0]);
+        let top = plain(&header_lines(&accounts, Some("antigravity@a"), &[], None, 120)[0]);
         assert!(top.starts_with(" ▶ gemini: a@x.com "), "{top}");
         assert!(top.ends_with("● gemini x2"), "{top}");
         assert!(!top.contains("antigravity"), "{top}");
@@ -346,7 +483,7 @@ mod tests {
             ("claude@c", "claude: claude@c (0%)"),
             ("grok@d", "grok: grok@d"),
         ] {
-            let lines = header_lines(&accounts, Some(id), None, 120);
+            let lines = header_lines(&accounts, Some(id), &[], None, 120);
             let top = plain(&lines[0]);
             assert!(top.starts_with(&format!(" ▶ {label} ")), "{top}");
             assert!(top.ends_with("● grok"), "{top}");
@@ -355,23 +492,110 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_leads_the_usage_and_the_divider_carries_the_context_bar() {
+    fn the_context_and_its_fill_are_the_divider() {
         let accounts = goose::providers::router_acp::parse_accounts(
             br#"{"accounts":[{"id":"claude","label":"zane@chordzy.com","plan":"Personal Max",
              "routing":{"available":true},"reserveCapacity":{"session":20,"weekly":3},
              "usage":{"windows":[{"id":"session","percent":29,"reserveKind":"session"}]}}]}"#,
         )
         .unwrap();
-        let lines = header_lines(&accounts, Some("claude"), Some((49_000, 1_000_000)), 120);
+        let context = ContextUse::new(100_000, 1_000_000, Some(40));
+        let lines = header_lines(&accounts, Some("claude"), &[], Some(context), 120);
         let top = plain(&lines[0]);
         assert!(
             top.starts_with(" ▶ claude: zane@chordzy.com (Personal Max: 29%/80%) "),
             "{top}"
         );
         let divider = plain(&lines[1]);
-        assert!(divider.starts_with(" ━"), "{divider}");
-        assert!(divider.contains(" 5% 49k/1.0M "), "{divider}");
-        assert!(divider.ends_with("─"), "{divider}");
+        assert_eq!(
+            divider,
+            format!(
+                " 25% (100k/400k) [1.0M] {}{}",
+                "━".repeat(24),
+                "╌".repeat(71)
+            )
+        );
         assert_eq!(console::measure_text_width(&divider), 119);
+        assert!(lines[1].contains(&format!("{GREEN}━")), "{:?}", lines[1]);
+    }
+
+    #[test]
+    fn a_window_with_no_earlier_compaction_point_is_not_repeated() {
+        let context = ContextUse::new(232_000, 258_000, None);
+        assert_eq!(plain(&context.text()), "90% (232k/258k)");
+        assert!(context.rule(10).starts_with(AMBER));
+        assert_eq!(plain(&context.rule(10)), "━━━━━━━━━╌");
+    }
+
+    #[test]
+    fn the_fill_warns_near_the_compaction_point_and_counts_past_it() {
+        let at = |used| ContextUse::new(used, 1_000_000, Some(40));
+        assert!(at(316_000).rule(10).starts_with(GREEN));
+        assert!(at(320_000).rule(10).starts_with(AMBER));
+        assert!(at(392_000).rule(10).starts_with(AMBER));
+        assert!(at(396_000).rule(10).starts_with(RED));
+        // A handoff can land late, so use runs past the budget.
+        let over = at(500_000);
+        assert_eq!(plain(&over.text()), "125% (500k/400k) [1.0M]");
+        assert!(over.text().starts_with(RED));
+        assert_eq!(plain(&over.rule(10)), "━━━━━━━━━━");
+    }
+
+    fn mcp(name: &str, state: McpServerState) -> RouterMcpServer {
+        RouterMcpServer {
+            name: name.into(),
+            state,
+        }
+    }
+
+    fn chordzy_mcp() -> Vec<RouterMcpServer> {
+        vec![
+            mcp("buildkite", McpServerState::SignedOut),
+            mcp("datadog", McpServerState::SignedIn),
+            mcp("search-console", McpServerState::Degraded),
+        ]
+    }
+
+    const CHORDZY_MCP: &str = "■ buildkite ● datadog ▲ search-console";
+
+    #[test]
+    fn mcp_sign_ins_sit_left_of_the_accounts_when_the_row_has_room() {
+        let lines = header_lines(&fleet(), Some("claude@3"), &chordzy_mcp(), None, 200);
+        assert_eq!(lines.len(), 2);
+        let top = plain(&lines[0]);
+        assert!(top.starts_with(" ▶ claude: d@x.com "), "{top}");
+        assert!(
+            top.ends_with(&format!(
+                "{CHORDZY_MCP}  ● claude x2 ⏸ claude x2 ■ claude: b@x.com ● codex x2 ● grok"
+            )),
+            "{top}"
+        );
+        assert_eq!(console::measure_text_width(&top), 199);
+        assert!(lines[0].contains(&format!("{RED}{DOWN}{GRAY} buildkite")));
+        assert!(lines[0].contains(&format!("{AMBER}{DEGRADED}{GRAY} search-console")));
+    }
+
+    #[test]
+    fn mcp_sign_ins_take_a_right_justified_row_of_their_own_when_the_first_is_full() {
+        let lines = header_lines(&fleet(), Some("claude@3"), &chordzy_mcp(), None, 100);
+        assert_eq!(lines.len(), 3, "accounts, MCP, then the rule");
+        let top = plain(&lines[0]);
+        assert!(top.ends_with("● grok") && !top.contains("datadog"), "{top}");
+        let second = plain(&lines[1]);
+        assert_eq!(second.trim_start(), CHORDZY_MCP);
+        assert_eq!(console::measure_text_width(&second), 99);
+        assert_eq!(console::measure_text_width(&lines[2]), 99);
+    }
+
+    #[test]
+    fn mcp_servers_with_no_sign_in_are_left_out() {
+        let servers = goose::providers::router_acp::parse_mcp_servers(&serde_json::json!({
+            "servers": [
+                {"name": "datadog", "state": "signed-in"},
+                {"name": "buildkite", "state": "signed-out"},
+                {"name": "chrome-devtools", "handling": "pass-through (stdio)"},
+            ]
+        }));
+        assert_eq!(plain(&mcp_text(&servers)), "● datadog ■ buildkite");
     }
 }

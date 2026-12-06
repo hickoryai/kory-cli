@@ -2,6 +2,16 @@ import '@testing-library/jest-dom';
 import { vi, afterEach } from 'vitest';
 import { cleanup } from '@testing-library/react';
 
+// Radix uses ResizeObserver to position tooltips; jsdom has no layout engine.
+vi.stubGlobal(
+  'ResizeObserver',
+  class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+);
+
 // Mock Electron modules before any imports
 vi.mock('electron', () => ({
   app: {

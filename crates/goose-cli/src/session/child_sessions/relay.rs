@@ -982,9 +982,9 @@ fn is_history_row(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with('▸')
         || trimmed.starts_with('🤔')
-        || trimmed.starts_with("🖥️")
+        || trimmed.starts_with("💻")
         || trimmed.starts_with('🔍')
-        || trimmed.starts_with('✏')
+        || trimmed.starts_with('📝')
         || trimmed.starts_with('🔀')
         || trimmed.starts_with('🌐')
         || trimmed.starts_with('🔧')
@@ -2444,7 +2444,7 @@ mod tests {
         let mark2 = "\x1b]7799;kory-pane;tool;call-2\x07";
         view.output(
             format!(
-                "intro\r\n{mark1}🤔 Thought (checking build)\r\nmiddle\r\n{mark2}🔀 kory · CodingGeneral → opus\r\n"
+                "intro\r\n{mark1}🤔 checking build\r\nmiddle\r\n{mark2}🔀 kory · CodingGeneral → opus\r\n"
             )
             .as_bytes(),
         );

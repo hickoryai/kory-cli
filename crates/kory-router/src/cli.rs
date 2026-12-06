@@ -375,6 +375,13 @@ pub enum StateQueryCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum StateQueryV1 {
+    /// Compact work inventory, without loading or interrupting the planner owner.
+    PlannerCensus {
+        #[arg(long)]
+        session: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
     /// Current parent tool receipts beside the saved resume note, without touching the owner.
     ParentOperations {
         #[arg(long)]
@@ -1219,6 +1226,17 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             }
             let store = crate::state::StateStore::open_readonly(&cfg.state_file, cfg.retention())?;
             let (command, data) = match query {
+                StateQueryV1::PlannerCensus { session, offset } => {
+                    let (revision, document) = store
+                        .planner_run(&session)
+                        .map_err(anyhow::Error::msg)?
+                        .ok_or_else(|| anyhow::anyhow!("planner run is absent"))?;
+                    let mut page =
+                        crate::planner_workflow::persisted_work_census(revision, document, offset)
+                            .map_err(anyhow::Error::msg)?;
+                    page["session_id"] = serde_json::json!(session);
+                    ("planner_census", page)
+                }
                 StateQueryV1::ParentOperations {
                     session,
                     min_revision,

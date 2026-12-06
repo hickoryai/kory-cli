@@ -107,18 +107,23 @@ impl RouterStrategy for PlannerStrategy {
             difficulty_tag.push_str(" (planning pool empty; implementation pool)");
         }
 
-        // 2. Apply per-model phase boosts.
-        for view in &mut pool {
-            for boost in &cfg.model_boosts {
-                if view.id.matches_glob(&boost.pattern) {
-                    let additive = match phase {
+        // Explicit phase preferences must reach scoring even below the soft
+        // quality gate. Hard eligibility and phase-pool filters still apply.
+        let boosts = pool
+            .iter()
+            .map(|view| {
+                let additive = cfg
+                    .model_boosts
+                    .iter()
+                    .filter(|boost| view.id.matches_glob(&boost.pattern))
+                    .map(|boost| match phase {
                         PlannerPhase::Planning => boost.planning,
                         PlannerPhase::Implementation => boost.implementation,
-                    };
-                    view.preference += additive;
-                }
-            }
-        }
+                    })
+                    .sum();
+                (view.id.clone(), additive)
+            })
+            .collect();
 
         // 3. An empty pool is an error, never a reason to route outside it.
         //    Chordzy 2026-11-19: with Opus at its weekly limit and codex/grok
@@ -134,7 +139,11 @@ impl RouterStrategy for PlannerStrategy {
         }
 
         // 4. Delegate ranking to AutoStrategy.
-        let mut result = self.auto.rank(ctx, &pool)?;
+        let mut phase_ctx = ctx.clone();
+        phase_ctx.planner_phase = Some(phase);
+        let mut result = self
+            .auto
+            .rank_with_phase_boosts(&phase_ctx, &pool, &boosts)?;
         let phase_str = phase_label(phase);
         let crossover_tag = if crossover_ok {
             match phase {
@@ -145,15 +154,9 @@ impl RouterStrategy for PlannerStrategy {
             ""
         };
         for r in &mut result {
-            let boost_note = cfg
-                .model_boosts
-                .iter()
-                .find(|b| r.candidate.matches_glob(&b.pattern))
-                .map(|b| {
-                    let val = match phase {
-                        PlannerPhase::Planning => b.planning,
-                        PlannerPhase::Implementation => b.implementation,
-                    };
+            let boost_note = boosts
+                .get(&r.candidate)
+                .map(|val| {
                     if val.abs() > f64::EPSILON {
                         format!(" + boost {:+.2}", val)
                     } else {
@@ -395,6 +398,107 @@ mod tests {
             "+2.0 boost must outrank any same-pool peer: {}",
             ranked[0].reason
         );
+    }
+
+    #[test]
+    fn planning_boost_survives_complexity_gate_without_widening_eligibility() {
+        let candidates = vec![
+            view("codex", "gpt-6.2-astra", 5, 0, 3.22, CodingTier::High, 0.8),
+            view(
+                "claude",
+                "claude-opus-5-5",
+                4,
+                1,
+                2.81,
+                CodingTier::High,
+                0.09,
+            ),
+            view("grok", "grok-4.7", 5, 2, 2.60, CodingTier::High, 1.0),
+        ];
+        let config = PlannerRouterConfig {
+            planning_candidates: vec!["*astra*".into(), "*opus*".into(), "*grok*".into()],
+            implementation_candidates: vec!["*astra*".into(), "*opus*".into(), "*grok*".into()],
+            model_boosts: vec![PlannerModelBoost {
+                pattern: "*opus*".into(),
+                planning: 1.0,
+                implementation: 0.0,
+            }],
+            ..planner_cfg()
+        };
+        let auto = AutoRouterConfig {
+            apex_complexity: 0.9,
+            ..auto_cfg()
+        };
+        for complexity in [0.5, 0.7, 1.0] {
+            let mut ctx = ctx_with_phase(PlannerPhase::Planning, complexity);
+            ctx.profile.class = TaskClass::Research;
+            let ranked = PlannerStrategy::new(config.clone(), auto.clone(), 0.1)
+                .rank(&ctx, &candidates)
+                .unwrap();
+            assert_eq!(
+                ranked[0].candidate, candidates[1].id,
+                "complexity {complexity}"
+            );
+            let audit = &ranked[0].weights["selection_audit"];
+            assert_eq!(audit["phase"], "planning");
+            let rows = audit["candidates"].as_array().unwrap();
+            let opus = rows
+                .iter()
+                .find(|row| row["candidate"] == candidates[1].id.to_string())
+                .unwrap();
+            assert_eq!(opus["phase_boost"], 1.0);
+            assert_eq!(opus["disposition"], "ranked");
+            if complexity >= auto.complexity_floor {
+                assert!(
+                    !ranked.iter().any(|r| r.candidate == candidates[2].id),
+                    "unboosted quality safeguard"
+                );
+                let grok = rows
+                    .iter()
+                    .find(|row| row["candidate"] == candidates[2].id.to_string())
+                    .unwrap();
+                assert_eq!(grok["disposition"], "quality-gate");
+                assert!(grok["score"].is_null());
+            }
+        }
+        let mut ctx = ctx_with_phase(PlannerPhase::Planning, 1.0);
+        ctx.profile.class = TaskClass::Research;
+        let mut no_boost = config.clone();
+        no_boost.model_boosts.clear();
+        let ranked = PlannerStrategy::new(no_boost, auto.clone(), 0.1)
+            .rank(&ctx, &candidates)
+            .unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].candidate, candidates[0].id);
+        ctx.planner_phase = Some(PlannerPhase::Implementation);
+        let ranked = PlannerStrategy::new(config.clone(), auto.clone(), 0.1)
+            .rank(&ctx, &candidates)
+            .unwrap();
+        assert_eq!(
+            ranked.len(),
+            1,
+            "planning boost must not apply to implementation"
+        );
+        ctx.planner_phase = Some(PlannerPhase::Planning);
+        let ranked = PlannerStrategy::new(config.clone(), auto.clone(), 0.1)
+            .rank(&ctx, &candidates[..1])
+            .unwrap();
+        assert_eq!(
+            ranked[0].candidate, candidates[0].id,
+            "unavailable candidates must not be restored"
+        );
+        let mut excluded = auto.clone();
+        excluded.allowed_candidates = vec!["*astra*".into()];
+        let ranked = PlannerStrategy::new(config.clone(), excluded, 0.1)
+            .rank(&ctx, &candidates)
+            .unwrap();
+        assert_eq!(ranked.len(), 1, "boost must not bypass allowed candidates");
+        let mut restricted = config;
+        restricted.planning_candidates = vec!["*astra*".into()];
+        let ranked = PlannerStrategy::new(restricted, auto, 0.1)
+            .rank(&ctx, &candidates)
+            .unwrap();
+        assert_eq!(ranked.len(), 1, "boost must not bypass phase pool");
     }
 
     #[test]

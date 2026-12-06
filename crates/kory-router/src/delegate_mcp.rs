@@ -178,6 +178,16 @@ pub struct McpToolsCallResult {
     pub is_error: bool,
 }
 
+/// ` · work <work_id> (<planner role>)` of the delegation notice, so a reader sees which plan
+/// work a routed delegate serves; empty for lightweight delegation.
+fn delegate_work_segment(args: &DelegateTaskArgs) -> String {
+    match (&args.work_id, args.planner_role) {
+        (Some(work), Some(role)) => format!(" · work {work} ({})", role.name()),
+        (Some(work), None) => format!(" · work {work}"),
+        (None, _) => String::new(),
+    }
+}
+
 /// `delegate_task` tool input.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DelegateTaskArgs {
@@ -265,6 +275,9 @@ pub struct DelegateFollowupArgs {
     pub message: String,
     #[serde(default)]
     pub input_ids: Vec<String>,
+    /// A receipt-only turn for a finished durable owner whose delegate is closed.
+    #[serde(default)]
+    pub delivery_only: bool,
     #[serde(skip)]
     pub planner_input_blocks: Vec<ContentBlock>,
     #[serde(skip)]
@@ -439,6 +452,10 @@ fn followup_tool_definition() -> Value {
                     "description": "The delegate_id returned by delegate_task."
                 },
                 "input_ids": {"type":"array","items":{"type":"string"},"description":"Original durable planner input receipts for this work owner."},
+                "delivery_only": {
+                    "type": "boolean",
+                    "description": "For a closed delegate of a finished planner work only: deliver the explicit original input_ids without a new assignment. Use an empty message and omit background. Then acknowledge the delivered originals separately."
+                },
                 "message": {
                     "type": "string",
                     "description": "Tell the worker what you want it to do next and what it should carry forward."
@@ -1189,6 +1206,9 @@ pub(crate) fn start_background_followup(
     router_sid: &str,
     args: DelegateFollowupArgs,
 ) -> Result<String, String> {
+    if args.delivery_only {
+        return Err("delivery-only follow-up must run in the foreground".into());
+    }
     if let Some(result) = queue_running_background_followup(shared, router_sid, &args) {
         return result;
     }
@@ -1197,7 +1217,7 @@ pub(crate) fn start_background_followup(
     let (planner, claim) = {
         let live = shared.live_delegates.lock().unwrap();
         match live.get(&args.delegate_id) {
-            Some(existing) => (
+            Some(existing) if existing.parent_sid == router_sid => (
                 existing.planner.is_some(),
                 existing
                     .planner
@@ -1208,7 +1228,13 @@ pub(crate) fn start_background_followup(
                         child_id: existing.worker_id.clone(),
                     }),
             ),
-            None => (false, None),
+            Some(_) => return Err("delegate_id does not belong to this session".into()),
+            None => {
+                return Err(format!(
+                    "unknown or closed delegate {}; no background follow-up was started. Use the current open delegate handle, or delivery_only with explicit input_ids for receipt delivery to a finished planner owner",
+                    args.delegate_id
+                ));
+            }
         }
     };
     let resume_of = Some(args.delegate_id.clone());
@@ -2095,6 +2121,7 @@ async fn run_delegate_task_inner(
                             "reason": rc.reason,
                             "parent": router_sid,
                             "worker_id": worker_id,
+                            "planner_attempt_id": args.planner_identity.as_ref().map(|identity| &identity.attempt_id),
                             "background_id": args.background_id,
                             "continued_from": args.resume.history,
                             "effort": resolution.as_ref().map(|r| json!({"requested":r.requested.as_str(),"resolved":r.resolved.map(EffortLevel::as_str),"provider_value":r.provider_value,"confirmed":r.confirmed})),
@@ -2259,9 +2286,10 @@ async fn run_delegate_task_inner(
                     shared,
                     router_sid,
                     format!(
-                        "kory · delegate_task → {candidate} · task {} · {} · \"{}\"",
+                        "kory · delegate_task → {candidate} · task {} · {}{} · \"{}\"",
                         profile.class.as_str(),
                         rc.reason,
+                        delegate_work_segment(&args),
                         task_summary
                     ),
                 );
@@ -3572,6 +3600,18 @@ pub async fn run_delegate_followup(
     router_sid: &str,
     args: DelegateFollowupArgs,
 ) -> Result<String, String> {
+    if args.delivery_only {
+        if args.background || !args.message.trim().is_empty() || args.input_ids.is_empty() {
+            return Err("delivery-only follow-up requires explicit input_ids, empty message and no background".into());
+        }
+        return crate::planner_receipt_turn::deliver(
+            shared,
+            router_sid,
+            &args.delegate_id,
+            &args.input_ids,
+        )
+        .await;
+    }
     if let Some(result) = queue_running_background_followup(shared, router_sid, &args) {
         return result;
     }
@@ -4009,6 +4049,19 @@ pub async fn run_helper(socket: &Path, token: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_delegation_notice_names_the_planner_work_it_serves() {
+        let mut args = DelegateTaskArgs::default();
+        assert_eq!(delegate_work_segment(&args), "");
+        args.work_id = Some("DEV-SPEEDUP".to_string());
+        assert_eq!(delegate_work_segment(&args), " · work DEV-SPEEDUP");
+        args.planner_role = Some(crate::planner_skills::PlannerRole::ImplementWork);
+        assert_eq!(
+            delegate_work_segment(&args),
+            " · work DEV-SPEEDUP (implement-work)"
+        );
+    }
 
     #[test]
     fn a_worker_keeps_its_tools_grace_for_the_whole_start_deadline() {
