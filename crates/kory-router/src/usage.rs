@@ -1827,7 +1827,7 @@ async fn agy_usage_command(
     let real_home = agent
         .and_then(|a| a.env_var("HOME"))
         .map(PathBuf::from)
-        .or_else(dirs::home_dir);
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let _temp_home = prepare_agy_usage_home(gemini_dir.as_deref(), real_home.as_deref())?;
     if let Some(ref home) = _temp_home {
         command.env("HOME", home.path());
