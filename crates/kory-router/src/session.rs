@@ -852,7 +852,14 @@ impl Shared {
         for agent in &cfg.agents {
             if let Some(saved) = crate::usage_cache::saved_cordon(agent, now) {
                 let left = std::time::UNIX_EPOCH + std::time::Duration::from_secs(saved.resets_at);
-                headroom.cordon(&agent.name, left.duration_since(now).ok(), saved.reason);
+                let recorded_at =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(saved.recorded_at);
+                headroom.cordon_recorded_at(
+                    &agent.name,
+                    left.duration_since(now).ok(),
+                    saved.reason,
+                    recorded_at,
+                );
             }
         }
         let state = StateStore::try_load(&cfg.state_file, cfg.retention()).map_err(|e| {

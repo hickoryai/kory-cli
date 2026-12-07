@@ -454,6 +454,11 @@ pub enum UsageSourceConfig {
     /// undocumented Codex format and fails open if it changes; the reactive
     /// per-agent cordon remains the backstop.
     CodexRollout,
+    /// Google Antigravity / Gemini usage polled live via `agy usage --json`
+    /// against an isolated `HOME` whose `.gemini` points to the account's
+    /// Antigravity runtime directory, shared box-wide through the usage
+    /// snapshot cache (`usage/antigravity.json`).
+    AntigravityUsage,
 }
 
 /// Parse a duration string like `30d`, `12h`, `90m`, `3600s`, or a bare

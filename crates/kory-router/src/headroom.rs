@@ -169,8 +169,9 @@ pub struct HeadroomTracker {
     agents: HashMap<String, AgentWindow>,
     candidates: HashMap<CandidateId, CandidateFailures>,
     /// Hard per-agent cordons (token/usage limits): the agent is excluded
-    /// from routing until the stored instant, with a human-readable reason.
-    cordons: HashMap<String, (Instant, String)>,
+    /// from routing until the stored instant, with a human-readable reason
+    /// and the wall-clock time the cordon was recorded.
+    cordons: HashMap<String, (Instant, String, SystemTime)>,
     /// Proactive per-candidate cordons from provider usage APIs. Usable account
     /// readings replace their entries; unknown readings preserve confirmed
     /// entries until their absolute `resets_at`.
@@ -516,7 +517,19 @@ impl HeadroomTracker {
         duration: Option<Duration>,
         reason: impl Into<String>,
     ) -> Duration {
-        self.cordon_at(agent, duration, reason, Instant::now())
+        self.cordon_recorded_at(agent, duration, reason, SystemTime::now())
+    }
+
+    /// Like [`Self::cordon`], with an explicit wall-clock `recorded_at`
+    /// timestamp (used when restoring a saved cordon from disk).
+    pub fn cordon_recorded_at(
+        &mut self,
+        agent: &str,
+        duration: Option<Duration>,
+        reason: impl Into<String>,
+        recorded_at: SystemTime,
+    ) -> Duration {
+        self.cordon_at_with_recorded(agent, duration, reason, Instant::now(), recorded_at)
     }
 
     pub fn cordon_at(
@@ -526,18 +539,50 @@ impl HeadroomTracker {
         reason: impl Into<String>,
         now: Instant,
     ) -> Duration {
+        self.cordon_at_with_recorded(agent, duration, reason, now, SystemTime::now())
+    }
+
+    fn cordon_at_with_recorded(
+        &mut self,
+        agent: &str,
+        duration: Option<Duration>,
+        reason: impl Into<String>,
+        now: Instant,
+        recorded_at: SystemTime,
+    ) -> Duration {
         let duration = duration.unwrap_or(self.cordon_default);
         let until = now + duration;
         let reason = reason.into();
         // One login is one account: its siblings hit the same limit.
         for agent in self.same_login(agent) {
             // Never shorten an existing cordon.
-            let entry = self.cordons.entry(agent).or_insert((until, reason.clone()));
+            let entry = self
+                .cordons
+                .entry(agent)
+                .or_insert((until, reason.clone(), recorded_at));
             if until > entry.0 {
-                *entry = (until, reason.clone());
+                *entry = (until, reason.clone(), recorded_at);
             }
         }
         duration
+    }
+
+    /// Clear any reactive cordon on `agent` (and same-login siblings) that was
+    /// recorded before `observed_at` (a fresher authoritative usage read that
+    /// showed usable capacity). Returns true if any cordon was removed.
+    pub fn clear_cordon_if_older_than(&mut self, agent: &str, observed_at: SystemTime) -> bool {
+        let mut cleared = false;
+        for member in self.same_login(agent) {
+            if self
+                .cordons
+                .get(&member)
+                .is_some_and(|(_, _, recorded_at)| *recorded_at < observed_at)
+            {
+                self.cordons.remove(&member);
+                cleared = true;
+            }
+        }
+        cleared
     }
 
     /// Remaining cordon and reason for an agent, if one is active. Expired
@@ -548,7 +593,7 @@ impl HeadroomTracker {
 
     pub fn cordon_active_at(&mut self, agent: &str, now: Instant) -> Option<(Duration, String)> {
         match self.cordons.get(agent) {
-            Some((until, reason)) if *until > now => {
+            Some((until, reason, _)) if *until > now => {
                 Some((until.duration_since(now), reason.clone()))
             }
             Some(_) => {
@@ -562,10 +607,10 @@ impl HeadroomTracker {
     /// All active cordons: `(agent, remaining, reason)`.
     pub fn active_cordons(&mut self) -> Vec<(String, Duration, String)> {
         let now = Instant::now();
-        self.cordons.retain(|_, (until, _)| *until > now);
+        self.cordons.retain(|_, (until, _, _)| *until > now);
         self.cordons
             .iter()
-            .map(|(agent, (until, reason))| {
+            .map(|(agent, (until, reason, _))| {
                 (agent.clone(), until.duration_since(now), reason.clone())
             })
             .collect()
@@ -1204,5 +1249,33 @@ mod tests {
         ]));
         assert!(t.seat_exhausted_at(&exhausted_id, now));
         assert!(!t.seat_exhausted_at(&has_headroom_id, now));
+    }
+
+    #[test]
+    fn fresher_usage_observation_lifts_stale_reactive_cordon() {
+        let mut t = HeadroomTracker::new(&HeadroomConfig::default(), HashMap::new());
+        t.set_login("antigravity@a", Some("gemini:same".into()));
+        t.set_login("antigravity@b", Some("gemini:same".into()));
+        let recorded = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        t.cordon_recorded_at(
+            "antigravity@a",
+            Some(Duration::from_secs(86_400)),
+            "token/usage limit",
+            recorded,
+        );
+        assert!(t.cordon_active("antigravity@a").is_some());
+        assert!(t.cordon_active("antigravity@b").is_some());
+
+        // An observation from before or at the cordon's recording time does not lift it.
+        assert!(!t.clear_cordon_if_older_than("antigravity@a", recorded));
+        assert!(t.cordon_active("antigravity@a").is_some());
+
+        // A strictly newer observation clears the cordon for the whole login.
+        assert!(t.clear_cordon_if_older_than(
+            "antigravity@a",
+            recorded + Duration::from_secs(60)
+        ));
+        assert!(t.cordon_active("antigravity@a").is_none());
+        assert!(t.cordon_active("antigravity@b").is_none());
     }
 }

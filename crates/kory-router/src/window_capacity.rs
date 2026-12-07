@@ -107,6 +107,20 @@ fn codex_windows(payload: &Value, now: SystemTime) -> Vec<Window> {
         .collect()
 }
 
+fn gemini_windows(payload: &Value, now: SystemTime) -> Vec<Window> {
+    crate::usage::gemini_buckets(payload)
+        .into_iter()
+        .filter_map(|bucket| {
+            let resets_at = bucket.resets_at.filter(|reset| *reset > now)?;
+            Some(Window {
+                weekly: bucket.weekly,
+                percent: bucket.used_percent,
+                start: resets_at.checked_sub(Duration::from_secs(bucket.window_minutes * 60))?,
+            })
+        })
+        .collect()
+}
+
 /// Measure each kind from its binding (fullest) window — the one with the
 /// most signal — and fold the results over the last good reading. A changed
 /// account fingerprint discards the old readings: they sized another seat.
@@ -187,6 +201,7 @@ pub fn record(agent: &AgentConfig, spend: &SpendLookup, now: SystemTime) {
     let windows = match agent.usage_source.as_ref() {
         Some(UsageSourceConfig::AnthropicOauth) => anthropic_windows(payload, now),
         Some(UsageSourceConfig::CodexRollout) => codex_windows(payload, now),
+        Some(UsageSourceConfig::AntigravityUsage) => gemini_windows(payload, now),
         None => return,
     };
     let windows: Vec<_> = windows

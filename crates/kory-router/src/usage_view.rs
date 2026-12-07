@@ -34,6 +34,7 @@ pub fn view(
     let (plan, windows, credits) = match source {
         Some(UsageSourceConfig::AnthropicOauth) => claude(payload),
         Some(UsageSourceConfig::CodexRollout) => codex(payload),
+        Some(UsageSourceConfig::AntigravityUsage) => gemini(payload),
         None => (None, Vec::new(), Value::Null),
     };
     let error = snapshot
@@ -387,6 +388,30 @@ fn codex(result: &Value) -> Normalized {
         Value::Null
     };
     (plan, windows, credits)
+}
+
+fn gemini(data: &Value) -> Normalized {
+    let windows = crate::usage::gemini_buckets(data)
+        .into_iter()
+        .map(|bucket| {
+            let percent = bucket.used_percent.round() as i64;
+            Window {
+                id: bucket.id.to_string(),
+                label: bucket.label.to_string(),
+                percent,
+                resets_at: bucket
+                    .reset_time
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+                severity: severity(percent),
+                active: percent >= 100,
+                scope: None,
+                minutes: Some(bucket.window_minutes as f64),
+            }
+            .into_map()
+        })
+        .collect();
+    (None, windows, Value::Null)
 }
 
 /// `$1,022`: whole dollars with thousands separators.
