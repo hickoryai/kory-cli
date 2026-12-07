@@ -3794,15 +3794,19 @@ async fn allocate_workspace(
         // The run's first allocation first takes over an active native
         // implement-all run, so its workers and these never collide.
         crate::planner_guard::adopt_native_once(shared, sid, allocator).await;
-        let mut child = tokio::process::Command::new(&allocator.command)
-            .args(&allocator.args)
+        let mut cmd = tokio::process::Command::new(&allocator.command);
+        cmd.args(&allocator.args)
             .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("workspace allocator failed to start: {e}"))?;
+        let _process = crate::transport::DownstreamPidGuard::new(child.id());
         let mut stdin = child.stdin.take().ok_or("allocator stdin missing")?;
         stdin.write_all(json!({"event":"planner_allocate","session_id":sid,"work":work.spec,"child_id":work.child_id,
             "completion_contract_recovery":true}).to_string().as_bytes()).await.map_err(|e| e.to_string())?;

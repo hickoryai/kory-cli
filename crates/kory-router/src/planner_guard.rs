@@ -338,15 +338,19 @@ pub async fn run_host(
     cwd: &Path,
     input: &Value,
 ) -> Result<HostOutput, String> {
-    let mut child = tokio::process::Command::new(command)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("{label} `{command}` failed to start: {e}"))?;
+    let _process = crate::transport::DownstreamPidGuard::new(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         // A host that never reads stdin must not fail the call.
         let _ = stdin.write_all(input.to_string().as_bytes()).await;
@@ -1495,5 +1499,112 @@ mod tests {
             );
         }
         assert_eq!(wake_preview("input:operator", &legacy, 32), legacy);
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pidfile(path: &Path) -> libc::pid_t {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("descendant pidfile should be written")
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_exited(pid: libc::pid_t) {
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let alive = unsafe { libc::kill(pid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !exited {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            panic!("host descendant pid {pid} remained alive after host future ended");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_host_cancellation_terminates_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("descendant.pid");
+        let cwd = dir.path().to_path_buf();
+        let args = vec![
+            "-c".to_string(),
+            "sleep 60 & echo $! > \"$1\"; wait".to_string(),
+            "host-cancel-test".to_string(),
+            pidfile.to_string_lossy().into_owned(),
+        ];
+        let handle = tokio::spawn(async move {
+            run_host("test host", "/bin/sh", &args, 60_000, &cwd, &json!({})).await
+        });
+        let descendant = wait_for_pidfile(&pidfile).await;
+        assert_eq!(
+            unsafe { libc::kill(descendant, 0) },
+            0,
+            "descendant should be running before cancellation"
+        );
+        handle.abort();
+        let _ = handle.await;
+        assert_process_exited(descendant).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_host_timeout_terminates_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("descendant.pid");
+        let args = vec![
+            "-c".to_string(),
+            "sleep 60 & echo $! > \"$1\"; wait".to_string(),
+            "host-timeout-test".to_string(),
+            pidfile.to_string_lossy().into_owned(),
+        ];
+        let result = run_host(
+            "test host",
+            "/bin/sh",
+            &args,
+            500,
+            dir.path(),
+            &json!({}),
+        )
+        .await;
+        let error = result.err().expect("slow host should time out");
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        let descendant = wait_for_pidfile(&pidfile).await;
+        assert_process_exited(descendant).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_host_returns_normal_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = vec!["-c".to_string(), "cat".to_string()];
+        let input = json!({"ok": true, "n": 42});
+        let output = run_host("test host", "/bin/sh", &args, 5_000, dir.path(), &input)
+            .await
+            .expect("normal host should succeed");
+        assert_eq!(output.code, Some(0));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            input
+        );
     }
 }

@@ -179,9 +179,12 @@ async fn invoke(hook: &DelegateLifecycleHook, payload: &[u8]) -> Result<HookOutp
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", hook.command))?;
+    let _process = crate::transport::DownstreamPidGuard::new(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         // A hook that ignores stdin may close it early; that is not a failure.
         let _ = stdin.write_all(payload).await;
