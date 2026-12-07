@@ -163,7 +163,17 @@ pub async fn run(cfg: Config, opts: PromptOptions) -> Result<StopReason, String>
             Ok(response.stop_reason)
         })
         .await;
-    router.abort();
+    // `connect_with` has dropped `client_side`, so `serve_shared` sees EOF on
+    // `router_side`, flushes `session_log`, and kills downstreams. Wait briefly
+    // for that clean unwind before aborting.
+    let mut router = router;
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut router)
+        .await
+        .is_err()
+    {
+        router.abort();
+        let _ = router.await;
+    }
     println!();
     result.map_err(|e| e.to_string())
 }

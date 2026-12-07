@@ -793,6 +793,12 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                 Some(cwd) => cwd,
                 None => std::env::current_dir()?,
             };
+            #[cfg(unix)]
+            tokio::spawn(async {
+                termination_signal().await;
+                crate::transport::kill_all_downstreams();
+                std::process::exit(130);
+            });
             let result = crate::headless::run(
                 cfg,
                 crate::headless::PromptOptions {

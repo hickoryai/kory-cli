@@ -3,6 +3,8 @@
 //! Each test runs the router in-process over a duplex channel while the mock
 //! downstream agents run as real subprocesses (`mock-agent` binary).
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10093,29 +10095,98 @@ async fn a_reloaded_session_gets_its_router_tools_back() {
     .await;
 }
 
+async fn run_prompt_cli(
+    home: &std::path::Path,
+    config: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::process::Output {
+    struct ChildGuard(Option<tokio::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                support::stop_router(&mut child);
+            }
+        }
+    }
+
+    let mut command = tokio::process::Command::from(support::router_command());
+    command
+        .env("HOME", home)
+        .arg("prompt")
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("spawn prompt cli");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut buf).await;
+        buf
+    });
+    let mut guard = ChildGuard(Some(child));
+    let status = match tokio::time::timeout(timeout, guard.0.as_mut().unwrap().wait()).await {
+        Ok(res) => {
+            guard.0.take();
+            res.expect("wait prompt cli")
+        }
+        Err(_) => {
+            if let Some(mut child) = guard.0.take() {
+                support::stop_router(&mut child);
+                let _ = child.wait().await;
+            }
+            let out = stdout_task.await.unwrap_or_default();
+            let err = stderr_task.await.unwrap_or_default();
+            panic!(
+                "prompt cli timed out after {timeout:?} (args={args:?})\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err),
+            );
+        }
+    };
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 #[tokio::test]
 async fn prompt_command_answers_without_a_client_and_finds_sessions_by_provider_id() {
     let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let config = dir.path().join("router.yaml");
     std::fs::write(
         &config,
         format!(
             "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
             dir.path().join("state.db").display(),
-            agent_yaml("mock", &[("m1", 1)], &[("MOCK_SUPPORTS_LIFECYCLE", "1")])
+            agent_yaml(
+                "mock",
+                &[("m1", 1)],
+                &[
+                    ("MOCK_SUPPORTS_LIFECYCLE", "1"),
+                    ("HOME", &home.display().to_string()),
+                ]
+            )
         ),
     )
     .unwrap();
-    let run = |args: &[&str]| {
-        std::process::Command::new(router_exe())
-            .arg("prompt")
-            .arg("--config")
-            .arg(&config)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let first = run(&["--message", "hello there"]);
+    let timeout = Duration::from_secs(30);
+    let first = run_prompt_cli(&home, &config, &["--message", "hello there"], timeout).await;
     let stdout = String::from_utf8_lossy(&first.stdout);
     let stderr = String::from_utf8_lossy(&first.stderr);
     assert!(first.status.success(), "{stderr}");
@@ -10137,18 +10208,126 @@ async fn prompt_command_answers_without_a_client_and_finds_sessions_by_provider_
     .get(&router_sid)
     .unwrap()
     .downstream_session_id;
-    let second = run(&["--session", &downstream, "--message", "again"]);
+    let second = run_prompt_cli(
+        &home,
+        &config,
+        &["--session", &downstream, "--message", "again"],
+        timeout,
+    )
+    .await;
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
     let stderr = String::from_utf8_lossy(&second.stderr);
-    // The mock keeps sessions only in its own process, so this process's mock
-    // cannot reload it; the router still resolved the right session first.
+    assert!(second.status.success(), "resumed prompt failed: {stderr}");
     assert!(
-        stderr.contains(&format!("kory session: {router_sid}"))
-            || stderr.contains("unknown session"),
+        stderr.contains(&format!("kory session: {router_sid}")),
         "resolved by provider id: {stderr}"
     );
-    let unknown = run(&["--session", "nope", "--message", "x"]);
+    assert!(
+        second_stdout.contains("again"),
+        "resumed turn streams to stdout: {second_stdout}"
+    );
+    let log = kory_router::state::StateStore::load(
+        &dir.path().join("state.db"),
+        kory_router::state::Retention::default(),
+    )
+    .log_for_all(&router_sid)
+    .unwrap();
+    let responses = log.iter().filter(|e| e.kind == "agent_response").count();
+    assert!(
+        responses >= 2,
+        "headless shutdown must flush both turns' agent_response rows (found {responses})"
+    );
+    let unknown = run_prompt_cli(&home, &config, &["--session", "nope", "--message", "x"], timeout).await;
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("no router session matches `nope`"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prompt_command_reaps_downstream_adapter_on_sigterm() {
+    struct ChildGuard(Option<tokio::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                support::stop_router(&mut child);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mock_log = dir.path().join("mock.jsonl");
+    let config = dir.path().join("router.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+            dir.path().join("state.db").display(),
+            agent_yaml(
+                "mock",
+                &[("m1", 1)],
+                &[
+                    ("MOCK_LOG", &mock_log.display().to_string()),
+                    ("HOME", &home.display().to_string()),
+                ]
+            )
+        ),
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::from(support::router_command());
+    command
+        .env("HOME", &home)
+        .arg("prompt")
+        .arg("--config")
+        .arg(&config)
+        .args(["--message", "SLEEP:30000\nstill waiting"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn prompt cli");
+    let mut guard = ChildGuard(Some(child));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mock_pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&mock_log)
+            && let Some(pid) = raw.lines().find_map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                (v.get("event").and_then(|e| e.as_str()) == Some("initialize"))
+                    .then(|| v.get("pid").and_then(|p| p.as_u64()))
+                    .flatten()
+            })
+        {
+            break pid as i32;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mock-agent never logged initialize before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    if let Some(mut child) = guard.0.take() {
+        support::stop_router(&mut child);
+        let _ = child.wait().await;
+    }
+
+    let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = unsafe { libc::kill(mock_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        if std::time::Instant::now() >= reap_deadline {
+            unsafe {
+                libc::kill(mock_pid, libc::SIGKILL);
+            }
+            panic!("downstream mock-agent pid {mock_pid} survived SIGTERM to prompt CLI");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]
