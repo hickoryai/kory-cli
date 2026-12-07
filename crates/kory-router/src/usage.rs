@@ -1813,7 +1813,7 @@ async fn agy_usage_command(
         Some(agent) => crate::credentials::runtime(agent, &mut isolated_env).await?,
         None => None,
     };
-    command.envs(&isolated_env);
+    command.envs(isolated_env.iter().map(|(k, v)| (k, v)));
     let gemini_dir = isolated_env
         .iter()
         .rev()
