@@ -1814,23 +1814,24 @@ async fn agy_usage_command(
         None => None,
     };
     command.envs(isolated_env.iter().map(|(k, v)| (k, v)));
+    command.env(
+        crate::credentials::AGY_NO_UPDATE.0,
+        crate::credentials::AGY_NO_UPDATE.1,
+    );
     let gemini_dir = isolated_env
         .iter()
         .rev()
         .find(|(k, _)| k == "ANTIGRAVITY_GEMINI_DIR")
         .map(|(_, v)| PathBuf::from(v))
         .or_else(|| provider_config_dir(agent, "ANTIGRAVITY_GEMINI_DIR", ".gemini"));
-    let _temp_home = if let Some(dir) = gemini_dir {
-        let home = tempfile::tempdir()
-            .map_err(|e| format!("cannot create temporary home for agy usage: {e}"))?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&dir, home.path().join(".gemini"))
-            .map_err(|e| format!("cannot link .gemini for agy usage: {e}"))?;
+    let real_home = agent
+        .and_then(|a| a.env_var("HOME"))
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let _temp_home = prepare_agy_usage_home(gemini_dir.as_deref(), real_home.as_deref())?;
+    if let Some(ref home) = _temp_home {
         command.env("HOME", home.path());
-        Some(home)
-    } else {
-        None
-    };
+    }
     let output = command
         .args(["usage", "--json"])
         .kill_on_drop(true)
@@ -1864,6 +1865,49 @@ async fn agy_usage_command(
         return Err("agy usage JSON missing groups".to_string());
     }
     Ok(data)
+}
+
+/// Only create a temporary `HOME` for `agy usage --json` when `gemini_dir`
+/// differs from the user's real `$HOME/.gemini`. On macOS, also symlink
+/// `$HOME/Library` so `~/Library/Keychains` remains accessible to `/usr/bin/security`
+/// instead of triggering repeated Keychain errors on every 5-minute poll.
+fn prepare_agy_usage_home(
+    gemini_dir: Option<&std::path::Path>,
+    real_home: Option<&std::path::Path>,
+) -> Result<Option<tempfile::TempDir>, String> {
+    let Some(dir) = gemini_dir else {
+        return Ok(None);
+    };
+    if let Some(real_home) = real_home
+        && same_path(dir, &real_home.join(".gemini"))
+    {
+        return Ok(None);
+    }
+    let home = tempfile::tempdir()
+        .map_err(|e| format!("cannot create temporary home for agy usage: {e}"))?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir, home.path().join(".gemini"))
+            .map_err(|e| format!("cannot link .gemini for agy usage: {e}"))?;
+        #[cfg(target_os = "macos")]
+        if let Some(real_home) = real_home {
+            let library = real_home.join("Library");
+            if library.exists() {
+                let _ = std::os::unix::fs::symlink(&library, home.path().join("Library"));
+            }
+        }
+    }
+    Ok(Some(home))
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /// Extract the Gemini model quota buckets from an `agy usage --json` payload
@@ -3375,5 +3419,30 @@ agents:
         assert_eq!(cordons.len(), 2);
         assert!(cordons[&cands[0].0].reason.contains("weekly"));
         assert!(!cordons[&cands[0].0].soft);
+    }
+
+    #[test]
+    fn agy_usage_home_skips_temp_for_default_and_links_library_for_isolated() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let default_gemini = fake_home.path().join(".gemini");
+        std::fs::create_dir_all(&default_gemini).unwrap();
+        let library = fake_home.path().join("Library");
+        std::fs::create_dir_all(&library).unwrap();
+
+        // Default ~/.gemini keeps the real HOME (no temp HOME created).
+        assert!(
+            prepare_agy_usage_home(Some(&default_gemini), Some(fake_home.path()))
+                .unwrap()
+                .is_none()
+        );
+
+        // Isolated account gets a temp HOME with .gemini (and Library on macOS).
+        let isolated = tempfile::tempdir().unwrap();
+        let temp_home = prepare_agy_usage_home(Some(isolated.path()), Some(fake_home.path()))
+            .unwrap()
+            .expect("isolated gemini_dir should create a temp HOME");
+        assert!(temp_home.path().join(".gemini").is_symlink());
+        #[cfg(target_os = "macos")]
+        assert!(temp_home.path().join("Library").is_symlink());
     }
 }
