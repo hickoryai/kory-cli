@@ -1577,15 +1577,7 @@ mod tests {
             "host-timeout-test".to_string(),
             pidfile.to_string_lossy().into_owned(),
         ];
-        let result = run_host(
-            "test host",
-            "/bin/sh",
-            &args,
-            500,
-            dir.path(),
-            &json!({}),
-        )
-        .await;
+        let result = run_host("test host", "/bin/sh", &args, 500, dir.path(), &json!({})).await;
         let error = result.err().expect("slow host should time out");
         assert!(error.contains("timed out"), "unexpected error: {error}");
         let descendant = wait_for_pidfile(&pidfile).await;

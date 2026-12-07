@@ -10237,7 +10237,13 @@ async fn prompt_command_answers_without_a_client_and_finds_sessions_by_provider_
         responses >= 2,
         "headless shutdown must flush both turns' agent_response rows (found {responses})"
     );
-    let unknown = run_prompt_cli(&home, &config, &["--session", "nope", "--message", "x"], timeout).await;
+    let unknown = run_prompt_cli(
+        &home,
+        &config,
+        &["--session", "nope", "--message", "x"],
+        timeout,
+    )
+    .await;
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("no router session matches `nope`"));
 }

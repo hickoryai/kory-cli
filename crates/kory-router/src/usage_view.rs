@@ -399,10 +399,7 @@ fn gemini(data: &Value) -> Normalized {
                 id: bucket.id.to_string(),
                 label: bucket.label.to_string(),
                 percent,
-                resets_at: bucket
-                    .reset_time
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
+                resets_at: bucket.reset_time.map(Value::String).unwrap_or(Value::Null),
                 severity: severity(percent),
                 active: percent >= 100,
                 scope: None,

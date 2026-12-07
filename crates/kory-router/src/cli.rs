@@ -460,7 +460,7 @@ pub enum StateQueryV1 {
 }
 
 #[cfg(unix)]
-async fn termination_signal() {
+pub(crate) async fn termination_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).ok();
     let mut intr = signal(SignalKind::interrupt()).ok();
@@ -793,12 +793,6 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                 Some(cwd) => cwd,
                 None => std::env::current_dir()?,
             };
-            #[cfg(unix)]
-            tokio::spawn(async {
-                termination_signal().await;
-                crate::transport::kill_all_downstreams();
-                std::process::exit(130);
-            });
             let result = crate::headless::run(
                 cfg,
                 crate::headless::PromptOptions {
@@ -811,10 +805,11 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             .await;
             crate::transport::kill_all_downstreams();
             match result {
-                Ok(stop) => {
+                Ok(Some(stop)) => {
                     eprintln!("kory: turn ended ({stop:?})");
                     Ok(())
                 }
+                Ok(None) => std::process::exit(130),
                 Err(e) => Err(anyhow::anyhow!("prompt failed: {e}")),
             }
         }

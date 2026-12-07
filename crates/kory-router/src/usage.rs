@@ -1789,9 +1789,7 @@ pub(crate) async fn fetch_gemini_usage(
         .map_err(|_| "agy usage timed out".to_string())?
 }
 
-async fn agy_usage_command(
-    agent: Option<&crate::config::AgentConfig>,
-) -> Result<Value, String> {
+async fn agy_usage_command(agent: Option<&crate::config::AgentConfig>) -> Result<Value, String> {
     let binary = agent
         .map(|a| a.command.command.as_str())
         .filter(|cmd| {
@@ -1857,10 +1855,7 @@ async fn agy_usage_command(
     {
         return Err(format!("agy usage returned status {status}"));
     }
-    let data = parsed
-        .pointer("/command/data")
-        .cloned()
-        .unwrap_or(parsed);
+    let data = parsed.pointer("/command/data").cloned().unwrap_or(parsed);
     if data.get("groups").and_then(Value::as_array).is_none() {
         return Err("agy usage JSON missing groups".to_string());
     }
@@ -1869,8 +1864,8 @@ async fn agy_usage_command(
 
 /// Only create a temporary `HOME` for `agy usage --json` when `gemini_dir`
 /// differs from the user's real `$HOME/.gemini`. On macOS, also symlink
-/// `$HOME/Library` so `~/Library/Keychains` remains accessible to `/usr/bin/security`
-/// instead of triggering repeated Keychain errors on every 5-minute poll.
+/// `~/Library/Keychains` so it remains accessible to `/usr/bin/security`
+/// during usage polling.
 fn prepare_agy_usage_home(
     gemini_dir: Option<&std::path::Path>,
     real_home: Option<&std::path::Path>,
@@ -1891,9 +1886,13 @@ fn prepare_agy_usage_home(
             .map_err(|e| format!("cannot link .gemini for agy usage: {e}"))?;
         #[cfg(target_os = "macos")]
         if let Some(real_home) = real_home {
-            let library = real_home.join("Library");
-            if library.exists() {
-                let _ = std::os::unix::fs::symlink(&library, home.path().join("Library"));
+            let keychains = real_home.join("Library").join("Keychains");
+            if keychains.exists() {
+                let library = home.path().join("Library");
+                std::fs::create_dir(&library)
+                    .map_err(|e| format!("cannot create Library for agy usage: {e}"))?;
+                std::os::unix::fs::symlink(&keychains, library.join("Keychains"))
+                    .map_err(|e| format!("cannot link Library/Keychains for agy usage: {e}"))?;
             }
         }
     }
@@ -3422,12 +3421,18 @@ agents:
     }
 
     #[test]
-    fn agy_usage_home_skips_temp_for_default_and_links_library_for_isolated() {
+    fn agy_usage_home_keeps_default_and_limits_isolated_links() {
         let fake_home = tempfile::tempdir().unwrap();
         let default_gemini = fake_home.path().join(".gemini");
         std::fs::create_dir_all(&default_gemini).unwrap();
-        let library = fake_home.path().join("Library");
-        std::fs::create_dir_all(&library).unwrap();
+        #[cfg(target_os = "macos")]
+        let keychains = {
+            let library = fake_home.path().join("Library");
+            let keychains = library.join("Keychains");
+            std::fs::create_dir_all(&keychains).unwrap();
+            std::fs::write(library.join("Cookies"), "").unwrap();
+            keychains
+        };
 
         // Default ~/.gemini keeps the real HOME (no temp HOME created).
         assert!(
@@ -3436,13 +3441,25 @@ agents:
                 .is_none()
         );
 
-        // Isolated account gets a temp HOME with .gemini (and Library on macOS).
+        // Isolated account gets its own temporary HOME.
         let isolated = tempfile::tempdir().unwrap();
         let temp_home = prepare_agy_usage_home(Some(isolated.path()), Some(fake_home.path()))
             .unwrap()
             .expect("isolated gemini_dir should create a temp HOME");
-        assert!(temp_home.path().join(".gemini").is_symlink());
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(temp_home.path().join(".gemini")).unwrap(),
+            isolated.path()
+        );
         #[cfg(target_os = "macos")]
-        assert!(temp_home.path().join("Library").is_symlink());
+        {
+            let library = temp_home.path().join("Library");
+            assert!(std::fs::symlink_metadata(&library).unwrap().is_dir());
+            assert_eq!(
+                std::fs::read_link(library.join("Keychains")).unwrap(),
+                keychains
+            );
+            assert!(!library.join("Cookies").exists());
+        }
     }
 }

@@ -1271,10 +1271,7 @@ mod tests {
         assert!(t.cordon_active("antigravity@a").is_some());
 
         // A strictly newer observation clears the cordon for the whole login.
-        assert!(t.clear_cordon_if_older_than(
-            "antigravity@a",
-            recorded + Duration::from_secs(60)
-        ));
+        assert!(t.clear_cordon_if_older_than("antigravity@a", recorded + Duration::from_secs(60)));
         assert!(t.cordon_active("antigravity@a").is_none());
         assert!(t.cordon_active("antigravity@b").is_none());
     }

@@ -1396,10 +1396,7 @@ mod tests {
         );
         // A fresher clean usage snapshot showing remaining capacity supersedes
         // the stale saved cordon (e.g. when provider quota resets early).
-        let now_secs = now
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let fresh = Snapshot {
             source: "antigravity-usage".to_string(),
             account: "acct".to_string(),
