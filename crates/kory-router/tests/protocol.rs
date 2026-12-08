@@ -7622,6 +7622,36 @@ async fn model_shorthand_switches_mid_session_and_leaves_prose_alone() {
 }
 
 #[tokio::test]
+async fn model_picker_wins_when_the_prompt_mentions_a_skill_for_the_current_model() {
+    let state = temp_state_file("picker-skill");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         auto_upgrade: {{ enabled: false }}\n\
+         skill_routing:\n  - pattern: ship-pr\n    candidates: ['a/m1']\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("a", &[("m1", 1)], &[]),
+        agent_yaml("b", &[("m2", 2)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=a/m1]\nstart").await?;
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: switch=b/m2] Run the checks, no ship-pr.",
+        )
+        .await?;
+
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("switched a/m1 → b/m2"), "{text}");
+        assert!(text.contains("echo:m2:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn model_command_switches_a_pinned_session_without_another_prompt() {
     let state = temp_state_file("model-command");
     let yaml = format!(
@@ -18990,7 +19020,7 @@ async fn model_picker_preempts_router_owned_turn_and_resumes_its_wake_on_the_new
 #[tokio::test]
 async fn model_shorthand_preempts_router_owned_turn_and_resumes_its_wake_on_the_new_model() {
     assert_model_control_preempts_router_owned_turn(
-        "haiku: TEXT:shorthand-control-ran",
+        "[router: phase=implementation]\nhaiku: TEXT:shorthand-control-ran",
         "shorthand-control-ran",
     )
     .await;

@@ -27,11 +27,11 @@ An unavailable summary falls back to saved conversation history. Fresh and kept-
 delegates use the existing account failover route and preserve their continuation
 history; quota warning text is never treated as a summary or successful worker result.
 
-Machine-local credential, MCP, configuration and runtime-allocation locks cover
-both the Kory state root and any existing router-acp state root, in that order.
-Creating the Kory directory therefore cannot bypass an older process's lock.
-Existing lock files and active runtime directories stay in place; a fresh install
-does not create a legacy state root or change its session database selection.
+Machine-local credential, MCP, configuration and runtime-allocation locks use
+the selected state root. A workstation with only `router-acp` keeps using that
+root, and a fresh installation uses `kory`. When both roots exist, the router
+takes the Kory lock first and the legacy lock second so older clients remain
+coordinated. Existing lock files and active runtime directories stay in place.
 
 ## Contents
 
@@ -629,7 +629,7 @@ A pinned session isn't stuck. Because ACP can't transfer a live transcript betwe
 
 Three triggers:
 
-- **Explicit** — `[router: switch=agent/model]` anywhere in a prompt, or the **`model:` shorthand**: start a message with a model reference and a colon.
+- **Explicit** — `[router: switch=agent/model]` anywhere in a prompt, or the **`model:` shorthand**: start a message with a model reference and a colon. A host can prepend a workflow phase directive without blocking the shorthand. The explicit switch takes precedence over skill names in the same message.
 
   ```
   opus: take over and finish the refactor
