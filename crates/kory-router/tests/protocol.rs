@@ -2912,6 +2912,46 @@ async fn auto_model_routing_requires_the_explicit_effort_level() {
 }
 
 #[tokio::test]
+async fn auto_model_routing_accepts_an_explicit_effort_the_model_lists_without_renaming() {
+    // Shipped score tables list effort levels and rename almost none of them.
+    let state = temp_state_file("effort-auto-unrenamed");
+    let scores = std::env::temp_dir().join(format!(
+        "router-acp-effort-auto-unrenamed-{}.yaml",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(
+        &scores,
+        "models:\n\
+         \x20 - { id: m1, default_quality: 3.0, effort_levels: [low, medium, high] }\n",
+    )
+    .unwrap();
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        scores.display(),
+        agent_yaml("mock", &[("m1", 1)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.effort".to_string(),
+            SessionConfigOptionValue::value_id("medium"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "implement this").await?;
+        assert!(
+            agent_text(&observed, &sid).contains("auto → mock/m1"),
+            "a listed level needs no rename to stay routeable"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn auto_model_routing_errors_when_no_candidate_supports_explicit_effort() {
     let state = temp_state_file("effort-auto-none");
     let scores = std::env::temp_dir().join(format!(

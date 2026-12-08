@@ -1944,7 +1944,6 @@ impl Shared {
                         .effort_levels
                         .iter()
                         .filter(|level| **level != EffortLevel::Auto)
-                        .filter(|level| scores.effort_mapping.contains_key(level))
                         .map(|level| level.as_str())
                         .collect();
                     let mut router_meta = json!({
@@ -5647,8 +5646,8 @@ fn plan_route(
             coordinator_admits(&view.id)
                 && auto_effort.is_none_or(|effort| {
                     let scores = shared.scores_for(router_sid, &view.id);
+                    // `effort_mapping` only renames a level; `effort_levels` says which exist.
                     scores.effort_levels.contains(&effort)
-                        && scores.effort_mapping.contains_key(&effort)
                 })
                 && automatic_group.is_none_or(|group| {
                     let view_group = agents
