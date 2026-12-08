@@ -14,8 +14,10 @@
 //! box owner's subject itself.
 //!
 //! The walk goes from the owning session up its parent chain. A missing or
-//! unreadable file, ambiguous owner, cycle, or oversized evidence omits the
-//! chain. Kory Source records an agent decision. Transcript text is never logged.
+//! unreadable file, ambiguous owner, or cycle omits the chain, and Kory Source
+//! records an agent decision. Evidence is never truncated or capped: dropping a
+//! person event would mislabel that person's decision as an agent's. Each
+//! transcript is streamed once. Transcript text is never logged.
 //!
 //! A person event is exactly one of:
 //! - a `user` event with `origin: "human"` and an `inputId`, except the first
@@ -23,10 +25,10 @@
 //! - an `elicitation_answered` event with `action: "accept"`,
 //!   `origin: "human"`, an `id`, and non-empty answer text.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -38,12 +40,6 @@ const GATEWAYS: [&str; 2] = [
     "https://kory.hickory.ai/mcp",
     "https://kory.dev.hickory.ai/mcp",
 ];
-const MAX_CHAIN: usize = 32;
-const MAX_EVENTS: usize = 4096;
-/// All event fields together. The gateway refuses over 2 MiB.
-const MAX_BYTES: usize = 1024 * 1024;
-const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
-pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const PERSON_TYPES: [&[u8]; 2] = [
     b"{\"type\":\"user\",",
     b"{\"type\":\"elicitation_answered\",",
@@ -113,14 +109,11 @@ pub fn attach(message: &mut Value, evidence: Value) {
 /// The evidence for router session `router_sid`, or why there is none.
 pub fn collect(dir: &Path, router_sid: &str) -> Result<Value, &'static str> {
     let owner = owning_session(dir, router_sid)?;
-    let (mut events, mut bytes, mut seen) = (Vec::new(), 0usize, Vec::<String>::new());
+    let (mut events, mut seen) = (Vec::new(), Vec::<String>::new());
     let mut next = Some(owner.clone());
     while let Some(id) = next.take() {
         if seen.contains(&id) {
             return Err("session chain has a cycle");
-        }
-        if seen.len() >= MAX_CHAIN {
-            return Err("session chain too long");
         }
         let meta = read_meta(dir, &id)?;
         let parent = match meta.get("spawnedBy") {
@@ -128,7 +121,7 @@ pub fn collect(dir: &Path, router_sid: &str) -> Result<Value, &'static str> {
             Some(Value::String(p)) if is_session_id(p) => Some(p.clone()),
             Some(_) => return Err("unreadable spawnedBy"),
         };
-        person_events(dir, &id, parent.is_some(), &mut events, &mut bytes)?;
+        person_events(dir, &id, parent.is_some(), &mut events)?;
         seen.push(id);
         next = parent;
     }
@@ -152,7 +145,7 @@ fn owning_session(dir: &Path, router_sid: &str) -> Result<String, &'static str> 
         if !is_session_id(id) {
             continue;
         }
-        let Ok(raw) = read_regular(&entry.path(), MAX_META_BYTES) else {
+        let Ok(raw) = read_regular(&entry.path()) else {
             continue;
         };
         if !contains(&raw, needle.as_bytes()) {
@@ -176,7 +169,7 @@ fn owning_session(dir: &Path, router_sid: &str) -> Result<String, &'static str> 
 }
 
 fn read_meta(dir: &Path, id: &str) -> Result<Value, &'static str> {
-    let raw = read_regular(&dir.join(format!("{id}.meta.json")), MAX_META_BYTES)
+    let raw = read_regular(&dir.join(format!("{id}.meta.json")))
         .map_err(|_| "session sidecar unreadable")?;
     let meta: Value = serde_json::from_slice(&raw).map_err(|_| "session sidecar unreadable")?;
     if meta.get("id").and_then(Value::as_str) != Some(id) {
@@ -190,14 +183,15 @@ fn person_events(
     id: &str,
     spawned: bool,
     out: &mut Vec<Value>,
-    bytes: &mut usize,
 ) -> Result<(), &'static str> {
     let file =
         open_regular(&dir.join(format!("{id}.jsonl"))).map_err(|_| "transcript unreadable")?;
     let mut reader = BufReader::new(file);
     let (mut line, mut first_user) = (Vec::new(), true);
-    let mut answers: Vec<(String, String)> = Vec::new();
-    let mut answer_bytes = 0;
+    // A later answer with the same id replaces or withdraws the earlier one in
+    // place, so answers are emitted after the whole transcript is read.
+    let mut answers: Vec<Option<(String, String)>> = Vec::new();
+    let mut answer_slot: HashMap<String, usize> = HashMap::new();
     loop {
         line.clear();
         if reader
@@ -220,51 +214,29 @@ fn person_events(
             let Some(event_id) = non_empty(event.get("id")) else {
                 continue;
             };
-            let position = answers.iter().position(|(id, _)| *id == event_id);
             let answer = person_event(&event, spawned, &mut first_user);
-            answer_bytes -=
-                position.map_or(0, |index| answers[index].0.len() + answers[index].1.len());
-            answer_bytes += answer
-                .as_ref()
-                .map_or(0, |(key, text)| key.len() + text.len());
-            if answer_bytes > MAX_BYTES {
-                return Err("person evidence too large");
-            }
-            match (position, answer) {
-                (Some(index), Some(answer)) => answers[index] = answer,
-                (Some(index), None) => {
-                    answers.remove(index);
+            match (answer_slot.get(&event_id).copied(), answer) {
+                (Some(slot), Some(answer)) => answers[slot] = Some(answer),
+                (Some(slot), None) => {
+                    answers[slot] = None;
+                    answer_slot.remove(&event_id);
                 }
                 (None, Some(answer)) => {
-                    if answers.len() >= MAX_EVENTS {
-                        return Err("person evidence too large");
-                    }
-                    answers.push(answer);
+                    answer_slot.insert(event_id, answers.len());
+                    answers.push(Some(answer));
                 }
                 (None, None) => {}
             }
         } else if let Some((event_id, text)) = person_event(&event, spawned, &mut first_user) {
-            push_event(out, bytes, id, event_id, text)?;
+            out.push(json!({"session": id, "event": event_id, "text": text}));
         }
     }
-    for (event_id, text) in answers {
-        push_event(out, bytes, id, event_id, text)?;
-    }
-    Ok(())
-}
-
-fn push_event(
-    out: &mut Vec<Value>,
-    bytes: &mut usize,
-    session: &str,
-    event: String,
-    text: String,
-) -> Result<(), &'static str> {
-    *bytes += session.len() + event.len() + text.len();
-    if out.len() >= MAX_EVENTS || *bytes > MAX_BYTES {
-        return Err("person evidence too large");
-    }
-    out.push(json!({"session": session, "event": event, "text": text}));
+    out.extend(
+        answers
+            .into_iter()
+            .flatten()
+            .map(|(event_id, text)| json!({"session": id, "event": event_id, "text": text})),
+    );
     Ok(())
 }
 
@@ -338,13 +310,9 @@ fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-fn read_regular(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    let file = open_regular(path)?;
+fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
-    file.take(max + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > max {
-        return Err(std::io::Error::other("too large"));
-    }
+    open_regular(path)?.read_to_end(&mut raw)?;
     Ok(raw)
 }
 
@@ -543,19 +511,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn oversized_evidence_attaches_nothing() {
+    fn a_long_session_attaches_every_person_event() {
         let dir = tempfile::tempdir().unwrap();
-        let big = "x".repeat(MAX_BYTES);
-        write_session(
-            dir.path(),
-            CHILD,
-            None,
-            &[ROUTER],
-            &[json!({"type":"user","origin":"human","inputId":"in","content":big})],
-        );
+        let turns = 5000;
+        let text = "y".repeat(512);
+        let mut lines: Vec<Value> = (0..turns)
+            .map(|i| json!({"type":"user","origin":"human","inputId":format!("in-{i}"),"content":text}))
+            .collect();
+        lines.extend((0..turns).map(|i| {
+            json!({"type":"elicitation_answered","id":format!("el-{i}"),"action":"accept","origin":"human","answers":{"q":text}})
+        }));
+        write_session(dir.path(), CHILD, Some(PARENT), &[ROUTER], &lines[..1]);
+        write_session(dir.path(), PARENT, None, &[], &lines);
+        let evidence = collect(dir.path(), ROUTER).unwrap();
+        let events = events(&evidence);
+        assert_eq!(events.len(), 2 * turns);
+        let person_bytes: usize = events.iter().map(|(_, _, text)| text.len()).sum();
+        assert!(person_bytes > 4 * 1024 * 1024);
+        assert_eq!(events[0], (PARENT.into(), "in-0".into(), text.clone()));
         assert_eq!(
-            collect(dir.path(), ROUTER),
-            Err("person evidence too large")
+            events[2 * turns - 1],
+            (PARENT.into(), format!("el-{}", turns - 1), text)
         );
     }
 

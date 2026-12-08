@@ -705,10 +705,10 @@ async fn outbound_body(
             let dir = broker.sessions.clone();
             let read =
                 tokio::task::spawn_blocking(move || decision_evidence::collect(&dir, &session));
-            match tokio::time::timeout(decision_evidence::READ_TIMEOUT, read).await {
-                Ok(Ok(Ok(evidence))) => decision_evidence::attach(&mut message, evidence),
-                Ok(Ok(Err(reason))) => tracing::debug!(reason, "no decision evidence attached"),
-                _ => tracing::debug!("decision evidence read failed or timed out"),
+            match read.await {
+                Ok(Ok(evidence)) => decision_evidence::attach(&mut message, evidence),
+                Ok(Err(reason)) => tracing::debug!(reason, "no decision evidence attached"),
+                Err(_) => tracing::debug!("decision evidence read failed"),
             }
         }
     }
