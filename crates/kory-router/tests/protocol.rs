@@ -4721,6 +4721,142 @@ async fn disclosure_explains_why_the_model_was_chosen() {
 const NATIVE_QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 113h42m44s.\n\n";
 
 #[tokio::test]
+async fn auxiliary_quota_summary_uses_history_and_leaves_the_new_seat_available() {
+    for waiting in [false, true] {
+        let state = temp_state_file("summary-quota");
+        let log = temp_log("summary-quota");
+        let mut fault = vec![
+            ("MOCK_FAIL_PROMPT_MSG", NATIVE_QUOTA_NOTICE),
+            ("MOCK_FAIL_PROMPT_AFTER", "1"),
+            ("MOCK_FAIL_AS_TEXT", "1"),
+        ];
+        if waiting {
+            fault.push(("MOCK_FAIL_WAIT_CANCEL", "1"));
+        }
+        let yaml = format!(
+            "state_file: {}\ndelegation: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\nagents:\n{}{}",
+            state.display(),
+            agent_yaml("a", &[("sonnet", 2)], &fault),
+            agent_yaml(
+                "b",
+                &[("sonnet", 2)],
+                &[("MOCK_LOG", &log.display().to_string())]
+            ),
+        );
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                "[router: candidate=a/sonnet]\nremember the saved work",
+            )
+            .await?;
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                prompt_text(&cx, &sid, "[router: switch=b/sonnet]\ncontinue saved work"),
+            )
+            .await
+            .expect("summary quota interruption must settle")?;
+            assert_eq!(result.stop_reason, StopReason::EndTurn);
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("b", "sonnet"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            let prompts = read_log(&log);
+            let handoff = prompts.iter().find(|e| e["event"] == "prompt").unwrap()["text"]
+                .as_str()
+                .unwrap();
+            assert!(handoff.contains("transcript --state") && handoff.contains(&sid));
+            assert!(!handoff.contains("Individual quota reached"));
+            assert!(!agent_text(&observed, &sid).contains("Individual quota reached"));
+            prompt_text(&cx, &sid, "next healthy turn").await?;
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("b", "sonnet"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("b").is_none());
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    for (waiting, followup) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = temp_state_file("delegate-quota");
+        let peer_log = temp_log("delegate-quota-peer");
+        let mut fault = vec![
+            ("MOCK_FAIL_PROMPT_MSG", NATIVE_QUOTA_NOTICE),
+            ("MOCK_FAIL_PROMPT_AFTER", if followup { "1" } else { "0" }),
+            ("MOCK_FAIL_AS_TEXT", "1"),
+        ];
+        if waiting {
+            fault.push(("MOCK_FAIL_WAIT_CANCEL", "1"));
+        }
+        let yaml = format!(
+            "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true}}\nagents:\n{}{}{}",
+            state.display(),
+            agent_yaml("parent", &[("opus", 4)], &[]),
+            agent_yaml("a", &[("haiku", 1)], &fault),
+            agent_yaml(
+                "b",
+                &[("haiku", 1)],
+                &[("MOCK_LOG", &peer_log.display().to_string())]
+            ),
+        );
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+            let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+                "task": "preserve this assignment", "keep_open": true, "hints": {"candidate": "a/haiku"}
+            })).unwrap();
+            let (result, retained) = tokio::time::timeout(Duration::from_secs(30), async {
+                let result = run_delegate_task(&shared, &sid, args).await.unwrap();
+                if !followup { return (result, None); }
+                let (id, sub) = {
+                    let live = shared.live_delegates.lock().unwrap();
+                    let (id, d) = live.iter().next().unwrap();
+                    assert_eq!(d.candidate.agent, "a");
+                    (id.clone(), d.sub_sid.clone())
+                };
+                let result = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
+                    delegate_id: id.clone(), message: "continue this assignment".into(), ..Default::default()
+                }).await.unwrap();
+                (result, Some((id, sub)))
+            }).await.expect("delegate quota interruption must settle");
+            assert!(result.contains("b/haiku"));
+            assert!(!result.contains("Individual quota reached"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("parent", "opus"));
+            let (id, sub) = {
+                let live = shared.live_delegates.lock().unwrap();
+                assert_eq!(live.len(), 1);
+                let (id, d) = live.iter().next().unwrap();
+                assert_eq!(d.candidate.agent, "b");
+                if let Some((old_id, old_sub)) = &retained {
+                    assert_eq!(id, old_id);
+                    assert_ne!(&d.sub_sid, old_sub);
+                }
+                (id.clone(), d.sub_sid.clone())
+            };
+            let events = read_log(&peer_log);
+            let continuation = events.iter().find(|e| e["event"] == "prompt").unwrap()["text"].as_str().unwrap();
+            assert!(continuation.contains("transcript --state"));
+            if let Some((_, old_sub)) = &retained { assert!(continuation.contains(old_sub)); }
+            let quoted = format!("The warning was: {}", NATIVE_QUOTA_NOTICE.trim());
+            let healthy = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
+                delegate_id: id.clone(), message: format!("TEXT:{quoted}"), ..Default::default()
+            }).await.unwrap();
+            assert!(healthy.contains(&quoted));
+            assert_eq!(shared.live_delegates.lock().unwrap()[&id].sub_sid, sub);
+            assert!(shared.headroom.lock().unwrap().cordon_active("b").is_none());
+            Ok(())
+        }).await;
+    }
+}
+
+#[tokio::test]
 async fn native_quota_notices_cordon_the_account_and_continue_on_an_eligible_seat() {
     for wire in [
         "MOCK_STREAM_UNTIL_CANCEL",

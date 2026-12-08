@@ -782,6 +782,7 @@ pub struct Shared {
     /// (`<parent>::delegate-<downstream>`). `send-input` to a delegate steers
     /// a running child and delivers to an idle one (`crate::session_input`).
     pub delegate_turns: Mutex<HashMap<String, usize>>,
+    pub(crate) delegate_quota_notices: Mutex<HashMap<String, String>>,
     /// Delegates whose `send-input` step is running now, so one wake tick
     /// never starts a second step for the same child.
     pub delegate_inputs_in_flight: Mutex<HashSet<String>>,
@@ -972,6 +973,7 @@ impl Shared {
             planner_child_routes: Mutex::default(),
             planner_child_targets: Mutex::default(),
             delegate_turns: Mutex::default(),
+            delegate_quota_notices: Mutex::default(),
             delegate_inputs_in_flight: Mutex::default(),
             agent_delegate_slots,
             worker_handoffs: Mutex::new(HashMap::new()),
@@ -3094,6 +3096,16 @@ pub fn handle_downstream_dispatch(
                 } else {
                     msg
                 };
+                if msg.method() == "session/update" && relay::is_agent_text_chunk(&msg) {
+                    let text = agent_chunk_text(msg.params()).unwrap_or_default();
+                    if crate::limits::response_is_quota_notice(&text) {
+                        shared.with_session(&router_sid, |s| {
+                            s.turn_quota_notice.get_or_insert(text);
+                        });
+                        log_downstream_event(shared, &router_sid, msg.params());
+                        return Ok(Handled::Yes);
+                    }
+                }
                 // Mid-session switch: while the outgoing model writes its
                 // handoff summary, buffer everything it emits instead of
                 // relaying it — the client should not see the summary turn.
@@ -3114,13 +3126,6 @@ pub fn handle_downstream_dispatch(
                 // releases it unchanged before the next text.
                 if relay::is_agent_text_chunk(&fwd) {
                     let text = agent_chunk_text(msg.params()).unwrap_or_default();
-                    if crate::limits::response_is_quota_notice(&text) {
-                        shared.with_session(&router_sid, |s| {
-                            s.turn_quota_notice.get_or_insert(text);
-                        });
-                        log_downstream_event(shared, &router_sid, msg.params());
-                        return Ok(Handled::Yes);
-                    }
                     if crate::limits::is_transport_error_start(&text) {
                         shared.with_session(&router_sid, |s| {
                             s.turn_last_text_start = s.turn_output.len();
@@ -3421,6 +3426,20 @@ pub fn handle_downstream_dispatch(
                 // Sub-agent transcript streaming is not interleaved into the
                 // parent transcript; capture agent text for the tool result.
                 if msg.method() == "session/update" {
+                    if relay::is_agent_text_chunk(&msg)
+                        && let Some(text) = agent_chunk_text(msg.params())
+                        && crate::limits::response_is_quota_notice(&text)
+                    {
+                        let sub_sid = format!("{parent_router_sid}::delegate-{down_sid}");
+                        shared
+                            .delegate_quota_notices
+                            .lock()
+                            .unwrap()
+                            .entry(sub_sid.clone())
+                            .or_insert(text);
+                        log_downstream_event(shared, &sub_sid, msg.params());
+                        return Ok(Handled::Yes);
+                    }
                     let child = shared
                         .planner_child_routes
                         .lock()
@@ -10412,7 +10431,15 @@ async fn handoff_pin(
             old_candidate.clone(),
             class,
         );
-        let result = conn.send_request(summary_prompt).block_task().await;
+        let (result, _) = send_primary_prompt(
+            shared,
+            router_sid,
+            &old_candidate,
+            Some(conn.clone()),
+            summary_prompt,
+            None,
+        )
+        .await;
         shared.with_session(router_sid, |s| s.capturing_summary = None);
         // A refused summary is still a real failure of the outgoing model
         // (a spend cap, a usage limit): record it so the model is cordoned.

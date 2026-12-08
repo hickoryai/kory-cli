@@ -2840,6 +2840,11 @@ impl Drop for DelegateTurn {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 turns.remove(&self.sub_sid);
+                self.shared
+                    .delegate_quota_notices
+                    .lock()
+                    .unwrap()
+                    .remove(&self.sub_sid);
             }
         }
     }
@@ -2975,6 +2980,19 @@ async fn prompt_once(
     planner_parent: Option<&str>,
 ) -> Result<agent_client_protocol::schema::v1::PromptResponse, AcpError> {
     let downstream_sid = prompt.session_id.clone();
+    shared
+        .delegate_quota_notices
+        .lock()
+        .unwrap()
+        .remove(sub_sid);
+    let quota_error = || {
+        shared
+            .delegate_quota_notices
+            .lock()
+            .unwrap()
+            .remove(sub_sid)
+            .map(|notice| AcpError::internal_error().data(notice))
+    };
     let unavailable = |reason: String| {
         AcpError::internal_error().data(json!({
             "router_delegate_unavailable": true, "reason": reason,
@@ -2995,7 +3013,7 @@ async fn prompt_once(
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     loop {
         tokio::select! {
-            result = &mut reply => return result,
+            result = &mut reply => return quota_error().map_or(result, Err),
             _ = tick.tick() => {}
         }
         if parent_stops_delegate(shared, parent_sid, planner_parent.is_some()) {
@@ -3003,6 +3021,10 @@ async fn prompt_once(
             return Ok(agent_client_protocol::schema::v1::PromptResponse::new(
                 StopReason::Cancelled,
             ));
+        }
+        if let Some(error) = quota_error() {
+            let _ = conn.send_notification(CancelNotification::new(downstream_sid.clone()));
+            return Err(error);
         }
         if let Some((_, reason)) =
             crate::session::candidate_unavailable_reason(shared, candidate, true)

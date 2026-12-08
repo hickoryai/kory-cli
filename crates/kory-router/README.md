@@ -22,6 +22,11 @@ come from the selection's own capacity snapshot and share its owner and timestam
 Hot parent handoff persists the cutover decision's audit, replacing prewarm and
 previous-route evidence; later account status does not reconstruct old decisions.
 
+Native account quota warnings also interrupt handoff summaries and delegate turns.
+An unavailable summary falls back to saved conversation history. Fresh and kept-open
+delegates use the existing account failover route and preserve their continuation
+history; quota warning text is never treated as a summary or successful worker result.
+
 ## Contents
 
 - [How it fits together](#how-it-fits-together)
