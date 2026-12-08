@@ -27,6 +27,12 @@ An unavailable summary falls back to saved conversation history. Fresh and kept-
 delegates use the existing account failover route and preserve their continuation
 history; quota warning text is never treated as a summary or successful worker result.
 
+Machine-local credential, MCP, configuration and runtime-allocation locks cover
+both the Kory state root and any existing router-acp state root, in that order.
+Creating the Kory directory therefore cannot bypass an older process's lock.
+Existing lock files and active runtime directories stay in place; a fresh install
+does not create a legacy state root or change its session database selection.
+
 ## Contents
 
 - [How it fits together](#how-it-fits-together)

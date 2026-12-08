@@ -35,14 +35,18 @@ pub fn default_state_file() -> PathBuf {
     }
 }
 
-pub fn root() -> Result<PathBuf, String> {
+fn base() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
         && dir.is_absolute()
     {
-        return identity(&state_dir_for_base(&dir));
+        return identity(&dir);
     }
     let home = std::env::var_os("HOME").ok_or("Local state directory unavailable")?;
-    identity(&state_dir_for_home(Path::new(&home)))
+    identity(&Path::new(&home).join(".local/state"))
+}
+
+pub fn root() -> Result<PathBuf, String> {
+    identity(&state_dir_for_base(&base()?))
 }
 
 // Resolve existing ancestors too: a lock identity must not change after its
@@ -63,13 +67,49 @@ fn identity(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn directory(kind: &str, owner: &Path) -> Result<PathBuf, String> {
+    Ok(root()?.join(directory_key(kind, owner)?))
+}
+
+fn directory_key(kind: &str, owner: &Path) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
     let key = Sha256::digest(identity(owner)?.as_os_str().as_encoded_bytes());
-    Ok(root()?.join(kind).join(format!("{key:x}")))
+    Ok(Path::new(kind).join(format!("{key:x}")))
 }
 
 pub fn account(owner: &Path) -> Result<PathBuf, String> {
     directory("accounts", owner)
+}
+
+pub(crate) fn lock_files(
+    kind: &str,
+    owner: &Path,
+    name: &str,
+) -> Result<Vec<(PathBuf, File)>, String> {
+    namespace_lock_files(&directory_key(kind, owner)?.join(name))
+}
+
+pub(crate) fn namespace_lock_files(relative: &Path) -> Result<Vec<(PathBuf, File)>, String> {
+    namespace_lock_files_at(&base()?, relative)
+}
+
+fn namespace_lock_files_at(base: &Path, relative: &Path) -> Result<Vec<(PathBuf, File)>, String> {
+    let mut files: Vec<(PathBuf, File)> = Vec::new();
+    // Publish Kory first. Older clients then select Kory, while any client
+    // that already selected an existing legacy root remains excluded too.
+    // Do not create an absent legacy root: it also selects the session DB.
+    for root in [base.join("kory"), base.join("router-acp")] {
+        if !files.is_empty() && !root.exists() {
+            continue;
+        }
+        let path = identity(&root.join(relative))?;
+        if files.iter().any(|(held, _)| held == &path) {
+            continue;
+        }
+        private_dir(path.parent().ok_or("Local state directory unavailable")?)?;
+        let file = legacy_lock(&path, true)?.ok_or("Local state lock unavailable")?;
+        files.push((path, file));
+    }
+    Ok(files)
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
@@ -279,6 +319,82 @@ pub fn migrate(config: &crate::config::Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn namespace_locks_exclude_owners_across_kory_directory_creation() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        let relative = Path::new("accounts/owner/auth.lock");
+        private_dir(&base.join("router-acp/accounts/owner")).unwrap();
+        let old_path = state_dir_for_base(base).join(relative);
+        let older = legacy_lock(&old_path, true).unwrap().unwrap();
+        older.lock().unwrap();
+
+        let files = namespace_lock_files_at(base, relative).unwrap();
+        let current_path = state_dir_for_base(base).join(relative);
+        assert_ne!(old_path, current_path);
+        let waiting = hold(
+            files.into_iter().map(|(_, file)| file).collect(),
+            std::time::Duration::from_secs(5),
+        );
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        // An independent credential can still be repaired while this one waits.
+        let other = namespace_lock_files_at(base, Path::new("accounts/other/auth.lock")).unwrap();
+        for (_, file) in &other {
+            file.try_lock().unwrap();
+        }
+        drop(older);
+        let held = waiting.await.ok().unwrap();
+        for path in [&old_path, &current_path] {
+            let contender = legacy_lock(path, false).unwrap().unwrap();
+            assert!(matches!(
+                contender.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
+        drop(held);
+
+        // Existing Kory-only owners must exclude new clients as well.
+        let current = legacy_lock(&current_path, false).unwrap().unwrap();
+        current.lock().unwrap();
+        let files = namespace_lock_files_at(base, relative).unwrap();
+        let waiting = hold(
+            files.into_iter().map(|(_, file)| file).collect(),
+            std::time::Duration::from_secs(5),
+        );
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(current);
+        drop(waiting.await.ok().unwrap());
+        // Reopening the old path must still name the original lock inode.
+        let older = legacy_lock(&old_path, false).unwrap().unwrap();
+        older.try_lock().unwrap();
+    }
+
+    #[test]
+    fn namespace_locks_preserve_a_fresh_state_root_and_deduplicate_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        let root = state_dir_for_base(base);
+        let relative = Path::new("runtimes/.allocation.lock");
+        let files = namespace_lock_files_at(base, relative).unwrap();
+        for (_, file) in &files {
+            file.try_lock().unwrap();
+        }
+        assert_eq!(state_dir_for_base(base), root);
+        assert!(!base.join("router-acp").exists());
+        drop(files);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, base.join("router-acp")).unwrap();
+            let files = namespace_lock_files_at(base, relative).unwrap();
+            for (_, file) in &files {
+                file.try_lock().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn migration_moves_only_local_state_and_never_waits_for_older_routers() {
