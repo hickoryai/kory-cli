@@ -4,14 +4,18 @@
 //! person event of the record's session or of a session that spawned it. The
 //! transcripts live only on this box (`$KORY_CODE_ROOT/sessions`), so the
 //! broker reads them and sends the person events as reserved JSON-RPC
-//! metadata, `params._meta["hickory/decisionEvidence"]`:
+//! metadata under the configured key, `params._meta[<meta_key>]`:
 //! `{"session": <owning Kory Code session>, "events": [{"session","event","text"}]}`.
 //!
+//! The gateway URLs and the key come from the router config's
+//! `decision_evidence` block, so the binary names no organization. Without it
+//! nothing is attached or stripped, and Kory Source records an agent decision.
+//!
 //! The model never supplies it: every request through the broker loses any
-//! `hickory/` metadata, whatever the server or tool. The broker adds it only to
-//! `tools/call put_decision` sent to a first-party Kory gateway URL, for the
-//! Kory Code session that owns the calling router session. The gateway adds the
-//! box owner's subject itself.
+//! metadata in the key's namespace, whatever the server or tool. The broker
+//! adds it only to `tools/call put_decision` sent to exactly a configured
+//! gateway URL, for the Kory Code session that owns the calling router session.
+//! The gateway adds the box owner's subject itself.
 //!
 //! The walk goes from the owning session up its parent chain. A missing or
 //! unreadable file, ambiguous owner, or cycle omits the chain, and Kory Source
@@ -32,14 +36,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-pub const META_KEY: &str = "hickory/decisionEvidence";
-const RESERVED_PREFIX: &str = "hickory/";
+use crate::config::DecisionEvidenceConfig;
+
 const TOOL: &str = "put_decision";
-/// The production and dev Kory MCP gateways, as `reqwest::Url` serializes them.
-const GATEWAYS: [&str; 2] = [
-    "https://kory.hickory.ai/mcp",
-    "https://kory.dev.hickory.ai/mcp",
-];
 const PERSON_TYPES: [&[u8]; 2] = [
     b"{\"type\":\"user\",",
     b"{\"type\":\"elicitation_answered\",",
@@ -53,16 +52,33 @@ pub fn sessions_dir() -> PathBuf {
         .join("sessions")
 }
 
-/// Whether `url` is exactly a first-party Kory gateway. Transcript text goes
-/// nowhere else, including engineer-run hosts under `dev.hickory.ai`.
-pub fn is_kory_gateway(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|url| GATEWAYS.contains(&url.as_str()))
+/// Whether `url` is exactly a configured gateway, both as `reqwest::Url`
+/// serializes them. Transcript text goes nowhere else, including other hosts
+/// under a gateway's domain.
+pub fn is_gateway(config: &DecisionEvidenceConfig, url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    config
+        .gateways
+        .iter()
+        .any(|gateway| reqwest::Url::parse(gateway).is_ok_and(|gateway| gateway == url))
 }
 
-/// Remove every `hickory/` key from `params._meta` (each message of a batch).
-pub fn strip_reserved(message: &mut Value) -> bool {
+/// The namespace session-sent metadata may never use: the key up to and
+/// including its last `/` (config validation guarantees one).
+fn reserved_prefix(config: &DecisionEvidenceConfig) -> &str {
+    let end = config.meta_key.rfind('/').map_or(0, |i| i + 1);
+    &config.meta_key[..end]
+}
+
+/// Remove every reserved-namespace key from `params._meta` (each message of a
+/// batch).
+pub fn strip_reserved(config: &DecisionEvidenceConfig, message: &mut Value) -> bool {
     match message {
-        Value::Array(batch) => batch.iter_mut().fold(false, |s, m| strip_reserved(m) | s),
+        Value::Array(batch) => batch
+            .iter_mut()
+            .fold(false, |s, m| strip_reserved(config, m) | s),
         Value::Object(object) => {
             let Some(Value::Object(params)) = object.get_mut("params") else {
                 return false;
@@ -70,8 +86,9 @@ pub fn strip_reserved(message: &mut Value) -> bool {
             let Some(Value::Object(meta)) = params.get_mut("_meta") else {
                 return false;
             };
+            let prefix = reserved_prefix(config);
             let before = meta.len();
-            meta.retain(|key, _| !key.starts_with(RESERVED_PREFIX));
+            meta.retain(|key, _| !key.starts_with(prefix));
             meta.len() != before
         }
         _ => false,
@@ -91,7 +108,7 @@ pub fn mentions_put_decision(message: &Value) -> bool {
     }
 }
 
-pub fn attach(message: &mut Value, evidence: Value) {
+pub fn attach(config: &DecisionEvidenceConfig, message: &mut Value, evidence: Value) {
     let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) else {
         return;
     };
@@ -102,7 +119,7 @@ pub fn attach(message: &mut Value, evidence: Value) {
         *meta = Value::Object(Map::new());
     }
     if let Some(meta) = meta.as_object_mut() {
-        meta.insert(META_KEY.to_string(), evidence);
+        meta.insert(config.meta_key.clone(), evidence);
     }
 }
 
@@ -329,6 +346,15 @@ pub(crate) mod tests {
     pub(crate) const CHILD: &str = "00000000-0000-4000-8000-000000000002";
     pub(crate) const ROUTER: &str = "rtr-abc-0001";
     pub(crate) const PICK: &str = "Use the reviewed option";
+    pub(crate) const GATEWAY: &str = "https://gateway.example/mcp";
+    pub(crate) const META_KEY: &str = "example/decisionEvidence";
+
+    pub(crate) fn config(gateways: &[&str]) -> DecisionEvidenceConfig {
+        DecisionEvidenceConfig {
+            gateways: gateways.iter().map(|g| g.to_string()).collect(),
+            meta_key: META_KEY.into(),
+        }
+    }
 
     pub(crate) fn write_session(
         dir: &Path,
@@ -554,15 +580,16 @@ pub(crate) mod tests {
 
     #[test]
     fn reserved_metadata_is_stripped_from_objects_and_batches() {
-        let spoof = json!({META_KEY: {"session": "s", "events": []}, "hickory/other": 1, "progressToken": 7});
+        let config = config(&[GATEWAY]);
+        let spoof = json!({META_KEY: {"session": "s", "events": []}, "example/other": 1, "progressToken": 7});
         let mut one = json!({"method":"tools/call","params":{"name":"put_decision","_meta":spoof}});
-        assert!(strip_reserved(&mut one));
+        assert!(strip_reserved(&config, &mut one));
         assert_eq!(one["params"]["_meta"], json!({"progressToken": 7}));
-        assert!(!strip_reserved(&mut one));
+        assert!(!strip_reserved(&config, &mut one));
 
         let mut batch =
             json!([{"method":"ping"}, {"method":"tools/call","params":{"_meta":spoof}}]);
-        assert!(strip_reserved(&mut batch));
+        assert!(strip_reserved(&config, &mut batch));
         assert_eq!(batch[1]["params"]["_meta"], json!({"progressToken": 7}));
         assert!(mentions_put_decision(&json!([{"method":"ping"}, one])));
     }
@@ -571,32 +598,37 @@ pub(crate) mod tests {
     fn attach_replaces_a_non_object_meta() {
         let mut message =
             json!({"method":"tools/call","params":{"name":"put_decision","_meta":"x"}});
-        attach(&mut message, json!({"session": CHILD, "events": []}));
+        attach(
+            &config(&[GATEWAY]),
+            &mut message,
+            json!({"session": CHILD, "events": []}),
+        );
         assert_eq!(message["params"]["_meta"][META_KEY]["session"], CHILD);
     }
 
     #[test]
-    fn only_the_exact_first_party_gateways_qualify() {
+    fn only_the_exact_configured_gateways_qualify() {
+        let config = config(&[GATEWAY, "https://gateway-two.example/mcp"]);
         for url in [
-            "https://kory.hickory.ai/mcp",
-            "https://kory.dev.hickory.ai/mcp",
-            "https://KORY.hickory.ai:443/mcp",
+            GATEWAY,
+            "https://gateway-two.example/mcp",
+            "https://GATEWAY.example:443/mcp",
         ] {
-            assert!(is_kory_gateway(url), "{url}");
+            assert!(is_gateway(&config, url), "{url}");
         }
         for url in [
-            "http://kory.hickory.ai/mcp",
-            "https://kory.hickory.ai/mcp/",
-            "https://kory.hickory.ai/mcp?x=1",
-            "https://kory.hickory.ai:8443/mcp",
-            "https://user@kory.hickory.ai/mcp",
-            "https://go.someone.dev.hickory.ai/mcp",
-            "https://kory.hickory.ai.evil.com/mcp",
-            "https://evilhickory.ai/mcp",
+            "http://gateway.example/mcp",
+            "https://gateway.example/mcp/",
+            "https://gateway.example/mcp?x=1",
+            "https://gateway.example:8443/mcp",
+            "https://user@gateway.example/mcp",
+            "https://someone.gateway.example/mcp",
+            "https://gateway.example.evil.com/mcp",
+            "https://evilgateway.example/mcp",
             "https://127.0.0.1/mcp",
             "not a url",
         ] {
-            assert!(!is_kory_gateway(url), "{url}");
+            assert!(!is_gateway(&config, url), "{url}");
         }
     }
 }
