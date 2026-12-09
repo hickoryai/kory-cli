@@ -1151,6 +1151,12 @@ they get these servers. Claude seats used to load the project entry and then
 fail to authenticate, because a router seat runs in a private configuration
 directory that keeps no MCP sign-in.
 
+The router starts Codex adapters with `DISABLE_MCP_CONFIG_FILTERING=true` so
+the supplied ACP entries take precedence over same-named user or project
+configuration. Otherwise codex-acp discards the authenticated broker entries
+and attempts a separate sign-in against the configured upstream URLs.
+Unrelated configured servers remain available.
+
 How each `.mcp.json` entry is handled:
 
 | entry | handling |
