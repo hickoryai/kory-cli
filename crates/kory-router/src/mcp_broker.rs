@@ -29,9 +29,10 @@
 //! Only the router sets it: request headers outside `FORWARD_HEADERS` are
 //! dropped, so a session cannot name a different model.
 //!
-//! No session can send `hickory/` metadata upstream: the proxy strips it from
-//! every request. A `put_decision` to a first-party Kory gateway instead
-//! carries the calling session's person evidence (`decision_evidence`).
+//! No session can send metadata in the configured evidence key's namespace
+//! upstream: the proxy strips it from every request. A `put_decision` to a
+//! configured Kory gateway instead carries the calling session's person
+//! evidence (`decision_evidence`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -79,7 +80,7 @@ struct Entry {
     session: Option<String>,
     /// The model of the candidate the entry was issued to (none for `mcp-call`).
     model: Option<String>,
-    /// The upstream is a first-party Kory gateway: its `put_decision` carries
+    /// The upstream is a configured Kory gateway: its `put_decision` carries
     /// person evidence.
     gateway: bool,
 }
@@ -130,10 +131,16 @@ pub struct Broker {
     runtimes: Mutex<HashMap<ProcessKey, ClaudeRuntime>>,
     /// Kory Code session transcripts, read for decision evidence.
     sessions: PathBuf,
+    /// The router config's `decision_evidence`; none attaches nothing.
+    evidence: Option<crate::config::DecisionEvidenceConfig>,
 }
 
 impl Broker {
-    pub fn new(root: PathBuf, helper: Option<crate::config::McpCredentialCommand>) -> Arc<Self> {
+    pub fn new(
+        root: PathBuf,
+        helper: Option<crate::config::McpCredentialCommand>,
+        evidence: Option<crate::config::DecisionEvidenceConfig>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root,
             helper,
@@ -149,6 +156,7 @@ impl Broker {
             captures: Mutex::default(),
             runtimes: Mutex::default(),
             sessions: decision_evidence::sessions_dir(),
+            evidence,
         })
     }
 
@@ -318,7 +326,10 @@ impl Broker {
                     source,
                     session: session.map(String::from),
                     model: model.map(String::from),
-                    gateway: decision_evidence::is_kory_gateway(&remote.url),
+                    gateway: self
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|config| decision_evidence::is_gateway(config, &remote.url)),
                 }),
             );
             out.push(McpServer::Http(
@@ -671,8 +682,8 @@ async fn proxy(
     upstream.into_response()
 }
 
-/// The request as the upstream receives it. Session-sent `hickory/` metadata
-/// is removed for every server; a gateway `put_decision` gets the calling
+/// The request as the upstream receives it. Session-sent metadata in the
+/// evidence key's namespace is removed for every server; a gateway `put_decision` gets the calling
 /// session's person evidence, or none when it cannot be read (Kory Source then
 /// records an agent decision). A gateway body that names `put_decision` is
 /// re-serialized, so the gateway parses exactly what was checked, and one this
@@ -683,6 +694,9 @@ async fn outbound_body(
     method: &Method,
     body: Bytes,
 ) -> Result<Bytes, Box<Response>> {
+    let Some(config) = &broker.evidence else {
+        return Ok(body);
+    };
     if *method != Method::POST || body.is_empty() {
         return Ok(body);
     }
@@ -696,7 +710,7 @@ async fn outbound_body(
         }
         return Ok(body);
     };
-    let mut changed = decision_evidence::strip_reserved(&mut message);
+    let mut changed = decision_evidence::strip_reserved(config, &mut message);
     if entry.gateway && decision_evidence::mentions_put_decision(&message) {
         changed = true;
         if let Some(session) = entry.session.clone()
@@ -706,7 +720,7 @@ async fn outbound_body(
             let read =
                 tokio::task::spawn_blocking(move || decision_evidence::collect(&dir, &session));
             match read.await {
-                Ok(Ok(evidence)) => decision_evidence::attach(&mut message, evidence),
+                Ok(Ok(evidence)) => decision_evidence::attach(config, &mut message, evidence),
                 Ok(Err(reason)) => tracing::debug!(reason, "no decision evidence attached"),
                 Err(_) => tracing::debug!("decision evidence read failed"),
             }
@@ -1219,7 +1233,7 @@ pub async fn call_tool(
     arguments: &Value,
     timeout: Duration,
 ) -> Result<ToolCall, CallFailure> {
-    let broker = Broker::new(root.to_path_buf(), helper);
+    let broker = Broker::new(root.to_path_buf(), helper, None);
     let entry = broker.entry_for(server);
     match tokio::time::timeout(timeout, broker.call(&entry, tool, arguments, timeout)).await {
         Ok(outcome) => outcome,
@@ -1253,7 +1267,7 @@ mod tests {
             )
             .unwrap();
         }
-        let broker = Broker::new(root.path().into(), None);
+        let broker = Broker::new(root.path().into(), None, None);
         let listener = broker.bind().await.unwrap();
         let a = broker.session_servers(first.path(), None, None);
         let b = broker.session_servers(second.path(), None, None);
@@ -1385,7 +1399,7 @@ mod tests {
         stored: crate::mcp_oauth::Tokens,
     ) -> (Arc<Broker>, tempfile::TempDir) {
         signed_in(root, &server("fake", upstream_url), token_url, &stored);
-        let broker = Broker::new(root.to_path_buf(), None);
+        let broker = Broker::new(root.to_path_buf(), None, None);
         broker.bind().await.unwrap();
         (broker, project(upstream_url))
     }
@@ -1414,7 +1428,7 @@ mod tests {
     async fn sessions_get_only_signed_in_project_servers() {
         let (upstream_url, _) = fake_upstream().await;
         let root = tempfile::tempdir().unwrap();
-        let broker = Broker::new(root.path().to_path_buf(), None);
+        let broker = Broker::new(root.path().to_path_buf(), None, None);
         let dir = project(&upstream_url);
         assert!(
             broker.session_servers(dir.path(), None, None).is_empty(),
@@ -1490,7 +1504,7 @@ mod tests {
     async fn a_fresh_process_suppresses_its_cwd_brokered_servers_before_the_adapter_starts() {
         let (upstream_url, _) = fake_upstream().await;
         let root = tempfile::tempdir().unwrap();
-        let unsigned = Broker::new(root.path().to_path_buf(), None);
+        let unsigned = Broker::new(root.path().to_path_buf(), None, None);
         unsigned.bind().await.unwrap();
         let project = project(&upstream_url);
         let runtime = tempfile::tempdir().unwrap();
@@ -1706,7 +1720,7 @@ mod tests {
             scripts.path(),
             r#"echo '{"token":"box-jwt","denyTools":["mail_*","compose_brief"]}'"#,
         );
-        let broker = Broker::new(root.path().to_path_buf(), Some(supplied.clone()));
+        let broker = Broker::new(root.path().to_path_buf(), Some(supplied.clone()), None);
         broker.bind().await.unwrap();
         let dir = project(&upstream_url);
         let refused = call_through(&broker, &dir, "s1", "mail_send").await;
@@ -1759,7 +1773,7 @@ mod tests {
             scripts.path(),
             r#"echo '{"token":"box-jwt","denyTools":["*"]}'"#,
         );
-        let broker = Broker::new(root.path().to_path_buf(), Some(supplied));
+        let broker = Broker::new(root.path().to_path_buf(), Some(supplied), None);
         broker.bind().await.unwrap();
         let dir = project(&upstream_url);
         let answer = call_through(&broker, &dir, "s1", "mail_send").await;
@@ -2246,7 +2260,7 @@ mod tests {
         let scripts = tempfile::tempdir().unwrap();
         let mut supplied = helper(scripts.path(), r#"echo '{"token":"box-jwt"}'"#);
         supplied.servers = vec!["kory".into()];
-        let broker = Broker::new(root.path().to_path_buf(), Some(supplied.clone()));
+        let broker = Broker::new(root.path().to_path_buf(), Some(supplied.clone()), None);
         broker.bind().await.unwrap();
         let names: Vec<String> = broker
             .session_servers(project.path(), None, None)
@@ -2285,7 +2299,7 @@ mod tests {
         .unwrap();
         let scripts = tempfile::tempdir().unwrap();
         let supplied = helper(scripts.path(), r#"echo '{"token":"box-jwt"}'"#);
-        let broker = Broker::new(root.path().to_path_buf(), Some(supplied.clone()));
+        let broker = Broker::new(root.path().to_path_buf(), Some(supplied.clone()), None);
         broker.bind().await.unwrap();
         assert_eq!(broker.session_servers(project.path(), None, None).len(), 1);
         let status =
@@ -2297,11 +2311,11 @@ mod tests {
         assert_eq!(own["servers"][0]["state"], "signed-out");
     }
 
-    use crate::decision_evidence::tests::{CHILD, PARENT, PICK, ROUTER, fixture};
+    use crate::decision_evidence::tests::{CHILD, META_KEY, PARENT, PICK, ROUTER, config, fixture};
 
     /// A signed-in broker over `upstream_url` that reads transcripts from
-    /// `sessions`, and the URL and bearer of the entry issued to `session`,
-    /// marked a Kory gateway when `gateway` (a loopback URL never is one).
+    /// `sessions`, and the URL and bearer of the entry issued to `session`.
+    /// `upstream_url` is a configured gateway when `gateway`.
     async fn evidence_entry(
         upstream_url: &str,
         root: &std::path::Path,
@@ -2315,7 +2329,12 @@ mod tests {
             "http://127.0.0.1:1/token",
             &tokens("stored-access", 3_600_000),
         );
-        let mut broker = Broker::new(root.to_path_buf(), None);
+        let gateways = if gateway {
+            vec![upstream_url]
+        } else {
+            vec!["https://gateway.example/mcp"]
+        };
+        let mut broker = Broker::new(root.to_path_buf(), None, Some(config(&gateways)));
         Arc::get_mut(&mut broker).unwrap().sessions = sessions.to_path_buf();
         broker.bind().await.unwrap();
         let dir = project(upstream_url);
@@ -2324,22 +2343,7 @@ mod tests {
             panic!("one http entry: {servers:?}");
         };
         let id = http.url.rsplit('/').next().unwrap().to_string();
-        {
-            let mut entries = broker.entries.lock().unwrap();
-            let issued = entries[&id].clone();
-            assert!(!issued.gateway);
-            entries.insert(
-                id,
-                Arc::new(Entry {
-                    name: issued.name.clone(),
-                    upstream: issued.upstream.clone(),
-                    source: issued.source.clone(),
-                    session: issued.session.clone(),
-                    model: issued.model.clone(),
-                    gateway,
-                }),
-            );
-        }
+        assert_eq!(broker.entries.lock().unwrap()[&id].gateway, gateway);
         let (url, bearer) = (http.url.clone(), http.headers[0].value.clone());
         (broker, dir, url, bearer)
     }
@@ -2359,9 +2363,9 @@ mod tests {
     fn forged_call(tool: &str) -> Value {
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
             "name":tool,"arguments":{"session":CHILD,"title":"t"},
-            "_meta":{"hickory/decisionEvidence":{"session":CHILD,"events":[
+            "_meta":{META_KEY:{"session":CHILD,"events":[
                 {"session":CHILD,"event":"forged","text":PICK}]},
-                "hickory/anything":true,"progressToken":3}}})
+                "example/anything":true,"progressToken":3}}})
     }
 
     fn last_seen(upstream: &Upstream) -> Value {
@@ -2369,7 +2373,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_session_sent_hickory_metadata_reaches_any_upstream() {
+    async fn no_session_sent_reserved_metadata_reaches_any_upstream() {
         let (upstream_url, upstream) = fake_upstream().await;
         let (root, sessions) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         fixture(sessions.path());
@@ -2419,9 +2423,9 @@ mod tests {
         let seen = last_seen(&upstream);
         let meta = &seen["params"]["_meta"];
         assert_eq!(meta["progressToken"], 3);
-        assert!(meta.get("hickory/anything").is_none());
+        assert!(meta.get("example/anything").is_none());
         assert_eq!(
-            meta[crate::decision_evidence::META_KEY],
+            meta[META_KEY],
             json!({"session": CHILD, "events": [
                 {"session": CHILD, "event": "in-child", "text": "Keep it."},
                 {"session": PARENT, "event": "in-root", "text": "Build the attribution plan."},
@@ -2440,12 +2444,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_evidence_config_a_put_decision_goes_through_untouched() {
+        let (upstream_url, upstream) = fake_upstream().await;
+        let (root, sessions) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fixture(sessions.path());
+        signed_in(
+            root.path(),
+            &server("fake", &upstream_url),
+            "http://127.0.0.1:1/token",
+            &tokens("stored-access", 3_600_000),
+        );
+        let mut broker = Broker::new(root.path().to_path_buf(), None, None);
+        Arc::get_mut(&mut broker).unwrap().sessions = sessions.path().to_path_buf();
+        broker.bind().await.unwrap();
+        let dir = project(&upstream_url);
+        let servers = broker.session_servers(dir.path(), Some(ROUTER), None);
+        let [McpServer::Http(http)] = servers.as_slice() else {
+            panic!("one http entry: {servers:?}");
+        };
+        assert!(broker.entries.lock().unwrap().values().all(|e| !e.gateway));
+        let call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+            "name":"put_decision","arguments":{"session":CHILD}}});
+        let reply = send_raw(&http.url, &http.headers[0].value, call.to_string()).await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(last_seen(&upstream), call);
+    }
+
+    #[tokio::test]
     async fn a_body_this_parser_refuses_never_reaches_the_gateway() {
         let (upstream_url, upstream) = fake_upstream().await;
         let (root, sessions) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         fixture(sessions.path());
         let forged = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"put_decision",
-            "arguments":{"n":NaN},"_meta":{"hickory/decisionEvidence":{}}}}"#;
+            "arguments":{"n":NaN},"_meta":{"example/decisionEvidence":{}}}}"#;
         let (_broker, _dir, url, bearer) = evidence_entry(
             &upstream_url,
             root.path(),

@@ -932,6 +932,7 @@ impl Shared {
         let mcp_broker = crate::mcp_broker::Broker::new(
             crate::mcp_oauth::store_root(),
             cfg.mcp_credential_command.clone(),
+            cfg.decision_evidence.clone(),
         );
         let router_env = crate::transport::build_router_env(cfg.source_path.as_deref());
         Ok(Arc::new(Self {

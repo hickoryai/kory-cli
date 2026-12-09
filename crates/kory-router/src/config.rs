@@ -1848,6 +1848,10 @@ pub struct Config {
     /// for: a host helper that supplies a bearer (`mcp_broker::supply`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_credential_command: Option<McpCredentialCommand>,
+    /// Where the MCP broker attaches person evidence to `put_decision`
+    /// (`decision_evidence`). Absent attaches none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_evidence: Option<DecisionEvidenceConfig>,
     /// Project-selected MCP identities, keyed by resource URL (or server name).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub mcp_accounts: std::collections::HashMap<String, McpAccountConfig>,
@@ -1883,6 +1887,18 @@ impl McpCredentialCommand {
     pub fn covers(&self, server: &str) -> bool {
         self.servers.is_empty() || self.servers.iter().any(|s| s == server)
     }
+}
+
+/// The gateways whose `put_decision` carries person evidence, and the
+/// `params._meta` key it travels under. Session-sent metadata in the key's
+/// namespace (everything up to and including its last `/`) is stripped from
+/// every brokered request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionEvidenceConfig {
+    /// Exact URLs, compared after URL normalization.
+    pub gateways: Vec<String>,
+    pub meta_key: String,
 }
 
 fn default_mcp_credential_timeout_ms() -> u64 {
@@ -2883,6 +2899,31 @@ impl Config {
                 ));
             }
         }
+        if let Some(evidence) = &self.decision_evidence {
+            if evidence.gateways.is_empty() {
+                return Err(ConfigError(
+                    "decision_evidence: gateways must name at least one URL".into(),
+                ));
+            }
+            if let Some(bad) = evidence
+                .gateways
+                .iter()
+                .find(|url| reqwest::Url::parse(url).is_err())
+            {
+                return Err(ConfigError(format!(
+                    "decision_evidence: gateway `{bad}` is not a URL"
+                )));
+            }
+            if !evidence
+                .meta_key
+                .rsplit_once('/')
+                .is_some_and(|(namespace, name)| !namespace.is_empty() && !name.is_empty())
+            {
+                return Err(ConfigError(
+                    "decision_evidence: meta_key must be `<namespace>/<name>`".into(),
+                ));
+            }
+        }
         if self.orchestration.is_some() {
             return Err(ConfigError(
                 "`orchestration` was removed: auto-orchestration is superseded by the `planner` \
@@ -3449,6 +3490,38 @@ routers:
             minimal_yaml()
         );
         assert!(Config::from_yaml(&empty).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_decision_evidence() {
+        assert!(
+            Config::from_yaml(minimal_yaml())
+                .unwrap()
+                .decision_evidence
+                .is_none()
+        );
+        let with = |body: &str| format!("decision_evidence:\n{body}{}", minimal_yaml());
+        let cfg = Config::from_yaml(&with(
+            "  gateways: [https://gateway.example/mcp]\n  meta_key: example/decisionEvidence\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.decision_evidence,
+            Some(DecisionEvidenceConfig {
+                gateways: vec!["https://gateway.example/mcp".into()],
+                meta_key: "example/decisionEvidence".into(),
+            })
+        );
+        for bad in [
+            "  gateways: []\n  meta_key: example/decisionEvidence\n",
+            "  gateways: [not a url]\n  meta_key: example/decisionEvidence\n",
+            "  gateways: [https://gateway.example/mcp]\n  meta_key: decisionEvidence\n",
+            "  gateways: [https://gateway.example/mcp]\n  meta_key: /decisionEvidence\n",
+            "  gateways: [https://gateway.example/mcp]\n  meta_key: example/\n",
+            "  gateways: [https://gateway.example/mcp]\n",
+        ] {
+            assert!(Config::from_yaml(&with(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
