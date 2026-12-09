@@ -1944,7 +1944,6 @@ impl Shared {
                         .effort_levels
                         .iter()
                         .filter(|level| **level != EffortLevel::Auto)
-                        .filter(|level| scores.effort_mapping.contains_key(level))
                         .map(|level| level.as_str())
                         .collect();
                     let mut router_meta = json!({
@@ -5647,8 +5646,8 @@ fn plan_route(
             coordinator_admits(&view.id)
                 && auto_effort.is_none_or(|effort| {
                     let scores = shared.scores_for(router_sid, &view.id);
+                    // `effort_mapping` only renames a level; `effort_levels` says which exist.
                     scores.effort_levels.contains(&effort)
-                        && scores.effort_mapping.contains_key(&effort)
                 })
                 && automatic_group.is_none_or(|group| {
                     let view_group = agents
@@ -12014,8 +12013,12 @@ fn prompt_requests_model_switch(
     router_sid: &str,
     prompt: &[ContentBlock],
 ) -> bool {
-    if let Ok(Some((directives, _))) = parse_prompt_directives(prompt) {
-        return directives.switch.is_some();
+    if let Ok(Some((directives, stripped))) = parse_prompt_directives(prompt) {
+        return directives.switch.is_some()
+            || (directives.phase.is_some()
+                && directives.candidate.is_none()
+                && directives.skill.is_none()
+                && resolve_prompt_model_shorthand(shared, router_sid, &stripped).is_some());
     }
     let Some((reference, _)) = split_model_shorthand(prompt) else {
         return false;
@@ -12023,6 +12026,24 @@ fn prompt_requests_model_switch(
     if matches!(reference.to_lowercase().as_str(), "hard" | "easy") {
         return true;
     }
+    resolve_session_model_ref(shared, router_sid, &reference).is_some()
+}
+
+fn resolve_prompt_model_shorthand(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    prompt: &[ContentBlock],
+) -> Option<(CandidateId, Vec<ContentBlock>)> {
+    let (reference, stripped) = split_model_shorthand(prompt)?;
+    let target = resolve_session_model_ref(shared, router_sid, &reference)?;
+    Some((target, stripped))
+}
+
+fn resolve_session_model_ref(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    reference: &str,
+) -> Option<CandidateId> {
     let (class, excluded) = shared
         .with_session(router_sid, |session| {
             (
@@ -12031,7 +12052,7 @@ fn prompt_requests_model_switch(
             )
         })
         .unwrap_or((TaskClass::CodingGeneral, Vec::new()));
-    resolve_candidate_ref(shared, &reference, class, &excluded).is_some()
+    resolve_candidate_ref(shared, reference, class, &excluded)
 }
 
 /// An operator prompt that arrives while an operator turn holds a planner
@@ -12380,17 +12401,9 @@ fn prepare_parent_prompt_inner(
                             });
                         });
                     }
-                } else if let Some(target) = {
-                    let (class, excluded) = shared
-                        .with_session(&router_sid, |s| {
-                            (
-                                s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                                s.excluded.clone(),
-                            )
-                        })
-                        .unwrap_or((TaskClass::CodingGeneral, Vec::new()));
-                    resolve_candidate_ref(&shared, &ref_str, class, &excluded)
-                } {
+                } else if let Some(target) =
+                    resolve_session_model_ref(&shared, &router_sid, &ref_str)
+                {
                     let pinned = shared
                         .with_session(&router_sid, |s| s.pin.is_some() || s.pinning)
                         .unwrap_or(false);
@@ -12425,7 +12438,7 @@ fn prepare_parent_prompt_inner(
                 }
             }
         }
-        Ok(Some((mut directives, stripped))) => {
+        Ok(Some((mut directives, mut stripped))) => {
             // Shorthand (`claude/haiku`, `haiku`) names the family's pinned or newest model.
             let canonical = |id: CandidateId| shared.cfg.canonical_candidate(&id);
             directives.candidate = directives.candidate.map(canonical);
@@ -12433,6 +12446,17 @@ fn prepare_parent_prompt_inner(
             // `candidate=claude/opus` names that agent's account seats.
             directives.candidate = directives.candidate.map(|id| shared.seat_for(&id));
             directives.switch = directives.switch.map(|id| shared.seat_for(&id));
+            // The host can prepend the phase to a human's model shorthand.
+            if directives.phase.is_some()
+                && directives.switch.is_none()
+                && directives.candidate.is_none()
+                && directives.skill.is_none()
+                && let Some((target, remainder)) =
+                    resolve_prompt_model_shorthand(&shared, &router_sid, &stripped)
+            {
+                directives.switch = Some(target);
+                stripped = remainder;
+            }
             explicit_routing = true;
             req = PromptRequest::new(req.session_id.clone(), stripped).meta(req.meta.clone());
             // Fail a bad skill route before other directive writes. The commit
@@ -13192,6 +13216,17 @@ fn commit_named_skill_route(shared: &Arc<Shared>, router_sid: &str, pin: NamedSk
 }
 
 fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute) {
+    // A skill mentioned in this prompt cannot replace the human's pending switch.
+    if shared
+        .with_session(router_sid, |s| {
+            s.pending_switch
+                .as_ref()
+                .is_some_and(|switch| switch.user_pick)
+        })
+        .unwrap_or(false)
+    {
+        return;
+    }
     // Skill routing: certain skills (e.g. ship-pr) demand a capable model class.
     // If the prompt invokes a skill, steer routing to its preferred candidates —
     // pre-pin via candidate_override, mid-session via a switch.

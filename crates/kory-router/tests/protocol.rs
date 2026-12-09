@@ -2912,6 +2912,46 @@ async fn auto_model_routing_requires_the_explicit_effort_level() {
 }
 
 #[tokio::test]
+async fn auto_model_routing_accepts_an_explicit_effort_the_model_lists_without_renaming() {
+    // Shipped score tables list effort levels and rename almost none of them.
+    let state = temp_state_file("effort-auto-unrenamed");
+    let scores = std::env::temp_dir().join(format!(
+        "router-acp-effort-auto-unrenamed-{}.yaml",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(
+        &scores,
+        "models:\n\
+         \x20 - { id: m1, default_quality: 3.0, effort_levels: [low, medium, high] }\n",
+    )
+    .unwrap();
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        scores.display(),
+        agent_yaml("mock", &[("m1", 1)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.effort".to_string(),
+            SessionConfigOptionValue::value_id("medium"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "implement this").await?;
+        assert!(
+            agent_text(&observed, &sid).contains("auto → mock/m1"),
+            "a listed level needs no rename to stay routeable"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn auto_model_routing_errors_when_no_candidate_supports_explicit_effort() {
     let state = temp_state_file("effort-auto-none");
     let scores = std::env::temp_dir().join(format!(
@@ -7616,6 +7656,36 @@ async fn model_shorthand_switches_mid_session_and_leaves_prose_alone() {
             text.contains("echo:m2:Note: this is just a note"),
             "prose passed through unchanged: {text}"
         );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_picker_wins_when_the_prompt_mentions_a_skill_for_the_current_model() {
+    let state = temp_state_file("picker-skill");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         auto_upgrade: {{ enabled: false }}\n\
+         skill_routing:\n  - pattern: ship-pr\n    candidates: ['a/m1']\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("a", &[("m1", 1)], &[]),
+        agent_yaml("b", &[("m2", 2)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=a/m1]\nstart").await?;
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: switch=b/m2] Run the checks, no ship-pr.",
+        )
+        .await?;
+
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("switched a/m1 → b/m2"), "{text}");
+        assert!(text.contains("echo:m2:"), "{text}");
         Ok(())
     })
     .await;
@@ -18990,7 +19060,7 @@ async fn model_picker_preempts_router_owned_turn_and_resumes_its_wake_on_the_new
 #[tokio::test]
 async fn model_shorthand_preempts_router_owned_turn_and_resumes_its_wake_on_the_new_model() {
     assert_model_control_preempts_router_owned_turn(
-        "haiku: TEXT:shorthand-control-ran",
+        "[router: phase=implementation]\nhaiku: TEXT:shorthand-control-ran",
         "shorthand-control-ran",
     )
     .await;

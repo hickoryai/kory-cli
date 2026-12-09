@@ -94,10 +94,9 @@ pub(crate) fn namespace_lock_files(relative: &Path) -> Result<Vec<(PathBuf, File
 
 fn namespace_lock_files_at(base: &Path, relative: &Path) -> Result<Vec<(PathBuf, File)>, String> {
     let mut files: Vec<(PathBuf, File)> = Vec::new();
-    // Publish Kory first. Older clients then select Kory, while any client
-    // that already selected an existing legacy root remains excluded too.
-    // Do not create an absent legacy root: it also selects the session DB.
-    for root in [base.join("kory"), base.join("router-acp")] {
+    // Create only the selected root. If both already exist, take the Kory
+    // lock first and the legacy lock second to cover clients using either.
+    for root in [state_dir_for_base(base), base.join("router-acp")] {
         if !files.is_empty() && !root.exists() {
             continue;
         }
@@ -321,18 +320,32 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn namespace_locks_exclude_owners_across_kory_directory_creation() {
+    async fn namespace_locks_keep_legacy_state_and_exclude_owners_in_existing_roots() {
         let home = tempfile::tempdir().unwrap();
         let base = home.path();
         let relative = Path::new("accounts/owner/auth.lock");
         private_dir(&base.join("router-acp/accounts/owner")).unwrap();
         let old_path = state_dir_for_base(base).join(relative);
+        let auth_record = old_path.with_file_name("auth.json");
+        std::fs::write(&auth_record, "existing state").unwrap();
         let older = legacy_lock(&old_path, true).unwrap().unwrap();
         older.lock().unwrap();
 
         let files = namespace_lock_files_at(base, relative).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(!base.join("kory").exists());
+        assert_eq!(state_dir_for_base(base).join(relative), old_path);
+        assert_eq!(
+            std::fs::read_to_string(auth_record).unwrap(),
+            "existing state"
+        );
+        drop(files);
+
+        // Both roots can already be present when an older client is running.
+        private_dir(&base.join("kory")).unwrap();
         let current_path = state_dir_for_base(base).join(relative);
         assert_ne!(old_path, current_path);
+        let files = namespace_lock_files_at(base, relative).unwrap();
         let waiting = hold(
             files.into_iter().map(|(_, file)| file).collect(),
             std::time::Duration::from_secs(5),
