@@ -86,7 +86,7 @@ struct Entry {
     initialization: Option<InitializationObserver>,
 }
 
-type InitializationObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
+type InitializationObserver = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 
 /// A tool result the broker carried for a session, kept briefly so a
 /// completed tool update the agent reported empty can show it.
@@ -685,9 +685,9 @@ async fn proxy(
         }
     }
     if let Some(observer) = &entry.initialization
-        && let Some(ready) = initialization_result(&body, &upstream)
+        && let Some((phase, ready)) = initialization_result(&body, &upstream)
     {
-        observer(&entry.name, ready);
+        observer(&entry.name, phase, ready);
     }
     if upstream.status.is_success() && !upstream.rejects_auth() {
         source.note(StatusState::SignedIn, "signed in");
@@ -708,13 +708,18 @@ async fn proxy(
     upstream.into_response()
 }
 
-fn initialization_result(request: &[u8], response: &Upstream) -> Option<bool> {
+fn initialization_result(request: &[u8], response: &Upstream) -> Option<(&'static str, bool)> {
     let request: Value = serde_json::from_slice(request).ok()?;
-    if request["method"] != "initialize" || request.get("id").is_none_or(Value::is_null) {
+    let phase = match request["method"].as_str()? {
+        "initialize" => "initialize",
+        "tools/list" => "tools/list",
+        _ => return None,
+    };
+    if request.get("id").is_none_or(Value::is_null) {
         return None;
     }
     let UpstreamBody::Buffered(bytes) = &response.body else {
-        return Some(false);
+        return Some((phase, false));
     };
     let content_type = response
         .headers
@@ -723,16 +728,21 @@ fn initialization_result(request: &[u8], response: &Upstream) -> Option<bool> {
         .and_then(|(_, value)| value.to_str().ok())
         .unwrap_or("");
     let reply = parse_rpc(content_type, &String::from_utf8_lossy(bytes));
-    Some(
+    Some((
+        phase,
         response.status.is_success()
             && reply.is_some_and(|reply| {
                 reply["id"] == request["id"]
                     && reply.get("error").is_none()
-                    && reply["result"]["protocolVersion"].is_string()
-                    && reply["result"]["capabilities"].is_object()
-                    && reply["result"]["serverInfo"].is_object()
+                    && if phase == "initialize" {
+                        reply["result"]["protocolVersion"].is_string()
+                            && reply["result"]["capabilities"].is_object()
+                            && reply["result"]["serverInfo"].is_object()
+                    } else {
+                        reply["result"]["tools"].is_array()
+                    }
             }),
-    )
+    ))
 }
 
 /// The request as the upstream receives it. Session-sent metadata in the
@@ -1611,8 +1621,11 @@ mod tests {
             dir.path(),
             Some("owner"),
             None,
-            Some(Arc::new(move |server, ready| {
-                captured.lock().unwrap().push((server.to_string(), ready))
+            Some(Arc::new(move |server, phase, ready| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((server.to_string(), phase.to_string(), ready))
             })),
         );
         let [McpServer::Http(server)] = servers.as_slice() else {
@@ -1652,13 +1665,28 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(*receipts.lock().unwrap(), vec![("fake".to_string(), true)]);
+        assert_eq!(
+            *receipts.lock().unwrap(),
+            vec![("fake".to_string(), "initialize".to_string(), true)]
+        );
         assert_eq!(ok.status(), 200);
         assert_eq!(ok.headers()["mcp-session-id"], "upstream-session");
         let seen = upstream.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1.as_deref(), Some("Bearer stored-access"));
         assert_eq!(seen[0].2.as_deref(), Some("client-session"));
+        let listed = http
+            .post(&url)
+            .header("authorization", &bearer)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), 200);
+        assert_eq!(
+            receipts.lock().unwrap().last(),
+            Some(&("fake".to_string(), "tools/list".to_string(), true))
+        );
         assert_eq!(
             probe_tools(&http, &upstream_url, "stored-access").await,
             Ok(2)
@@ -1690,7 +1718,7 @@ mod tests {
                 request.as_bytes(),
                 &response(good.clone(), StatusCode::OK, true)
             ),
-            Some(true)
+            Some(("initialize", true))
         );
         for reply in [
             json!({"id":2,"result":good["result"]}),
@@ -1699,7 +1727,7 @@ mod tests {
         ] {
             assert_eq!(
                 initialization_result(request.as_bytes(), &response(reply, StatusCode::OK, false)),
-                Some(false)
+                Some(("initialize", false))
             );
         }
         assert_eq!(
@@ -1707,11 +1735,24 @@ mod tests {
                 request.as_bytes(),
                 &response(good.clone(), StatusCode::UNAUTHORIZED, false)
             ),
-            Some(false)
+            Some(("initialize", false))
         );
+        for (reply, ready) in [
+            (json!({"id":1,"result":{"tools":[]}}), true),
+            (json!({"id":1,"error":{"code":-1}}), false),
+            (good.clone(), false),
+        ] {
+            assert_eq!(
+                initialization_result(
+                    br#"{"id":1,"method":"tools/list"}"#,
+                    &response(reply, StatusCode::OK, false)
+                ),
+                Some(("tools/list", ready))
+            );
+        }
         assert_eq!(
             initialization_result(
-                br#"{"id":1,"method":"tools/list"}"#,
+                br#"{"id":1,"method":"ping"}"#,
                 &response(good, StatusCode::OK, false)
             ),
             None

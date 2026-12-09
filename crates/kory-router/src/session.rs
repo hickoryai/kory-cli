@@ -6432,17 +6432,33 @@ pub(crate) fn mcp_servers_without_parent(
     let owner = Arc::downgrade(shared);
     let session = router_sid.to_string();
     let issuance = uuid::Uuid::new_v4().to_string();
-    let initialization = Arc::new(move |server: &str, ready: bool| {
+    let (pid, started_at_ms) = crate::planner_workflow::process_identity();
+    let receipt = serde_json::json!({"version": 1, "owner_pid": pid,
+        "owner_started_at_ms": started_at_ms, "provider": provider, "issuance": issuance});
+    // Establish the current issuance before a downstream can use these entries.
+    // A pending startup and a late response from an older adapter cannot reuse
+    // the previous adapter's successes as evidence of current readiness.
+    shared.state.lock().unwrap().log(
+        &session,
+        &crate::state::LogEntry {
+            kind: "mcp_configuration".into(),
+            role: "router".into(),
+            detail: Some(receipt.clone()),
+            ..Default::default()
+        },
+    );
+    let initialization = Arc::new(move |server: &str, phase: &str, ready: bool| {
         if let Some(shared) = owner.upgrade() {
-            let (pid, started_at_ms) = crate::planner_workflow::process_identity();
+            let mut detail = receipt.clone();
+            detail["server"] = serde_json::json!(server);
+            detail["phase"] = serde_json::json!(phase);
+            detail["ready"] = serde_json::json!(ready);
             shared.state.lock().unwrap().log(
                 &session,
                 &crate::state::LogEntry {
                     kind: "mcp_initialization".into(),
                     role: "router".into(),
-                    detail: Some(serde_json::json!({"version": 1, "owner_pid": pid,
-                    "owner_started_at_ms": started_at_ms, "provider": provider,
-                    "issuance": issuance, "server": server, "ready": ready})),
+                    detail: Some(detail),
                     ..Default::default()
                 },
             );
