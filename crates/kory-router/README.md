@@ -1305,6 +1305,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `disclosure` | `chunk` | `chunk` = visible status line before the first response; `meta` = attach route details under `_meta.router_acp` on the first forwarded update. |
 | `probe_timeout_ms` | `120000` | Timeout for downstream initialize/probe/session-open calls. |
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
+| `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision` through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |
 | `classifier.backend` | `heuristic` | `heuristic` or `local-model`. |
