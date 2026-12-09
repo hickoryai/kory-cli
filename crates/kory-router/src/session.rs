@@ -6423,11 +6423,39 @@ pub(crate) fn mcp_servers_without_parent(
         }
     }
     // The project's signed-in remote servers, through the router's broker.
+    let provider = shared
+        .agent_configs()
+        .iter()
+        .find(|agent| agent.name == candidate.agent)
+        .and_then(crate::accounts::provider)
+        .unwrap_or("unknown");
+    let owner = Arc::downgrade(shared);
+    let session = router_sid.to_string();
+    let issuance = uuid::Uuid::new_v4().to_string();
+    let initialization = Arc::new(move |server: &str, ready: bool| {
+        if let Some(shared) = owner.upgrade() {
+            let (pid, started_at_ms) = crate::planner_workflow::process_identity();
+            shared.state.lock().unwrap().log(
+                &session,
+                &crate::state::LogEntry {
+                    kind: "mcp_initialization".into(),
+                    role: "router".into(),
+                    detail: Some(serde_json::json!({"version": 1, "owner_pid": pid,
+                    "owner_started_at_ms": started_at_ms, "provider": provider,
+                    "issuance": issuance, "server": server, "ready": ready})),
+                    ..Default::default()
+                },
+            );
+        }
+    });
     crate::mcp_broker::merge_authoritative(
         &mut servers,
-        shared
-            .mcp_broker
-            .session_servers(&cwd, Some(router_sid), Some(&candidate.model)),
+        shared.mcp_broker.session_servers_observed(
+            &cwd,
+            Some(router_sid),
+            Some(&candidate.model),
+            Some(initialization),
+        ),
     );
     Ok(servers)
 }

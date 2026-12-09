@@ -1157,6 +1157,11 @@ configuration. Otherwise codex-acp discards the authenticated broker entries
 and attempts a separate sign-in against the configured upstream URLs.
 Unrelated configured servers remain available.
 
+Broker initialization records a bounded `mcp_initialization` journal receipt with
+the router owner, provider, issuance and server name. A ready receipt requires a
+matching successful upstream MCP initialization response; credentials, URLs and
+response bodies are excluded. Missing receipts are not successful startup evidence.
+
 How each `.mcp.json` entry is handled:
 
 | entry | handling |
