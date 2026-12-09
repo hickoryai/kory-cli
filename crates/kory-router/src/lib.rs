@@ -12,6 +12,7 @@ pub mod codex_logs;
 pub mod config;
 pub mod config_admin;
 pub mod credentials;
+pub mod decision_evidence;
 pub mod delegate_hook;
 pub mod delegate_mcp;
 pub mod delegate_message;
