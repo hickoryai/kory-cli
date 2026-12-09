@@ -1,24 +1,9 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { MessageUsage } from '../types/message';
 import { IntlTestWrapper } from '../i18n/test-utils';
 import MessageUsageStats from './MessageUsageStats';
-
-// Radix Tooltip positioning (floating-ui) needs ResizeObserver, which jsdom lacks.
-class ResizeObserverStub {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-
-beforeAll(() => {
-  vi.stubGlobal('ResizeObserver', ResizeObserverStub);
-});
-
-afterAll(() => {
-  vi.unstubAllGlobals();
-});
 
 const FULL_USAGE: MessageUsage = {
   inputTokens: 1200,

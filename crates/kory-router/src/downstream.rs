@@ -170,11 +170,20 @@ pub fn build_targets(cfg: &Config) -> Vec<ProcessTargetSpec> {
 
 /// Build the spawnable process transport for a target.
 pub fn make_process_transport(shared: &Arc<Shared>, spec: &ProcessTargetSpec) -> ProcessTransport {
+    let mut env = shared.llm_proxy.process_env(spec);
+    if shared.agent_configs().iter().any(|agent| {
+        agent.name == spec.agent_name && crate::accounts::provider(agent) == Some("codex")
+    }) {
+        // codex-acp otherwise drops ACP entries whose names occur in user or
+        // project config, replacing the authenticated broker with direct URLs.
+        env.retain(|(name, _)| name != "DISABLE_MCP_CONFIG_FILTERING");
+        env.push(("DISABLE_MCP_CONFIG_FILTERING".into(), "true".into()));
+    }
     ProcessTransport {
         name: spec.key.0.clone(),
         command: spec.command.clone(),
         args: spec.args.clone(),
-        env: shared.llm_proxy.process_env(spec),
+        env,
         router_env: shared.router_env.clone(),
         cwd: Some(shared.probe_cwd.clone()),
         instance_pids: Some(shared.instance_pids.clone()),
@@ -1035,6 +1044,36 @@ agents:
                 .unwrap()
                 .bypass_hook_trust
         );
+    }
+
+    #[test]
+    fn codex_transport_preserves_router_mcp_overrides() {
+        let shared = Shared::new(Config::from_yaml(spawn_config_yaml()).unwrap()).unwrap();
+        for mut spec in build_targets(&shared.cfg) {
+            spec.env
+                .push(("DISABLE_MCP_CONFIG_FILTERING".into(), "false".into()));
+            let transport = make_process_transport(&shared, &spec);
+            let values: Vec<_> = transport
+                .env
+                .iter()
+                .filter(|(name, _)| name == "DISABLE_MCP_CONFIG_FILTERING")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(
+                values,
+                if spec.agent_name == "codex" {
+                    vec!["true"]
+                } else {
+                    vec!["false"]
+                }
+            );
+            assert!(
+                spec.env
+                    .iter()
+                    .filter(|(name, _)| name != "DISABLE_MCP_CONFIG_FILTERING")
+                    .all(|entry| transport.env.contains(entry))
+            );
+        }
     }
 
     #[test]

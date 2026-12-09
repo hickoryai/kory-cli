@@ -18,6 +18,71 @@ use crate::state::StateStore;
 
 pub const TOOL_NAME: &str = "planner_workflow";
 
+/// Inventory rows exclude accumulated handoffs, proofs and prior assignments. Those
+/// remain available through a targeted full status read. Even one reconciled work
+/// can otherwise exceed an adapter's entire tool-result allowance.
+pub fn work_census(
+    run: &PlannerRun,
+    offset: usize,
+    work_id: Option<&str>,
+    actor: Option<&str>,
+) -> Result<Value, String> {
+    let visible: Vec<_> = run
+        .works
+        .iter()
+        .filter(|(id, _)| {
+            work_id.is_none_or(|wanted| wanted == id.as_str())
+                && actor.is_none_or(|owned| owned == id.as_str())
+        })
+        .collect();
+    let membership = content_hash(
+        &serde_json::to_string(&visible.iter().map(|(id, _)| id).collect::<Vec<_>>())
+            .expect("work ids serialize"),
+    );
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    for (id, work) in visible.iter().skip(offset).take(32) {
+        let row = json!({"work_id":id, "plan_id":work.spec.plan_id, "status":work.status,
+            "child_id":work.child_id, "attempt":work.attempt, "paused":work.paused,
+            "revision":work.artifact.as_ref().map(|artifact| &artifact.revision),
+            "accepted":work.review.as_ref().map(|review| review.accepted),
+            "reconciliation_required":work.reconciliation.required,
+            "ready_at_ms":work.ready_at_ms});
+        let size = row.to_string().len();
+        if size > 12_000 {
+            return Err("planner census identity exceeds page allowance".into());
+        }
+        if !rows.is_empty() && bytes + size > 12_000 {
+            break;
+        }
+        bytes += size;
+        rows.push(row);
+    }
+    let next = offset.saturating_add(rows.len());
+    Ok(
+        json!({"revision":run.revision, "works":rows, "offset":offset,
+        "next_offset":(next < visible.len()).then_some(next),
+        "matched_works":visible.len(), "membership":membership}),
+    )
+}
+
+/// The installed CLI can read the same census while an older owner keeps its
+/// workers running. Ownership and membership come from the same durable snapshot.
+pub fn persisted_work_census(
+    revision: u64,
+    document: Value,
+    offset: usize,
+) -> Result<Value, String> {
+    let mut run: PlannerRun =
+        serde_json::from_value(document).map_err(|_| "invalid planner run")?;
+    run.revision = revision;
+    let mut page = work_census(&run, offset, None, None)?;
+    page["run_status"] = json!(run.status);
+    page["owner"] = json!(run.owner);
+    page["superseded_by"] = json!(run.superseded_by);
+    Ok(page)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannerRun {
     #[serde(skip)]
@@ -316,6 +381,8 @@ pub struct Work {
 pub struct Reconciliation {
     pub required: bool,
     pub source_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_custody: Option<ResumeCustody>,
     pub evidence: Vec<String>,
     pub prior_specs: Vec<WorkSpec>,
     /// Terminal corrections retain the completed assignment's proof. A
@@ -333,6 +400,19 @@ pub struct Reconciliation {
     /// version. `reconcile` may restate the work under it; nothing else does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_contract_version: Option<u32>,
+}
+
+/// Facts verified by a successful historical reconciliation, retained even if
+/// the worker subsequently pushes its local source or ends its new attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeCustody {
+    pub key: String,
+    pub source_revision: String,
+    pub origin_revision: String,
+    pub prior_attempt_id: String,
+    pub release_revisions: BTreeMap<String, String>,
+    pub router_pid: u32,
+    pub router_started_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1962,6 +2042,15 @@ async fn operate_once(
         works_only,
     } = operation
     {
+        if works_only {
+            return serde_json::to_string(&work_census(
+                &run,
+                offset,
+                work_id.as_deref(),
+                actor.map(|a| a.work_id.as_str()),
+            )?)
+            .map_err(|e| e.to_string());
+        }
         let visible = |id: &str| {
             actor.is_none_or(|a| a.work_id == id)
                 && work_id.as_ref().is_none_or(|wanted| wanted == id)
@@ -1980,15 +2069,6 @@ async fn operate_once(
                 "unresolved":work.artifact.as_ref().map(|a| &a.unresolved),
                 "integration_requirements":work.artifact.as_ref().map(|a| &a.integration_requirements),"integration":work.integration,
                 "reason":work.reason.as_ref().map(|s| s.chars().take(500).collect::<String>())})).collect::<Vec<_>>();
-        if works_only {
-            let next = offset.saturating_add(works.len());
-            return serde_json::to_string(&json!({
-                "revision": run.revision, "works": works, "offset": offset,
-                "next_offset": (next < matched_works).then_some(next),
-                "matched_works": matched_works,
-            }))
-            .map_err(|e| e.to_string());
-        }
         let inputs = run.inputs.iter().filter(|(_, input)| actor.is_none_or(|a| input.owner.as_deref() == Some(&a.work_id))
                 && work_id.as_ref().is_none_or(|wanted| input.owner.as_ref() == Some(wanted)))
             .skip(offset).take(32).map(|(id, input)| json!({"input_id":id,"origin":input.origin,"replayed_from":input.replayed_from,"owner":input.owner,"acknowledged":input.acknowledged && crate::planner_input::withdrawal(&run, id).is_none(),"withdrawn":crate::planner_input::withdrawal(&run, id),
@@ -2195,6 +2275,31 @@ async fn operate_once(
                 existing.status,
                 WorkStatus::Finished | WorkStatus::Integrated
             );
+            // A verified proof wait is finished custody parked on Watching. Reopen
+            // that same identity when the guide still has implementation work.
+            // Watching alone stays refused (Chordzy 2026-12-05:
+            // review-mode-followup-20261124 was restored at its accepted head and
+            // both reconcile and a second admission were refused). The accepted
+            // artifact, its release proofs and every release checkpoint stay put.
+            let verified_proof_wait = existing.status == WorkStatus::Watching
+                && existing
+                    .finish
+                    .as_ref()
+                    .is_some_and(|finish| finished_revision(&existing, &finish.revision));
+            let proof_wait_reopen = verified_proof_wait
+                && work.external_id == existing.spec.external_id
+                && work.plan_id == existing.spec.plan_id
+                && work.scope != existing.spec.scope
+                && existing
+                    .attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.ended)
+                && existing
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.revision == source_revision)
+                && !evidence.is_empty()
+                && evidence.iter().all(|item| valid_evidence(item));
             // The trusted allocator's existing lease is the other authority on
             // a contract: an unfinished work may be restated under the version
             // that lease holds (Chordzy 2026-11-21: session-insert-deadlock and
@@ -2265,17 +2370,21 @@ async fn operate_once(
                 .filter(|(_, active, stage, _, _)| *active && *stage == Stage::ProductionPassed)
                 .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
                 .collect();
-            let historical_custody = !terminal_correction && !memberships.is_empty();
+            let historical_custody =
+                !terminal_correction && !proof_wait_reopen && !memberships.is_empty();
+            let frozen_release = memberships
+                .iter()
+                .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
             if !terminal_correction
-                && (matches!(
-                    existing.status,
-                    WorkStatus::Finished
-                        | WorkStatus::Integrated
-                        | WorkStatus::Watching
-                        | WorkStatus::Retired
-                ) || memberships
-                    .iter()
-                    .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed))
+                && (frozen_release
+                    || (!proof_wait_reopen
+                        && matches!(
+                            existing.status,
+                            WorkStatus::Finished
+                                | WorkStatus::Integrated
+                                | WorkStatus::Watching
+                                | WorkStatus::Retired
+                        )))
             {
                 return Err("reconcile cannot rewrite finished work or a frozen release; use its owning repair".into());
             }
@@ -2292,6 +2401,7 @@ async fn operate_once(
                     "ownership_requested" | "reassignment_required"
                 )
             }) && work.external_id == existing.spec.external_id;
+            let mut resume_custody = None;
             if historical_custody {
                 if (!same_assignment && !rescoping_requested)
                     || !existing.attempt.as_ref().is_some_and(|a| a.ended)
@@ -2304,7 +2414,7 @@ async fn operate_once(
                     .ok_or("historical release custody requires the existing worktree")?;
                 workspace_available(workspace)?;
                 let path = workspace.path.clone();
-                verify_pushed_revision(&path, &source_revision).await?;
+                let origin_revision = verify_resume_revision(&path, &source_revision).await?;
                 // An artifact the worker built on its pinned source is the newer
                 // custody head, not a competing claim (Chordzy 2026-11-28:
                 // affiliate-v3 and music-styles-v3 could never be handed back).
@@ -2353,7 +2463,7 @@ async fn operate_once(
                 } else {
                     pinned_source.or(artifact_claim)
                 };
-                // The pushed tip may move forward from recorded custody. It may
+                // The resumed tip may move forward from recorded custody. It may
                 // drop recorded custody only when no round ever deployed it.
                 let deployed = memberships.iter().any(|(_, _, _, deployed, _)| *deployed);
                 let carried = match recorded_source {
@@ -2372,7 +2482,7 @@ async fn operate_once(
                 };
                 if !carried && deployed {
                     return Err(
-                        "historical release custody requires the preserved source revision or a pushed descendant; a deployed revision cannot be rewound"
+                        "historical release custody requires the preserved source revision or a descendant; a deployed revision cannot be rewound"
                             .into(),
                     );
                 }
@@ -2388,8 +2498,21 @@ async fn operate_once(
                             .to_string()
                     })?;
                 }
+                let (router_pid, router_started_at_ms) = process_identity();
+                resume_custody = Some(ResumeCustody {
+                    key: key.to_string(),
+                    source_revision: source_revision.clone(),
+                    origin_revision,
+                    prior_attempt_id: existing.attempt.as_ref().unwrap().id.clone(),
+                    release_revisions: memberships
+                        .iter()
+                        .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
+                        .collect(),
+                    router_pid,
+                    router_started_at_ms,
+                });
             }
-            // A new pushed source answers the request; unchanged custody does not.
+            // A new source answers the request; unchanged custody does not.
             // Without recorded custody the stopped HEAD is the custody, so only a
             // move away from a recorded revision counts as new source.
             let new_source = (pinned_source.is_some() || artifact_revision.is_some())
@@ -2403,7 +2526,7 @@ async fn operate_once(
             }) && work == existing.spec
                 && !new_source
             {
-                return Err("resolve the ownership/reassignment request with a corrected scope, source ownership in WorkSpec or a new pushed source revision; unchanged custody evidence cannot resolve it".into());
+                return Err("resolve the ownership/reassignment request with a corrected scope, source ownership in WorkSpec or a new source revision; unchanged custody evidence cannot resolve it".into());
             }
             // An allocator refusal can leave an admitted identity without a workspace.
             // Validate the corrected brief first, then retry its supported allocator;
@@ -2441,7 +2564,7 @@ async fn operate_once(
                     .as_ref()
                     .is_some_and(|a| a.revision != source_revision);
             let current = run.works.get_mut(&work.work_id).unwrap();
-            if terminal_correction {
+            if terminal_correction || proof_wait_reopen {
                 current
                     .reconciliation
                     .prior_completions
@@ -2464,6 +2587,7 @@ async fn operate_once(
             current.workspace = Some(workspace);
             current.reconciliation.required = false;
             current.reconciliation.source_revision = Some(source_revision);
+            current.reconciliation.resume_custody = resume_custody;
             current.reconciliation.evidence = evidence;
             current.reconciliation.released.extend(shipped);
             // Fence the prior child and its obsolete briefing. A fresh attempt receives the current spec.
@@ -2471,7 +2595,7 @@ async fn operate_once(
             current.handoff = None;
             current.reason = None;
             current.paused = false;
-            if changed {
+            if changed && !proof_wait_reopen {
                 current.artifact = None;
                 current.review = None;
                 current.finish = None;
@@ -2479,7 +2603,12 @@ async fn operate_once(
                     current.integration = None;
                 }
             }
-            current.status = if current.review.as_ref().is_some_and(|r| r.accepted) {
+            // The preserved acceptance would otherwise resume as finish-work.
+            // The reopened guide still has implementation, so the same identity
+            // continues as an implementer and keeps the accepted proofs.
+            current.status = if proof_wait_reopen {
+                WorkStatus::Admitted
+            } else if current.review.as_ref().is_some_and(|r| r.accepted) {
                 WorkStatus::Accepted
             } else {
                 WorkStatus::Admitted
@@ -2509,13 +2638,24 @@ async fn operate_once(
                     return Err("work identity already names a different assignment".into());
                 }
             } else {
-                if let Some(existing) = run.works.values().find(|existing| {
-                    existing.spec.completion_contract_version == Some(2)
-                        && work.completion_contract_version == Some(2)
-                        && (existing.spec.plan_id == work.plan_id
-                            || (work.external_id.is_some()
-                                && existing.spec.external_id == work.external_id))
-                }) {
+                if let Some(existing) = run
+                    .works
+                    .values()
+                    .filter(|existing| {
+                        existing.spec.completion_contract_version == Some(2)
+                            && work.completion_contract_version == Some(2)
+                            && (existing.spec.plan_id == work.plan_id
+                                || (work.external_id.is_some()
+                                    && existing.spec.external_id == work.external_id))
+                    })
+                    .min_by_key(|existing| existing.status == WorkStatus::Retired)
+                {
+                    if existing.status == WorkStatus::Retired {
+                        return Err(format!(
+                            "v2 plan/external guide retains retired work identity {}; inspect its retirement and successor custody before admission",
+                            existing.spec.work_id
+                        ));
+                    }
                     return Err(format!(
                         "v2 plan/external guide already has work identity {}; reconcile or resume that identity instead",
                         existing.spec.work_id
@@ -3059,9 +3199,10 @@ async fn verify_revision(path: &Path, revision: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn verify_pushed_revision(path: &Path, revision: &str) -> Result<(), String> {
+async fn verify_resume_revision(path: &Path, revision: &str) -> Result<String, String> {
     verify_revision(path, revision).await?;
-    const UNVERIFIED: &str = "historical release custody requires the exact origin branch tip";
+    const UNVERIFIED: &str =
+        "historical release custody requires HEAD to contain the actual origin branch tip";
     let branch = git(path, &["symbolic-ref", "--quiet", "HEAD"])
         .await
         .ok()
@@ -3079,10 +3220,13 @@ async fn verify_pushed_revision(path: &Path, revision: &str) -> Result<(), Strin
     .ok()
     .and_then(Result::ok)
     .ok_or(UNVERIFIED)?;
-    if tip.split_once('\t') != Some((revision, branch.as_str())) {
+    let (remote_revision, remote_branch) = tip.split_once('\t').ok_or(UNVERIFIED)?;
+    if remote_branch != branch
+        || (remote_revision != revision && !is_ancestor(path, remote_revision, revision).await)
+    {
         return Err(UNVERIFIED.into());
     }
-    Ok(())
+    Ok(remote_revision.to_owned())
 }
 
 pub(crate) fn process_identity() -> (u32, u64) {
@@ -3650,15 +3794,19 @@ async fn allocate_workspace(
         // The run's first allocation first takes over an active native
         // implement-all run, so its workers and these never collide.
         crate::planner_guard::adopt_native_once(shared, sid, allocator).await;
-        let mut child = tokio::process::Command::new(&allocator.command)
-            .args(&allocator.args)
+        let mut cmd = tokio::process::Command::new(&allocator.command);
+        cmd.args(&allocator.args)
             .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("workspace allocator failed to start: {e}"))?;
+        let _process = crate::transport::DownstreamPidGuard::new(child.id());
         let mut stdin = child.stdin.take().ok_or("allocator stdin missing")?;
         stdin.write_all(json!({"event":"planner_allocate","session_id":sid,"work":work.spec,"child_id":work.child_id,
             "completion_contract_recovery":true}).to_string().as_bytes()).await.map_err(|e| e.to_string())?;

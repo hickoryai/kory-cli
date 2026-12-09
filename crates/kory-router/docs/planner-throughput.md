@@ -25,6 +25,12 @@ specs, fences the old child and invalidates stale acceptance. Dispatch and artif
 source ancestry again. Both fresh and continued prompts include current scope and custody.
 Never treat a checkpoint note or copied files as an updated assignment.
 
+A duplicate v2 admission names a nonretired matching identity ahead of retired
+predecessors. Reconcile that identity for a bounded correction; finished
+work can reopen while its prior release remains frozen, retaining the prior
+completion and release checkpoints. A retired-only match remains refused and
+requires inspecting its successor custody; retirement itself cannot be reopened.
+
 For unfinished work, a disposed, abandoned or replaced release is historical membership.
 The parent can reconcile custody after the old attempt ends if the WorkSpec is
 unchanged and the preserved revision is still the exact clean worktree HEAD and

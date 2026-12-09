@@ -62,6 +62,7 @@ const LOCK_STALE_SECS: u64 = 60;
 
 const ANTHROPIC_SOURCE: &str = "anthropic-oauth";
 const CODEX_SOURCE: &str = "codex";
+const GEMINI_SOURCE: &str = "antigravity-usage";
 
 /// The on-disk snapshot — see the module doc for field semantics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,6 +334,16 @@ pub fn read_agent_snapshot(agent: &crate::config::AgentConfig) -> Option<Snapsho
             crate::usage::codex_account_fingerprint(Some(agent))?,
             crate::credentials::access_generation(agent),
         ),
+        UsageSourceConfig::AntigravityUsage => (
+            account_snapshot_path(
+                "antigravity.json",
+                Some(agent),
+                "ANTIGRAVITY_GEMINI_DIR",
+                ".gemini",
+            )?,
+            crate::usage::gemini_account_fingerprint(Some(agent))?,
+            crate::credentials::access_generation(agent),
+        ),
     };
     let snapshot = read_snapshot(&path)?;
     if snapshot.account != account
@@ -376,6 +387,11 @@ pub struct SavedCordon {
     pub login: String,
     pub resets_at: u64,
     pub reason: String,
+    /// Unix seconds when this cordon was recorded; older files without it fall
+    /// back to file mtime so a fresher authoritative usage poll can lift a
+    /// stale cordon without lifting one recorded after the last poll.
+    #[serde(default)]
+    pub recorded_at: u64,
 }
 
 fn saved_cordon_path(agent: &crate::config::AgentConfig) -> Option<PathBuf> {
@@ -405,6 +421,7 @@ pub fn save_cordon(
         login,
         resets_at,
         reason: reason.to_string(),
+        recorded_at: unix_now(),
     };
     let dir = path.parent().ok_or_else(invalid)?;
     std::fs::create_dir_all(dir)?;
@@ -413,10 +430,32 @@ pub fn save_cordon(
     std::fs::rename(&tmp, path)
 }
 
+/// Remove `agent`'s saved usage-limit cordon (e.g. when a newer authoritative
+/// usage snapshot proves the account has capacity again).
+pub fn clear_cordon(agent: &crate::config::AgentConfig) {
+    let Some(path) = saved_cordon_path(agent) else {
+        return;
+    };
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(agent = %agent.name, %err, "cannot remove saved usage-limit cordon");
+    }
+}
+
 /// `agent`'s saved limit while it lasts and its login is still the one signed in.
 pub fn saved_cordon(agent: &crate::config::AgentConfig, now: SystemTime) -> Option<SavedCordon> {
-    let text = std::fs::read_to_string(saved_cordon_path(agent)?).ok()?;
-    let cordon: SavedCordon = serde_json::from_str(&text).ok()?;
+    let path = saved_cordon_path(agent)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut cordon: SavedCordon = serde_json::from_str(&text).ok()?;
+    if cordon.recorded_at == 0 {
+        cordon.recorded_at = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| mtime.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+    }
     let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
     (cordon.resets_at > now
         && crate::accounts::login_key(agent).as_deref() == Some(cordon.login.as_str()))
@@ -617,6 +656,33 @@ pub(crate) async fn cached_codex_usage_for_agent(
     .await
 }
 
+pub(crate) async fn cached_gemini_usage_for_agent(
+    min_refresh_secs: u64,
+    agent: Option<&crate::config::AgentConfig>,
+) -> CachedUsage {
+    let Some(initial) = gemini_cache_request(agent) else {
+        return CachedUsage::Unknown(None);
+    };
+    let Some(path) = account_snapshot_path(
+        "antigravity.json",
+        agent,
+        "ANTIGRAVITY_GEMINI_DIR",
+        ".gemini",
+    ) else {
+        return CachedUsage::Unknown(None);
+    };
+    cached_usage_at(
+        path,
+        GEMINI_SOURCE,
+        initial,
+        min_refresh_secs,
+        true,
+        || gemini_cache_request(agent),
+        |_token| async move { crate::usage::fetch_gemini_usage(agent).await },
+    )
+    .await
+}
+
 #[derive(Clone)]
 struct CacheRequest {
     account: String,
@@ -624,6 +690,14 @@ struct CacheRequest {
 
     /// Held only in memory; snapshots contain fingerprints, never credentials.
     access_token: Option<String>,
+}
+
+fn gemini_cache_request(agent: Option<&crate::config::AgentConfig>) -> Option<CacheRequest> {
+    Some(CacheRequest {
+        account: crate::usage::gemini_account_fingerprint(agent)?,
+        access_generation: agent.and_then(crate::credentials::access_generation),
+        access_token: None,
+    })
 }
 
 fn codex_cache_request(agent: Option<&crate::config::AgentConfig>) -> Option<CacheRequest> {

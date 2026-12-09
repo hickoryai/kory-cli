@@ -469,6 +469,23 @@ async fn run_prompt(
             }
         };
         if should_fail {
+            if std::env::var("MOCK_FAIL_AS_TEXT").is_ok() {
+                cx.send_notification(chunk(&session_id, msg.clone()))?;
+                if std::env::var("MOCK_FAIL_WAIT_CANCEL").is_ok() {
+                    while !mock
+                        .state
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .get(&session_id)
+                        .is_some_and(|s| s.cancelled)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    return responder.respond(PromptResponse::new(StopReason::Cancelled));
+                }
+                return responder.respond(PromptResponse::new(StopReason::EndTurn));
+            }
             return responder.respond_with_error(AcpError::internal_error().data(msg.clone()));
         }
     }

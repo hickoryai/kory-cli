@@ -348,6 +348,13 @@ At the extremes, models from the other phase's pool are admitted:
 
 ### Model boosts
 
+Positive net phase boosts keep an otherwise eligible candidate in the utility
+comparison even below the complexity quality percentile. They never bypass
+account availability, capabilities, allowed candidates, or the phase pool.
+Unboosted candidates retain the normal quality safeguard. Routing weights retain
+`selection_audit`: the effective phase, quality threshold, and each eligible
+phase-pool candidate's boost, quality-gate disposition and score.
+
 `model_boosts` adds a per-model additive score to a specific phase. A boost
 of +2.0 dwarfs the auto utility range (~0–1.1) and reliably wins.
 

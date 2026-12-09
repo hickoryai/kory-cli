@@ -15,6 +15,24 @@ This repo:
 - Hands small subtasks to cheaper models, and can run whole task lists itself (plan → parallel subtasks → review by a different company's model)
 - Tells you what it picked, why, and what it skipped
 
+Planner selection audits retain decision-time eligibility alongside ranking. Each
+configured runtime candidate has a fixed exclusion disposition or `eligible`,
+with known plan headroom, overage status and usage-cordon reset time. These fields
+come from the selection's own capacity snapshot and share its owner and timestamp.
+Hot parent handoff persists the cutover decision's audit, replacing prewarm and
+previous-route evidence; later account status does not reconstruct old decisions.
+
+Native account quota warnings also interrupt handoff summaries and delegate turns.
+An unavailable summary falls back to saved conversation history. Fresh and kept-open
+delegates use the existing account failover route and preserve their continuation
+history; quota warning text is never treated as a summary or successful worker result.
+
+Machine-local credential, MCP, configuration and runtime-allocation locks use
+the selected state root. A workstation with only `router-acp` keeps using that
+root, and a fresh installation uses `kory`. When both roots exist, the router
+takes the Kory lock first and the legacy lock second so older clients remain
+coordinated. Existing lock files and active runtime directories stay in place.
+
 ## Contents
 
 - [How it fits together](#how-it-fits-together)
@@ -611,7 +629,7 @@ A pinned session isn't stuck. Because ACP can't transfer a live transcript betwe
 
 Three triggers:
 
-- **Explicit** — `[router: switch=agent/model]` anywhere in a prompt, or the **`model:` shorthand**: start a message with a model reference and a colon.
+- **Explicit** — `[router: switch=agent/model]` anywhere in a prompt, or the **`model:` shorthand**: start a message with a model reference and a colon. A host can prepend a workflow phase directive without blocking the shorthand. The explicit switch takes precedence over skill names in the same message.
 
   ```
   opus: take over and finish the refactor
@@ -651,12 +669,23 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 delegation-r
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 transcript --session rtr-…
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-works --session rtr-… --min-revision 42 --work work-a work-b
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-operations --session rtr-… --min-revision 42
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-census --session rtr-… --offset 0
 ```
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live
 custody before using these records to change worktrees; historical runs remain
 readable and do not authorize recovery.
+
+`planner-census` enumerates compact work summaries through `next_offset: null`.
+It uses the same projection as `planner_workflow status` with `works_only: true`:
+no work specifications, accumulated reconciliation history, proofs or handoffs.
+Pages contain at most 32 rows and 12,000 bytes of rows; an oversized identity is
+an explicit error. `matched_works` counts visible work, and `membership` identifies
+the ordered work IDs across pages. Restart a census if membership changes.
+The CLI also reports current owner and run status from each page's snapshot and
+works without replacing a running owner. Use targeted full status or
+`planner-works --work` for the selected work's detailed records.
 
 Every command prints one JSON object with `version: 1`, `command`, and `data`.
 `parent-operations` reads the current planner revision, release/observation identities and states, and
@@ -775,6 +804,12 @@ For **review → fix → re-review** loops, a delegated sub-session can be kept 
 
 For **parallel** subtasks there is a background mode: MCP clients execute tool calls one at a time, so N plain `delegate_task` calls run the subtasks serially no matter what the router allows. `delegate_task` with `background: true` instead returns a `b-…` job id immediately and runs the subtask on its own task; `delegate_await` collects results — it waits up to `timeout_seconds` (default 600, clamped to 5–1500) for the given ids (default: all pending), returns every finished job's output exactly once, and lists the ones still running so the caller polls with short, idle-timeout-safe calls. `background` composes with `keep_open` (the collected result carries the `delegate_id`), and `delegation.max_concurrent` still bounds how many jobs execute at once.
 
+A background `delegate_followup` validates its recipient before returning a job ID.
+An unknown, closed, or foreign handle is rejected immediately, with no job created.
+A completed `b-…` job is a result handle; use the still-open `d-…` delegate handle
+for another turn. Receipt delivery to a finished planner owner uses the explicit
+foreground `delivery_only` route described below.
+
 Planner background dispatch claims the admitted work and workspace before acknowledging
 startup; a refused claim returns directly to the caller. Live planner workers report through
 wakes and are never held in `delegate_await`, but a completed background failure can be
@@ -852,8 +887,10 @@ Backstop cancellations retain a `planner_turn_preemption` log receipt with the c
 downstream session, active tool call IDs, and whether cancellation was sent. Queued-input
 and shutdown cancellations use the same receipt with their own causes. These receipts
 contain no tool arguments or results and do not prove whether an interrupted action took
-effect. The handoff briefing carries its cancellation receipt and requires reconciliation
-of actual results and current custody before retrying failed calls.
+effect. The handoff briefing retains its first cancellation and recent requests; a later
+empty request cannot erase the earlier call identities. Bounded omissions include a journal
+lookup. Saved claims of operator refusal require actual operator input, and failed calls
+require reconciliation of actual results and current custody before retrying.
 Managed terminal completion output and exit status are saved in the router journal
 before delivery. Hot handoffs include a standalone `transcript --kind
 managed_background_result --limit 20` lookup for those results; the filter applies
@@ -979,6 +1016,13 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   completed native adoption does not write planner state, so that allocation cannot invalidate
   its own reconciliation revision on every retry. First adoption still uses the existing claim.
 
+  Historical release custody permits an ended worker to resume on a clean local HEAD
+  descending from the actual origin branch tip. This preserves local repairs that still
+  need verification before pushing. Assignment, frozen-release and deployed-source checks
+  still apply; reconciliation neither publishes the local commits nor qualifies them for release.
+  Its committed `resume_custody` records the verified source, actual origin tip, prior
+  attempt, native owner and existing release revisions for subsequent ordinary recovery audits.
+
   Worker assignment briefs carry the current scope, source revision and reconciliation
   evidence. Superseded specifications and completion records remain in the planner ledger;
   only their counts enter the brief. Resuming a repeatedly reconciled work therefore does
@@ -1015,6 +1059,21 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
 - **Sending a message to a live session.** `router-acp send-input --session <router-id> --cwd <checkout> --id <stable-id> --message-file <file>` sends an explicitly agent-origin message to any active router session without interrupting or taking over it (`planner-input` is the same command's older name and still works). A planner parent takes it through its durable run queue, as before. Any other session (an ordinary kory/goose chat, for instance) gets one durable document per input id in its shard's `session_inputs` table; the router wakes a parked model while preserving its managed terminals, or delivers it as a router-owned turn at the next idle boundary. Active delegates wait for their boundary. Only explicit `--interrupt` permits adapter steering and cancellation when steering is declined. Read delivery and acknowledgment with `send-input --session <router-id> --id <stable-id> --status` (`planner: false` marks the non-planner receipt; `delivery` says `steered` or `turn`). Same-id retries are idempotent; operator approval holds remain effective for planners. See [monitor input](docs/planner-throughput.md#messages-from-a-local-monitor). Use this for a live session; `prompt` is for a session whose client has gone.
 
   A parent turn ending with delivered but unacknowledged input creates an `input:` reconciliation wake, with its origin. Commands are excluded. Either `acknowledge-input` or `acknowledge-wake` for that input closes both records and removes its queue entry; acknowledgment records handling, not success of the requested work. Reconcile an action already taken without repeating it.
+
+  To deliver queued originals after a finished planner delegate closes, call
+  `delegate_followup` with its closed `delegate_id`, `delivery_only: true`, an empty
+  `message`, and the explicit `input_ids` already assigned to that work. Leave
+  `background` unset. The same durable child receives the stored text and attachments
+  on its recorded account in a fresh receipt session. When the adapter advertises modes,
+  its configured `preclass` mode must be `read-only` or `plan`. Mode-less adapters use
+  the existing tool-free evaluator boundary. The receipt session has no
+  workspace or MCP tools, and tool calls and callbacks fail the receipt. If the owner,
+  account, or mode cannot be verified, the originals stay queued. On success, use
+  `acknowledge-input` separately with the original work as `owner`. Receipt delivery
+  leaves the finished attempt, accepted artifact and release records intact and records
+  their identities alongside the delivered originals in the native receipt ledger.
+  Legacy attempts use the router's exact delegate/child result header to select the
+  recorded account; unrelated historical attempts cannot make that choice ambiguous.
 
   Ordinary parent wakes and parent `planner_workflow status` also carry the recorded human
   execution input id and original command arguments (or accepted-plan request), independently
@@ -1091,6 +1150,19 @@ Codex and Grok never read `.mcp.json` on their own, so this is the only way
 they get these servers. Claude seats used to load the project entry and then
 fail to authenticate, because a router seat runs in a private configuration
 directory that keeps no MCP sign-in.
+
+The router starts Codex adapters with `DISABLE_MCP_CONFIG_FILTERING=true` so
+the supplied ACP entries take precedence over same-named user or project
+configuration. Otherwise codex-acp discards the authenticated broker entries
+and attempts a separate sign-in against the configured upstream URLs.
+Unrelated configured servers remain available.
+
+Each broker configuration records `mcp_configuration` before the downstream can
+make requests. Bounded `mcp_initialization` receipts record the router owner,
+provider, issuance, server and phase for matching upstream `initialize` and
+`tools/list` responses. Credentials, URLs and response bodies are excluded.
+Recovery requires both phases from the latest issued configuration; pending
+requests and late responses from an older issuance cannot reuse prior successes.
 
 How each `.mcp.json` entry is handled:
 

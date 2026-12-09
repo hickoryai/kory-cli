@@ -56,9 +56,9 @@ pub fn resolve_session(shared: &Shared, id: &str) -> Option<String> {
         .next()
 }
 
-/// Run one prompt. Returns the turn's stop reason; agent text goes to stdout
-/// and progress to stderr.
-pub async fn run(cfg: Config, opts: PromptOptions) -> Result<StopReason, String> {
+/// Run one prompt. Returns the turn's stop reason, or `None` on interruption.
+/// Agent text goes to stdout and progress to stderr.
+pub async fn run(cfg: Config, opts: PromptOptions) -> Result<Option<StopReason>, String> {
     let shared = Shared::new(cfg).map_err(|e| format!("router setup failed: {e}"))?;
     let resumed = match &opts.session {
         Some(id) => Some(
@@ -73,7 +73,7 @@ pub async fn run(cfg: Config, opts: PromptOptions) -> Result<StopReason, String>
     // Replayed history from session/load is not part of this turn's output.
     let printing = Arc::new(AtomicBool::new(false));
     let print_updates = printing.clone();
-    let result = ClientPeer
+    let prompt = ClientPeer
         .builder()
         .name("kory-prompt")
         .on_receive_notification(
@@ -161,9 +161,25 @@ pub async fn run(cfg: Config, opts: PromptOptions) -> Result<StopReason, String>
                 .block_task()
                 .await?;
             Ok(response.stop_reason)
-        })
-        .await;
-    router.abort();
+        });
+    #[cfg(unix)]
+    let result = tokio::select! {
+        result = prompt => result.map(Some),
+        () = crate::cli::termination_signal() => Ok(None),
+    };
+    #[cfg(not(unix))]
+    let result = prompt.await.map(Some);
+    // The client has closed, so `serve_shared` sees EOF on `router_side`,
+    // flushes `session_log`, and kills downstreams. Wait briefly for that
+    // clean unwind before aborting.
+    let mut router = router;
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut router)
+        .await
+        .is_err()
+    {
+        router.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), router).await;
+    }
     println!();
     result.map_err(|e| e.to_string())
 }

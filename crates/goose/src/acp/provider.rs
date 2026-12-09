@@ -41,12 +41,15 @@ use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_
 use crate::acp::terminal::TerminalManager;
 use crate::acp::{map_permission_response, PermissionDecision};
 use crate::config::{Config, ExtensionConfig, GooseMode};
-use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
+use crate::conversation::message::{
+    Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY, TOOL_RESPONSE_RAW_INPUT_KEY,
+    TOOL_RESPONSE_TITLE_KEY,
+};
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{
     ExtensionNotification, MessageStream, PermissionRouting, PlanTask, PlanTaskStatus, Provider,
-    SteerOutcome, UnsolicitedUpdate,
+    SteerOutcome, UnsolicitedUpdate, TOOL_CALL_UPDATE_METHOD,
 };
 use crate::subprocess::configure_subprocess;
 use crate::token_counter::create_token_counter;
@@ -168,6 +171,8 @@ enum AcpUpdate {
         raw_output: Option<serde_json::Value>,
         content: Option<Vec<ToolCallContent>>,
         is_error: bool,
+        /// The title and input the agent settled on after announcing the call.
+        details: ToolCallDetails,
     },
     PermissionRequest {
         request: Box<RequestPermissionRequest>,
@@ -247,11 +252,45 @@ fn tool_request_message(
     Message::assistant().with_tool_request_with_metadata(id, Ok(params), None, tool_meta)
 }
 
+/// What a `tool_call_update` says the call is, once the agent has streamed its input. Agents
+/// such as claude-agent-acp announce a call with a placeholder title and an empty input, then
+/// send the command and its description in updates.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct ToolCallDetails {
+    title: Option<String>,
+    raw_input: Option<serde_json::Value>,
+}
+
+impl ToolCallDetails {
+    fn merge(&mut self, title: Option<String>, raw_input: Option<serde_json::Value>) -> bool {
+        let changed = title.is_some() || raw_input.is_some();
+        if title.is_some() {
+            self.title = title;
+        }
+        if raw_input.is_some() {
+            self.raw_input = raw_input;
+        }
+        changed
+    }
+
+    fn json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        if let Some(title) = &self.title {
+            map.insert(TOOL_RESPONSE_TITLE_KEY.into(), title.clone().into());
+        }
+        if let Some(raw_input) = &self.raw_input {
+            map.insert(TOOL_RESPONSE_RAW_INPUT_KEY.into(), raw_input.clone());
+        }
+        map
+    }
+}
+
 fn tool_response_message(
     id: String,
     raw_output: Option<serde_json::Value>,
     content: Option<Vec<ToolCallContent>>,
     is_error: bool,
+    details: &ToolCallDetails,
 ) -> Message {
     let result_content = acp_tool_call_content_to_rmcp(content, raw_output);
     let result = if is_error {
@@ -259,7 +298,14 @@ fn tool_response_message(
     } else {
         CallToolResult::success(result_content)
     };
-    Message::user().with_tool_response(id, Ok(result))
+    let metadata = details.json();
+    let mut message = Message::user();
+    message.add_tool_response_with_metadata(
+        id,
+        Ok(result),
+        Some(&metadata).filter(|metadata| !metadata.is_empty()),
+    );
+    message
 }
 
 /// Turns updates that arrive with no prompt in flight into the same messages `stream`
@@ -306,9 +352,10 @@ async fn relay_unsolicited(
                     raw_output,
                     content,
                     is_error,
+                    details,
                 } => {
                     runs.end();
-                    tool_response_message(id, raw_output, content, is_error)
+                    tool_response_message(id, raw_output, content, is_error, &details)
                 }
                 // No turn to ask in: dropping the answer channel cancels the question.
                 AcpUpdate::PermissionRequest { .. }
@@ -356,6 +403,7 @@ fn provider_error_from_acp(error: agent_client_protocol::Error) -> ProviderError
 struct AccumulatedToolCall {
     raw_output: Option<serde_json::Value>,
     content: Vec<ToolCallContent>,
+    details: ToolCallDetails,
 }
 
 /// The single ACP session backing this provider instance.
@@ -1454,6 +1502,7 @@ impl Provider for AcpProvider {
                         raw_output,
                         content,
                         is_error,
+                        details,
                     } => {
                         runs.end();
                         if rejected_tool_calls.remove(&id) {
@@ -1475,7 +1524,7 @@ impl Provider for AcpProvider {
                             }
                         } else {
                             let message =
-                                tool_response_message(id, raw_output, content, is_error);
+                                tool_response_message(id, raw_output, content, is_error, &details);
                             yield (Some(message), None);
                         }
                     }
@@ -1727,6 +1776,7 @@ impl AcpClientLoop {
                     let unsolicited_tx = unsolicited_tx.clone();
                     let terminal_manager = terminal_manager.clone();
                     let session_plan = session_plan.clone();
+                    let extension_notifications = extension_notifications.clone();
                     async move |notification: SessionNotification, _cx| {
                         let is_active_session =
                             session_state.active_id.lock().is_ok_and(|active| {
@@ -1881,6 +1931,7 @@ impl AcpClientLoop {
                                                 initial_status,
                                                 ToolCallStatus::Failed
                                             ),
+                                            details: accumulated.details,
                                         });
                                     }
                                 }
@@ -1897,6 +1948,19 @@ impl AcpClientLoop {
                                         pending_tool_updates.lock()
                                     {
                                         let entry = buffer.entry(id.clone()).or_default();
+                                        if entry.details.merge(
+                                            update.fields.title.clone(),
+                                            update.fields.raw_input.clone(),
+                                        ) {
+                                            let mut params = entry.details.json();
+                                            params.insert("toolCallId".into(), id.clone().into());
+                                            let _ = extension_notifications.send(
+                                                ExtensionNotification {
+                                                    method: TOOL_CALL_UPDATE_METHOD.into(),
+                                                    params: params.into(),
+                                                },
+                                            );
+                                        }
                                         if let Some(raw_output) = update.fields.raw_output.clone() {
                                             entry.raw_output = Some(raw_output);
                                         }
@@ -1927,6 +1991,7 @@ impl AcpClientLoop {
                                             raw_output: accumulated.raw_output,
                                             content,
                                             is_error: matches!(status, ToolCallStatus::Failed),
+                                            details: accumulated.details,
                                         });
                                     }
                                 }
@@ -3757,6 +3822,7 @@ mod tests {
                     raw_output: None,
                     content: None,
                     is_error: false,
+                    details: ToolCallDetails::default(),
                 })
                 .await
                 .unwrap();
@@ -5787,6 +5853,34 @@ mod tests {
                 "goose.acp.kind serialized wrong for kind={kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_response_carries_what_updates_said_the_call_is() {
+        let mut details = ToolCallDetails::default();
+        assert!(!details.merge(None, None));
+        assert!(details.merge(Some("Terminal".into()), None));
+        assert!(details.merge(
+            None,
+            Some(serde_json::json!({"command": "cargo test", "description": "Run the tests"})),
+        ));
+        let message = tool_response_message("t1".into(), None, None, false, &details);
+        let MessageContent::ToolResponse(response) = &message.content[0] else {
+            panic!("expected a tool response, got {:?}", message.content);
+        };
+        let metadata = response.metadata.as_ref().unwrap();
+        assert_eq!(metadata[TOOL_RESPONSE_TITLE_KEY], "Terminal");
+        assert_eq!(
+            metadata[TOOL_RESPONSE_RAW_INPUT_KEY]["description"],
+            "Run the tests"
+        );
+
+        let plain =
+            tool_response_message("t2".into(), None, None, false, &ToolCallDetails::default());
+        let MessageContent::ToolResponse(response) = &plain.content[0] else {
+            panic!("expected a tool response, got {:?}", plain.content);
+        };
+        assert!(response.metadata.is_none());
     }
 
     fn agent_text(session: &str, text: &str) -> SessionNotification {

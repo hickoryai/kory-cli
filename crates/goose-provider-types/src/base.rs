@@ -577,6 +577,10 @@ pub enum UnsolicitedUpdate {
     Settled,
 }
 
+/// The method of the [`ExtensionNotification`] a provider sends when an agent revises a tool
+/// call it already announced: `{toolCallId, goose.acp.title?, goose.acp.rawInput?}`.
+pub const TOOL_CALL_UPDATE_METHOD: &str = "_goose/tool_call_update";
+
 /// A notification the provider's agent sent under an extension method (an ACP method name
 /// starting with `_`, e.g. router-acp's `_router/shutdown_progress`).
 #[derive(Debug, Clone, PartialEq)]

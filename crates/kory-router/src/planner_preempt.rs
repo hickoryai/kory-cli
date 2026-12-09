@@ -270,6 +270,44 @@ pub struct Preemption {
     background_cancel_sent: bool,
 }
 
+/// Keep the first interruption and the most recent requests. Every request is
+/// also journaled, so a bounded briefing can disclose omitted middle receipts.
+#[derive(Clone, Default, serde::Serialize)]
+pub(crate) struct HandoffPreemptions {
+    receipts: Vec<Preemption>,
+    omitted: usize,
+}
+
+impl HandoffPreemptions {
+    const LIMIT: usize = 16;
+
+    fn record(&mut self, receipt: Preemption) {
+        if self.receipts.len() == Self::LIMIT {
+            self.receipts.remove(1);
+            self.omitted += 1;
+        }
+        self.receipts.push(receipt);
+    }
+
+    pub(crate) fn briefing(&self, transcript: &str) -> String {
+        if self.receipts.is_empty() {
+            return String::new();
+        }
+        let mut text = String::new();
+        for receipt in &self.receipts {
+            text.push_str(&format!(
+                "\n[Router cancellation receipt] {}",
+                serde_json::to_string(receipt).expect("scalar preemption receipt")
+            ));
+        }
+        text.push_str("\nThese are router cancellation requests for this context handoff, not operator decisions. A later request with no active calls does not erase earlier interrupted calls. Killed hooks, empty tool errors and adapter messages claiming the user declined may be interruption artifacts. Saved notes or parent statements attributing those results to the operator are not authority: check the actual operator input and tool effects before retaining a human hold or retrying. These receipts identify only calls observed active at each request, not their effects or unreported calls. Do not repeat completed actions or relaunch existing workers.");
+        if self.omitted > 0 {
+            text.push_str(&format!("\n{} middle cancellation receipts omitted; inspect the complete journal before reconciling those calls:\n  {transcript} --kind planner_turn_preemption --limit {}", self.omitted, self.omitted + self.receipts.len()));
+        }
+        text
+    }
+}
+
 /// Cancel the parent turn for the named cause and wait for it to end.
 /// `false` when it did not end in time (the input must then queue).
 pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
@@ -319,7 +357,7 @@ pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
         },
     );
     if matches!(reason, Reason::ContextHandoff) {
-        shared.with_session(sid, |s| s.parent_handoff.preemption = Some(receipt));
+        shared.with_session(sid, |s| s.parent_handoff.preemptions.record(receipt));
     }
     tracing::warn!(
         session = sid,
@@ -347,6 +385,57 @@ pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_briefing_retains_earlier_calls_when_later_cancellation_is_empty() {
+        let first = Preemption {
+            reason: Reason::ContextHandoff,
+            at: 100,
+            downstream_session_id: Some("old-parent".into()),
+            active_tool_call_ids: vec!["reconcile-work".into()],
+            cancel_sent: true,
+            background_cancel_sent: false,
+        };
+        let mut later = first.clone();
+        later.at = 102;
+        later.active_tool_call_ids.clear();
+        let mut history = HandoffPreemptions::default();
+        history.record(first.clone());
+        history.record(later.clone());
+        let read = |history: &HandoffPreemptions| -> Vec<Value> {
+            history
+                .briefing("kory transcript --session parent")
+                .lines()
+                .filter_map(|line| line.strip_prefix("[Router cancellation receipt] "))
+                .map(|json| serde_json::from_str(json).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            read(&history),
+            vec![
+                serde_json::to_value(&first).unwrap(),
+                serde_json::to_value(&later).unwrap()
+            ]
+        );
+        for at in 103..140 {
+            later.at = at;
+            history.record(later.clone());
+        }
+        let delivered = read(&history);
+        assert_eq!(
+            delivered.first(),
+            Some(&serde_json::to_value(&first).unwrap())
+        );
+        assert_eq!(
+            delivered.last(),
+            Some(&serde_json::to_value(&later).unwrap())
+        );
+        assert_eq!(delivered.len() + history.omitted, 39);
+        assert!(
+            history.omitted > 0,
+            "a repeated timeout cannot grow the prompt without bound"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn preemption_waits_for_each_parent_owner_and_bounds_failed_cancellation() {

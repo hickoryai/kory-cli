@@ -204,19 +204,21 @@ const SUMMARIZERS: &[(Matcher, Summarizer)] = &[
     (labelled_matches, labelled),
 ];
 
-/// `delegate_task → <candidate> · task <class> · <strategy> → <candidate> · … · "<task>"`
-/// becomes `<class> → <model>`.
+/// `delegate_task → <candidate> · task <class> · <strategy> → <candidate> · … [· work <id>
+/// (<role>)] · "<task>"` becomes `implementing <id> → <model>` for planner work, else
+/// `<class>: <task> → <model>`.
 fn delegate_task(headline: &str) -> Option<String> {
-    let parts: Vec<&str> = headline.split(" · ").collect();
+    let (routing, task) = match headline.split_once(" · \"") {
+        Some((routing, task)) => (routing, Some(task.strip_suffix('"').unwrap_or(task))),
+        None => (headline, None),
+    };
+    let parts: Vec<&str> = routing.split(" · ").collect();
     let class = parts
         .iter()
         .find_map(|part| part.strip_prefix("task "))
         .map(str::trim)?;
     let class_at = parts.iter().position(|part| part.starts_with("task "))?;
-    let strategy = parts
-        .get(class_at + 1)
-        .filter(|part| !part.starts_with('"'))
-        .map(|part| shorten_ids(part));
+    let strategy = parts.get(class_at + 1).map(|part| shorten_ids(part));
     let to = parts
         .first()
         .and_then(|first| first.split_once(" → "))
@@ -227,10 +229,43 @@ fn delegate_task(headline: &str) -> Option<String> {
                 .and_then(|s| s.rsplit_once(" → "))
                 .map(|(_, candidate)| candidate.to_string())
         });
+    let work = parts.iter().find_map(|part| part.strip_prefix("work "));
+    let what = match (work, task.and_then(planner_role)) {
+        (Some(work), task_role) => {
+            let (id, role) = match work.split_once(" (") {
+                Some((id, role)) => (id, Some(role.trim_end_matches(')'))),
+                None => (work, task_role),
+            };
+            format!("{} {id}", role.map_or("delegating", role_verb))
+        }
+        (None, Some(role)) => format!("{} · {class}", role_verb(role)),
+        (None, None) => match task.map(str::trim).filter(|task| !task.is_empty()) {
+            Some(task) => format!("{class}: {task}"),
+            None => class.to_string(),
+        },
+    };
     Some(match to {
-        Some(to) => format!("{class} → {to}"),
-        None => class.to_string(),
+        Some(to) => format!("{what} → {to}"),
+        None => what,
     })
+}
+
+/// The role of a planner assignment, which opens its task: `[kory planner role: <role>]`.
+fn planner_role(task: &str) -> Option<&str> {
+    let rest = task.trim_start().strip_prefix("[kory planner role: ")?;
+    rest.split(']').next()
+}
+
+fn role_verb(role: &str) -> &str {
+    match role {
+        "create-plan" => "planning",
+        "select-plan" => "selecting a plan for",
+        "implement-work" => "implementing",
+        "review-work" => "reviewing",
+        "finish-work" => "finishing",
+        "integrate-plan" => "integrating",
+        other => other,
+    }
 }
 
 /// `switched <old> → <new> — <reason>` becomes `switched <old model> → <new model> · <reason>`.
@@ -441,8 +476,30 @@ mod tests {
     const DELEGATE: &str = r#"kory · delegate_task → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · task Feature · planner → claude@07460b494a7f4c0b9474e2957345695f/opus[1m] · phase=implementation (pool: implementation_candidates + boost +3.00) · utility 3.63 = 0.84×quality 2.97→0.55 (Feature) + 0.16×quota (headroom 60%, cost rank 4) + pref 3.07 · tradeoff 3→1.6 (complexity-scaled) · "[kory planner role: implement-work] Policy identity...""#;
 
     #[test]
+    fn delegate_task_says_what_work_the_delegate_does() {
+        assert_eq!(summary(DELEGATE), "kory · implementing · Feature → opus");
+        assert_eq!(
+            summary(
+                r#"kory · delegate_task → claude@0746/opus[1m] · task Feature · planner → claude@0746/opus[1m] · phase=implementation · work DEV-SPEEDUP (implement-work) · "[kory planner role: implement-work] Policy identity...""#
+            ),
+            "kory · implementing DEV-SPEEDUP → opus"
+        );
+        assert_eq!(
+            summary(
+                r#"kory · delegate_task → claude@0746/opus[1m] · task Bugfix · planner → claude@0746/opus[1m] · work flake-owners · "Recheck the staging gate""#
+            ),
+            "kory · delegating flake-owners → opus"
+        );
+        assert_eq!(
+            summary(
+                r#"kory · delegate_task → claude@0746/opus[1m] · task Architecture · quality → claude@0746/opus[1m] · "Architect a plan for DEV-SPEEDUP · phase 1""#
+            ),
+            "kory · Architecture: Architect a plan for DEV-SPEEDUP · phase 1 → opus"
+        );
+    }
+
+    #[test]
     fn delegate_task_keeps_class_and_model_family() {
-        assert_eq!(summary(DELEGATE), "kory · Feature → opus");
         assert_eq!(
             summary(
                 "router-acp · delegate_task → claude@0746/opus[1m] · task CodingGeneral · planner → claude@0746/opus[1m]"

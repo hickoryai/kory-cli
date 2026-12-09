@@ -83,7 +83,10 @@ struct Entry {
     /// The upstream is a configured Kory gateway: its `put_decision` carries
     /// person evidence.
     gateway: bool,
+    initialization: Option<InitializationObserver>,
 }
+
+type InitializationObserver = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 
 /// A tool result the broker carried for a session, kept briefly so a
 /// completed tool update the agent reported empty can show it.
@@ -211,6 +214,7 @@ impl Broker {
             session: None,
             model: None,
             gateway: false,
+            initialization: None,
         }
     }
 
@@ -299,19 +303,35 @@ impl Broker {
         session: Option<&str>,
         model: Option<&str>,
     ) -> Vec<McpServer> {
+        self.session_servers_observed(cwd, session, model, None)
+    }
+
+    pub(crate) fn session_servers_observed(
+        &self,
+        cwd: &FsPath,
+        session: Option<&str>,
+        model: Option<&str>,
+        initialization: Option<InitializationObserver>,
+    ) -> Vec<McpServer> {
         let Some(addr) = self.addr.get() else {
             return Vec::new();
         };
         let mut out = Vec::new();
+        // A previous adapter must not submit receipts for a later issuance.
+        let issuance = initialization
+            .as_ref()
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .unwrap_or_default();
         for (remote, source) in self.brokered(cwd) {
             let id: String = Sha256::digest(
                 format!(
-                    "{}\n{}\n{}\n{}\n{}",
+                    "{}\n{}\n{}\n{}\n{}\n{}",
                     remote.name,
                     remote.url,
                     remote.store_key(),
                     session.unwrap_or_default(),
-                    model.unwrap_or_default()
+                    model.unwrap_or_default(),
+                    issuance
                 )
                 .as_bytes(),
             )[..8]
@@ -330,6 +350,7 @@ impl Broker {
                         .evidence
                         .as_ref()
                         .is_some_and(|config| decision_evidence::is_gateway(config, &remote.url)),
+                    initialization: initialization.clone(),
                 }),
             );
             out.push(McpServer::Http(
@@ -663,6 +684,11 @@ async fn proxy(
             source.mark_access_rejected(&token).await;
         }
     }
+    if let Some(observer) = &entry.initialization
+        && let Some((phase, ready)) = initialization_result(&body, &upstream)
+    {
+        observer(&entry.name, phase, ready);
+    }
     if upstream.status.is_success() && !upstream.rejects_auth() {
         source.note(StatusState::SignedIn, "signed in");
         if let (Some((_, tool)), UpstreamBody::Buffered(bytes)) = (&call, &upstream.body) {
@@ -680,6 +706,43 @@ async fn proxy(
         }
     }
     upstream.into_response()
+}
+
+fn initialization_result(request: &[u8], response: &Upstream) -> Option<(&'static str, bool)> {
+    let request: Value = serde_json::from_slice(request).ok()?;
+    let phase = match request["method"].as_str()? {
+        "initialize" => "initialize",
+        "tools/list" => "tools/list",
+        _ => return None,
+    };
+    if request.get("id").is_none_or(Value::is_null) {
+        return None;
+    }
+    let UpstreamBody::Buffered(bytes) = &response.body else {
+        return Some((phase, false));
+    };
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(name, _)| *name == "content-type")
+        .and_then(|(_, value)| value.to_str().ok())
+        .unwrap_or("");
+    let reply = parse_rpc(content_type, &String::from_utf8_lossy(bytes));
+    Some((
+        phase,
+        response.status.is_success()
+            && reply.is_some_and(|reply| {
+                reply["id"] == request["id"]
+                    && reply.get("error").is_none()
+                    && if phase == "initialize" {
+                        reply["result"]["protocolVersion"].is_string()
+                            && reply["result"]["capabilities"].is_object()
+                            && reply["result"]["serverInfo"].is_object()
+                    } else {
+                        reply["result"]["tools"].is_array()
+                    }
+            }),
+    ))
 }
 
 /// The request as the upstream receives it. Session-sent metadata in the
@@ -1552,7 +1615,23 @@ mod tests {
             tokens("stored-access", 3_600_000),
         )
         .await;
-        let (url, bearer) = entry(&broker, &dir);
+        let receipts = Arc::new(Mutex::new(Vec::new()));
+        let captured = receipts.clone();
+        let servers = broker.session_servers_observed(
+            dir.path(),
+            Some("owner"),
+            None,
+            Some(Arc::new(move |server, phase, ready| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((server.to_string(), phase.to_string(), ready))
+            })),
+        );
+        let [McpServer::Http(server)] = servers.as_slice() else {
+            panic!("missing broker entry")
+        };
+        let (url, bearer) = (server.url.clone(), server.headers[0].value.clone());
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert!(!url.contains(&upstream_url), "{url}");
         assert!(
@@ -1576,6 +1655,7 @@ mod tests {
             upstream.seen.lock().unwrap().is_empty(),
             "nothing reaches the upstream unauthenticated"
         );
+        assert!(receipts.lock().unwrap().is_empty());
 
         let ok = http
             .post(&url)
@@ -1585,15 +1665,97 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert_eq!(
+            *receipts.lock().unwrap(),
+            vec![("fake".to_string(), "initialize".to_string(), true)]
+        );
         assert_eq!(ok.status(), 200);
         assert_eq!(ok.headers()["mcp-session-id"], "upstream-session");
         let seen = upstream.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1.as_deref(), Some("Bearer stored-access"));
         assert_eq!(seen[0].2.as_deref(), Some("client-session"));
+        let listed = http
+            .post(&url)
+            .header("authorization", &bearer)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), 200);
+        assert_eq!(
+            receipts.lock().unwrap().last(),
+            Some(&("fake".to_string(), "tools/list".to_string(), true))
+        );
         assert_eq!(
             probe_tools(&http, &upstream_url, "stored-access").await,
             Ok(2)
+        );
+    }
+
+    #[test]
+    fn initialization_receipts_require_a_matching_protocol_response() {
+        let request = initialize_request().to_string();
+        let response = |reply: Value, status, sse| super::Upstream {
+            status,
+            headers: vec![(
+                "content-type",
+                HeaderValue::from_static(if sse {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }),
+            )],
+            body: UpstreamBody::Buffered(Bytes::from(if sse {
+                format!("event: message\ndata: {reply}\n\n")
+            } else {
+                reply.to_string()
+            })),
+        };
+        let good = json!({"id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{}}});
+        assert_eq!(
+            initialization_result(
+                request.as_bytes(),
+                &response(good.clone(), StatusCode::OK, true)
+            ),
+            Some(("initialize", true))
+        );
+        for reply in [
+            json!({"id":2,"result":good["result"]}),
+            json!({"id":1,"error":{"code":-1}}),
+            json!({"id":1,"result":{}}),
+        ] {
+            assert_eq!(
+                initialization_result(request.as_bytes(), &response(reply, StatusCode::OK, false)),
+                Some(("initialize", false))
+            );
+        }
+        assert_eq!(
+            initialization_result(
+                request.as_bytes(),
+                &response(good.clone(), StatusCode::UNAUTHORIZED, false)
+            ),
+            Some(("initialize", false))
+        );
+        for (reply, ready) in [
+            (json!({"id":1,"result":{"tools":[]}}), true),
+            (json!({"id":1,"error":{"code":-1}}), false),
+            (good.clone(), false),
+        ] {
+            assert_eq!(
+                initialization_result(
+                    br#"{"id":1,"method":"tools/list"}"#,
+                    &response(reply, StatusCode::OK, false)
+                ),
+                Some(("tools/list", ready))
+            );
+        }
+        assert_eq!(
+            initialization_result(
+                br#"{"id":1,"method":"ping"}"#,
+                &response(good, StatusCode::OK, false)
+            ),
+            None
         );
     }
 

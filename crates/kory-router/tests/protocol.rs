@@ -3,6 +3,8 @@
 //! Each test runs the router in-process over a duplex channel while the mock
 //! downstream agents run as real subprocesses (`mock-agent` binary).
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2910,6 +2912,46 @@ async fn auto_model_routing_requires_the_explicit_effort_level() {
 }
 
 #[tokio::test]
+async fn auto_model_routing_accepts_an_explicit_effort_the_model_lists_without_renaming() {
+    // Shipped score tables list effort levels and rename almost none of them.
+    let state = temp_state_file("effort-auto-unrenamed");
+    let scores = std::env::temp_dir().join(format!(
+        "router-acp-effort-auto-unrenamed-{}.yaml",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(
+        &scores,
+        "models:\n\
+         \x20 - { id: m1, default_quality: 3.0, effort_levels: [low, medium, high] }\n",
+    )
+    .unwrap();
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        scores.display(),
+        agent_yaml("mock", &[("m1", 1)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.effort".to_string(),
+            SessionConfigOptionValue::value_id("medium"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "implement this").await?;
+        assert!(
+            agent_text(&observed, &sid).contains("auto → mock/m1"),
+            "a listed level needs no rename to stay routeable"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn auto_model_routing_errors_when_no_candidate_supports_explicit_effort() {
     let state = temp_state_file("effort-auto-none");
     let scores = std::env::temp_dir().join(format!(
@@ -4186,9 +4228,9 @@ async fn workers_name_themselves_hand_off_and_are_followed_up_in_the_background(
     let state = temp_state_file("worker-tools");
     let events = temp_events("worker-tools");
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
-    run_test(
+    run_test_shared(
         hint_mode_yaml(&state, &recording_hook(&events, "")),
-        async |cx, observed| {
+        async |cx, observed, shared| {
             init(&cx).await?;
             let sid = new_session(&cx).await?.session_id.0.to_string();
             let task = "MCP_CALL:router-worker worker_whoami {}\n\
@@ -4261,6 +4303,26 @@ async fn workers_name_themselves_hand_off_and_are_followed_up_in_the_background(
             let stop = hook_events(&events, 4).await;
             assert_eq!(stop[3]["event"], "delegate_stop");
             assert_eq!(stop[3]["outcome"], "closed");
+
+            // A closed handle and its completed job must fail at admission, rather
+            // than promise a background turn that only later reports an error.
+            let jobs_before = shared.background_delegates.lock().unwrap().len();
+            let completed_job = regex::Regex::new(r"mcp:delegate_followup:\[background delegate (b-[0-9a-f]+)")
+                .unwrap().captures(&text).map(|c| c[1].to_string())
+                .expect("acknowledged follow-up job");
+            let acknowledgments_before = text.matches("mcp:delegate_followup:[background delegate b-").count();
+            for recipient in [&delegate_id, &completed_job] {
+                let closed = serde_json::json!({
+                    "delegate_id": recipient, "message": "later correction", "background": true,
+                });
+                prompt_text(&cx, &sid, &format!(
+                    "MCP_CALL:router-delegate delegate_followup {closed}"
+                )).await?;
+                let text = agent_text(&observed, &sid);
+                assert!(text.contains(&format!("unknown or closed delegate {recipient}")), "{text}");
+                assert_eq!(text.matches("mcp:delegate_followup:[background delegate b-").count(), acknowledgments_before);
+                assert_eq!(shared.background_delegates.lock().unwrap().len(), jobs_before);
+            }
             Ok(())
         },
     )
@@ -4697,6 +4759,142 @@ async fn disclosure_explains_why_the_model_was_chosen() {
 }
 
 const NATIVE_QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 113h42m44s.\n\n";
+
+#[tokio::test]
+async fn auxiliary_quota_summary_uses_history_and_leaves_the_new_seat_available() {
+    for waiting in [false, true] {
+        let state = temp_state_file("summary-quota");
+        let log = temp_log("summary-quota");
+        let mut fault = vec![
+            ("MOCK_FAIL_PROMPT_MSG", NATIVE_QUOTA_NOTICE),
+            ("MOCK_FAIL_PROMPT_AFTER", "1"),
+            ("MOCK_FAIL_AS_TEXT", "1"),
+        ];
+        if waiting {
+            fault.push(("MOCK_FAIL_WAIT_CANCEL", "1"));
+        }
+        let yaml = format!(
+            "state_file: {}\ndelegation: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\nagents:\n{}{}",
+            state.display(),
+            agent_yaml("a", &[("sonnet", 2)], &fault),
+            agent_yaml(
+                "b",
+                &[("sonnet", 2)],
+                &[("MOCK_LOG", &log.display().to_string())]
+            ),
+        );
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                "[router: candidate=a/sonnet]\nremember the saved work",
+            )
+            .await?;
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                prompt_text(&cx, &sid, "[router: switch=b/sonnet]\ncontinue saved work"),
+            )
+            .await
+            .expect("summary quota interruption must settle")?;
+            assert_eq!(result.stop_reason, StopReason::EndTurn);
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("b", "sonnet"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            let prompts = read_log(&log);
+            let handoff = prompts.iter().find(|e| e["event"] == "prompt").unwrap()["text"]
+                .as_str()
+                .unwrap();
+            assert!(handoff.contains("transcript --state") && handoff.contains(&sid));
+            assert!(!handoff.contains("Individual quota reached"));
+            assert!(!agent_text(&observed, &sid).contains("Individual quota reached"));
+            prompt_text(&cx, &sid, "next healthy turn").await?;
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("b", "sonnet"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("b").is_none());
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    for (waiting, followup) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = temp_state_file("delegate-quota");
+        let peer_log = temp_log("delegate-quota-peer");
+        let mut fault = vec![
+            ("MOCK_FAIL_PROMPT_MSG", NATIVE_QUOTA_NOTICE),
+            ("MOCK_FAIL_PROMPT_AFTER", if followup { "1" } else { "0" }),
+            ("MOCK_FAIL_AS_TEXT", "1"),
+        ];
+        if waiting {
+            fault.push(("MOCK_FAIL_WAIT_CANCEL", "1"));
+        }
+        let yaml = format!(
+            "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true}}\nagents:\n{}{}{}",
+            state.display(),
+            agent_yaml("parent", &[("opus", 4)], &[]),
+            agent_yaml("a", &[("haiku", 1)], &fault),
+            agent_yaml(
+                "b",
+                &[("haiku", 1)],
+                &[("MOCK_LOG", &peer_log.display().to_string())]
+            ),
+        );
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+            let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+                "task": "preserve this assignment", "keep_open": true, "hints": {"candidate": "a/haiku"}
+            })).unwrap();
+            let (result, retained) = tokio::time::timeout(Duration::from_secs(30), async {
+                let result = run_delegate_task(&shared, &sid, args).await.unwrap();
+                if !followup { return (result, None); }
+                let (id, sub) = {
+                    let live = shared.live_delegates.lock().unwrap();
+                    let (id, d) = live.iter().next().unwrap();
+                    assert_eq!(d.candidate.agent, "a");
+                    (id.clone(), d.sub_sid.clone())
+                };
+                let result = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
+                    delegate_id: id.clone(), message: "continue this assignment".into(), ..Default::default()
+                }).await.unwrap();
+                (result, Some((id, sub)))
+            }).await.expect("delegate quota interruption must settle");
+            assert!(result.contains("b/haiku"));
+            assert!(!result.contains("Individual quota reached"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("parent", "opus"));
+            let (id, sub) = {
+                let live = shared.live_delegates.lock().unwrap();
+                assert_eq!(live.len(), 1);
+                let (id, d) = live.iter().next().unwrap();
+                assert_eq!(d.candidate.agent, "b");
+                if let Some((old_id, old_sub)) = &retained {
+                    assert_eq!(id, old_id);
+                    assert_ne!(&d.sub_sid, old_sub);
+                }
+                (id.clone(), d.sub_sid.clone())
+            };
+            let events = read_log(&peer_log);
+            let continuation = events.iter().find(|e| e["event"] == "prompt").unwrap()["text"].as_str().unwrap();
+            assert!(continuation.contains("transcript --state"));
+            if let Some((_, old_sub)) = &retained { assert!(continuation.contains(old_sub)); }
+            let quoted = format!("The warning was: {}", NATIVE_QUOTA_NOTICE.trim());
+            let healthy = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
+                delegate_id: id.clone(), message: format!("TEXT:{quoted}"), ..Default::default()
+            }).await.unwrap();
+            assert!(healthy.contains(&quoted));
+            assert_eq!(shared.live_delegates.lock().unwrap()[&id].sub_sid, sub);
+            assert!(shared.headroom.lock().unwrap().cordon_active("b").is_none());
+            Ok(())
+        }).await;
+    }
+}
 
 #[tokio::test]
 async fn native_quota_notices_cordon_the_account_and_continue_on_an_eligible_seat() {
@@ -7464,6 +7662,36 @@ async fn model_shorthand_switches_mid_session_and_leaves_prose_alone() {
 }
 
 #[tokio::test]
+async fn model_picker_wins_when_the_prompt_mentions_a_skill_for_the_current_model() {
+    let state = temp_state_file("picker-skill");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         auto_upgrade: {{ enabled: false }}\n\
+         skill_routing:\n  - pattern: ship-pr\n    candidates: ['a/m1']\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("a", &[("m1", 1)], &[]),
+        agent_yaml("b", &[("m2", 2)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=a/m1]\nstart").await?;
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: switch=b/m2] Run the checks, no ship-pr.",
+        )
+        .await?;
+
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("switched a/m1 → b/m2"), "{text}");
+        assert!(text.contains("echo:m2:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn model_command_switches_a_pinned_session_without_another_prompt() {
     let state = temp_state_file("model-command");
     let yaml = format!(
@@ -10073,29 +10301,98 @@ async fn a_reloaded_session_gets_its_router_tools_back() {
     .await;
 }
 
+async fn run_prompt_cli(
+    home: &std::path::Path,
+    config: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::process::Output {
+    struct ChildGuard(Option<tokio::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                support::stop_router(&mut child);
+            }
+        }
+    }
+
+    let mut command = tokio::process::Command::from(support::router_command());
+    command
+        .env("HOME", home)
+        .arg("prompt")
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("spawn prompt cli");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut buf).await;
+        buf
+    });
+    let mut guard = ChildGuard(Some(child));
+    let status = match tokio::time::timeout(timeout, guard.0.as_mut().unwrap().wait()).await {
+        Ok(res) => {
+            guard.0.take();
+            res.expect("wait prompt cli")
+        }
+        Err(_) => {
+            if let Some(mut child) = guard.0.take() {
+                support::stop_router(&mut child);
+                let _ = child.wait().await;
+            }
+            let out = stdout_task.await.unwrap_or_default();
+            let err = stderr_task.await.unwrap_or_default();
+            panic!(
+                "prompt cli timed out after {timeout:?} (args={args:?})\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err),
+            );
+        }
+    };
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 #[tokio::test]
 async fn prompt_command_answers_without_a_client_and_finds_sessions_by_provider_id() {
     let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let config = dir.path().join("router.yaml");
     std::fs::write(
         &config,
         format!(
             "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
             dir.path().join("state.db").display(),
-            agent_yaml("mock", &[("m1", 1)], &[("MOCK_SUPPORTS_LIFECYCLE", "1")])
+            agent_yaml(
+                "mock",
+                &[("m1", 1)],
+                &[
+                    ("MOCK_SUPPORTS_LIFECYCLE", "1"),
+                    ("HOME", &home.display().to_string()),
+                ]
+            )
         ),
     )
     .unwrap();
-    let run = |args: &[&str]| {
-        std::process::Command::new(router_exe())
-            .arg("prompt")
-            .arg("--config")
-            .arg(&config)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let first = run(&["--message", "hello there"]);
+    let timeout = Duration::from_secs(30);
+    let first = run_prompt_cli(&home, &config, &["--message", "hello there"], timeout).await;
     let stdout = String::from_utf8_lossy(&first.stdout);
     let stderr = String::from_utf8_lossy(&first.stderr);
     assert!(first.status.success(), "{stderr}");
@@ -10117,18 +10414,132 @@ async fn prompt_command_answers_without_a_client_and_finds_sessions_by_provider_
     .get(&router_sid)
     .unwrap()
     .downstream_session_id;
-    let second = run(&["--session", &downstream, "--message", "again"]);
+    let second = run_prompt_cli(
+        &home,
+        &config,
+        &["--session", &downstream, "--message", "again"],
+        timeout,
+    )
+    .await;
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
     let stderr = String::from_utf8_lossy(&second.stderr);
-    // The mock keeps sessions only in its own process, so this process's mock
-    // cannot reload it; the router still resolved the right session first.
+    assert!(second.status.success(), "resumed prompt failed: {stderr}");
     assert!(
-        stderr.contains(&format!("kory session: {router_sid}"))
-            || stderr.contains("unknown session"),
+        stderr.contains(&format!("kory session: {router_sid}")),
         "resolved by provider id: {stderr}"
     );
-    let unknown = run(&["--session", "nope", "--message", "x"]);
+    assert!(
+        second_stdout.contains("again"),
+        "resumed turn streams to stdout: {second_stdout}"
+    );
+    let log = kory_router::state::StateStore::load(
+        &dir.path().join("state.db"),
+        kory_router::state::Retention::default(),
+    )
+    .log_for_all(&router_sid)
+    .unwrap();
+    let responses = log.iter().filter(|e| e.kind == "agent_response").count();
+    assert!(
+        responses >= 2,
+        "headless shutdown must flush both turns' agent_response rows (found {responses})"
+    );
+    let unknown = run_prompt_cli(
+        &home,
+        &config,
+        &["--session", "nope", "--message", "x"],
+        timeout,
+    )
+    .await;
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("no router session matches `nope`"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prompt_command_reaps_downstream_adapter_on_sigterm() {
+    struct ChildGuard(Option<tokio::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                support::stop_router(&mut child);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mock_log = dir.path().join("mock.jsonl");
+    let config = dir.path().join("router.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+            dir.path().join("state.db").display(),
+            agent_yaml(
+                "mock",
+                &[("m1", 1)],
+                &[
+                    ("MOCK_LOG", &mock_log.display().to_string()),
+                    ("HOME", &home.display().to_string()),
+                ]
+            )
+        ),
+    )
+    .unwrap();
+
+    let mut command = tokio::process::Command::from(support::router_command());
+    command
+        .env("HOME", &home)
+        .arg("prompt")
+        .arg("--config")
+        .arg(&config)
+        .args(["--message", "SLEEP:30000\nstill waiting"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn prompt cli");
+    let mut guard = ChildGuard(Some(child));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mock_pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&mock_log)
+            && let Some(pid) = raw.lines().find_map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                (v.get("event").and_then(|e| e.as_str()) == Some("initialize"))
+                    .then(|| v.get("pid").and_then(|p| p.as_u64()))
+                    .flatten()
+            })
+        {
+            break pid as i32;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mock-agent never logged initialize before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    if let Some(mut child) = guard.0.take() {
+        support::stop_router(&mut child);
+        let _ = child.wait().await;
+    }
+
+    let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = unsafe { libc::kill(mock_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        if std::time::Instant::now() >= reap_deadline {
+            unsafe {
+                libc::kill(mock_pid, libc::SIGKILL);
+            }
+            panic!("downstream mock-agent pid {mock_pid} survived SIGTERM to prompt CLI");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]
@@ -15248,6 +15659,265 @@ async fn planner_worker_wire_delivers_attachment_and_fences_parent_actions() {
 }
 
 #[tokio::test]
+async fn closed_finished_owner_receives_originals_without_reopening_work() {
+    use kory_router::delegate_mcp::{DelegateFollowupArgs, run_delegate_followup};
+    use kory_router::planner_release::{Checkpoint, Release, Stage};
+    use kory_router::planner_workflow as workflow;
+
+    let state = temp_state_file("closed-owner");
+    let log = temp_log("closed-owner");
+    let repo = planner_wire_repository();
+    let owner_agent = agent_yaml(
+        "receipt-owner",
+        &[("sol", 3)],
+        &[
+            ("MOCK_LOG", log.to_str().unwrap()),
+            ("MOCK_CAPS_IMAGE", "1"),
+        ],
+    )
+    .replace(
+        "    models:",
+        "    mode_map: { preclass: read-only }\n    models:",
+    );
+    let yaml = format!("{}{}", planner_wire_yaml(&state, &log), owner_agent);
+    run_test_shared(yaml, async |cx, _, shared| {
+        let sid = open_planner_parent(&cx, &repo).await?;
+        let artifact_revision = "a".repeat(40);
+        let image =
+            serde_json::to_value(ContentBlock::Image(ImageContent::new("aGk=", "image/png")))
+                .unwrap();
+        workflow::mutate(&shared, &sid, |run| {
+            let mut work: workflow::Work = serde_json::from_value(serde_json::json!({
+                "spec": {"work_id": "owner", "plan_id": "owner", "scope": "prior implementation"},
+                "child_id": "child-owner", "status": "finished",
+                "attempt": {"id": "closed-attempt", "delegate_id": "d-closed",
+                            "ended": true, "router_pid": 1, "router_started_at_ms": 1},
+                "last_output": "[delegated to receipt-owner/sol, worker child-owner] [delegate_id: d-closed — retained result]",
+                "artifact": {"revision": artifact_revision, "changed_paths": ["guide.md"],
+                             "checks": {"gate": "pass"}, "evidence": ["verified"]},
+                "finish": {"revision": artifact_revision, "evidence": {"proof": "retained"}}
+            }))
+            .unwrap();
+            run.works.insert("owner".into(), work.clone());
+            work.spec.work_id = "other".into();
+            work.child_id = "child-other".into();
+            work.attempt = None;
+            run.works.insert("other".into(), work);
+            let selection = Checkpoint {
+                stage: Stage::Selected,
+                revision: "b".repeat(40),
+                works: [("owner".into(), artifact_revision.clone())].into(),
+                replaces: None,
+                evidence: [("selection".into(), "frozen".into())].into(),
+            };
+            run.releases.insert(
+                "round".into(),
+                Release {
+                    candidate: selection.revision.clone(),
+                    works: selection.works.clone(),
+                    checkpoints: vec![selection],
+                    superseded_by: None,
+                },
+            );
+            for (id, owner, text, attachments) in [
+                (
+                    "original",
+                    "owner",
+                    "verbatim operator input",
+                    vec![image.clone()],
+                ),
+                ("another-owner", "other", "keep assigned to other", vec![]),
+                ("tool-attempt", "owner", "test denial\nTOOL:edit", vec![]),
+            ] {
+                run.inputs.insert(
+                    id.into(),
+                    workflow::InputReceipt {
+                        origin: "human".into(),
+                        replayed_from: None,
+                        text: text.into(),
+                        attachments,
+                        owner: Some(owner.into()),
+                        acknowledged: false,
+                        delivered_to: Default::default(),
+                    },
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        shared.state.lock().unwrap().upsert(
+            "old-owner-session".into(),
+            kory_router::state::PersistedSession {
+                parent_session_id: Some(sid.clone()),
+                kind: "delegate".into(),
+                agent: "receipt-owner".into(),
+                model: "sol".into(),
+                cwd: repo.path().join("repo"),
+                routing: Some(serde_json::json!({"worker_id":"child-owner"})),
+                ..Default::default()
+            },
+        );
+        shared.state.lock().unwrap().upsert(
+            "unrelated-old-attempt".into(),
+            kory_router::state::PersistedSession {
+                parent_session_id: Some(sid.clone()),
+                kind: "delegate".into(),
+                agent: "other-account".into(),
+                model: "sol".into(),
+                routing: Some(serde_json::json!({"worker_id":"child-owner"})),
+                ..Default::default()
+            },
+        );
+
+        let follow = |ids: &[&str]| DelegateFollowupArgs {
+            delegate_id: "d-closed".into(),
+            delivery_only: true,
+            input_ids: ids.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        };
+        let ack = |key: &str, owner: &str| workflow::Operation::AcknowledgeInput {
+            key: key.into(),
+            input_id: "original".into(),
+            owner: Some(owner.into()),
+        };
+        let read = || workflow::load(&shared, &sid).unwrap().unwrap();
+        assert!(
+            workflow::operate(&shared, &sid, None, ack("before-delivery", "owner"))
+                .await
+                .is_err()
+        );
+        assert!(
+            run_delegate_followup(&shared, &sid, follow(&["original", "another-owner"]))
+                .await
+                .is_err()
+        );
+        workflow::mutate(&shared, &sid, |run| {
+            run.works
+                .get_mut("owner")
+                .unwrap()
+                .attempt
+                .as_mut()
+                .unwrap()
+                .ended = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            run_delegate_followup(&shared, &sid, follow(&["original"]))
+                .await
+                .is_err()
+        );
+        assert!(read().inputs["original"].delivered_to.is_empty());
+        assert!(mock_prompts(&log, "[Router receipt-only turn").is_empty());
+        workflow::mutate(&shared, &sid, |run| {
+            run.works
+                .get_mut("owner")
+                .unwrap()
+                .attempt
+                .as_mut()
+                .unwrap()
+                .ended = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = read();
+
+        shared.headroom.lock().unwrap().set_usage_cordons(
+            [(CandidateId::new("receipt-owner", "sol"), far_cordon())].into());
+        assert!(run_delegate_followup(&shared, &sid, follow(&["original"])).await.is_err());
+        assert!(read().inputs["original"].delivered_to.is_empty());
+        assert!(mock_prompts(&log, "[Router receipt-only turn").is_empty());
+        shared.headroom.lock().unwrap().set_usage_cordons(Default::default());
+
+        assert!(
+            run_delegate_followup(&shared, &sid, follow(&["tool-attempt"]))
+                .await
+                .is_err()
+        );
+        assert!(read().inputs["tool-attempt"].delivered_to.is_empty());
+        run_delegate_followup(&shared, &sid, follow(&["original", "original"]))
+            .await
+            .unwrap();
+        run_delegate_followup(&shared, &sid, follow(&["original"]))
+            .await
+            .unwrap();
+
+        let events = read_log(&log);
+        let served: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["event"] == "prompt"
+                    && event["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("verbatim operator input"))
+            })
+            .collect();
+        assert_eq!(
+            served.len(),
+            1,
+            "duplicates must not start another delivery"
+        );
+        let prompt = served[0];
+        assert_eq!(prompt["agent"], "receipt-owner");
+        assert_eq!(
+            prompt["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|block| **block == image)
+                .count(),
+            1
+        );
+        let native = &prompt["sessionId"];
+        assert!(events.iter().any(|event| event["event"] == "session_new"
+            && &event["sessionId"] == native
+            && event["mcpServers"] == serde_json::json!([])));
+        let after = read();
+        assert_eq!(
+            serde_json::to_value(&after.works).unwrap(),
+            serde_json::to_value(&before.works).unwrap()
+        );
+        assert_eq!(after.releases, before.releases);
+        assert_eq!(
+            after.inputs["original"]
+                .delivered_to
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["owner"]
+        );
+        assert!(!after.inputs["original"].acknowledged);
+        let deliveries: Vec<serde_json::Value> = after.receipts.iter()
+            .filter(|(key, _)| key.starts_with("closed-owner-delivery:"))
+            .map(|(_, value)| serde_json::from_str(value).unwrap()).collect();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["attempt_id"], "closed-attempt");
+        assert_eq!(deliveries[0]["input_ids"], serde_json::json!(["original"]));
+        assert_eq!(deliveries[0]["release_revisions"]["round"], artifact_revision);
+        assert_eq!(deliveries[0]["work_status"], "finished");
+        assert_eq!(deliveries[0]["attempt_ended"], true);
+        let receipt_sid = deliveries[0]["session_id"].as_str().unwrap();
+        assert_ne!(receipt_sid, sid);
+        let transcript = shared.state.lock().unwrap().log_for(receipt_sid, 10);
+        assert!(transcript.iter().any(|entry| entry.kind == "user_prompt"
+            && entry.detail.as_ref().is_some_and(|detail| detail.to_string().contains("verbatim operator input"))));
+        assert!(transcript.iter().any(|entry| entry.kind == "agent_response"));
+        assert!(after.inputs["another-owner"].delivered_to.is_empty());
+        assert!(
+            workflow::operate(&shared, &sid, None, ack("wrong-owner", "other"))
+                .await
+                .is_err()
+        );
+        workflow::operate(&shared, &sid, None, ack("after-delivery", "owner"))
+            .await
+            .unwrap();
+        assert!(read().inputs["original"].acknowledged);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn planner_native_resume_restores_durable_role_before_lazy_pin() {
     let state = temp_state_file("planner-native-resume");
     let log = temp_log("planner-native-resume");
@@ -17024,105 +17694,192 @@ async fn hot_parent_handoff_reranks_after_standby_was_prewarmed() {
     let state = temp_state_file("parent-rerank-prewarm");
     let log = temp_log("parent-rerank-prewarm");
     let repo = planner_wire_repository();
-    run_test_shared(
-        parent_reranking_yaml(&state, &log, true, "auto"),
-        async |cx, _, shared| {
-            init(&cx).await?;
-            let opus = CandidateId::new("other", "opus");
-            shared.headroom.lock().unwrap().set_usage_cordons(
-                [(opus.clone(), epic_cordon("temporarily unavailable"))]
+    let scores = repo.path().join("handoff-scores.yaml");
+    std::fs::write(&scores, "models:\n  - { id: astra, default_quality: 3.22 }\n  - { id: opus, default_quality: 2.81 }\n").unwrap();
+    let yaml = format!(
+        "{}{}{}\nscore_table: {}\n",
+        parent_reranking_yaml(&state, &log, true, "auto")
+            .replace(
+                "routers:\n",
+                "routers:\n  auto: { allowed_candidates: ['plan/*', 'other/*', 'blocked/*'] }\n"
+            )
+            .replace(
+                "planning_candidates: ['plan/*', 'other/*']",
+                "planning_candidates: ['plan/*', 'other/*', 'filtered/*']"
+            ),
+        agent_yaml("blocked", &[("opus", 1)], &[]),
+        agent_yaml("filtered", &[("opus", 1)], &[]),
+        scores.display()
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let opus = CandidateId::new("other", "opus");
+        let blocked = CandidateId::new("blocked", "opus");
+        shared.headroom.lock().unwrap().set_usage_cordons(
+            [(opus.clone(), epic_cordon("temporarily unavailable"))]
+                .into_iter()
+                .collect(),
+        );
+        let sid = cx
+            .send_request(NewSessionRequest::new(repo.path().join("repo")))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "/implement retain the admitted scope").await?;
+        let before = shared.state.lock().unwrap().get(&sid).unwrap();
+        let before_audit = &before.routing.as_ref().unwrap()["weights"]["selection_audit"];
+        assert!(
+            before_audit["eligibility"]["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["candidate"] == opus.to_string()
+                    && row["disposition"] == "usage-cordon")
+        );
+        let old = shared
+            .with_session(&sid, |s| s.pin.clone())
+            .flatten()
+            .unwrap();
+        let goal = kory_router::goals::Goal {
+            objective: "Retain the completed local review".into(),
+            status: kory_router::goals::Status::Met,
+            continuations: 0,
+            kickoff: false,
+        };
+        shared.with_session(&sid, |s| s.goal = Some(goal.clone()));
+        {
+            let state = shared.state.lock().unwrap();
+            let mut saved = state.get(&sid).unwrap();
+            saved.routing.as_mut().unwrap()["goal"] = serde_json::to_value(&goal).unwrap();
+            state.upsert_checked(sid.clone(), saved).unwrap();
+        }
+        prompt_text(&cx, &sid, "CONTEXT:700/1000").await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let status = kory_router::planner_workflow::operate(
+                    &shared,
+                    &sid,
+                    None,
+                    kory_router::planner_workflow::Operation::Status {
+                        works_only: false,
+                        offset: 0,
+                        work_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+                if status["handoff"]["prepared"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("standby never prewarmed");
+        {
+            let mut headroom = shared.headroom.lock().unwrap();
+            headroom.set_usage_cordons(
+                [(blocked.clone(), epic_cordon("fresh reserve"))]
                     .into_iter()
                     .collect(),
             );
-            let sid = cx
-                .send_request(NewSessionRequest::new(repo.path().join("repo")))
-                .block_task()
-                .await?
-                .session_id
-                .0
-                .to_string();
-            prompt_text(&cx, &sid, "/implement retain the admitted scope").await?;
-            let old = shared
-                .with_session(&sid, |s| s.pin.clone())
-                .flatten()
-                .unwrap();
-            let goal = kory_router::goals::Goal {
-                objective: "Retain the completed local review".into(),
-                status: kory_router::goals::Status::Met,
-                continuations: 0,
-                kickoff: false,
-            };
-            shared.with_session(&sid, |s| s.goal = Some(goal.clone()));
-            {
-                let state = shared.state.lock().unwrap();
-                let mut saved = state.get(&sid).unwrap();
-                saved.routing.as_mut().unwrap()["goal"] = serde_json::to_value(&goal).unwrap();
-                state.upsert_checked(sid.clone(), saved).unwrap();
+            headroom.set_hinted_availability(
+                "other",
+                [(opus.clone(), plan_availability(0.4, false))]
+                    .into_iter()
+                    .collect(),
+                std::time::SystemTime::now() + Duration::from_secs(3600),
+            );
+        }
+        shared.with_session(&sid, |s| {
+            s.preclass_profile = Some(kory_router::classifier::TaskProfile {
+                class: kory_router::candidate::TaskClass::Research,
+                complexity: 1.0,
+                languages: vec![],
+                effort: None,
+            });
+        });
+        prompt_text(&cx, &sid, "CONTEXT:950/1000").await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if shared
+                    .with_session(&sid, |s| {
+                        s.pin.as_ref().unwrap().downstream_sid != old.downstream_sid
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            prompt_text(&cx, &sid, "CONTEXT:700/1000").await?;
-            tokio::time::timeout(Duration::from_secs(60), async {
-                loop {
-                    let status = kory_router::planner_workflow::operate(
-                        &shared,
-                        &sid,
-                        None,
-                        kory_router::planner_workflow::Operation::Status {
-                            works_only: false,
-                            offset: 0,
-                            work_id: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
-                    if status["handoff"]["prepared"] == true {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("standby never prewarmed");
-            shared
-                .headroom
-                .lock()
-                .unwrap()
-                .set_usage_cordons(Default::default());
-            prompt_text(&cx, &sid, "CONTEXT:950/1000").await?;
-            tokio::time::timeout(Duration::from_secs(60), async {
-                loop {
-                    if shared
-                        .with_session(&sid, |s| {
-                            s.pin.as_ref().unwrap().downstream_sid != old.downstream_sid
-                        })
-                        .unwrap()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("handoff never completed");
+        })
+        .await
+        .expect("handoff never completed");
+        assert_eq!(
+            pinned(&shared, &sid),
+            opus,
+            "cutover must use current availability, not prewarm's old winner"
+        );
+        let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
+        assert_eq!(
+            persisted.routing.as_ref().unwrap()["goal"],
+            serde_json::to_value(&goal).unwrap()
+        );
+        assert_eq!(persisted.agent, "other");
+        assert_eq!(persisted.model, "opus");
+        let routing = persisted.routing.as_ref().unwrap();
+        assert_eq!(routing["weights"]["selection_audit"]["complexity"], 1.0);
+        assert_eq!(routing["weights"]["selection_audit"]["phase"], "planning");
+        let audit = &routing["weights"]["selection_audit"];
+        let eligibility = &audit["eligibility"];
+        for identity in ["owner_pid", "owner_started_at_ms", "observed_at_ms"] {
             assert_eq!(
-                pinned(&shared, &sid),
-                opus,
-                "cutover must use current availability, not prewarm's old winner"
+                eligibility[identity], audit[identity],
+                "evidence belongs to this decision"
             );
-            let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
-            assert_eq!(
-                persisted.routing.as_ref().unwrap()["goal"],
-                serde_json::to_value(&goal).unwrap()
-            );
-            assert_eq!(persisted.agent, "other");
-            assert_eq!(persisted.model, "opus");
-            assert_eq!(
-                persisted.prior_session_id.as_deref(),
-                Some(old.downstream_sid.as_str())
-            );
-            Ok(())
-        },
-    )
+        }
+        let rows = eligibility["candidates"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row["candidate"] == "filtered/opus"
+                    && row["disposition"] == "strategy-pool"),
+            "strategy allowlists must account for candidates surviving hard eligibility"
+        );
+        let winner = rows
+            .iter()
+            .find(|row| row["candidate"] == opus.to_string())
+            .unwrap();
+        assert_eq!(
+            winner["disposition"], "eligible",
+            "the old cordon must not survive cutover"
+        );
+        assert_eq!(winner["plan_headroom"], 0.4);
+        assert!(
+            rows.iter()
+                .any(|row| row["candidate"] == blocked.to_string()
+                    && row["disposition"] == "usage-cordon"
+                    && row["resets_at"].is_string()),
+            "the new exclusion must survive cutover even though it was never ranked"
+        );
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons(Default::default());
+        assert_eq!(
+            shared.state.lock().unwrap().get(&sid).unwrap().routing,
+            persisted.routing,
+            "later account status must not rewrite decision evidence"
+        );
+        assert_eq!(
+            persisted.prior_session_id.as_deref(),
+            Some(old.downstream_sid.as_str())
+        );
+        Ok(())
+    })
     .await;
 }
 
@@ -17369,6 +18126,14 @@ async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // Let the primary prompt's 250 ms cancellation poll run while the
+            // adapter is still holding its reply.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                shared
+                    .with_session(&sid, |s| s.prompt_activity > 0)
+                    .unwrap()
+            );
             let text = planner_workflow::operate(
                 &shared,
                 &sid,
@@ -17435,6 +18200,26 @@ async fn assert_handoff_waits_for_cancelled_parent(command: &str) {
             serde_json::json!(["guarded-edit"])
         );
         assert_eq!(receipt["cancel_sent"], true);
+        let handoff_receipts = shared
+            .state
+            .lock()
+            .unwrap()
+            .try_log_for(&sid, 10, &["planner_handoff_cancellations"])
+            .unwrap()
+            .unwrap();
+        let delivered = handoff_receipts
+            .iter()
+            .find_map(|row| row.detail.as_ref())
+            .unwrap();
+        assert_eq!(
+            delivered["previous_downstream_session_id"],
+            pin.downstream_sid
+        );
+        assert_eq!(
+            delivered["history"]["receipts"],
+            serde_json::json!([receipt])
+        );
+        assert_eq!(delivered["history"]["omitted"], 0);
         let seeded = wait_for_mock_prompt(&log, "Router-owned hot handoff").await;
         assert!(
             seeded
@@ -18275,7 +19060,7 @@ async fn model_picker_preempts_router_owned_turn_and_resumes_its_wake_on_the_new
 #[tokio::test]
 async fn model_shorthand_preempts_router_owned_turn_and_resumes_its_wake_on_the_new_model() {
     assert_model_control_preempts_router_owned_turn(
-        "haiku: TEXT:shorthand-control-ran",
+        "[router: phase=implementation]\nhaiku: TEXT:shorthand-control-ran",
         "shorthand-control-ran",
     )
     .await;

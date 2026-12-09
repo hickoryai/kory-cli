@@ -169,20 +169,16 @@ fn newest_change(dir: &Path) -> Option<std::time::SystemTime> {
 
 impl RuntimeCredential {
     fn create(owner: &Path) -> Result<Self, String> {
-        let parent = crate::local_state::root()?.join("runtimes");
-        crate::local_state::private_dir(&parent)?;
         // Publishing a lock file and acquiring it are separate operations.
         // Serialize that short allocation window with other sweeps so a
         // sibling cannot reclaim a runtime whose creator is about to lock it.
-        let allocation = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(parent.join(".allocation.lock"))
-            .map_err(|_| "Could not lock runtime allocation")?;
-        allocation
-            .lock()
-            .map_err(|_| "Could not lock runtime allocation")?;
+        let allocations =
+            crate::local_state::namespace_lock_files(Path::new("runtimes/.allocation.lock"))?;
+        for (_, file) in &allocations {
+            file.lock()
+                .map_err(|_| "Could not lock runtime allocation")?;
+        }
+        let parent = crate::local_state::root()?.join("runtimes");
         sweep_runtimes(&parent);
         // Retain a readable owner label for diagnostics; UUIDs keep identical
         // basenames and simultaneous sessions isolated.
@@ -1261,19 +1257,10 @@ pub(crate) async fn lock(agent: &AgentConfig) -> Result<crate::local_state::Held
 
 async fn lock_at(dir: &Path) -> Result<crate::local_state::HeldLocks, String> {
     std::fs::create_dir_all(dir).map_err(|_| "Credential directory unavailable")?;
-    let local = crate::local_state::account(dir)?;
-    crate::local_state::private_dir(&local)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(local.join("auth.lock"))
-        .map_err(|_| "Credential repair lock unavailable")?;
-    let mut files = vec![file];
+    let mut files: Vec<_> = crate::local_state::lock_files("accounts", dir, "auth.lock")?
+        .into_iter()
+        .map(|(_, file)| file)
+        .collect();
     // An older router refreshes under the in-place lock. A legacy runtime
     // means one may be serving this account even if it has not locked yet.
     let older_router = dir.join(".router-acp-runtime").exists();

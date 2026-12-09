@@ -764,6 +764,7 @@ pub struct Shared {
     /// delegate's state-session id. The LLM proxy reads it in place of the
     /// parent session's effort while that delegate runs.
     pub delegate_effort: Mutex<HashMap<String, crate::candidate::EffortLevel>>,
+    pub(crate) planner_receipt_turns: Mutex<std::collections::BTreeSet<(String, String)>>,
     pub planner_deliveries: Mutex<HashMap<String, crate::planner_workflow::PendingDelivery>>,
     /// In-process planner state by parent session: turn ends for the
     /// turn-end gate, child sessions and an active shutdown drain.
@@ -781,6 +782,7 @@ pub struct Shared {
     /// (`<parent>::delegate-<downstream>`). `send-input` to a delegate steers
     /// a running child and delivers to an idle one (`crate::session_input`).
     pub delegate_turns: Mutex<HashMap<String, usize>>,
+    pub(crate) delegate_quota_notices: Mutex<HashMap<String, String>>,
     /// Delegates whose `send-input` step is running now, so one wake tick
     /// never starts a second step for the same child.
     pub delegate_inputs_in_flight: Mutex<HashSet<String>>,
@@ -851,7 +853,14 @@ impl Shared {
         for agent in &cfg.agents {
             if let Some(saved) = crate::usage_cache::saved_cordon(agent, now) {
                 let left = std::time::UNIX_EPOCH + std::time::Duration::from_secs(saved.resets_at);
-                headroom.cordon(&agent.name, left.duration_since(now).ok(), saved.reason);
+                let recorded_at =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(saved.recorded_at);
+                headroom.cordon_recorded_at(
+                    &agent.name,
+                    left.duration_since(now).ok(),
+                    saved.reason,
+                    recorded_at,
+                );
             }
         }
         let state = StateStore::try_load(&cfg.state_file, cfg.retention()).map_err(|e| {
@@ -957,6 +966,7 @@ impl Shared {
             managed_backgrounds: Mutex::new(HashMap::new()),
             background_interrupts: Mutex::new(HashMap::new()),
             delegate_effort: Mutex::new(HashMap::new()),
+            planner_receipt_turns: Mutex::default(),
             planner_deliveries: Mutex::default(),
             planner_runtime: Mutex::default(),
             pause: crate::pause::PauseState::default(),
@@ -964,6 +974,7 @@ impl Shared {
             planner_child_routes: Mutex::default(),
             planner_child_targets: Mutex::default(),
             delegate_turns: Mutex::default(),
+            delegate_quota_notices: Mutex::default(),
             delegate_inputs_in_flight: Mutex::default(),
             agent_delegate_slots,
             worker_handoffs: Mutex::new(HashMap::new()),
@@ -1203,21 +1214,6 @@ impl Shared {
             .unwrap()
             .iter()
             .filter(|c| c.status == CandidateStatus::Routeable)
-            .cloned()
-            .collect()
-    }
-
-    /// `include_down` also admits candidates whose process died (`Down`) —
-    /// only for an explicit pick, which revives the process before use.
-    fn routeable_candidates_inner(&self, include_down: bool) -> Vec<CandidateRuntime> {
-        self.candidates
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| {
-                c.status == CandidateStatus::Routeable
-                    || (include_down && matches!(c.status, CandidateStatus::Down(_)))
-            })
             .cloned()
             .collect()
     }
@@ -1591,6 +1587,7 @@ impl Shared {
             excluded,
             None,
             true,
+            None,
             matches,
         )
     }
@@ -1612,6 +1609,7 @@ impl Shared {
             excluded,
             None,
             false,
+            None,
             matches,
         )
     }
@@ -1632,6 +1630,7 @@ impl Shared {
             &[],
             Some(id),
             true,
+            None,
             |_| true,
         )
         .into_iter()
@@ -1665,70 +1664,76 @@ impl Shared {
         excluded: &[String],
         serving: Option<&CandidateId>,
         collapse_account_priority: bool,
+        mut evidence: Option<&mut Vec<Value>>,
         matches: impl Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
-        let candidates = self.routeable_candidates_inner(explicit_pick);
+        let candidates = self.candidates.lock().unwrap().clone();
         let cfg = self.runtime_config();
         let logging_in = self.account_login.lock().unwrap().clone();
         let mut headroom = self.headroom.lock().unwrap();
         let targets = self.targets.lock().unwrap();
         let mut views = Vec::new();
         for c in candidates {
-            if is_excluded(&c.id, excluded)
-                || logging_in.contains(&c.id.agent)
-                || cfg
-                    .agents
-                    .iter()
-                    .any(|a| a.name == c.id.agent && crate::accounts::routing_disabled(a))
+            let availability = headroom.availability(&c.id);
+            let mut row = json!({
+                "candidate": c.id.to_string(),
+                "disposition": "eligible",
+                "plan_headroom": availability.as_ref().map(|a| a.plan_headroom),
+                "on_overage": availability.as_ref().map(|a| a.on_overage),
+            });
+            // Record the very gate that rejects this candidate, while holding
+            // the same capacity/target snapshot used by the selection.
+            let rejected = if c.status != CandidateStatus::Routeable
+                && !(explicit_pick && matches!(c.status, CandidateStatus::Down(_)))
             {
-                continue;
-            }
-            // An explicit-only candidate stays out of the pool unless it IS
-            // the explicitly named candidate.
-            if !c.auto_eligible && admit != Some(&c.id) {
-                continue;
-            }
-            let Some(target) = targets.get(&c.process_key) else {
-                continue;
-            };
-            if target.conn.is_none() && !(explicit_pick && target.dead.is_some()) {
-                continue;
-            }
-            if self.auth_rejection(&c.id.agent).is_some() {
-                continue;
-            }
-            let caps_ok = target
-                .init
-                .as_ref()
-                .map(|i| required.satisfied_by(&i.agent_capabilities.prompt_capabilities))
-                .unwrap_or(false);
-            if !caps_ok || (!explicit_pick && headroom.is_quarantined(&c.id)) {
-                continue;
-            }
-            // Agents cordoned by a token/usage limit sit out until reset.
-            if headroom.cordon_active(&c.id.agent).is_some() {
-                continue;
-            }
-            // A usage/reserve cordon stops spending on this seat immediately.
-            let serving_this = serving == Some(&c.id);
-            if headroom.usage_cordon(&c.id).is_some() {
-                continue;
-            }
-            // A provider outage takes the model down on every account.
-            if !serving_this
+                Some("not-routeable")
+            } else if is_excluded(&c.id, excluded) {
+                Some("excluded")
+            } else if logging_in.contains(&c.id.agent) {
+                Some("login-in-progress")
+            } else if cfg
+                .agents
+                .iter()
+                .any(|a| a.name == c.id.agent && crate::accounts::routing_disabled(a))
+            {
+                Some("routing-disabled")
+            } else if !c.auto_eligible && admit != Some(&c.id) {
+                Some("explicit-only")
+            } else if !targets.get(&c.process_key).is_some_and(|target| {
+                target.conn.is_some() || (explicit_pick && target.dead.is_some())
+            }) {
+                Some("target-unavailable")
+            } else if self.auth_rejection(&c.id.agent).is_some() {
+                Some("authentication")
+            } else if !targets
+                .get(&c.process_key)
+                .and_then(|t| t.init.as_ref())
+                .is_some_and(|i| required.satisfied_by(&i.agent_capabilities.prompt_capabilities))
+            {
+                Some("capabilities")
+            } else if !explicit_pick && headroom.is_quarantined(&c.id) {
+                Some("quarantined")
+            } else if headroom.cordon_active(&c.id.agent).is_some() {
+                Some("agent-cordon")
+            } else if let Some(cordon) = headroom.usage_cordon(&c.id) {
+                row["resets_at"] = json!(cordon.resets_at_rfc3339);
+                Some("usage-cordon")
+            } else if serving != Some(&c.id)
                 && headroom
                     .model_outage(&cfg.lineage_of(&c.id.agent), &c.id.model)
                     .is_some()
             {
-                continue;
-            }
-            // Seat availability reporting an exhausted plan with no overage
-            // absorbing it means the same thing as a cordon: there is nothing
-            // left to spend on this candidate. Excluding it here — not merely
-            // scaling its preference to 0 below — is what stops a quality edge
-            // from winning the route while the cordon set is still stale (the
-            // poll fails open, and the first poll lands after startup).
-            if headroom.seat_exhausted(&c.id) {
+                Some("model-outage")
+            } else if headroom.seat_exhausted(&c.id) {
+                Some("seat-exhausted")
+            } else {
+                None
+            };
+            if let Some(reason) = rejected {
+                if let Some(evidence) = evidence.as_deref_mut() {
+                    row["disposition"] = json!(reason);
+                    evidence.push(row);
+                }
                 continue;
             }
             let scores = cfg
@@ -1752,7 +1757,6 @@ impl Shared {
             // aversion is applied by the auto strategy against task
             // complexity, where it can raise the difficulty bar without
             // making a frontier candidate impossible.
-            let availability = headroom.availability(&c.id);
             let seat_budget = availability.as_ref().map(|a| {
                 a.seat_budget_with_overage_weight(
                     self.cfg.availability_preference.headroom_scale_dollars,
@@ -1775,7 +1779,7 @@ impl Shared {
                 .filter(|_| self.cfg.availability_preference.enabled)
                 .map(|budget| local_headroom.min(budget))
                 .unwrap_or(local_headroom);
-            views.push(CandidateView {
+            let view = CandidateView {
                 headroom: effective_headroom,
                 plan_headroom,
                 quality: scores.quality(class),
@@ -1785,10 +1789,26 @@ impl Shared {
                 preference,
                 on_overage,
                 id: c.id,
-            });
+            };
+            if matches(&view) {
+                views.push(view);
+            } else {
+                row["disposition"] = json!("route-constraints");
+            }
+            if let Some(evidence) = evidence.as_deref_mut() {
+                evidence.push(row);
+            }
         }
-        views.retain(matches);
         crate::accounts::prioritize(&mut views, &cfg.agents, admit, collapse_account_priority);
+        if let Some(evidence) = evidence {
+            for row in evidence {
+                if row["disposition"] == "eligible"
+                    && !views.iter().any(|v| row["candidate"] == v.id.to_string())
+                {
+                    row["disposition"] = json!("account-priority-or-included-plan");
+                }
+            }
+        }
         if !self.cfg.availability_preference.enabled {
             for view in &mut views {
                 view.plan_headroom = None;
@@ -1925,7 +1945,6 @@ impl Shared {
                         .effort_levels
                         .iter()
                         .filter(|level| **level != EffortLevel::Auto)
-                        .filter(|level| scores.effort_mapping.contains_key(level))
                         .map(|level| level.as_str())
                         .collect();
                     let mut router_meta = json!({
@@ -3077,6 +3096,16 @@ pub fn handle_downstream_dispatch(
                 } else {
                     msg
                 };
+                if msg.method() == "session/update" && relay::is_agent_text_chunk(&msg) {
+                    let text = agent_chunk_text(msg.params()).unwrap_or_default();
+                    if crate::limits::response_is_quota_notice(&text) {
+                        shared.with_session(&router_sid, |s| {
+                            s.turn_quota_notice.get_or_insert(text);
+                        });
+                        log_downstream_event(shared, &router_sid, msg.params());
+                        return Ok(Handled::Yes);
+                    }
+                }
                 // Mid-session switch: while the outgoing model writes its
                 // handoff summary, buffer everything it emits instead of
                 // relaying it — the client should not see the summary turn.
@@ -3097,13 +3126,6 @@ pub fn handle_downstream_dispatch(
                 // releases it unchanged before the next text.
                 if relay::is_agent_text_chunk(&fwd) {
                     let text = agent_chunk_text(msg.params()).unwrap_or_default();
-                    if crate::limits::response_is_quota_notice(&text) {
-                        shared.with_session(&router_sid, |s| {
-                            s.turn_quota_notice.get_or_insert(text);
-                        });
-                        log_downstream_event(shared, &router_sid, msg.params());
-                        return Ok(Handled::Yes);
-                    }
                     if crate::limits::is_transport_error_start(&text) {
                         shared.with_session(&router_sid, |s| {
                             s.turn_last_text_start = s.turn_output.len();
@@ -3404,6 +3426,20 @@ pub fn handle_downstream_dispatch(
                 // Sub-agent transcript streaming is not interleaved into the
                 // parent transcript; capture agent text for the tool result.
                 if msg.method() == "session/update" {
+                    if relay::is_agent_text_chunk(&msg)
+                        && let Some(text) = agent_chunk_text(msg.params())
+                        && crate::limits::response_is_quota_notice(&text)
+                    {
+                        let sub_sid = format!("{parent_router_sid}::delegate-{down_sid}");
+                        shared
+                            .delegate_quota_notices
+                            .lock()
+                            .unwrap()
+                            .entry(sub_sid.clone())
+                            .or_insert(text);
+                        log_downstream_event(shared, &sub_sid, msg.params());
+                        return Ok(Handled::Yes);
+                    }
                     let child = shared
                         .planner_child_routes
                         .lock()
@@ -3750,7 +3786,7 @@ pub async fn open_downstream_session(
     result
 }
 
-async fn open_downstream_session_once(
+pub(crate) async fn open_downstream_session_once(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
     cwd: PathBuf,
@@ -5597,18 +5633,22 @@ fn plan_route(
                 .find(|agent| agent.name == candidate.agent)
                 .and_then(crate::accounts::provider)
         });
-    let mut pool = shared.eligible_views_filtered(
+    let mut eligibility = Vec::new();
+    let mut pool = shared.eligible_views_core(
         &required,
         profile.class,
         picked.as_ref(),
         false,
         &selection_exclusions,
+        None,
+        true,
+        Some(&mut eligibility),
         |view| {
             coordinator_admits(&view.id)
                 && auto_effort.is_none_or(|effort| {
                     let scores = shared.scores_for(router_sid, &view.id);
+                    // `effort_mapping` only renames a level; `effort_levels` says which exist.
                     scores.effort_levels.contains(&effort)
-                        && scores.effort_mapping.contains_key(&effort)
                 })
                 && automatic_group.is_none_or(|group| {
                     let view_group = agents
@@ -5624,6 +5664,13 @@ fn plan_route(
     );
     if let Some(min) = larger_context_than {
         pool = prefer_larger_context(shared, router_sid, pool, min);
+        for row in &mut eligibility {
+            if row["disposition"] == "eligible"
+                && !pool.iter().any(|v| row["candidate"] == v.id.to_string())
+            {
+                row["disposition"] = json!("context-window");
+            }
+        }
     }
     shared.pause.set_unroutable(router_sid, None);
     if pool.is_empty() {
@@ -5815,6 +5862,33 @@ fn plan_route(
             None => "preferred candidate".to_string(),
         });
         ranked.insert(0, rc);
+    }
+
+    let (owner_pid, owner_started_at_ms) = crate::planner_workflow::process_identity();
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    for rank in &mut ranked {
+        if let Some(audit) = rank.weights.get_mut("selection_audit") {
+            let mut eligibility = eligibility.clone();
+            if let Some(cohort) = audit["candidates"].as_array() {
+                for row in &mut eligibility {
+                    if row["disposition"] == "eligible"
+                        && !cohort
+                            .iter()
+                            .any(|candidate| candidate["candidate"] == row["candidate"])
+                    {
+                        row["disposition"] = json!("strategy-pool");
+                    }
+                }
+            }
+            audit["owner_pid"] = serde_json::json!(owner_pid);
+            audit["owner_started_at_ms"] = serde_json::json!(owner_started_at_ms);
+            audit["observed_at_ms"] = json!(observed_at_ms);
+            audit["eligibility"] = json!({"version": 1, "owner_pid": owner_pid,
+                "owner_started_at_ms": owner_started_at_ms, "observed_at_ms": observed_at_ms,
+                "candidates": eligibility});
+            audit["preferred_candidate"] =
+                serde_json::json!(preferred.as_ref().map(ToString::to_string));
+        }
     }
 
     Ok(RoutePlan {
@@ -6349,11 +6423,55 @@ pub(crate) fn mcp_servers_without_parent(
         }
     }
     // The project's signed-in remote servers, through the router's broker.
+    let provider = shared
+        .agent_configs()
+        .iter()
+        .find(|agent| agent.name == candidate.agent)
+        .and_then(crate::accounts::provider)
+        .unwrap_or("unknown");
+    let owner = Arc::downgrade(shared);
+    let session = router_sid.to_string();
+    let issuance = uuid::Uuid::new_v4().to_string();
+    let (pid, started_at_ms) = crate::planner_workflow::process_identity();
+    let receipt = serde_json::json!({"version": 1, "owner_pid": pid,
+        "owner_started_at_ms": started_at_ms, "provider": provider, "issuance": issuance});
+    // Establish the current issuance before a downstream can use these entries.
+    // A pending startup and a late response from an older adapter cannot reuse
+    // the previous adapter's successes as evidence of current readiness.
+    shared.state.lock().unwrap().log(
+        &session,
+        &crate::state::LogEntry {
+            kind: "mcp_configuration".into(),
+            role: "router".into(),
+            detail: Some(receipt.clone()),
+            ..Default::default()
+        },
+    );
+    let initialization = Arc::new(move |server: &str, phase: &str, ready: bool| {
+        if let Some(shared) = owner.upgrade() {
+            let mut detail = receipt.clone();
+            detail["server"] = serde_json::json!(server);
+            detail["phase"] = serde_json::json!(phase);
+            detail["ready"] = serde_json::json!(ready);
+            shared.state.lock().unwrap().log(
+                &session,
+                &crate::state::LogEntry {
+                    kind: "mcp_initialization".into(),
+                    role: "router".into(),
+                    detail: Some(detail),
+                    ..Default::default()
+                },
+            );
+        }
+    });
     crate::mcp_broker::merge_authoritative(
         &mut servers,
-        shared
-            .mcp_broker
-            .session_servers(&cwd, Some(router_sid), Some(&candidate.model)),
+        shared.mcp_broker.session_servers_observed(
+            &cwd,
+            Some(router_sid),
+            Some(&candidate.model),
+            Some(initialization),
+        ),
     );
     Ok(servers)
 }
@@ -6838,7 +6956,15 @@ async fn send_primary_prompt(
                 return (quota_error().map_or(result, Err), None);
             },
             _ = tick.tick() => {
-                if cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) || shared.with_session(router_sid, |s| s.cancelled).unwrap_or(true) {
+                let (handoff_interrupting, cancelled) = shared
+                    .with_session(router_sid, |s| (s.parent_handoff.interrupting, s.cancelled))
+                    .unwrap_or((false, true));
+                // The handoff already sent session/cancel and must wait for the
+                // adapter's reply before cutting over to its standby.
+                if handoff_interrupting {
+                    continue;
+                }
+                if cancelled || cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) {
                     let _ = conn.send_notification(CancelNotification::new(down_sid.clone()));
                     return (Ok(PromptResponse::new(StopReason::Cancelled)), None);
                 }
@@ -10349,7 +10475,15 @@ async fn handoff_pin(
             old_candidate.clone(),
             class,
         );
-        let result = conn.send_request(summary_prompt).block_task().await;
+        let (result, _) = send_primary_prompt(
+            shared,
+            router_sid,
+            &old_candidate,
+            Some(conn.clone()),
+            summary_prompt,
+            None,
+        )
+        .await;
         shared.with_session(router_sid, |s| s.capturing_summary = None);
         // A refused summary is still a real failure of the outgoing model
         // (a spend cap, a usage limit): record it so the model is cordoned.
@@ -11924,8 +12058,12 @@ fn prompt_requests_model_switch(
     router_sid: &str,
     prompt: &[ContentBlock],
 ) -> bool {
-    if let Ok(Some((directives, _))) = parse_prompt_directives(prompt) {
-        return directives.switch.is_some();
+    if let Ok(Some((directives, stripped))) = parse_prompt_directives(prompt) {
+        return directives.switch.is_some()
+            || (directives.phase.is_some()
+                && directives.candidate.is_none()
+                && directives.skill.is_none()
+                && resolve_prompt_model_shorthand(shared, router_sid, &stripped).is_some());
     }
     let Some((reference, _)) = split_model_shorthand(prompt) else {
         return false;
@@ -11933,6 +12071,24 @@ fn prompt_requests_model_switch(
     if matches!(reference.to_lowercase().as_str(), "hard" | "easy") {
         return true;
     }
+    resolve_session_model_ref(shared, router_sid, &reference).is_some()
+}
+
+fn resolve_prompt_model_shorthand(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    prompt: &[ContentBlock],
+) -> Option<(CandidateId, Vec<ContentBlock>)> {
+    let (reference, stripped) = split_model_shorthand(prompt)?;
+    let target = resolve_session_model_ref(shared, router_sid, &reference)?;
+    Some((target, stripped))
+}
+
+fn resolve_session_model_ref(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    reference: &str,
+) -> Option<CandidateId> {
     let (class, excluded) = shared
         .with_session(router_sid, |session| {
             (
@@ -11941,7 +12097,7 @@ fn prompt_requests_model_switch(
             )
         })
         .unwrap_or((TaskClass::CodingGeneral, Vec::new()));
-    resolve_candidate_ref(shared, &reference, class, &excluded).is_some()
+    resolve_candidate_ref(shared, reference, class, &excluded)
 }
 
 /// An operator prompt that arrives while an operator turn holds a planner
@@ -12290,17 +12446,9 @@ fn prepare_parent_prompt_inner(
                             });
                         });
                     }
-                } else if let Some(target) = {
-                    let (class, excluded) = shared
-                        .with_session(&router_sid, |s| {
-                            (
-                                s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                                s.excluded.clone(),
-                            )
-                        })
-                        .unwrap_or((TaskClass::CodingGeneral, Vec::new()));
-                    resolve_candidate_ref(&shared, &ref_str, class, &excluded)
-                } {
+                } else if let Some(target) =
+                    resolve_session_model_ref(&shared, &router_sid, &ref_str)
+                {
                     let pinned = shared
                         .with_session(&router_sid, |s| s.pin.is_some() || s.pinning)
                         .unwrap_or(false);
@@ -12335,7 +12483,7 @@ fn prepare_parent_prompt_inner(
                 }
             }
         }
-        Ok(Some((mut directives, stripped))) => {
+        Ok(Some((mut directives, mut stripped))) => {
             // Shorthand (`claude/haiku`, `haiku`) names the family's pinned or newest model.
             let canonical = |id: CandidateId| shared.cfg.canonical_candidate(&id);
             directives.candidate = directives.candidate.map(canonical);
@@ -12343,6 +12491,17 @@ fn prepare_parent_prompt_inner(
             // `candidate=claude/opus` names that agent's account seats.
             directives.candidate = directives.candidate.map(|id| shared.seat_for(&id));
             directives.switch = directives.switch.map(|id| shared.seat_for(&id));
+            // The host can prepend the phase to a human's model shorthand.
+            if directives.phase.is_some()
+                && directives.switch.is_none()
+                && directives.candidate.is_none()
+                && directives.skill.is_none()
+                && let Some((target, remainder)) =
+                    resolve_prompt_model_shorthand(&shared, &router_sid, &stripped)
+            {
+                directives.switch = Some(target);
+                stripped = remainder;
+            }
             explicit_routing = true;
             req = PromptRequest::new(req.session_id.clone(), stripped).meta(req.meta.clone());
             // Fail a bad skill route before other directive writes. The commit
@@ -13102,6 +13261,17 @@ fn commit_named_skill_route(shared: &Arc<Shared>, router_sid: &str, pin: NamedSk
 }
 
 fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute) {
+    // A skill mentioned in this prompt cannot replace the human's pending switch.
+    if shared
+        .with_session(router_sid, |s| {
+            s.pending_switch
+                .as_ref()
+                .is_some_and(|switch| switch.user_pick)
+        })
+        .unwrap_or(false)
+    {
+        return;
+    }
     // Skill routing: certain skills (e.g. ship-pr) demand a capable model class.
     // If the prompt invokes a skill, steer routing to its preferred candidates —
     // pre-pin via candidate_override, mid-session via a switch.

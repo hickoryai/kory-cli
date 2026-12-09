@@ -1219,6 +1219,9 @@ async fn guard_turn(
             biased;
             result = &mut turn => return result,
             _ = tokio::time::sleep(Duration::from_millis(GUARD_TICK_MS)) => {
+                if shared.with_session(router_sid, |parent| parent.cancelled).unwrap_or(true) {
+                    return Err(AcpError::internal_error().data("evaluator parent cancelled"));
+                }
                 // The peer died: shared state knows even though our future never woke.
                 if shared.target_conn(&opened.process_key).is_none() {
                     tracing::warn!(
@@ -1289,6 +1292,20 @@ async fn open_evaluator_session(
     )
     .await?;
 
+    if let Err(error) = set_evaluator_mode(shared, router_sid, candidate, &opened, false).await {
+        close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
+        return Err(error);
+    }
+    Ok(opened)
+}
+
+async fn set_evaluator_mode(
+    shared: &Shared,
+    router_sid: &str,
+    candidate: &CandidateId,
+    opened: &OpenedSession,
+    require_safe_mode: bool,
+) -> Result<(), AcpError> {
     let available_modes: Vec<String> = opened
         .modes
         .as_ref()
@@ -1311,17 +1328,16 @@ async fn open_evaluator_session(
             .iter()
             .find(|agent| agent.name == candidate.agent)
             .and_then(|agent| agent.mode_map.get("preclass"))
+            .filter(|mode| !require_safe_mode || matches!(mode.as_str(), "read-only" | "plan"))
             .filter(|mode| available_modes.iter().any(|available| available == *mode))
             .cloned();
         let Some(mode_id) = mode_id else {
-            close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
             return Err(AcpError::internal_error().data(format!(
                 "no advertised mode_map.preclass target; modes={available_modes:?}"
             )));
         };
         let set = SetSessionModeRequest::new(opened.downstream_sid.clone(), mode_id.clone());
         if let Err(err) = opened.conn.send_request(set).block_task().await {
-            close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
             return Err(AcpError::internal_error().data(format!(
                 "set_mode preclass ({mode_id}) rejected; modes={available_modes:?}: {err}"
             )));
@@ -1334,7 +1350,167 @@ async fn open_evaluator_session(
         );
     }
 
-    Ok(opened)
+    Ok(())
+}
+
+/// Receive originals on the finished owner's recorded account, without restoring
+/// a native implementation session (and its saved tools and permissions).
+pub(crate) async fn receive_originals(
+    shared: &Arc<Shared>,
+    sid: &str,
+    candidate: &CandidateId,
+    blocks: Vec<ContentBlock>,
+) -> Result<String, String> {
+    use agent_client_protocol::schema::v1::{CancelNotification, StopReason};
+
+    if shared.interactive_only(candidate) {
+        return Err("the recorded owner account does not permit delegation".into());
+    }
+    if !shared
+        .eligible_views(
+            &crate::candidate::RequiredCaps::default(),
+            TaskClass::Writing,
+        )
+        .iter()
+        .any(|view| &view.id == candidate)
+    {
+        return Err("the recorded owner account is currently unavailable".into());
+    }
+    let _account_slot = shared
+        .agent_delegate_slots
+        .get(&candidate.agent)
+        .map(|slots| slots.clone().try_acquire_owned())
+        .transpose()
+        .map_err(|_| "the recorded owner account has no free delegate slot")?;
+    let cwd = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let capture = Arc::new(Mutex::new(String::new()));
+    let violation = Arc::new(AtomicBool::new(false));
+    let opened = tokio::time::timeout(
+        Duration::from_millis(shared.cfg.probe_timeout_ms.clamp(1, OPEN_TIMEOUT_CAP_MS)),
+        crate::session::open_downstream_session_once(
+            shared,
+            candidate,
+            cwd.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            DownstreamRoute::PreClass {
+                capture: capture.clone(),
+                violation: violation.clone(),
+            },
+        ),
+    )
+    .await
+    .map_err(|_| "receipt session did not open")?
+    .map_err(|e| e.to_string())?;
+    let receipt_sid = format!("{sid}::receipt-{}", uuid::Uuid::new_v4());
+    shared.state.lock().unwrap().upsert(
+        receipt_sid.clone(),
+        crate::state::PersistedSession {
+            parent_session_id: Some(sid.to_string()),
+            kind: "receipt".into(),
+            agent: candidate.agent.clone(),
+            model: candidate.model.clone(),
+            downstream_session_id: opened.downstream_sid.clone(),
+            cwd: cwd.path().to_path_buf(),
+            ..Default::default()
+        },
+    );
+    let result = async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            set_evaluator_mode(shared, sid, candidate, &opened, true),
+        )
+        .await
+        .map_err(|_| "receipt session did not confirm safe mode")?
+        .map_err(|e| e.to_string())?;
+        if violation.load(Ordering::Acquire)
+            || shared
+                .with_session(sid, |parent| parent.cancelled)
+                .unwrap_or(true)
+        {
+            return Err("receipt session was cancelled before delivery".into());
+        }
+        let required = crate::candidate::RequiredCaps::from_prompt(&blocks);
+        if !required.is_empty()
+            && !shared.target_init(&opened.process_key).is_some_and(|init| {
+                required.satisfied_by(&init.agent_capabilities.prompt_capabilities)
+            })
+        {
+            return Err(
+                "the recorded owner account does not accept all original attachments".into(),
+            );
+        }
+        let _llm_turn = shared.llm_proxy.begin_turn(
+            opened.process_key.clone(),
+            sid.to_string(),
+            receipt_sid.clone(),
+            opened.downstream_sid.clone(),
+            candidate.clone(),
+            crate::candidate::TaskClass::Writing,
+        );
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .log_checked(
+                &receipt_sid,
+                &crate::state::LogEntry {
+                    kind: "user_prompt".into(),
+                    role: "user".into(),
+                    summary: "Closed-owner original input delivery".into(),
+                    detail: Some(json!({"prompt": blocks})),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let request = PromptRequest::new(opened.downstream_sid.clone(), blocks);
+        let response = guard_turn(
+            shared,
+            sid,
+            &candidate.to_string(),
+            &opened,
+            &capture,
+            request,
+            shared.cfg.pre_classifier.stall_timeout_ms,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let reply = capture.lock().unwrap();
+        if response.stop_reason != StopReason::EndTurn
+            || violation.load(Ordering::Acquire)
+            || shared
+                .with_session(sid, |parent| parent.cancelled)
+                .unwrap_or(true)
+            || reply.trim().is_empty()
+            || crate::auth::response_is_auth_error(&reply)
+        {
+            return Err("receipt turn did not return a successful tool-free response".into());
+        }
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .log_checked(
+                &receipt_sid,
+                &crate::state::LogEntry {
+                    kind: "agent_response".into(),
+                    role: "agent".into(),
+                    summary: "Closed-owner receipt response".into(),
+                    detail: Some(json!({"text": &*reply})),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(receipt_sid)
+    }
+    .await;
+    if result.is_err() {
+        let _ = opened
+            .conn
+            .send_notification(CancelNotification::new(opened.downstream_sid.clone()));
+    }
+    close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
+    result
 }
 
 /// Emit disclosure lines for a pre-class result (start was optional; done is always).

@@ -88,8 +88,15 @@ fn routing_status(
         return serde_json::json!({"available":false,"reason":"authentication","resetsAt":null});
     }
     if cordon_enabled && let Some(saved) = crate::usage_cache::saved_cordon(agent, now) {
-        return serde_json::json!({"available":false,"reason":"capacity",
-            "resetsAt":epoch_to_timestamp(saved.resets_at)});
+        let superseded = snapshot.is_some_and(|snap| {
+            snap.last_error.is_none()
+                && snap.payload.is_some()
+                && snap.fetched_at > saved.recorded_at
+        });
+        if !superseded {
+            return serde_json::json!({"available":false,"reason":"capacity",
+                "resetsAt":epoch_to_timestamp(saved.resets_at)});
+        }
     }
     if !cordon_enabled {
         return serde_json::json!({"available":true,"reason":null,"resetsAt":null});
@@ -122,6 +129,14 @@ fn routing_status(
         (Some(crate::config::UsageSourceConfig::CodexRollout), Some(payload)) => {
             crate::usage::codex_cordons_with_reserve(
                 &crate::usage::codex_pools_from_payload(payload),
+                &candidates,
+                &agent.reserve_capacity,
+                now,
+            )
+        }
+        (Some(crate::config::UsageSourceConfig::AntigravityUsage), Some(payload)) => {
+            crate::usage::gemini_cordons_with_reserve(
+                payload,
                 &candidates,
                 &agent.reserve_capacity,
                 now,
@@ -309,8 +324,6 @@ fn pretty_account_section(shared: &Arc<Shared>, agent: &AgentConfig) -> String {
         if reactive_cordon.is_none() {
             rows.push("Access gate: available".to_string());
         }
-    } else if provider == "gemini" {
-        rows.push("Usage meter: not exposed by Gemini".to_string());
     } else {
         let snapshot = crate::usage_cache::read_agent_snapshot(agent);
         rows.extend(pretty_snapshot_lines(
@@ -370,8 +383,16 @@ fn pretty_payload_lines(provider: &str, payload: &Value) -> Vec<String> {
     match provider {
         "claude" => pretty_claude_lines(payload),
         "codex" => pretty_codex_lines(payload),
+        "gemini" => pretty_gemini_lines(payload),
         _ => Vec::new(),
     }
+}
+
+fn pretty_gemini_lines(payload: &Value) -> Vec<String> {
+    crate::usage::gemini_buckets(payload)
+        .into_iter()
+        .map(|bucket| pretty_window_line(bucket.label, bucket.used_percent, bucket.reset_time))
+        .collect()
 }
 
 fn pretty_claude_lines(payload: &Value) -> Vec<String> {
@@ -585,10 +606,6 @@ fn account_lines(shared: &Arc<Shared>, agent: &AgentConfig) -> Vec<String> {
         }
         return lines;
     }
-    if provider == "gemini" {
-        lines.push(GEMINI_NO_USAGE.to_string());
-        return lines;
-    }
 
     let snapshot = crate::usage_cache::read_agent_snapshot(agent);
     let usage = format_snapshot(
@@ -601,8 +618,6 @@ fn account_lines(shared: &Arc<Shared>, agent: &AgentConfig) -> Vec<String> {
     lines
 }
 
-const GEMINI_NO_USAGE: &str = "numeric usage unavailable; Gemini exposes no usage meter";
-
 /// Format a provider payload without exposing arbitrary JSON fields.
 ///
 /// The helper accepts both the provider's camelCase wire shape and the older
@@ -611,9 +626,21 @@ pub fn format_payload(provider: &str, payload: &Value) -> String {
     match provider {
         "claude" => format_claude(payload),
         "codex" => format_codex(payload),
+        "gemini" => format_gemini(payload),
         "grok" => "numeric usage unavailable; Grok exposes a binary access gate".to_string(),
-        "gemini" => GEMINI_NO_USAGE.to_string(),
         _ => "numeric usage unavailable for this provider".to_string(),
+    }
+}
+
+fn format_gemini(payload: &Value) -> String {
+    let lines: Vec<String> = crate::usage::gemini_buckets(payload)
+        .into_iter()
+        .map(|bucket| window_line(bucket.label, bucket.used_percent, bucket.reset_time))
+        .collect();
+    if lines.is_empty() {
+        "usage: unknown (payload has no numeric limits)".to_string()
+    } else {
+        lines.join("\n")
     }
 }
 
@@ -1308,8 +1335,25 @@ mod tests {
         );
         assert_eq!(
             format_payload("gemini", &json!({})),
-            "numeric usage unavailable; Gemini exposes no usage meter"
+            "usage: unknown (payload has no numeric limits)"
         );
+        let gemini_out = format_payload(
+            "gemini",
+            &json!({
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.99, "reset_time": "2026-12-14T05:03:12Z" },
+                            { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-07T10:03:12Z" }
+                        ]
+                    }
+                ]
+            }),
+        );
+        assert!(gemini_out.contains("Weekly — Gemini"), "{gemini_out}");
+        assert!(gemini_out.contains("Session (5h)"), "{gemini_out}");
+        assert!(gemini_out.contains("25%"), "{gemini_out}");
         assert!(provider_order("kimi") < provider_order("gemini"));
     }
 
@@ -1348,6 +1392,39 @@ mod tests {
 
         assert_eq!(
             status(resets + std::time::Duration::from_secs(1))["available"],
+            true
+        );
+        // A fresher clean usage snapshot showing remaining capacity supersedes
+        // the stale saved cordon (e.g. when provider quota resets early).
+        let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let fresh = Snapshot {
+            source: "antigravity-usage".to_string(),
+            account: "acct".to_string(),
+            access_generation: None,
+            fetched_at: now_secs + 60,
+            attempted_at: now_secs + 60,
+            consecutive_failures: 0,
+            last_error: None,
+            payload: Some(json!({
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "2026-12-14T05:03:12Z" },
+                        { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.99, "reset_time": "2026-12-07T10:03:12Z" }
+                    ]
+                }]
+            })),
+        };
+        let mut metered_agent = agent.clone();
+        metered_agent.usage_source = Some(crate::config::UsageSourceConfig::AntigravityUsage);
+        assert_eq!(
+            routing_status(
+                &metered_agent,
+                Some(&fresh),
+                &AuthAvailability::Authenticated,
+                true,
+                now,
+            )["available"],
             true
         );
         // Another sign-in in the same directory is another account's quota.

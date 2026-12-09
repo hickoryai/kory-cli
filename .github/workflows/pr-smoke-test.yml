@@ -18,10 +18,17 @@ name: Live Provider Tests
 jobs:
   check-fork:
     runs-on: ubuntu-latest
-    # Skip entire workflow for fork PRs and dependabot PRs (they don't have access to secrets)
-    if: github.actor != 'dependabot[bot]' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Kory's standard CI already runs credential-free CLI routing, planner handoff,
+    # and compaction tests via cargo test. These legacy live checks need credentials
+    # and still select providers directly, so run them only on demand in this fork.
+    # Upstream keeps its automatic runs for trusted PRs and pushes.
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.repository != 'hickoryai/kory-cli' &&
+        (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)))
     steps:
-      - run: echo "Not a fork PR - proceeding with smoke tests"
+      - run: echo "Proceeding with live provider tests"
 
   changes:
     runs-on: ubuntu-latest
@@ -121,8 +128,8 @@ jobs:
           SKIP_BUILD: 1
           SKIP_PROVIDERS: ${{ vars.SKIP_PROVIDERS || '' }}
         run: |
-          mkdir -p $HOME/.local/share/goose/sessions
-          mkdir -p $HOME/.config/goose
+          mkdir -p "$HOME/.local/share/goose/sessions"
+          mkdir -p "$HOME/.config/goose"
           source ../../bin/activate-hermit && pnpm run test:integration:providers
         working-directory: ui/desktop
 
@@ -199,8 +206,8 @@ jobs:
           SKIP_BUILD: 1
           SKIP_PROVIDERS: ${{ vars.SKIP_PROVIDERS || '' }}
         run: |
-          mkdir -p $HOME/.local/share/goose/sessions
-          mkdir -p $HOME/.config/goose
+          mkdir -p "$HOME/.local/share/goose/sessions"
+          mkdir -p "$HOME/.config/goose"
           source ../../bin/activate-hermit && pnpm run test:integration:providers-code-exec
         working-directory: ui/desktop
 
@@ -240,6 +247,6 @@ jobs:
           GOOSE_DISABLE_KEYRING: 1
           SKIP_BUILD: 1
         run: |
-          mkdir -p $HOME/.local/share/goose/sessions
-          mkdir -p $HOME/.config/goose
+          mkdir -p "$HOME/.local/share/goose/sessions"
+          mkdir -p "$HOME/.config/goose"
           bash scripts/test_compaction.sh

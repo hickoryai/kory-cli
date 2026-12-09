@@ -877,23 +877,16 @@ impl Store {
     /// across every router process, and waiters re-read the result.
     pub async fn lock(&self) -> Result<crate::local_state::HeldLocks, String> {
         self.ensure_dir()?;
+        let mut files: Vec<_> = crate::local_state::lock_files("mcp", &self.dir, "oauth.lock")?
+            .into_iter()
+            .map(|(_, file)| file)
+            .collect();
         let local = crate::local_state::directory("mcp", &self.dir)?;
         crate::local_state::private_dir(&local)?;
         for name in [FLOW, HEALTH] {
             // Best effort: the files are hints, and a move retries next lock.
             let _ = crate::local_state::move_file(&self.dir.join(name), &local.join(name));
         }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(local.join("oauth.lock"))
-            .map_err(|_| "MCP credential lock unavailable")?;
-        let mut files = vec![file];
         // Older routers refresh these tokens under the in-place lock.
         if let Some(legacy) = crate::local_state::legacy_lock(&self.dir.join(".lock"), false)? {
             files.push(legacy);

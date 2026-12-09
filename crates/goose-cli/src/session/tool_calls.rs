@@ -286,6 +286,7 @@ fn collect_groups_page(
         let body = std::mem::take(thought);
         let id = thought_hash_id(&body);
         let items = vec![GroupItem {
+            description: None,
             id: id.clone(),
             detail: body.clone(),
             status: CallStatus::Done,
@@ -293,7 +294,7 @@ fn collect_groups_page(
         out.push(ToolCall {
             id: id.clone(),
             name: "thinking".to_string(),
-            summary: plain_group_summary(GroupKind::Thinking, &items, None),
+            summary: plain_group_summary(GroupKind::Thinking, &items),
             kind: Some("thinking".to_string()),
             arguments: None,
             output: vec![body],
@@ -331,6 +332,7 @@ fn collect_groups_page(
             match_ids.push(format!("reply-prefix-{full_prefix}"));
         }
         let items = vec![GroupItem {
+            description: None,
             id: id.clone(),
             detail: body.clone(),
             status: CallStatus::Done,
@@ -338,7 +340,7 @@ fn collect_groups_page(
         out.push(ToolCall {
             id,
             name: "assistant".to_string(),
-            summary: plain_group_summary(GroupKind::Reply, &items, None),
+            summary: plain_group_summary(GroupKind::Reply, &items),
             kind: Some("reply".to_string()),
             arguments: None,
             output: vec![body.trim().to_string()],
@@ -360,7 +362,7 @@ fn collect_groups_page(
             return;
         }
         let status = aggregate_status(&items);
-        let summary = plain_group_summary(gkind, &items, None);
+        let summary = plain_group_summary(gkind, &items);
         if children.len() == 1 {
             let mut single = children.remove(0);
             single.group_kind = Some(gkind);
@@ -436,6 +438,9 @@ fn collect_groups_page(
                         &tc.summary,
                     );
                     let item = GroupItem {
+                        description: (gkind == GroupKind::Command)
+                            .then(|| history_groups::call_description(tc.arguments.as_ref()))
+                            .flatten(),
                         id: tc.id.clone(),
                         detail,
                         status: tc.status,
@@ -478,6 +483,7 @@ fn collect_groups_page(
                                 let id = router_notices::notice_id(&notice);
                                 if let Some(ext) = router_notices::external_message(&notice) {
                                     let items = vec![GroupItem {
+                                        description: None,
                                         id: ext.sender.clone(),
                                         detail: ext.body.clone(),
                                         status: CallStatus::Done,
@@ -489,7 +495,6 @@ fn collect_groups_page(
                                         summary: plain_group_summary(
                                             GroupKind::ExternalMessage,
                                             &items,
-                                            None,
                                         ),
                                         kind: Some("external message".to_string()),
                                         arguments: None,
@@ -504,6 +509,7 @@ fn collect_groups_page(
                                 } else {
                                     let summary_text = router_notices::summary(&notice);
                                     let items = vec![GroupItem {
+                                        description: None,
                                         id: id.clone(),
                                         detail: summary_text,
                                         status: CallStatus::Done,
@@ -511,11 +517,7 @@ fn collect_groups_page(
                                     groups.push(ToolCall {
                                         id,
                                         name: "kory".to_string(),
-                                        summary: plain_group_summary(
-                                            GroupKind::Route,
-                                            &items,
-                                            None,
-                                        ),
+                                        summary: plain_group_summary(GroupKind::Route, &items),
                                         kind: Some("router notice".to_string()),
                                         arguments: None,
                                         output: vec![notice],
@@ -552,7 +554,25 @@ fn collect_groups_page(
 
 use std::collections::HashMap;
 
+/// An ACP agent's call takes the input the agent settled on after announcing it.
+fn settle_arguments(call: &mut ToolCall, response: &ToolResponse) {
+    let Some(arguments) = response
+        .metadata
+        .as_ref()
+        .and_then(super::output::settled_arguments)
+    else {
+        return;
+    };
+    let params =
+        rmcp::model::CallToolRequestParams::new(call.name.clone()).with_arguments(arguments);
+    if let Some(summary) = tool_call_summary(&params, false) {
+        call.summary = summary;
+    }
+    call.arguments = params.arguments;
+}
+
 fn apply_response_to_call(call: &mut ToolCall, response: &ToolResponse) {
+    settle_arguments(call, response);
     match &response.tool_result {
         Ok(result) => {
             call.output = result
@@ -581,6 +601,7 @@ fn answer(calls: &mut [ToolCall], response: &ToolResponse) -> bool {
     let Some(call) = calls.iter_mut().rev().find(|call| call.id == response.id) else {
         return false;
     };
+    settle_arguments(call, response);
     match &response.tool_result {
         Ok(result) => {
             call.output = result
@@ -1038,7 +1059,7 @@ mod tests {
             summaries,
             [
                 "Terminal",
-                "kory · Feature → opus",
+                "kory · implementing · Feature → opus",
                 "kory · planning → mcp",
                 "Guardian Review",
             ]
@@ -1059,6 +1080,36 @@ mod tests {
         assert!(has_tool_calls(&[
             Message::assistant().with_text(format!("> {DELEGATE}\n"))
         ]));
+    }
+
+    #[test]
+    fn a_response_carrying_the_final_input_names_the_listed_call() {
+        let mut details = serde_json::Map::new();
+        details.insert(
+            goose::conversation::message::TOOL_RESPONSE_RAW_INPUT_KEY.to_string(),
+            serde_json::json!({"action": "status", "work_id": "DEV-SPEEDUP"}),
+        );
+        let mut response = Message::user();
+        response.add_tool_response_with_metadata(
+            "b",
+            Ok(CallToolResult::success(vec![Content::text("ok")])),
+            Some(&details),
+        );
+        let calls = collect(&[
+            Message::assistant().with_tool_request(
+                "b",
+                Ok(call("mcp.router-delegate.planner_workflow", Value::Null)),
+            ),
+            response,
+        ]);
+        assert_eq!(
+            calls[0].summary,
+            "kory · planning: checking status of DEV-SPEEDUP → mcp"
+        );
+        assert_eq!(
+            calls[0].arguments.as_ref().and_then(|a| a.get("work_id")),
+            Some(&serde_json::json!("DEV-SPEEDUP"))
+        );
     }
 
     #[test]

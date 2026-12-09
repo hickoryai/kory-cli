@@ -93,7 +93,7 @@ pub fn spawn_usage_poller(shared: &Arc<Shared>) -> Option<tokio::task::JoinHandl
 /// availability sets and install them on `shared.headroom`. Shared by the
 /// periodic poller tick and the turn-end refresh ([`refresh_after_turn`]).
 pub async fn refresh_and_install(shared: &Arc<Shared>) {
-    let (cordons, availability, observed_agents) = poll_all(shared).await;
+    let (cordons, availability, observed_agents, fresh_capacity_agents) = poll_all(shared).await;
     for agent in shared
         .agent_configs()
         .iter()
@@ -105,6 +105,14 @@ pub async fn refresh_and_install(shared: &Arc<Shared>) {
     let n = {
         let mut headroom = shared.headroom.lock().unwrap();
         headroom.reconcile_usage_cordons(cordons, &observed_agents);
+        for (agent_name, observed_at) in &fresh_capacity_agents {
+            if headroom.clear_cordon_if_older_than(agent_name, *observed_at) {
+                tracing::info!(
+                    agent = %agent_name,
+                    "lifted stale reactive cordon after fresh usage showed capacity"
+                );
+            }
+        }
         headroom.set_polled_availability(availability);
         headroom.active_usage_cordons().len()
     };
@@ -148,10 +156,12 @@ async fn poll_all(
     HashMap<CandidateId, UsageCordon>,
     HashMap<CandidateId, SeatAvailability>,
     HashSet<String>,
+    HashMap<String, SystemTime>,
 ) {
     let mut out: HashMap<CandidateId, UsageCordon> = HashMap::new();
     let mut avail: HashMap<CandidateId, SeatAvailability> = HashMap::new();
     let mut observed_agents = HashSet::new();
+    let mut fresh_capacity_agents: HashMap<String, SystemTime> = HashMap::new();
     for agent in &shared.agent_configs() {
         if agent.account_disabled || shared.account_login.lock().unwrap().contains(&agent.name) {
             continue;
@@ -177,7 +187,7 @@ async fn poll_all(
                     .llm_cost_since(&agent.name, models, since_epoch),
             )
         };
-        let (cordons, availability) = match source {
+        let (fresh_success, cordons, availability) = match source {
             UsageSourceConfig::AnthropicOauth => {
                 let cached = crate::usage_cache::cached_anthropic_usage_for_agent(
                     shared.cfg.cordon.min_refresh_secs,
@@ -188,6 +198,7 @@ async fn poll_all(
                     crate::usage_cache::CachedUsage::Success(payload) => {
                         crate::auth::note_authenticated_from_usage(&shared.auth, &agent.name);
                         (
+                            true,
                             anthropic_cordons_with_reserve(
                                 &payload,
                                 &candidates,
@@ -213,6 +224,7 @@ async fn poll_all(
                             &access_generation,
                         );
                         (
+                            true,
                             anthropic_cordons_with_reserve(
                                 &payload,
                                 &candidates,
@@ -242,6 +254,7 @@ async fn poll_all(
                             continue;
                         };
                         (
+                            false,
                             anthropic_cordons_with_reserve(
                                 &payload,
                                 &candidates,
@@ -264,10 +277,10 @@ async fn poll_all(
                     Some(agent),
                 )
                 .await;
-                let mut snapshots = match cached {
+                let (fresh_success, mut snapshots) = match cached {
                     crate::usage_cache::CachedUsage::Success(payload) => {
                         crate::auth::note_authenticated_from_usage(&shared.auth, &agent.name);
-                        codex_pools_from_payload(&payload)
+                        (true, codex_pools_from_payload(&payload))
                     }
                     crate::usage_cache::CachedUsage::SuccessWithGeneration {
                         payload,
@@ -279,12 +292,15 @@ async fn poll_all(
                             &agent.name,
                             &access_generation,
                         );
-                        codex_pools_from_payload(&payload)
+                        (true, codex_pools_from_payload(&payload))
                     }
-                    crate::usage_cache::CachedUsage::Unknown(payload) => payload
-                        .as_ref()
-                        .map(codex_pools_from_payload)
-                        .unwrap_or_default(),
+                    crate::usage_cache::CachedUsage::Unknown(payload) => (
+                        false,
+                        payload
+                            .as_ref()
+                            .map(codex_pools_from_payload)
+                            .unwrap_or_default(),
+                    ),
                 };
                 // The passive rollout fallback carries quota data but is not
                 // fresh authentication evidence.
@@ -296,6 +312,7 @@ async fn poll_all(
                     continue;
                 }
                 (
+                    fresh_success,
                     codex_cordons_with_reserve(
                         &snapshots,
                         &candidates,
@@ -310,8 +327,69 @@ async fn poll_all(
                     ),
                 )
             }
+            UsageSourceConfig::AntigravityUsage => {
+                let cached = crate::usage_cache::cached_gemini_usage_for_agent(
+                    shared.cfg.cordon.min_refresh_secs,
+                    Some(agent),
+                )
+                .await;
+                let (fresh_success, payload) = match cached {
+                    crate::usage_cache::CachedUsage::Success(payload) => {
+                        crate::auth::note_authenticated_from_usage(&shared.auth, &agent.name);
+                        (true, payload)
+                    }
+                    crate::usage_cache::CachedUsage::SuccessWithGeneration {
+                        payload,
+                        access_generation,
+                    } => {
+                        crate::credentials::observe_success(agent, &access_generation).await;
+                        crate::auth::note_authenticated_from_usage_with_generation(
+                            &shared.auth,
+                            &agent.name,
+                            &access_generation,
+                        );
+                        (true, payload)
+                    }
+                    crate::usage_cache::CachedUsage::Unknown(Some(payload)) => (false, payload),
+                    crate::usage_cache::CachedUsage::Unknown(None) => {
+                        tracing::debug!(agent = %agent.name, "no Gemini usage snapshot; failing open");
+                        continue;
+                    }
+                };
+                (
+                    fresh_success,
+                    gemini_cordons_with_reserve(
+                        &payload,
+                        &candidates,
+                        &agent.reserve_capacity,
+                        SystemTime::now(),
+                    ),
+                    gemini_availability_with_spend(
+                        &payload,
+                        &candidates,
+                        Some(&spend_lookup),
+                        SystemTime::now(),
+                    ),
+                )
+            }
         };
-        crate::window_capacity::record(agent, &spend_lookup, SystemTime::now());
+        let now = SystemTime::now();
+        crate::window_capacity::record(agent, &spend_lookup, now);
+        if fresh_success
+            && candidates.iter().any(|(id, _)| !cordons.contains_key(id))
+            && let Some(snap) = crate::usage_cache::read_agent_snapshot(agent)
+            && snap.fetched_at > 0
+        {
+            if let Some(saved) = crate::usage_cache::saved_cordon(agent, now)
+                && snap.fetched_at > saved.recorded_at
+            {
+                crate::usage_cache::clear_cordon(agent);
+            }
+            fresh_capacity_agents.insert(
+                agent.name.clone(),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(snap.fetched_at),
+            );
+        }
         if !cordons.is_empty() {
             tracing::info!(
                 agent = %agent.name,
@@ -323,7 +401,7 @@ async fn poll_all(
         out.extend(cordons);
         avail.extend(availability);
     }
-    (out, avail, observed_agents)
+    (out, avail, observed_agents, fresh_capacity_agents)
 }
 
 /// `(candidate id, display name)` for every candidate of `agent`.
@@ -1666,6 +1744,350 @@ pub fn codex_cordons_with_reserve(
     out
 }
 
+/// One normalized Gemini quota window from `agy usage --json`.
+#[derive(Debug, Clone)]
+pub(crate) struct GeminiBucket {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub weekly: bool,
+    pub window_minutes: u64,
+    pub used_percent: f64,
+    pub reset_time: Option<String>,
+    pub resets_at: Option<SystemTime>,
+}
+
+/// Account fingerprint for an Antigravity / Gemini account directory: sha256
+/// of `token.refresh_token` (stable across access-token renewals), else
+/// `email`, else `token.access_token`, else the raw token file.
+pub(crate) fn gemini_account_fingerprint(
+    agent: Option<&crate::config::AgentConfig>,
+) -> Option<String> {
+    let dir = provider_config_dir(agent, "ANTIGRAVITY_GEMINI_DIR", ".gemini")?;
+    let raw = std::fs::read_to_string(dir.join("antigravity-cli/antigravity-oauth-token")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let pick = |path: &str| -> Option<String> {
+        v.pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let key = pick("/token/refresh_token")
+        .or_else(|| pick("/email"))
+        .or_else(|| pick("/token/access_token"))
+        .unwrap_or(raw);
+    Some(crate::usage_cache::fingerprint(&key))
+}
+
+/// Live Antigravity / Gemini usage via `agy usage --json` against an isolated
+/// temporary `HOME` whose `.gemini` points to the account's Antigravity
+/// runtime directory. Returns the `command.data` object (`{groups, ...}`).
+pub(crate) async fn fetch_gemini_usage(
+    agent: Option<&crate::config::AgentConfig>,
+) -> Result<Value, String> {
+    tokio::time::timeout(Duration::from_secs(20), agy_usage_command(agent))
+        .await
+        .map_err(|_| "agy usage timed out".to_string())?
+}
+
+async fn agy_usage_command(agent: Option<&crate::config::AgentConfig>) -> Result<Value, String> {
+    let binary = agent
+        .map(|a| a.command.command.as_str())
+        .filter(|cmd| {
+            std::path::Path::new(cmd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                == Some("agy")
+        })
+        .unwrap_or("agy");
+    let mut command = tokio::process::Command::new(binary);
+    for key in crate::accounts::AUTH_ENV {
+        command.env_remove(key);
+    }
+    if let Some(agent) = agent {
+        command.envs(agent.command.env.iter().map(|v| (&v.name, &v.value)));
+    }
+    let mut isolated_env = Vec::new();
+    let _credential = match agent {
+        Some(agent) => crate::credentials::runtime(agent, &mut isolated_env).await?,
+        None => None,
+    };
+    command.envs(isolated_env.iter().map(|(k, v)| (k, v)));
+    command.env(
+        crate::credentials::AGY_NO_UPDATE.0,
+        crate::credentials::AGY_NO_UPDATE.1,
+    );
+    let gemini_dir = isolated_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "ANTIGRAVITY_GEMINI_DIR")
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(|| provider_config_dir(agent, "ANTIGRAVITY_GEMINI_DIR", ".gemini"));
+    let real_home = agent
+        .and_then(|a| a.env_var("HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let _temp_home = prepare_agy_usage_home(gemini_dir.as_deref(), real_home.as_deref())?;
+    if let Some(ref home) = _temp_home {
+        command.env("HOME", home.path());
+    }
+    let output = command
+        .args(["usage", "--json"])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("cannot spawn agy usage: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("agy usage exited with {}", output.status)
+        } else {
+            format!("agy usage failed: {msg}")
+        });
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid agy usage JSON: {e}"))?;
+    if let Some(status) = parsed.get("status").and_then(Value::as_str)
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        return Err(format!("agy usage returned status {status}"));
+    }
+    let data = parsed.pointer("/command/data").cloned().unwrap_or(parsed);
+    if data.get("groups").and_then(Value::as_array).is_none() {
+        return Err("agy usage JSON missing groups".to_string());
+    }
+    Ok(data)
+}
+
+/// Only create a temporary `HOME` for `agy usage --json` when `gemini_dir`
+/// differs from the user's real `$HOME/.gemini`. On macOS, also symlink
+/// `~/Library/Keychains` so it remains accessible to `/usr/bin/security`
+/// during usage polling.
+fn prepare_agy_usage_home(
+    gemini_dir: Option<&std::path::Path>,
+    real_home: Option<&std::path::Path>,
+) -> Result<Option<tempfile::TempDir>, String> {
+    let Some(dir) = gemini_dir else {
+        return Ok(None);
+    };
+    if let Some(real_home) = real_home
+        && same_path(dir, &real_home.join(".gemini"))
+    {
+        return Ok(None);
+    }
+    let home = tempfile::tempdir()
+        .map_err(|e| format!("cannot create temporary home for agy usage: {e}"))?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir, home.path().join(".gemini"))
+            .map_err(|e| format!("cannot link .gemini for agy usage: {e}"))?;
+        #[cfg(target_os = "macos")]
+        if let Some(real_home) = real_home {
+            let keychains = real_home.join("Library").join("Keychains");
+            if keychains.exists() {
+                let library = home.path().join("Library");
+                std::fs::create_dir(&library)
+                    .map_err(|e| format!("cannot create Library for agy usage: {e}"))?;
+                std::os::unix::fs::symlink(&keychains, library.join("Keychains"))
+                    .map_err(|e| format!("cannot link Library/Keychains for agy usage: {e}"))?;
+            }
+        }
+    }
+    Ok(Some(home))
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Extract the Gemini model quota buckets from an `agy usage --json` payload
+/// (ignoring third-party model groups such as Claude/GPT).
+pub(crate) fn gemini_buckets(payload: &Value) -> Vec<GeminiBucket> {
+    let Some(groups) = payload
+        .get("groups")
+        .or_else(|| payload.pointer("/command/data/groups"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in groups {
+        let group_name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        let is_gemini_group = group_name.contains("gemini")
+            || buckets.iter().any(|b| {
+                b.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.to_ascii_lowercase().starts_with("gemini"))
+            });
+        if !is_gemini_group {
+            continue;
+        }
+        for bucket in buckets {
+            let Some(remaining) = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .filter(|r| r.is_finite())
+            else {
+                continue;
+            };
+            let window = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bucket_id = bucket
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (weekly, id, label, window_minutes) =
+                if window == "weekly" || bucket_id.contains("weekly") {
+                    (true, "weekly", "Weekly — Gemini", 10080)
+                } else if window == "5h" || bucket_id.contains("5h") {
+                    (false, "session", "Session (5h)", 300)
+                } else {
+                    continue;
+                };
+            let used_percent = ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0);
+            let raw_reset = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let parsed_reset = raw_reset
+                .and_then(crate::limits::parse_reset_timestamp)
+                .filter(|ts| {
+                    ts.duration_since(SystemTime::UNIX_EPOCH)
+                        .is_ok_and(|d| d.as_secs() > 0)
+                });
+            let reset_time = parsed_reset.and(raw_reset.map(str::to_string));
+            out.push(GeminiBucket {
+                id,
+                label,
+                weekly,
+                window_minutes,
+                used_percent,
+                reset_time,
+                resets_at: parsed_reset,
+            });
+        }
+    }
+    out
+}
+
+pub fn gemini_cordons(
+    payload: &Value,
+    candidates: &[(CandidateId, String)],
+    now: SystemTime,
+) -> HashMap<CandidateId, UsageCordon> {
+    gemini_cordons_with_reserve(
+        payload,
+        candidates,
+        &crate::config::ReserveCapacityConfig::default(),
+        now,
+    )
+}
+
+pub fn gemini_cordons_with_reserve(
+    payload: &Value,
+    candidates: &[(CandidateId, String)],
+    reserve: &crate::config::ReserveCapacityConfig,
+    now: SystemTime,
+) -> HashMap<CandidateId, UsageCordon> {
+    let mut out: HashMap<CandidateId, UsageCordon> = HashMap::new();
+    for bucket in gemini_buckets(payload) {
+        let reserved = if bucket.weekly {
+            reserve.weekly
+        } else {
+            reserve.session
+        };
+        if bucket.used_percent < 100.0 - reserved {
+            continue;
+        }
+        let Some(resets_at) = reserve_reset(bucket.resets_at, reserved, now) else {
+            continue;
+        };
+        let mut reason = if bucket.weekly {
+            "Gemini weekly usage limit reached".to_string()
+        } else {
+            "Gemini 5-hour usage limit reached".to_string()
+        };
+        if reserved > 0.0 {
+            reason.push_str(&format!(" ({reserved}% capacity reserved)"));
+        }
+        if bucket.resets_at.is_none() {
+            reason.push_str("; provider reset unknown, temporary cordon");
+        }
+        let soft = reserved > 0.0 && bucket.used_percent < 100.0;
+        let rfc = epoch_to_rfc3339(
+            resets_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        );
+        for (id, _) in candidates {
+            upsert_latest(&mut out, id, &reason, resets_at, &rfc, soft);
+        }
+    }
+    out
+}
+
+pub fn gemini_availability(
+    payload: &Value,
+    candidates: &[(CandidateId, String)],
+    now: SystemTime,
+) -> HashMap<CandidateId, SeatAvailability> {
+    gemini_availability_with_spend(payload, candidates, None, now)
+}
+
+pub fn gemini_availability_with_spend(
+    payload: &Value,
+    candidates: &[(CandidateId, String)],
+    spend: Option<&SpendLookup>,
+    now: SystemTime,
+) -> HashMap<CandidateId, SeatAvailability> {
+    let mut windows = Vec::new();
+    for bucket in gemini_buckets(payload) {
+        if let Some(resets_at) = bucket.resets_at
+            && resets_at <= now
+        {
+            continue;
+        }
+        let remaining_dollars = bucket.resets_at.and_then(|resets_at| {
+            estimate_plan_window_dollars(
+                spend,
+                candidates,
+                None,
+                resets_at,
+                Duration::from_secs(bucket.window_minutes * 60),
+                bucket.used_percent,
+            )
+        });
+        windows.push(AvailWindow {
+            percent: bucket.used_percent,
+            scope: None,
+            saturated: bucket.used_percent >= 100.0,
+            remaining_dollars,
+        });
+    }
+    availability_from_windows(&windows, false, None, None, candidates, "poll")
+}
+
 /// True when the snapshot's overage pool can actually absorb usage past the
 /// plan window. A reached spend control is a per-member hard block that no
 /// pool covers. On team plans the per-member spend limit (`individual_limit`)
@@ -2943,5 +3365,101 @@ agents:
             (codex_sol.seat_budget(SCALE) - 0.45).abs() < 1e-9,
             "codex: {codex_sol:?}"
         );
+    }
+
+    #[test]
+    fn gemini_usage_parses_buckets_cordons_and_availability() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_620_000);
+        let reset = epoch_to_rfc3339(1_796_620_000 + 3600);
+        let cands = vec![
+            (
+                CandidateId::new("antigravity@1", "gemini-4-neon"),
+                "Gemini 4 Neon".to_string(),
+            ),
+            (
+                CandidateId::new("antigravity@1", "gemini-4-hydrogen"),
+                "Gemini 4 Hydrogen".to_string(),
+            ),
+        ];
+        // Healthy Gemini buckets with an exhausted 3p group (which must be ignored).
+        let healthy = json!({
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.998, "reset_time": reset },
+                        { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.92, "reset_time": reset }
+                    ]
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        { "id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "1970-01-01T00:00:00Z" }
+                    ]
+                }
+            ]
+        });
+        assert!(gemini_cordons(&healthy, &cands, now).is_empty());
+        let avail = gemini_availability(&healthy, &cands, now);
+        let neon = &avail[&cands[0].0];
+        assert!((neon.plan_headroom - 0.92).abs() < 1e-6, "{neon:?}");
+
+        // Exhausted Gemini weekly bucket cordons all candidates until reset.
+        let exhausted = json!({
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [
+                    { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": reset },
+                    { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.5, "reset_time": reset }
+                ]
+            }]
+        });
+        let cordons = gemini_cordons(&exhausted, &cands, now);
+        assert_eq!(cordons.len(), 2);
+        assert!(cordons[&cands[0].0].reason.contains("weekly"));
+        assert!(!cordons[&cands[0].0].soft);
+    }
+
+    #[test]
+    fn agy_usage_home_keeps_default_and_limits_isolated_links() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let default_gemini = fake_home.path().join(".gemini");
+        std::fs::create_dir_all(&default_gemini).unwrap();
+        #[cfg(target_os = "macos")]
+        let keychains = {
+            let library = fake_home.path().join("Library");
+            let keychains = library.join("Keychains");
+            std::fs::create_dir_all(&keychains).unwrap();
+            std::fs::write(library.join("Cookies"), "").unwrap();
+            keychains
+        };
+
+        // Default ~/.gemini keeps the real HOME (no temp HOME created).
+        assert!(
+            prepare_agy_usage_home(Some(&default_gemini), Some(fake_home.path()))
+                .unwrap()
+                .is_none()
+        );
+
+        // Isolated account gets its own temporary HOME.
+        let isolated = tempfile::tempdir().unwrap();
+        let temp_home = prepare_agy_usage_home(Some(isolated.path()), Some(fake_home.path()))
+            .unwrap()
+            .expect("isolated gemini_dir should create a temp HOME");
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(temp_home.path().join(".gemini")).unwrap(),
+            isolated.path()
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let library = temp_home.path().join("Library");
+            assert!(std::fs::symlink_metadata(&library).unwrap().is_dir());
+            assert_eq!(
+                std::fs::read_link(library.join("Keychains")).unwrap(),
+                keychains
+            );
+            assert!(!library.join("Cookies").exists());
+        }
     }
 }

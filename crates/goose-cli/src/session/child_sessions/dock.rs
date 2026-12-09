@@ -1359,7 +1359,7 @@ pub fn context_bar(used: usize, limit: usize) -> String {
     )
 }
 
-fn tokens(n: usize) -> String {
+pub(super) fn tokens(n: usize) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {

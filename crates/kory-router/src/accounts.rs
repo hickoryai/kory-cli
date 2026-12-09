@@ -84,6 +84,7 @@ pub fn provider(agent: &AgentConfig) -> Option<&'static str> {
     match agent.usage_source {
         Some(UsageSourceConfig::AnthropicOauth) => Some("claude"),
         Some(UsageSourceConfig::CodexRollout) => Some("codex"),
+        Some(UsageSourceConfig::AntigravityUsage) => Some("gemini"),
         _ => PROVIDERS
             .into_iter()
             .find(|p| {
@@ -2204,22 +2205,11 @@ impl ConfigLock {
     }
 
     fn acquire_one(path: PathBuf, locks: &mut Vec<std::fs::File>) -> Result<(), String> {
-        let dir = crate::local_state::directory("config-locks", &path)?;
-        crate::local_state::private_dir(&dir)?;
-        let local = dir.join("write.lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&local).map_err(|e| e.to_string())?;
+        let local = crate::local_state::lock_files("config-locks", &path, "write.lock")?;
         // Older routers still write this configuration under the in-place lock.
         let legacy_path = path.with_extension("accounts.lock");
         let legacy = crate::local_state::legacy_lock(&legacy_path, false)?;
-        for (file, held) in std::iter::once((file, &local)).chain(legacy.map(|f| (f, &legacy_path)))
-        {
+        for (held, file) in local.into_iter().chain(legacy.map(|f| (legacy_path, f))) {
             file.try_lock().map_err(|e| {
                 format!(
                     "Account configuration is locked at {}. Retry after the other write finishes: {e}",

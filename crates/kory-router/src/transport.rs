@@ -338,12 +338,13 @@ impl Drop for DownstreamPidGuard {
             // Account re-login cancels this connection. Retire its children
             // before a new credential writer can start in the same directory.
             #[cfg(unix)]
-            if group_still_ours(pid, self.birth) {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+            if group_still_ours(pid, self.birth)
+                && let Ok(pgid) = libc::pid_t::try_from(pid)
+                && pgid > 0
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
             }
             downstream_pids().lock().unwrap().remove(&pid);
             if let Some(instance) = &self.instance {
