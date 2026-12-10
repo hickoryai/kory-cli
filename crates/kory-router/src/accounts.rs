@@ -783,11 +783,14 @@ fn text(prompt: &[ContentBlock]) -> Option<String> {
     Some(typed.trim().to_string())
 }
 
+/// The opening of goose's history memo: the prior conversation, replayed as its
+/// own block ahead of what was typed when a new provider session starts.
+pub(crate) const GOOSE_HISTORY_MEMO: &str =
+    "Conversation context from goose before this ACP provider session was created:";
+
 pub(crate) fn without_turn_context(text: &str) -> String {
     // goose's history memo, sent as its own block ahead of what was typed.
-    if text.starts_with(
-        "Conversation context from goose before this ACP provider session was created:",
-    ) {
+    if text.starts_with(GOOSE_HISTORY_MEMO) {
         return String::new();
     }
     const OPEN: &str = "<turn-context>";

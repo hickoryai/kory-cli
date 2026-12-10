@@ -455,6 +455,12 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
     // and the `/implement`-turn restriction. Everything else waits for tools.
     let interrupt =
         queued.is_some_and(|input| crate::external_message::interrupt_of(&input.request));
+    // `[router: switch=…]` takes effect only when a prompt starts a turn. Never
+    // steer it into the running one (it reached the current model as text and the
+    // parent stayed put, 2026-12-10); `--interrupt` ends that turn instead.
+    let switches = queued.is_some_and(|input| {
+        crate::session::requests_model_switch(&crate::external_message::message_of(&input.request))
+    });
     if !interrupt && crate::planner_watchdog::tools_in_flight(shared, sid) {
         observe_delivery(shared, sid, "tools-in-flight", None);
         return;
@@ -520,7 +526,9 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
         // Agent-origin corrections redirect the parent, not its already-owned
         // proof or install. A parked parent can read them immediately through
         // the same terminal-preserving boundary as an ordinary wake.
-        let injected = if crate::planner_preempt::wake_background(
+        let injected = if switches {
+            false
+        } else if crate::planner_preempt::wake_background(
             &shared,
             &sid,
             &blocks,

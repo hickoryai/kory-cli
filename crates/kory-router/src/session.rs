@@ -4157,6 +4157,17 @@ fn names_pinned_model(pin: &CandidateId, candidate: &CandidateId) -> bool {
     pin.model == candidate.model && base(&pin.agent) == base(&candidate.agent)
 }
 
+/// Whether a message asks to move a live session to another model with
+/// `[router: switch=…]`. That applies only when a prompt starts a turn, so
+/// such a message must not be steered into a running turn, where it would
+/// reach the current model as text and change nothing.
+pub(crate) fn requests_model_switch(text: &str) -> bool {
+    matches!(
+        parse_prompt_directives(&[ContentBlock::from(text.to_string())]),
+        Ok(Some((directives, _))) if directives.switch.is_some()
+    )
+}
+
 /// Parse (and strip) every active routing directive in the prompt. Several tags
 /// (`[router: candidate=…] [router: effort=…]`) merge as if they were one
 /// comma-separated tag: a later key overrides an earlier one, and `exclude`
@@ -4205,6 +4216,11 @@ fn find_prompt_directive(prompt: &[ContentBlock]) -> Option<(usize, String, usiz
         let ContentBlock::Text(text) = block else {
             continue;
         };
+        // goose's replay of the prior conversation is framed history: a tag
+        // quoted there was already applied (or ignored) when it was sent.
+        if text.text.starts_with(crate::accounts::GOOSE_HISTORY_MEMO) {
+            continue;
+        }
         let bytes = text.text.as_bytes();
         let mut pos = 0;
         let mut line_start = 0;
@@ -9476,7 +9492,18 @@ pub(crate) fn detect_skill_route<'a>(
     if cfg.skill_routing.is_empty() {
         return None;
     }
-    let text = strip_code_spans(&prompt_display_text(prompt)).to_lowercase();
+    // Only what was sent now invokes a skill. goose's replay of the prior
+    // conversation carries old tool calls and outputs: a replayed tool summary
+    // ("search … in smokescreen and plans") switched a coordinator off its
+    // model as if the operator had invoked the skill (2026-12-10).
+    let sent: Vec<String> = prompt
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(t) => Some(crate::accounts::without_turn_context(&t.text)),
+            _ => None,
+        })
+        .collect();
+    let text = strip_code_spans(&sent.join("\n")).to_lowercase();
     cfg.skill_routing
         .iter()
         .find(|r| prompt_mentions_skill(&text, &r.pattern))
@@ -14762,6 +14789,61 @@ agents:
             detect_skill_route(&cfg, &mention).is_none(),
             "a backticked skill mention must not trigger skill routing"
         );
+
+        // goose replays the prior conversation as its own block when a new
+        // provider session starts. Its old tool summaries name the skill as a
+        // plain word; that history is not an invocation.
+        let memo = format!(
+            "{}\n\n[assistant]: tool_request(grep): {{\"toolSummary\":\"search ship-pr in plans\"}}\n\n\
+             Current user request follows.",
+            crate::accounts::GOOSE_HISTORY_MEMO
+        );
+        let replayed = vec![
+            ContentBlock::from(memo.clone()),
+            ContentBlock::from("please keep going with the release".to_string()),
+        ];
+        assert!(
+            detect_skill_route(&cfg, &replayed).is_none(),
+            "a skill word in goose's replayed history must not route the session"
+        );
+        let invoked_after_memo = vec![
+            ContentBlock::from(memo),
+            ContentBlock::from("now run ship-pr".to_string()),
+        ];
+        assert!(detect_skill_route(&cfg, &invoked_after_memo).is_some());
+    }
+
+    #[test]
+    fn replayed_goose_history_carries_no_routing_directive() {
+        let replayed = vec![
+            ContentBlock::from(format!(
+                "{}\n\n[user]: [router: switch=claude/opus] hi",
+                crate::accounts::GOOSE_HISTORY_MEMO
+            )),
+            ContentBlock::from("continue".to_string()),
+        ];
+        assert!(parse_prompt_directives(&replayed).unwrap().is_none());
+        let current = vec![
+            ContentBlock::from(format!(
+                "{}\n\n[user]: hi",
+                crate::accounts::GOOSE_HISTORY_MEMO
+            )),
+            ContentBlock::from("[router: switch=claude/opus] continue".to_string()),
+        ];
+        let (directives, _) = parse_prompt_directives(&current).unwrap().unwrap();
+        assert!(directives.switch.is_some());
+    }
+
+    #[test]
+    fn only_a_switch_directive_holds_input_for_its_own_turn() {
+        assert!(requests_model_switch(
+            "[router: switch=antigravity/gemini-4-neon]\n\nReturn to neon now."
+        ));
+        assert!(!requests_model_switch("[router: effort=high] keep going"));
+        assert!(!requests_model_switch("please switch to neon when convenient"));
+        assert!(!requests_model_switch(
+            "a quoted example: `[router: switch=claude/opus]`"
+        ));
     }
 
     /// `SkillRoute` is `deny_unknown_fields`, so a fleet whose binary predates
