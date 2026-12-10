@@ -1,10 +1,30 @@
 use etcetera::{choose_app_strategy, AppStrategy, AppStrategyArgs};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Paths;
 
+/// Project-local folders, newest first: `.kory` is Kory's own; `.goose` is still read for projects set up before it.
+pub const PROJECT_DIRS: [&str; 2] = [".kory", ".goose"];
+
 impl Paths {
+    /// `<base>/.kory/<sub>`, unless only a legacy `<base>/.goose/<sub>` exists: new content goes to `.kory`, and an
+    /// existing goose project keeps using what it already has.
+    pub fn project_dir(base: &Path, sub: &str) -> PathBuf {
+        let kory = base.join(PROJECT_DIRS[0]).join(sub);
+        let goose = base.join(PROJECT_DIRS[1]).join(sub);
+        if !kory.exists() && goose.exists() {
+            goose
+        } else {
+            kory
+        }
+    }
+
+    /// `<base>/<dir>/<sub>` for every project folder, `.kory` first.
+    pub fn project_dirs(base: &Path, sub: &str) -> Vec<PathBuf> {
+        PROJECT_DIRS.iter().map(|dir| base.join(dir).join(sub)).collect()
+    }
+
     fn get_dir(dir_type: DirType) -> PathBuf {
         if let Some(base) = Self::path_root() {
             match dir_type {
@@ -115,6 +135,21 @@ mod tests {
         assert_eq!(
             Paths::validated_path_root(Some(absolute.clone().into_os_string())),
             Some(absolute)
+        );
+    }
+
+    #[test]
+    fn project_dir_prefers_kory_and_keeps_an_existing_goose_folder() {
+        let project = tempfile::tempdir().unwrap();
+        let base = project.path();
+        assert_eq!(Paths::project_dir(base, "recipes"), base.join(".kory/recipes"));
+        std::fs::create_dir_all(base.join(".goose/recipes")).unwrap();
+        assert_eq!(Paths::project_dir(base, "recipes"), base.join(".goose/recipes"));
+        std::fs::create_dir_all(base.join(".kory/recipes")).unwrap();
+        assert_eq!(Paths::project_dir(base, "recipes"), base.join(".kory/recipes"));
+        assert_eq!(
+            Paths::project_dirs(base, "recipes"),
+            [base.join(".kory/recipes"), base.join(".goose/recipes")]
         );
     }
 }

@@ -436,7 +436,14 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
         let sid = sid.to_string();
         tokio::spawn(async move {
             let blocks = prompt_blocks(&id, &input);
-            let injected = if input.interrupt {
+            // A model switch is applied only when a prompt starts a turn: steered
+            // into the running turn, `[router: switch=…]` reached the current
+            // model as text and the session never moved (2026-12-10). Hold it for
+            // its own turn instead; `--interrupt` ends the running one below.
+            let switches = crate::session::requests_model_switch(&input.text);
+            let injected = if switches {
+                false
+            } else if input.interrupt {
                 crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
             } else {
                 crate::planner_preempt::wake_background(&shared, &sid, &blocks, None)
@@ -448,7 +455,13 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
                     role: "router".into(),
                     summary: format!(
                         "send-input {id}: steering {}",
-                        if injected { "injected" } else { "declined" }
+                        if injected {
+                            "injected"
+                        } else if switches {
+                            "held for its own turn: it changes the model"
+                        } else {
+                            "declined"
+                        }
                     ),
                     ..Default::default()
                 },

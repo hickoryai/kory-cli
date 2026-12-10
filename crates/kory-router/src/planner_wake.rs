@@ -455,6 +455,12 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
     // and the `/implement`-turn restriction. Everything else waits for tools.
     let interrupt =
         queued.is_some_and(|input| crate::external_message::interrupt_of(&input.request));
+    // `[router: switch=…]` takes effect only when a prompt starts a turn. Never
+    // steer it into the running one (it reached the current model as text and the
+    // parent stayed put, 2026-12-10); `--interrupt` ends that turn instead.
+    let switches = queued.is_some_and(|input| {
+        crate::session::requests_model_switch(&crate::external_message::message_of(&input.request))
+    });
     if !interrupt && crate::planner_watchdog::tools_in_flight(shared, sid) {
         observe_delivery(shared, sid, "tools-in-flight", None);
         return;
@@ -520,7 +526,9 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
         // Agent-origin corrections redirect the parent, not its already-owned
         // proof or install. A parked parent can read them immediately through
         // the same terminal-preserving boundary as an ordinary wake.
-        let injected = if crate::planner_preempt::wake_background(
+        let injected = if switches {
+            false
+        } else if crate::planner_preempt::wake_background(
             &shared,
             &sid,
             &blocks,
@@ -620,6 +628,13 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
                 rt.turn_cancels
                     .insert(key.clone(), (std::time::Instant::now(), deliveries));
             });
+            // The next turn delivers the queue head. Without this, cancelling for
+            // this interrupt only redelivered the older correction the cancelled
+            // turn was carrying, again and again (Chordzy 2026-12-10).
+            let _ = planner_workflow::mutate(&shared, &sid, |run| {
+                promote_interrupting_input(&mut run.parent_queue, &key);
+                Ok(())
+            });
             let ended = crate::planner_preempt::cancel_for_interrupt(&shared, &sid).await;
             shared.state.lock().unwrap().log(
                 &sid,
@@ -653,6 +668,31 @@ const CANCEL_SAME_ITEM_SECS: u64 = 15 * 60;
 /// each cancel ended the repair worker the parent had just dispatched. An
 /// `--interrupt` input keeps its authority to cancel once whatever else just
 /// cancelled. Pure, for tests.
+/// Move the interrupting input `key` (`input:<id>`) to the front of the parent
+/// queue so the turn after its cancellation delivers it. Operator prompts are
+/// never displaced. Pure, for tests.
+pub(crate) fn promote_interrupting_input(
+    queue: &mut Vec<planner_workflow::QueuedParentInput>,
+    key: &str,
+) -> bool {
+    let Some(id) = key.strip_prefix("input:") else {
+        return false;
+    };
+    let Some(index) = queue.iter().position(|input| input.input_id == id) else {
+        return false;
+    };
+    if index == 0
+        || queue[..index]
+            .iter()
+            .any(|input| planner_workflow::human_prompt(&input.request))
+    {
+        return false;
+    }
+    let input = queue.remove(index);
+    queue.insert(0, input);
+    true
+}
+
 pub(crate) fn preempt_allowed(
     cancels: &std::collections::HashMap<String, (std::time::Instant, u32)>,
     key: &str,
@@ -1952,6 +1992,22 @@ mod steer_tests {
             crate::external_message::sender_of(&queue[1].request).as_deref(),
             Some("repair agent")
         );
+    }
+
+    #[test]
+    fn interrupt_preemption_delivers_the_interrupting_input_next() {
+        // Chordzy 2026-12-10: two preemptions for `retire` each redelivered `older`.
+        let mut queue = vec![input("older", true), input("retire", true)];
+        assert!(promote_interrupting_input(&mut queue, "input:retire"));
+        let ids: Vec<_> = queue.iter().map(|i| i.input_id.as_str()).collect();
+        assert_eq!(ids, ["retire", "older"]);
+        assert!(!promote_interrupting_input(&mut queue, "input:retire"));
+        assert!(!promote_interrupting_input(&mut queue, "input:missing"));
+        assert!(!promote_interrupting_input(&mut queue, "capacity"));
+        // An operator prompt ahead of it keeps its place.
+        let mut queue = vec![input("operator", false), input("retire", true)];
+        assert!(!promote_interrupting_input(&mut queue, "input:retire"));
+        assert_eq!(queue[0].input_id, "operator");
     }
 
     fn input(id: &str, agent: bool) -> planner_workflow::QueuedParentInput {

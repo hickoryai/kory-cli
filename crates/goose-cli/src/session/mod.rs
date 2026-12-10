@@ -7,6 +7,7 @@ mod elicitation;
 mod history;
 mod history_groups;
 mod input;
+pub mod markdown;
 mod output;
 mod paste;
 mod program_status;
@@ -871,6 +872,15 @@ impl CliSession {
                 history.save(editor);
                 self.handle_select_theme(&theme_name);
             }
+            InputResult::ToggleMarkdown => {
+                history.save(editor);
+                self.handle_set_markdown(output::toggle_markdown_mode());
+            }
+            InputResult::SetMarkdown(enabled) => {
+                history.save(editor);
+                output::set_markdown_mode(enabled);
+                self.handle_set_markdown(enabled);
+            }
             InputResult::Retry => {}
             InputResult::ListPrompts(extension) => {
                 history.save(editor);
@@ -1088,6 +1098,17 @@ impl CliSession {
             _ => output::Theme::Dark,
         };
         output::set_theme(new_theme);
+    }
+
+    fn handle_set_markdown(&self, enabled: bool) {
+        if enabled {
+            println!("{}", console::style("✓ Markdown rendering enabled").green());
+        } else {
+            println!(
+                "{}",
+                console::style("✓ Markdown rendering disabled (showing raw markdown)").dim()
+            );
+        }
     }
 
     fn handle_toggle_full_tool_output(&self) {

@@ -80,6 +80,7 @@ qrcode = { version = "0.14.1", optional = true }
 fs2 = { workspace = true, optional = true }
 thiserror.workspace = true
 arboard.workspace = true
+pulldown-cmark = { version = "0.13.4", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anstream = { version = "1", default-features = false, features = ["wincon"] }

@@ -464,6 +464,7 @@ fn is_global_agent_file(path: &Path) -> bool {
     global_roots.push(Paths::agents_dir());
     if let Some(home) = dirs::home_dir() {
         global_roots.push(home.join(".agents").join("agents"));
+        global_roots.push(home.join(".kory").join("agents"));
         global_roots.push(home.join(".goose").join("agents"));
         global_roots.push(home.join(".claude").join("agents"));
     }
@@ -498,7 +499,7 @@ fn resolve_agent_file_with_roots(
     let in_agent_dir = parent_name == Some("agents")
         && matches!(
             grandparent_name,
-            Some(".goose") | Some(".claude") | Some(".agents")
+            Some(".kory") | Some(".goose") | Some(".claude") | Some(".agents")
         );
     let in_additional_root = additional_roots
         .iter()
@@ -531,6 +532,7 @@ fn list_agent_dirs(
         };
         if let Some(working_dir) = working_dir {
             push(working_dir.join(".agents").join("agents"), false);
+            push(working_dir.join(".kory").join("agents"), false);
             push(working_dir.join(".goose").join("agents"), false);
             push(working_dir.join(".claude").join("agents"), false);
         }
@@ -538,6 +540,7 @@ fn list_agent_dirs(
         push(Paths::agents_dir(), true);
         if let Some(home) = dirs::home_dir() {
             push(home.join(".agents").join("agents"), true);
+            push(home.join(".kory").join("agents"), true);
             push(home.join(".goose").join("agents"), true);
             push(home.join(".claude").join("agents"), true);
         }

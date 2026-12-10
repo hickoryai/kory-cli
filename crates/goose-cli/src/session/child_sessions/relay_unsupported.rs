@@ -16,7 +16,12 @@ pub fn remove_painter() {}
 
 pub fn set_header(_header: Option<Painter>) {}
 
-pub fn show_child(_source: &Arc<str>, _painter: Painter, _tasks: Vec<String>) -> bool {
+pub fn show_child(
+    _source: &Arc<str>,
+    _painter: Painter,
+    _header: Option<Painter>,
+    _tasks: Vec<String>,
+) -> bool {
     false
 }
 
@@ -34,6 +39,14 @@ pub fn take_activation() -> Option<Target> {
 }
 
 pub fn tool_call_mark(_id: &str) -> String {
+    String::new()
+}
+
+pub(crate) fn md_span_begin_osc(_raw: &str) -> String {
+    String::new()
+}
+
+pub(crate) fn md_span_end_osc() -> String {
     String::new()
 }
 

@@ -3347,6 +3347,15 @@ pub(crate) fn mark_adopted_reconciliation_by(
         *work = probe;
         return;
     }
+    // An ownership/reassignment request is the parent's to answer; a clean tree
+    // does not answer it (reconcile refuses unchanged custody for the same reason).
+    // Chordzy 2026-12-10: adoption cleared a closure-only reassignment request on
+    // a clean tree, and the host was ordered to redispatch it instead of retiring it.
+    if awaits_parent_ownership(work) {
+        mark_reconciliation_required(work);
+        work.reconciliation.evidence = vec![PARENT_OWNERSHIP_OWED.into()];
+        return;
+    }
     // A work already owed is checked again rather than kept owed. Chordzy 2026-11-19: owed marks from
     // earlier restarts persisted on clean, unchanged trees (auth-server-v2), and the parent reconciled
     // them by hand after every restart. Never-started work has no custody at all: an admitted work with
@@ -3379,6 +3388,21 @@ pub(crate) fn mark_adopted_reconciliation_by(
 /// Evidence on a work whose custody check the adoption budget cut off.
 pub(crate) const DEFERRED_CUSTODY: &str = "router: custody check deferred past the adoption budget";
 
+/// Evidence on an adopted work that still carries an unanswered ownership/reassignment request.
+pub(crate) const PARENT_OWNERSHIP_OWED: &str =
+    "router: ownership/reassignment request awaits the parent; clean custody cannot answer it";
+
+/// The work's attempt asked the parent for ownership or reassignment and no
+/// reconcile has answered it yet (reconcile clears the handoff when it does).
+pub(crate) fn awaits_parent_ownership(work: &Work) -> bool {
+    work.handoff.as_ref().is_some_and(|handoff| {
+        matches!(
+            handoff.kind.as_str(),
+            "ownership_requested" | "reassignment_required"
+        )
+    })
+}
+
 /// Works whose custody check adoption deferred, oldest identity first, at most `limit`.
 pub(crate) fn deferred_custody(
     works: &BTreeMap<String, Work>,
@@ -3407,6 +3431,12 @@ pub(crate) fn settle_deferred_custody(work: &mut Work, head: Option<String>) {
         .iter()
         .any(|e| e == DEFERRED_CUSTODY)
     {
+        return;
+    }
+    // Deferred by an older owner: the request still needs the parent.
+    if awaits_parent_ownership(work) {
+        work.reconciliation.required = true;
+        work.reconciliation.evidence = vec![PARENT_OWNERSHIP_OWED.into()];
         return;
     }
     match head {
@@ -4289,6 +4319,85 @@ mod adoption_custody_tests {
             !finished.reconciliation.required && finished.reconciliation.evidence.is_empty(),
             "a finished work was touched"
         );
+    }
+
+    /// Chordzy 2026-12-10 (synth-physical-models-follow): an ended attempt handed off
+    /// `reassignment_required` for parent retirement; adoption saw a clean tree, cleared
+    /// reconciliation, and the work was offered for redispatch instead of the parent.
+    #[test]
+    fn adoption_keeps_an_unanswered_ownership_request_owed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        git(path, &["init", "-q"]);
+        std::fs::write(path.join("a.txt"), "a").unwrap();
+        git(path, &["add", "a.txt"]);
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=f",
+                "-c",
+                "user.email=f@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "a",
+            ],
+        );
+        let head = adopted_custody_head(&work(path, None)).expect("clean tree has a head");
+        let requested = |kind: &str| {
+            let mut w = work(path, Some(&head));
+            w.attempt = Some(Attempt {
+                id: "a1".into(),
+                router_pid: 0,
+                router_started_at_ms: 0,
+                delegate_id: None,
+                ended: true,
+            });
+            w.handoff = Some(crate::delegate_hook::Handoff {
+                kind: kind.into(),
+                message: "PARKED closure confirmed; ready for parent retirement".into(),
+            });
+            w
+        };
+        for kind in ["reassignment_required", "ownership_requested"] {
+            let mut adopted = requested(kind);
+            mark_adopted_reconciliation_by(&mut adopted, None);
+            assert!(
+                adopted.reconciliation.required
+                    && adopted.reconciliation.evidence == vec![PARENT_OWNERSHIP_OWED.to_string()],
+                "adoption cleared an unanswered {kind} on a clean tree"
+            );
+            // Past the budget it is not deferred to a check that would clear it.
+            let mut late = requested(kind);
+            mark_adopted_reconciliation_by(&mut late, Some(std::time::Instant::now()));
+            assert!(late.reconciliation.required);
+            assert!(deferred_custody(&BTreeMap::from([("w".to_string(), late)]), 50).is_empty());
+            // A deferral an older owner already recorded stays owed when it settles.
+            let mut older = requested(kind);
+            older.reconciliation.required = true;
+            older.reconciliation.evidence = vec![DEFERRED_CUSTODY.into()];
+            settle_deferred_custody(&mut older, Some(head.clone()));
+            assert!(
+                older.reconciliation.required
+                    && older.reconciliation.evidence == vec![PARENT_OWNERSHIP_OWED.to_string()],
+                "a deferred {kind} was cleared by clean custody"
+            );
+        }
+        // Neighbors: other handoffs (and no handoff) on a clean tree still clear at adoption.
+        for kind in ["waiting", "commit_paths_ready"] {
+            let mut neighbor = requested(kind);
+            mark_adopted_reconciliation_by(&mut neighbor, None);
+            assert!(
+                !neighbor.reconciliation.required,
+                "a clean {kind} work was owed reconciliation"
+            );
+        }
+        let mut answered = requested("reassignment_required");
+        answered.handoff = None;
+        mark_adopted_reconciliation_by(&mut answered, None);
+        assert!(!answered.reconciliation.required, "an answered request stayed owed");
     }
 }
 
