@@ -371,7 +371,7 @@ pub struct RouterSession {
     /// at maximum complexity and pull the planning pool into implementation.
     pub planner_command_text: Option<String>,
     /// The phase an explicit `/plan` or `/implement` command chose. While the
-    /// session stays in it, routing uses that phase's pool without crossover.
+    /// session stays in it, routing uses that phase's pool.
     pub planner_explicit_phase: Option<crate::config::PlannerPhase>,
     /// Whether the native-subagent-usage warning has fired this turn (a session
     /// that received the delegation directive using the adapter's built-in
@@ -5584,8 +5584,8 @@ fn plan_route(
     // provenance with it.
     let override_source = override_source.filter(|_| override_.is_some());
     // Coordinator pool: planning candidates, plus the human-picked override.
-    // Failover and crossover therefore never land on an implementation-only
-    // model; an empty pool fails the turn below rather than widening.
+    // Failover therefore never lands on an implementation-only model; an
+    // empty pool fails the turn below rather than widening.
     let picked = override_.clone().filter(|_| user_pick);
     let coordinator_admits = |id: &CandidateId| {
         (!automated || !shared.interactive_only(id))

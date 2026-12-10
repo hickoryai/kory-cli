@@ -187,7 +187,7 @@ SDK traps below, which were all discovered the hard way.
   checked in `maybe_update_planner_phase`, the `phase=implementation`
   directive, `refuse_coordinator_switch` (every queued `pending_switch` and
   mid-turn escalation), the escalation/upgrade/demotion targets, the
-  `pin_session` pool (initial pin, failover, crossover; empty → error), and
+  `pin_session` pool (initial pin, failover; empty → error), and
   `llm_proxy::select_request_model`. Only
   `SwitchRequest.user_pick` / `OverrideSource::UserPick` pass, and
   `pin_user_pick` (persisted as `routing.user_pick`) keeps a human's pick in

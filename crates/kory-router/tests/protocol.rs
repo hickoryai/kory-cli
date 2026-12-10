@@ -3801,7 +3801,7 @@ async fn operator_turn_planner_tool_permissions_are_allowed_without_relay() {
 fn planner_helper_yaml(name: &str, grok_cost: u32) -> String {
     format!(
         "state_file: {}\ndelegation: {{ enabled: true }}\nauto_upgrade: {{ enabled: false }}\n\
-         router: planner\nrouters:\n  planner:\n    floor_complexity: 0.0\n    \
+         router: planner\nrouters:\n  planner:\n    \
          planning_candidates: [\"*opus*\"]\n    \
          implementation_candidates: [\"*opus*\", \"*grok*\"]\nagents:\n{}{}",
         temp_state_file(name).display(),
@@ -3811,7 +3811,10 @@ fn planner_helper_yaml(name: &str, grok_cost: u32) -> String {
 }
 
 #[tokio::test]
-async fn a_planner_helper_reaches_a_cheaper_pool_member_past_its_siblings() {
+async fn a_planning_helper_never_reaches_an_implementation_only_model() {
+    // Grok is cheaper than the Opus parent but listed only for
+    // implementation. A lightweight helper of a planning parent ranks as a
+    // planning turn, so it refuses rather than leave the planning pool.
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     run_test(
         planner_helper_yaml("planner-helper", 2),
@@ -3820,7 +3823,8 @@ async fn a_planner_helper_reaches_a_cheaper_pool_member_past_its_siblings() {
             let sid = new_session(&cx).await?.session_id.0.to_string();
             prompt_text(&cx, &sid, "hard integration work\nDELEGATE:read a file").await?;
             let text = agent_text(&observed, &sid);
-            assert!(text.contains("delegated to work/grok-4.7"), "{text}");
+            assert!(!text.contains("delegated to work/grok-4.7"), "{text}");
+            assert!(text.contains("refusing to route outside"), "{text}");
             Ok(())
         },
     )
@@ -13786,8 +13790,8 @@ async fn coordinator_honors_a_pre_pin_model_chip() {
 
 #[tokio::test]
 async fn coordinator_failover_fails_visibly_instead_of_leaving_the_planning_pool() {
-    // The only planning candidate is rate-limited. A normal session would
-    // fail over to work/opus; a coordinator errors instead.
+    // The only planning candidate is rate-limited, so the coordinator errors
+    // instead of failing over to work/opus.
     let yaml = format!(
         "failover: {{ pause: false }}\n{}",
         coordinator_yaml(
@@ -13818,20 +13822,28 @@ async fn coordinator_failover_fails_visibly_instead_of_leaving_the_planning_pool
 }
 
 #[tokio::test]
-async fn non_coordinator_control_fails_over_to_the_workhorse() {
-    // Control for the failover test above: without the role the same
-    // rate-limited planner fails over onto work/opus.
-    let yaml = coordinator_yaml(
-        "coord-failover-control",
-        PLANNING_PRECLASS,
-        "",
-        &[("MOCK_FAIL_PROMPT_MSG", "rate limit")],
+async fn non_coordinator_planning_failover_stays_in_the_planning_pool() {
+    // Without the coordinator role the rate-limited planner still never
+    // fails over onto the implementation-only work/opus.
+    let yaml = format!(
+        "failover: {{ pause: false }}\n{}",
+        coordinator_yaml(
+            "coord-failover-control",
+            PLANNING_PRECLASS,
+            "",
+            &[("MOCK_FAIL_PROMPT_MSG", "rate limit")],
+        )
     );
     run_test(yaml, async |cx, observed| {
         init(&cx).await?;
         let sid = new_session(&cx).await?.session_id.0.to_string();
-        prompt_text(&cx, &sid, "plan the epic").await?;
-        assert!(agent_text(&observed, &sid).contains("echo:opus:"));
+        let result = prompt_text(&cx, &sid, "plan the epic").await;
+        let text = agent_text(&observed, &sid);
+        assert!(
+            !text.contains("echo:opus:"),
+            "failover left the pool: {text}"
+        );
+        result.expect_err("no planning candidate → the turn fails");
         Ok(())
     })
     .await;

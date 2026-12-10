@@ -150,7 +150,7 @@ pub struct RouteContext {
     /// pool (auto + apex). Ignored by non-planner strategies.
     pub planner_difficulty: Option<crate::config::PlannerDifficulty>,
     /// The phase came from an explicit `/plan` or `/implement` command: the
-    /// planner ranks that phase's pool only, with no complexity crossover.
+    /// planner ranks that phase's pool only.
     pub planner_explicit: bool,
 }
 
