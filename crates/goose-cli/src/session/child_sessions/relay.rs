@@ -226,6 +226,7 @@ struct ChildFeed {
     source: Arc<str>,
     transcript: Arc<Vec<u8>>,
     painter: Painter,
+    header: Option<Painter>,
     /// The child's own task list, drawn where the session's would be.
     tasks: Vec<String>,
 }
@@ -310,7 +311,12 @@ pub fn remove_painter() {
 /// Shows child session output (`transcript`, as the session itself would have printed it) and
 /// `painter`'s pane in place of the session's own, until `hide_child`. Called again as the
 /// child goes on. False when no relay hosts the terminal.
-pub fn show_child(source: &Arc<str>, painter: Painter, tasks: Vec<String>) -> bool {
+pub fn show_child(
+    source: &Arc<str>,
+    painter: Painter,
+    header: Option<Painter>,
+    tasks: Vec<String>,
+) -> bool {
     let Some(relay) = active() else {
         return false;
     };
@@ -331,6 +337,7 @@ pub fn show_child(source: &Arc<str>, painter: Painter, tasks: Vec<String>) -> bo
         source: source.clone(),
         transcript,
         painter,
+        header,
         tasks,
     });
     relay.wake();
@@ -687,7 +694,11 @@ impl Relay {
                             None => child.insert(ChildView::new(view.size())),
                         };
                         dirty |= shown.update(feed);
-                        Some((feed.painter.clone(), feed.tasks.clone()))
+                        Some((
+                            feed.painter.clone(),
+                            feed.header.clone(),
+                            feed.tasks.clone(),
+                        ))
                     }
                 }
             };
@@ -766,21 +777,18 @@ impl Relay {
                 return;
             }
             if dirty && last_frame.elapsed() >= FRAME {
-                let (painter, tasks) = match child_painter {
-                    Some((painter, tasks)) => (Some(painter), tasks),
+                let (painter, header, tasks) = match child_painter {
+                    Some((painter, header, tasks)) => (Some(painter), header, tasks),
                     None => (
                         self.painter.lock().unwrap().clone(),
+                        self.header.lock().unwrap().clone(),
                         self.tasks.lock().unwrap().clone(),
                     ),
                 };
                 let pane = painter
                     .map(|painter| painter(size.0, size.1))
                     .unwrap_or_default();
-                let header = self
-                    .header
-                    .lock()
-                    .unwrap()
-                    .clone()
+                let header = header
                     .map(|header| header(size.0, size.1))
                     .unwrap_or_default();
                 let mut out = view.forwarded();
@@ -1912,6 +1920,7 @@ mod tests {
             source: text.into(),
             transcript: Arc::new(crlf(text)),
             painter: Arc::new(|_, _| Vec::new()),
+            header: None,
             tasks: Vec::new(),
         }
     }

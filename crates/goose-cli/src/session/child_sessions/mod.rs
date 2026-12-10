@@ -68,12 +68,12 @@ impl OpenView {
     }
 
     /// Straight into `child`, chosen from the dock.
-    fn child(child: &ChildRow) -> Self {
+    fn child(child: &ChildRow, source: Option<RouterStateSource>) -> Self {
         let mut navigator = Navigator::default();
         navigator.enter(child);
         let mut view = Self::empty(navigator);
         view.from_dock = true;
-        view.show_child(Some(child.clone()));
+        view.show_child(Some(child.clone()), source);
         if view.child.is_none() {
             view.screen = Some(terminal::Screen::enter());
         }
@@ -93,7 +93,7 @@ impl OpenView {
 
     /// The child at the top of the path, shown the way the session shows itself, when the relay
     /// hosts the terminal (otherwise the navigator's own transcript view stays).
-    fn show_child(&mut self, row: Option<ChildRow>) {
+    fn show_child(&mut self, row: Option<ChildRow>, source: Option<RouterStateSource>) {
         let Some(id) = self.navigator.current() else {
             return;
         };
@@ -107,7 +107,7 @@ impl OpenView {
                 .find(|row| row.id == id)
                 .cloned()
         });
-        let child = ChildScreen::new(id.to_string(), row);
+        let child = ChildScreen::new(id.to_string(), row, source);
         dock::focus_child(Some(&child.pane));
         self.child = Some(child);
         // The list's screen goes; the child is drawn over the transcript from now on.
@@ -130,6 +130,7 @@ struct ChildScreen {
     id: String,
     row: Option<ChildRow>,
     pane: Arc<dock::ChildPane>,
+    accounts: Option<accounts::AccountBar>,
     /// What the transcript was rendered from (and at what width), and the rendering.
     rendered: Option<(u64, Arc<str>)>,
     /// When the child was first seen running, for a child that does not say when it started.
@@ -141,8 +142,12 @@ struct ChildScreen {
 }
 
 impl ChildScreen {
-    fn new(id: String, row: Option<ChildRow>) -> Self {
+    fn new(id: String, row: Option<ChildRow>, source: Option<RouterStateSource>) -> Self {
+        let accounts = source
+            .filter(|_| is_router_delegate(&id))
+            .map(|source| accounts::AccountBar::start(source, id.clone(), || None));
         Self {
+            accounts,
             calls: Vec::new(),
             tools: None,
             // router-acp delegates take messages; goose's own subagents do not.
@@ -201,7 +206,12 @@ impl ChildScreen {
                 .as_ref()
                 .is_some_and(|row| row.status == ChildStatus::Running);
             let tasks = task_panel::panel_lines(&task_panel::latest_tasks(&self.calls), running);
-            relay::show_child(text, self.pane.painter(), tasks);
+            relay::show_child(
+                text,
+                self.pane.painter(self.accounts.is_some()),
+                self.accounts.as_ref().map(accounts::AccountBar::painter),
+                tasks,
+            );
         }
     }
 
@@ -307,6 +317,7 @@ pub struct ChildSessionNavigator {
     direct: Option<terminal::DirectKeys>,
     open: Option<OpenView>,
     router: Option<Arc<router::RouterChildren>>,
+    router_source: Option<RouterStateSource>,
     messenger: Option<Messenger>,
     load: Option<AbortOnDropHandle<Loaded>>,
     /// What is shown changed while a load ran: load again (with whether a turn is active).
@@ -349,6 +360,7 @@ impl ChildSessionNavigator {
             direct: None,
             open: None,
             router: None,
+            router_source: None,
             messenger: None,
             load: None,
             reload: None,
@@ -363,6 +375,7 @@ impl ChildSessionNavigator {
         router_session_id: String,
     ) -> Self {
         if self.available {
+            self.router_source = source.as_ref().ok().cloned();
             self.router = Some(Arc::new(router::RouterChildren::start(
                 source,
                 router_session_id,
@@ -574,7 +587,7 @@ impl ChildSessionNavigator {
             if view.navigator.handle(key, &view.snapshot, &view.frame) == Outcome::Close {
                 return self.close();
             }
-            view.show_child(None);
+            view.show_child(None, self.router_source.clone());
             // The same list moves at once; another one is drawn when it is loaded.
             if view.navigator.current() == before.as_deref() {
                 view.draw();
@@ -677,7 +690,7 @@ impl ChildSessionNavigator {
         if !self.available {
             return;
         }
-        self.open = Some(OpenView::child(child));
+        self.open = Some(OpenView::child(child, self.router_source.clone()));
         self.load_shown(turn_active);
     }
 
@@ -1111,7 +1124,7 @@ mod tests {
             started_at: Some(chrono::Utc::now() - chrono::Duration::seconds(75)),
             activity: String::new(),
         };
-        let mut child = ChildScreen::new("child-1".into(), Some(row));
+        let mut child = ChildScreen::new("child-1".into(), Some(row), None);
         let loaded = || ChildTranscript {
             entries: vec![
                 output::TranscriptEntry::Message(Message::user().with_text("Map the packets")),
@@ -1133,7 +1146,7 @@ mod tests {
         assert!(text.contains("\n💬 Map the packets\n"), "{text}");
         assert!(text.contains("Mapped."), "{text}");
 
-        let pane: Vec<String> = (child.pane.painter())(100, 30)
+        let pane: Vec<String> = (child.pane.painter(false))(100, 30)
             .iter()
             .map(|line| console::strip_ansi_codes(line).trim_end().to_string())
             .collect();

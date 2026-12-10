@@ -242,6 +242,7 @@ impl Dock {
                 context_shared.state.lock().unwrap().context
             })
         });
+        relay::set_header(accounts.as_ref().map(super::accounts::AccountBar::painter));
         *ACTIVE.get_or_init(Mutex::default).lock().unwrap() = Arc::downgrade(&shared);
         let painter = shared.clone();
         let ticking = Arc::downgrade(&shared);
@@ -811,6 +812,7 @@ impl Dock {
 impl Drop for Dock {
     fn drop(&mut self) {
         write_raw(BRACKETED_PASTE_OFF);
+        relay::set_header(None);
         relay::remove_painter();
     }
 }
@@ -1183,13 +1185,13 @@ impl ChildPane {
     }
 
     /// The pane's painter for the relay.
-    pub fn painter(self: &Arc<Self>) -> relay::Painter {
+    pub fn painter(self: &Arc<Self>, header_context: bool) -> relay::Painter {
         let weak = Arc::downgrade(self);
         Arc::new(move |cols, lines| match weak.upgrade() {
             Some(pane) => {
                 let mut state = pane.state.lock().unwrap();
                 state.size = (cols, lines);
-                input_box(&state, cols, false)
+                input_box(&state, cols, header_context)
             }
             None => Vec::new(),
         })
@@ -1954,7 +1956,7 @@ mod tests {
         for c in "hi".chars() {
             child.type_key(Key::Char(c));
         }
-        let lines = plain(&(child.painter())(80, 40));
+        let lines = plain(&(child.painter(false))(80, 40));
         // The same rule, timer and context bar as the session's own pane...
         let parent = State {
             turn_started: child.state.lock().unwrap().turn_started,
@@ -1981,7 +1983,7 @@ mod tests {
         );
         assert!(child.input_is_empty());
         assert_eq!(child.type_key(Key::Enter), Typed::Ignored);
-        let lines = plain(&(child.painter())(80, 40));
+        let lines = plain(&(child.painter(false))(80, 40));
         assert!(!lines[0].contains("queued"), "{lines:?}");
     }
 
@@ -1991,13 +1993,13 @@ mod tests {
         child.set_turn(Some(Instant::now()));
         child.type_key(Key::Char('x'));
         assert_eq!(child.type_key(Key::Enter), Typed::Ignored);
-        let lines = plain(&(child.painter())(80, 40));
+        let lines = plain(&(child.painter(false))(80, 40));
         assert!(lines[0].contains("take no messages"), "{lines:?}");
         assert!(!lines[0].contains("queued"), "{lines:?}");
         assert_eq!(lines[1], "› x");
         child.type_key(Key::Escape);
         assert!(child.input_is_empty());
-        let lines = plain(&(child.painter())(80, 40));
+        let lines = plain(&(child.painter(false))(80, 40));
         assert!(!lines[0].contains("take no messages"), "{lines:?}");
     }
 
