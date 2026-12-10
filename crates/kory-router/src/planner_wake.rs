@@ -628,6 +628,13 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
                 rt.turn_cancels
                     .insert(key.clone(), (std::time::Instant::now(), deliveries));
             });
+            // The next turn delivers the queue head. Without this, cancelling for
+            // this interrupt only redelivered the older correction the cancelled
+            // turn was carrying, again and again (Chordzy 2026-12-10).
+            let _ = planner_workflow::mutate(&shared, &sid, |run| {
+                promote_interrupting_input(&mut run.parent_queue, &key);
+                Ok(())
+            });
             let ended = crate::planner_preempt::cancel_for_interrupt(&shared, &sid).await;
             shared.state.lock().unwrap().log(
                 &sid,
@@ -661,6 +668,31 @@ const CANCEL_SAME_ITEM_SECS: u64 = 15 * 60;
 /// each cancel ended the repair worker the parent had just dispatched. An
 /// `--interrupt` input keeps its authority to cancel once whatever else just
 /// cancelled. Pure, for tests.
+/// Move the interrupting input `key` (`input:<id>`) to the front of the parent
+/// queue so the turn after its cancellation delivers it. Operator prompts are
+/// never displaced. Pure, for tests.
+pub(crate) fn promote_interrupting_input(
+    queue: &mut Vec<planner_workflow::QueuedParentInput>,
+    key: &str,
+) -> bool {
+    let Some(id) = key.strip_prefix("input:") else {
+        return false;
+    };
+    let Some(index) = queue.iter().position(|input| input.input_id == id) else {
+        return false;
+    };
+    if index == 0
+        || queue[..index]
+            .iter()
+            .any(|input| planner_workflow::human_prompt(&input.request))
+    {
+        return false;
+    }
+    let input = queue.remove(index);
+    queue.insert(0, input);
+    true
+}
+
 pub(crate) fn preempt_allowed(
     cancels: &std::collections::HashMap<String, (std::time::Instant, u32)>,
     key: &str,
@@ -1960,6 +1992,22 @@ mod steer_tests {
             crate::external_message::sender_of(&queue[1].request).as_deref(),
             Some("repair agent")
         );
+    }
+
+    #[test]
+    fn interrupt_preemption_delivers_the_interrupting_input_next() {
+        // Chordzy 2026-12-10: two preemptions for `retire` each redelivered `older`.
+        let mut queue = vec![input("older", true), input("retire", true)];
+        assert!(promote_interrupting_input(&mut queue, "input:retire"));
+        let ids: Vec<_> = queue.iter().map(|i| i.input_id.as_str()).collect();
+        assert_eq!(ids, ["retire", "older"]);
+        assert!(!promote_interrupting_input(&mut queue, "input:retire"));
+        assert!(!promote_interrupting_input(&mut queue, "input:missing"));
+        assert!(!promote_interrupting_input(&mut queue, "capacity"));
+        // An operator prompt ahead of it keeps its place.
+        let mut queue = vec![input("operator", false), input("retire", true)];
+        assert!(!promote_interrupting_input(&mut queue, "input:retire"));
+        assert_eq!(queue[0].input_id, "operator");
     }
 
     fn input(id: &str, agent: bool) -> planner_workflow::QueuedParentInput {
