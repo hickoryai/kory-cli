@@ -4397,7 +4397,10 @@ mod adoption_custody_tests {
         let mut answered = requested("reassignment_required");
         answered.handoff = None;
         mark_adopted_reconciliation_by(&mut answered, None);
-        assert!(!answered.reconciliation.required, "an answered request stayed owed");
+        assert!(
+            !answered.reconciliation.required,
+            "an answered request stayed owed"
+        );
     }
 }
 

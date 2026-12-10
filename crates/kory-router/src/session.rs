@@ -14840,7 +14840,9 @@ agents:
             "[router: switch=antigravity/gemini-4-neon]\n\nReturn to neon now."
         ));
         assert!(!requests_model_switch("[router: effort=high] keep going"));
-        assert!(!requests_model_switch("please switch to neon when convenient"));
+        assert!(!requests_model_switch(
+            "please switch to neon when convenient"
+        ));
         assert!(!requests_model_switch(
             "a quoted example: `[router: switch=claude/opus]`"
         ));

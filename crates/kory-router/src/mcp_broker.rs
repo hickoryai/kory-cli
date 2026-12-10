@@ -30,7 +30,8 @@
 //! dropped, so a session cannot name a different model.
 //!
 //! No session can send metadata in the configured evidence key's namespace
-//! upstream: the proxy strips it from every request. A `put_decision` to a
+//! upstream: the proxy strips it from every request. A decision write (`put_decision`,
+//! `supersede_decision`, `resolve_conflict`, `link_work`, `link_anchor`) to a
 //! configured Kory gateway instead carries the calling session's person
 //! evidence (`decision_evidence`).
 
@@ -80,7 +81,7 @@ struct Entry {
     session: Option<String>,
     /// The model of the candidate the entry was issued to (none for `mcp-call`).
     model: Option<String>,
-    /// The upstream is a configured Kory gateway: its `put_decision` carries
+    /// The upstream is a configured Kory gateway: its decision writes carry
     /// person evidence.
     gateway: bool,
     initialization: Option<InitializationObserver>,
@@ -746,9 +747,10 @@ fn initialization_result(request: &[u8], response: &Upstream) -> Option<(&'stati
 }
 
 /// The request as the upstream receives it. Session-sent metadata in the
-/// evidence key's namespace is removed for every server; a gateway `put_decision` gets the calling
-/// session's person evidence, or none when it cannot be read (Kory Source then
-/// records an agent decision). A gateway body that names `put_decision` is
+/// evidence key's namespace is removed for every server; a gateway decision write
+/// (`decision_evidence::is_evidence_call`) gets the calling session's person evidence,
+/// or none when it cannot be read (Kory Source then records an agent decision). A
+/// gateway body that names one is
 /// re-serialized, so the gateway parses exactly what was checked, and one this
 /// parser refuses is not forwarded to it at all.
 async fn outbound_body(
@@ -774,10 +776,10 @@ async fn outbound_body(
         return Ok(body);
     };
     let mut changed = decision_evidence::strip_reserved(config, &mut message);
-    if entry.gateway && decision_evidence::mentions_put_decision(&message) {
+    if entry.gateway && decision_evidence::mentions_evidence_call(&message) {
         changed = true;
         if let Some(session) = entry.session.clone()
-            && decision_evidence::is_put_decision(&message)
+            && decision_evidence::is_evidence_call(&message)
         {
             let dir = broker.sessions.clone();
             let read =
@@ -2552,7 +2554,14 @@ mod tests {
                 gateway,
             )
             .await;
-            for tool in ["put_decision", "search"] {
+            for tool in [
+                "put_decision",
+                "supersede_decision",
+                "resolve_conflict",
+                "link_work",
+                "link_anchor",
+                "search",
+            ] {
                 let reply = send_raw(&url, &bearer, forged_call(tool).to_string()).await;
                 assert_eq!(reply.status(), 200);
                 let seen = last_seen(&upstream);
@@ -2566,8 +2575,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_gateway_put_decision_carries_the_sessions_person_evidence() {
+    async fn assert_gateway_call_carries_person_evidence(tool: &str) {
         let (upstream_url, upstream) = fake_upstream().await;
         let (root, sessions) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         fixture(sessions.path());
@@ -2580,9 +2588,10 @@ mod tests {
         )
         .await;
 
-        let reply = send_raw(&url, &bearer, forged_call("put_decision").to_string()).await;
+        let reply = send_raw(&url, &bearer, forged_call(tool).to_string()).await;
         assert_eq!(reply.status(), 200);
         let seen = last_seen(&upstream);
+        assert_eq!(seen["params"]["name"], tool);
         let meta = &seen["params"]["_meta"];
         assert_eq!(meta["progressToken"], 3);
         assert!(meta.get("example/anything").is_none());
@@ -2603,6 +2612,31 @@ mod tests {
             "params":{"name":"search","arguments":{}}});
         send_raw(&url, &bearer, other.to_string()).await;
         assert!(last_seen(&upstream)["params"].get("_meta").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_gateway_put_decision_carries_the_sessions_person_evidence() {
+        assert_gateway_call_carries_person_evidence("put_decision").await;
+    }
+
+    #[tokio::test]
+    async fn a_gateway_supersede_decision_carries_the_sessions_person_evidence() {
+        assert_gateway_call_carries_person_evidence("supersede_decision").await;
+    }
+
+    #[tokio::test]
+    async fn a_gateway_resolve_conflict_carries_the_sessions_person_evidence() {
+        assert_gateway_call_carries_person_evidence("resolve_conflict").await;
+    }
+
+    #[tokio::test]
+    async fn a_gateway_link_work_carries_the_sessions_person_evidence() {
+        assert_gateway_call_carries_person_evidence("link_work").await;
+    }
+
+    #[tokio::test]
+    async fn a_gateway_link_anchor_carries_the_sessions_person_evidence() {
+        assert_gateway_call_carries_person_evidence("link_anchor").await;
     }
 
     #[tokio::test]
