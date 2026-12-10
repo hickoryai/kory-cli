@@ -200,6 +200,17 @@ pub fn tool_call_mark(id: &str) -> String {
     format!("\x1b]7799;kory-pane;tool;{id}\x07")
 }
 
+pub(crate) fn md_span_begin_osc(raw: &str) -> String {
+    format!(
+        "\x1b]7799;kory-pane;md-begin;{}\x07",
+        BASE64_STANDARD.encode(raw)
+    )
+}
+
+pub(crate) fn md_span_end_osc() -> String {
+    "\x1b]7799;kory-pane;md-end\x07".to_string()
+}
+
 struct Relay {
     real_out: RawFd,
     real_in: RawFd,
@@ -809,6 +820,14 @@ impl Relay {
 /// What the emulator hands the relay besides the screen: sequences meant for the real
 /// terminal (titles, progress, keyboard modes), answers to the session's queries, and the
 /// pane's markers.
+/// Maps a rendered transcript region `(start..end)` back to its raw markdown source for copying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawSpan {
+    start: (usize, usize),
+    end: (usize, usize),
+    raw: String,
+}
+
 #[derive(Default)]
 struct Sink {
     forward: Vec<u8>,
@@ -817,6 +836,10 @@ struct Sink {
     question: Option<bool>,
     /// Tool-call lines marked since the view last took them: (transcript row, call id).
     tools: Vec<(usize, String)>,
+    /// Open markdown span awaiting its `md-end` marker.
+    pending_raw: Option<((usize, usize), String)>,
+    /// Completed raw markdown spans since the view last took them.
+    raw_spans: Vec<RawSpan>,
 }
 
 impl vt100::Callbacks for Sink {
@@ -895,6 +918,44 @@ impl vt100::Callbacks for Sink {
                 let row = scrollback + screen.cursor_position().0 as usize;
                 let id = String::from_utf8_lossy(&id.join(&b';')).into_owned();
                 self.tools.push((row, id));
+            }
+            [MARKER, b"kory-pane", b"md-begin", encoded] if !screen.alternate_screen() => {
+                if let Ok(raw) = BASE64_STANDARD
+                    .decode(encoded)
+                    .ok()
+                    .and_then(|decoded| String::from_utf8(decoded).ok())
+                    .ok_or(())
+                {
+                    screen.set_scrollback(usize::MAX);
+                    let scrollback = screen.scrollback();
+                    screen.set_scrollback(0);
+                    let (cur_row, cur_col) = screen.cursor_position();
+                    let pos = (scrollback + cur_row as usize, cur_col as usize);
+                    self.pending_raw = Some((pos, raw));
+                }
+            }
+            [MARKER, b"kory-pane", b"md-end"] if !screen.alternate_screen() => {
+                if let Some((start, raw)) = self.pending_raw.take() {
+                    screen.set_scrollback(usize::MAX);
+                    let scrollback = screen.scrollback();
+                    screen.set_scrollback(0);
+                    let (cur_row, cur_col) = screen.cursor_position();
+                    let cols = screen.size().1 as usize;
+                    let mut col = cur_col as usize;
+                    let row = scrollback + cur_row as usize;
+                    if col + 1 == cols
+                        && screen
+                            .cell(cur_row, cur_col)
+                            .is_some_and(|c| c.has_contents())
+                        && (row, col) >= start
+                    {
+                        col = cols;
+                    }
+                    let end = (row, col);
+                    if end >= start {
+                        self.raw_spans.push(RawSpan { start, end, raw });
+                    }
+                }
             }
             [MARKER, ..] => {}
             // Progress (OSC 9;4), notifications and the like are the real terminal's.
@@ -980,6 +1041,8 @@ struct View {
     log: Vec<u8>,
     /// The transcript rows that are tool-call lines, and their call ids.
     tool_rows: std::collections::HashMap<usize, String>,
+    /// Raw markdown spans mapped to rendered transcript coordinates, sorted by `start`.
+    raw_spans: Vec<RawSpan>,
     /// A tool-call row highlighted in green via Shift+Up / Up / Down: (transcript row, call id).
     selected_tool: Option<(usize, String)>,
     /// A click on a target, waiting for `input` to report it.
@@ -1027,15 +1090,18 @@ impl View {
             paste_mode: false,
             log: Vec::new(),
             tool_rows: Default::default(),
+            raw_spans: Vec::new(),
             selected_tool: None,
             clicked: None,
         }
     }
 
-    /// Tool-call lines the emulator saw marked since the last call.
+    /// Tool-call lines and raw markdown spans the emulator saw marked since the last call.
     fn take_marks(&mut self) {
         let marks = std::mem::take(&mut self.parser.callbacks_mut().tools);
         self.tool_rows.extend(marks);
+        let spans = std::mem::take(&mut self.parser.callbacks_mut().raw_spans);
+        self.raw_spans.extend(spans);
     }
 
     fn size(&self) -> (usize, usize) {
@@ -1166,13 +1232,15 @@ impl View {
             Sink::default(),
         );
         parser.process(&self.log);
-        // The tool-call lines sit on other rows at the new width.
+        // The tool-call lines and raw markdown spans sit on other rows at the new width.
         let tools = std::mem::take(&mut parser.callbacks_mut().tools);
+        let raw_spans = std::mem::take(&mut parser.callbacks_mut().raw_spans);
         // What replaying asked of the real terminal was done the first time.
         *parser.callbacks_mut() = Sink::default();
         let prev_selected = self.selected_tool.as_ref().map(|(_, id)| id.clone());
         self.parser = parser;
         self.tool_rows = tools.into_iter().collect();
+        self.raw_spans = raw_spans;
         self.selection = None;
         self.last_end = self.end();
         if let Some(id) = prev_selected {
@@ -1500,7 +1568,115 @@ impl View {
     }
 
     /// Lines the terminal wrapped join back up, so a copied line is the line the session wrote.
+    /// Rendered markdown spans covered by the selection copy as their raw markdown source.
     fn selected_text(&mut self, selection: Selection) -> String {
+        let (cols, _) = self.size();
+        let (start, end) = selection.ordered();
+        let sel_first = start;
+        let sel_past = (end.0, (end.1 + 1).min(cols));
+
+        let spans: Vec<RawSpan> = self
+            .raw_spans
+            .iter()
+            .filter(|span| {
+                if span.start == span.end {
+                    span.start >= sel_first && span.start < sel_past
+                } else {
+                    span.start >= sel_first && span.end <= sel_past
+                }
+            })
+            .cloned()
+            .collect();
+
+        if spans.is_empty() {
+            return self.selected_plain_text(selection);
+        }
+
+        let mut text = String::new();
+        let mut span_idx = 0;
+        let mut row = start.0;
+        let mut col = selection.columns(row, cols).map_or(0, |(f, _)| f);
+
+        while row <= end.0 {
+            let Some((row_first, row_width)) = selection.columns(row, cols) else {
+                row += 1;
+                col = selection.columns(row, cols).map_or(0, |(f, _)| f);
+                continue;
+            };
+            let row_past = row_first + row_width;
+            if col < row_first {
+                col = row_first;
+            }
+
+            while span_idx < spans.len()
+                && (spans[span_idx].end < (row, col)
+                    || (spans[span_idx].start == spans[span_idx].end
+                        && spans[span_idx].start < (row, col)))
+            {
+                span_idx += 1;
+            }
+
+            let mut row_buf = String::new();
+            let mut jumped_row = false;
+
+            while col <= row_past {
+                while span_idx < spans.len()
+                    && spans[span_idx].start == spans[span_idx].end
+                    && spans[span_idx].start == (row, col)
+                {
+                    row_buf.push_str(&spans[span_idx].raw);
+                    span_idx += 1;
+                }
+                if col >= row_past {
+                    break;
+                }
+                if span_idx < spans.len() && spans[span_idx].start == (row, col) {
+                    let span = &spans[span_idx];
+                    span_idx += 1;
+                    row_buf.push_str(&span.raw);
+                    if span.end.0 > row {
+                        text.push_str(&row_buf);
+                        row_buf.clear();
+                        row = span.end.0;
+                        col = span.end.1;
+                        jumped_row = true;
+                        break;
+                    } else {
+                        col = span.end.1;
+                        continue;
+                    }
+                }
+                let next_stop = if span_idx < spans.len() && spans[span_idx].start.0 == row {
+                    spans[span_idx].start.1.min(row_past)
+                } else {
+                    row_past
+                };
+                if next_stop > col {
+                    let (chunk, _) = self.row_text(row, col, next_stop - col);
+                    row_buf.push_str(&chunk);
+                    col = next_stop;
+                } else {
+                    break;
+                }
+            }
+
+            if jumped_row {
+                continue;
+            }
+
+            let (_, wrapped) = self.row_text(row, row_first, row_width);
+            text.push_str(row_buf.trim_end());
+            if row < end.0 && !wrapped {
+                text.push('\n');
+            }
+            row += 1;
+            col = selection.columns(row, cols).map_or(0, |(f, _)| f);
+        }
+
+        text
+    }
+
+    fn selected_plain_text(&mut self, selection: Selection) -> String {
         let (cols, _) = self.size();
         let (start, end) = selection.ordered();
         let mut text = String::new();
@@ -2501,5 +2677,104 @@ mod tests {
         );
         view.input(b"\x1b[B", Instant::now());
         assert!(view.selected_tool.is_none());
+    }
+
+    #[test]
+    fn copying_rendered_markdown_from_history_copies_raw_markdown() {
+        use crate::session::markdown::render_markdown;
+        use crate::session::output::Theme;
+
+        let raw = "## Heading\n\nHere is **bold**, *italic*, `code`, and [Rust](https://rust-lang.org).\n\n- first **item**\n- [x] done\n\n> quoted *text*\n\n```rust\nfn main() {}\n```\n";
+        let rendered = render_markdown(raw, Theme::Dark, true, true);
+
+        let mut view = View::new(100, 30);
+        view.output(rendered.as_bytes());
+        view.frame(&pane());
+
+        // What is shown on screen is rendered markdown (no **, *, ##, or ```).
+        let shown: Vec<String> = (0..view.end())
+            .map(|r| view.row_text(r, 0, 100).0.trim_end().to_string())
+            .collect();
+        assert_eq!(shown[0], "Heading");
+        assert_eq!(
+            shown[2],
+            "Here is bold, italic, code, and Rust (https://rust-lang.org)."
+        );
+        assert_eq!(shown[4], "• first item");
+        assert_eq!(shown[5], "☑ done");
+        assert_eq!(shown[7], "│ quoted text");
+        assert_eq!(shown[9], "┌─ rust");
+        assert_eq!(shown[10], "│ fn main() {}");
+        assert_eq!(shown[11], "└───");
+
+        // Selecting the whole rendered block copies the exact raw markdown.
+        let full = view.selected_text(Selection {
+            anchor: (0, 0),
+            head: (11, 99),
+        });
+        assert_eq!(full, raw.trim_end());
+
+        // Selecting just the link label copies the markdown link.
+        let link_only = view.selected_text(Selection {
+            anchor: (2, 32),
+            head: (2, 35),
+        });
+        assert_eq!(link_only, "[Rust](https://rust-lang.org)");
+
+        // Selecting just the URL inside parens copies the bare URL.
+        let url_only = view.selected_text(Selection {
+            anchor: (2, 38),
+            head: (2, 58),
+        });
+        assert_eq!(url_only, "https://rust-lang.org");
+
+        // Selecting just the inner code line strips the visual `│ ` border.
+        let code_only = view.selected_text(Selection {
+            anchor: (10, 0),
+            head: (10, 30),
+        });
+        assert_eq!(code_only, "fn main() {}");
+    }
+
+    #[test]
+    fn raw_markdown_copy_survives_wrapping_and_resize() {
+        use crate::session::markdown::render_markdown;
+        use crate::session::output::Theme;
+
+        let raw = "Alpha **bold phrase that wraps** omega.\n";
+        let rendered = render_markdown(raw, Theme::Dark, true, true);
+
+        let mut view = View::new(80, 10);
+        view.output(rendered.as_bytes());
+        view.resize((20, 10));
+        view.frame(&pane());
+
+        let end_row = view.end().saturating_sub(1);
+        assert!(end_row >= 1, "line should wrap at width 20");
+        let copied = view.selected_text(Selection {
+            anchor: (0, 0),
+            head: (end_row, 19),
+        });
+        assert_eq!(copied, raw.trim_end());
+    }
+
+    #[test]
+    fn copying_rendered_markdown_table_copies_raw_markdown_table() {
+        use crate::session::markdown::render_markdown;
+        use crate::session::output::Theme;
+
+        let raw = "| Name | Value |\n| --- | --- |\n| **foo** | `bar` |\n";
+        let rendered = render_markdown(raw, Theme::Dark, true, true);
+
+        let mut view = View::new(80, 15);
+        view.output(rendered.as_bytes());
+        view.frame(&pane());
+
+        let end_row = view.end().saturating_sub(1);
+        let copied = view.selected_text(Selection {
+            anchor: (0, 0),
+            head: (end_row, 79),
+        });
+        assert_eq!(copied, raw.trim_end());
     }
 }

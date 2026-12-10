@@ -1889,10 +1889,9 @@ fn prepare_agy_usage_home(
             let keychains = real_home.join("Library").join("Keychains");
             if keychains.exists() {
                 let library = home.path().join("Library");
-                std::fs::create_dir(&library)
-                    .map_err(|e| format!("cannot create Library for agy usage: {e}"))?;
-                std::os::unix::fs::symlink(&keychains, library.join("Keychains"))
-                    .map_err(|e| format!("cannot link Library/Keychains for agy usage: {e}"))?;
+                if std::fs::create_dir(&library).is_ok() {
+                    let _ = std::os::unix::fs::symlink(&keychains, library.join("Keychains"));
+                }
             }
         }
     }

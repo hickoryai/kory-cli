@@ -48,6 +48,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/builtin", "Add built-in extensions"),
     ("/r", "Toggle full tool output display"),
     ("/t", "Cycle or select color theme"),
+    ("/markdown", "Toggle rendered markdown display"),
     ("/help", "Show all Kory commands"),
     ("/?", "Show all Kory commands"),
     ("/exit", "Exit kory"),

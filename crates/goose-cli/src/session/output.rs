@@ -566,7 +566,7 @@ pub enum Theme {
 }
 
 impl Theme {
-    fn as_str(&self) -> String {
+    pub(crate) fn as_str(&self) -> String {
         match self {
             Theme::Light => Config::global()
                 .get_param::<String>("GOOSE_CLI_LIGHT_THEME")
@@ -610,6 +610,7 @@ thread_local! {
     static SHOW_FULL_TOOL_OUTPUT: RefCell<bool> = RefCell::new(
         Config::global().get_param::<bool>("GOOSE_SHOW_FULL_OUTPUT").unwrap_or(false)
     );
+    static MARKDOWN_MODE: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 pub fn set_theme(theme: Theme) {
@@ -666,6 +667,30 @@ pub fn toggle_full_tool_output() -> bool {
 
 pub fn get_show_full_tool_output() -> bool {
     SHOW_FULL_TOOL_OUTPUT.with(|s| *s.borrow())
+}
+
+pub fn get_markdown_mode() -> bool {
+    MARKDOWN_MODE.with(|m| {
+        if let Some(override_val) = *m.borrow() {
+            return override_val;
+        }
+        Config::global()
+            .get_param::<bool>("GOOSE_CLI_MARKDOWN")
+            .unwrap_or(true)
+    })
+}
+
+pub fn set_markdown_mode(enabled: bool) {
+    MARKDOWN_MODE.with(|m| *m.borrow_mut() = Some(enabled));
+    if let Err(e) = Config::global().set_param("GOOSE_CLI_MARKDOWN", enabled) {
+        eprintln!("Failed to save markdown setting to config: {}", e);
+    }
+}
+
+pub fn toggle_markdown_mode() -> bool {
+    let next = !get_markdown_mode();
+    set_markdown_mode(next);
+    next
 }
 
 // Simple wrapper around spinner to manage its state
@@ -2202,6 +2227,20 @@ pub fn env_no_color() -> bool {
 
 fn print_markdown(content: &str, theme: Theme) {
     if std::io::stdout().is_terminal() {
+        if get_markdown_mode() {
+            let rendered = super::markdown::render_markdown(
+                content,
+                theme,
+                env_no_color(),
+                super::child_sessions::relay::is_active(),
+            );
+            out!("{rendered}");
+            if !is_capturing() {
+                note_written(content);
+                track_line_widths(content);
+            }
+            return;
+        }
         if let Some((before, table, after)) = extract_markdown_table(content) {
             if !before.is_empty() {
                 print_markdown_raw(&before, theme);
@@ -4052,5 +4091,22 @@ mod tests {
         );
         assert!(plain_header.contains("🌱 kory is ready"), "{plain_header}");
         assert!(!plain_header.contains("router-acp"), "{plain_header}");
+    }
+
+    #[test]
+    fn markdown_mode_defaults_on_and_honors_config_and_env() {
+        MARKDOWN_MODE.with(|m| *m.borrow_mut() = None);
+        {
+            let _guard = env_lock::lock_env([("GOOSE_CLI_MARKDOWN", None::<&str>)]);
+            assert!(get_markdown_mode());
+        }
+        {
+            let _guard = env_lock::lock_env([("GOOSE_CLI_MARKDOWN", Some("false"))]);
+            assert!(!get_markdown_mode());
+        }
+        {
+            let _guard = env_lock::lock_env([("GOOSE_CLI_MARKDOWN", Some("true"))]);
+            assert!(get_markdown_mode());
+        }
     }
 }

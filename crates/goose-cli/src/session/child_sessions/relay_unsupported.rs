@@ -42,6 +42,14 @@ pub fn tool_call_mark(_id: &str) -> String {
     String::new()
 }
 
+pub(crate) fn md_span_begin_osc(_raw: &str) -> String {
+    String::new()
+}
+
+pub(crate) fn md_span_end_osc() -> String {
+    String::new()
+}
+
 pub fn is_active() -> bool {
     false
 }

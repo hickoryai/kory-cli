@@ -47,6 +47,8 @@ pub enum InputResult {
     LoadSkills(Vec<String>),
     /// `/review <pr>`: a Kory Source review of a pull request.
     Review(String),
+    ToggleMarkdown,
+    SetMarkdown(bool),
 }
 
 #[derive(Debug)]
@@ -731,6 +733,21 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
             Some(InputResult::Retry)
         }
         "/t" => Some(InputResult::ToggleTheme),
+        "/markdown" | "/md" => Some(InputResult::ToggleMarkdown),
+        s if s.starts_with("/markdown ") || s.starts_with("/md ") => {
+            let arg = s
+                .split_once(' ')
+                .map(|(_, rest)| rest.trim().to_lowercase())
+                .unwrap_or_default();
+            match arg.as_str() {
+                "on" | "true" | "1" => Some(InputResult::SetMarkdown(true)),
+                "off" | "false" | "0" => Some(InputResult::SetMarkdown(false)),
+                _ => {
+                    println!("Usage: /markdown [on|off]");
+                    Some(InputResult::Retry)
+                }
+            }
+        }
         s if s.starts_with("/t ") => {
             let t = s
                 .strip_prefix("/t ")
@@ -941,6 +958,7 @@ Session & UI:
   /edit [text]             Compose a prompt in $VISUAL / $EDITOR
   /r                       Toggle full tool output display
   /t [light|dark|ansi]     Cycle or select color theme
+  /markdown [on|off]       Toggle rendered markdown display (default: on)
   /help, /?                Show this command reference
   /exit, /quit             Exit kory{additional_builtin_help}
 
