@@ -957,6 +957,11 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
             "Show more or less tool output",
         )
         .item(
+            "markdown",
+            "Markdown Rendering",
+            "Render markdown as styled text or show raw markdown",
+        )
+        .item(
             "max_turns",
             "Max Turns",
             "Set maximum number of turns without user input",
@@ -1005,6 +1010,9 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
         }
         "tool_output" => {
             configure_tool_output_dialog()?;
+        }
+        "markdown" => {
+            configure_markdown_dialog()?;
         }
         "max_turns" => {
             configure_max_turns_dialog()?;
@@ -1111,6 +1119,34 @@ pub fn configure_telemetry_dialog() -> anyhow::Result<()> {
         cliclack::outro("Telemetry enabled - thank you for helping improve Kory!")?;
     } else {
         cliclack::outro("Telemetry disabled")?;
+    }
+
+    Ok(())
+}
+
+pub fn configure_markdown_dialog() -> anyhow::Result<()> {
+    let config = Config::global();
+
+    if std::env::var("GOOSE_CLI_MARKDOWN").is_ok() {
+        let _ = cliclack::log::info(
+            "Notice: GOOSE_CLI_MARKDOWN environment variable is set and will override the configuration here.",
+        );
+    }
+
+    let current = config
+        .get_param::<bool>("GOOSE_CLI_MARKDOWN")
+        .unwrap_or(true);
+
+    let enabled = cliclack::confirm("Render markdown as styled text in the CLI?")
+        .initial_value(current)
+        .interact()?;
+
+    config.set_param("GOOSE_CLI_MARKDOWN", enabled)?;
+
+    if enabled {
+        cliclack::outro("Markdown rendering enabled.")?;
+    } else {
+        cliclack::outro("Markdown rendering disabled (raw markdown will be shown).")?;
     }
 
     Ok(())

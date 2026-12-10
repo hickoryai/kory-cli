@@ -3,8 +3,8 @@
 //! them the divider, which is the context window's figures and fill.
 //!
 //! ```text
-//!   ▶ claude: a@example.com (45%/80%)                        ● datadog ■ buildkite  ● claude ⏸ claude x3
-//!   25% (100k/400k) [1.0M] ━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+//!   ▶ claude: a@example.com (Personal Ultra) [5%/90% + 10%/100%]       ● datadog ■ buildkite  ● claude ⏸ claude x3
+//!   25% opus-5.5 (100k/400k) [1M] ━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 //! ```
 //!
 //! The context figures are measured against the point where the adapter compacts or kory hands
@@ -23,13 +23,15 @@
 
 use super::relay;
 use goose::providers::router_acp::{
-    AccountState, McpServerState, RouterAccount, RouterMcpServer, RouterStateSource,
+    AccountState, McpServerState, RouterAccount, RouterMcpServer, RouterSessionStatus,
+    RouterStateSource,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::task::AbortOnDropHandle;
 
-const POLL: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_secs(1);
+const ACCOUNTS_EVERY: u32 = 10;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const GREEN: &str = "\x1b[38;2;63;185;80m";
 const AMBER: &str = "\x1b[38;2;210;153;34m";
@@ -42,30 +44,49 @@ const DOWN: &str = "■";
 const ACTIVE: &str = "▶";
 const DEGRADED: &str = "▲";
 /// MCP sign-ins change rarely and reading them can run the host's credential helper.
-const MCP_EVERY: u32 = 3;
+const MCP_EVERY: u32 = 30;
 
 #[derive(Default)]
 struct Snapshot {
     accounts: Vec<RouterAccount>,
-    /// The router agent (`claude@<id>`) the session is routed to.
-    active: Option<String>,
     mcp: Vec<RouterMcpServer>,
-    /// `agents[].compaction_percent` of the active agent.
-    compaction_percent: Option<u8>,
+    session: RouterSessionStatus,
+}
+
+impl Snapshot {
+    fn lines(&self, context: Option<(usize, usize)>, cols: usize) -> Vec<String> {
+        let context = context.or(self.session.context).map(|(used, limit)| {
+            ContextUse::new(
+                used,
+                limit,
+                self.session.compaction_percent,
+                &self.session.model,
+            )
+        });
+        header_lines(
+            &self.accounts,
+            self.session.agent.as_deref(),
+            &self.mcp,
+            context,
+            cols,
+        )
+    }
 }
 
 /// Tokens in the context, the point where it is compacted or handed off, and the whole window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextUse {
+    pub model: String,
     pub used: usize,
     pub budget: usize,
     pub limit: usize,
 }
 
 impl ContextUse {
-    pub fn new(used: usize, limit: usize, compaction_percent: Option<u8>) -> Self {
+    pub fn new(used: usize, limit: usize, compaction_percent: Option<u8>, model: &str) -> Self {
         let percent = usize::from(compaction_percent.unwrap_or(100).clamp(1, 100));
         Self {
+            model: model.to_string(),
             used,
             budget: limit.saturating_mul(percent) / 100,
             limit,
@@ -87,19 +108,24 @@ impl ContextUse {
         }
     }
 
-    /// `25% (100k/400k) [1.0M]`.
+    /// `25% opus-5.5 (100k/400k) [1M]`.
     fn text(&self) -> String {
         use super::dock::tokens;
         if self.limit == 0 {
             return format!("{GRAY}context unavailable");
         }
         let window = if self.budget < self.limit {
-            format!(" [{}]", tokens(self.limit))
+            format!(" [{}]", tokens(self.limit).replace(".0M", "M"))
         } else {
             String::new()
         };
+        let model = if self.model.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.model)
+        };
         format!(
-            "{}{}%{GRAY} ({}/{}){window}",
+            "{}{}%{GRAY}{model} ({}/{}){window}",
             self.color(),
             self.percent(),
             tokens(self.used),
@@ -122,6 +148,9 @@ impl ContextUse {
     fn divider(&self, width: usize) -> String {
         let text = console::truncate_str(&self.text(), width, "…").into_owned();
         let bar = width.saturating_sub(console::measure_text_width(&text) + 1);
+        if bar == 0 {
+            return text;
+        }
         let rule = if self.limit == 0 {
             "─".repeat(bar)
         } else {
@@ -133,6 +162,7 @@ impl ContextUse {
 
 /// Polls the accounts while alive and draws them as the relay's header.
 pub struct AccountBar {
+    painter: relay::Painter,
     _poller: AbortOnDropHandle<()>,
 }
 
@@ -144,19 +174,11 @@ impl AccountBar {
     ) -> Self {
         let latest = Arc::new(Mutex::new(Snapshot::default()));
         let painted = latest.clone();
-        relay::set_header(Some(Arc::new(move |cols, _lines| {
+        let painter: relay::Painter = Arc::new(move |cols, _lines| {
             let context = context();
             let snapshot = painted.lock().unwrap();
-            let context = context
-                .map(|(used, limit)| ContextUse::new(used, limit, snapshot.compaction_percent));
-            header_lines(
-                &snapshot.accounts,
-                snapshot.active.as_deref(),
-                &snapshot.mcp,
-                context,
-                cols,
-            )
-        })));
+            snapshot.lines(context, cols)
+        });
         let poller = tokio::spawn(async move {
             let project = std::env::current_dir().unwrap_or_default();
             let mut polls = 0u32;
@@ -164,17 +186,13 @@ impl AccountBar {
                 // Every reader runs on its refresh, so a sign-in, sign-out or limit anywhere
                 // shows within one interval. A failed read keeps the last known state rather
                 // than blanking the bar.
-                if let Ok(accounts) = source.accounts(QUERY_TIMEOUT).await {
-                    latest.lock().unwrap().accounts = accounts;
+                if polls.is_multiple_of(ACCOUNTS_EVERY) {
+                    if let Ok(accounts) = source.accounts(QUERY_TIMEOUT).await {
+                        latest.lock().unwrap().accounts = accounts;
+                    }
                 }
-                if let Ok(active) = source.session_agent(&session_id, QUERY_TIMEOUT).await {
-                    let compaction_percent = match &active {
-                        Some(agent) => source.compaction_percent(agent).await.ok().flatten(),
-                        None => None,
-                    };
-                    let mut latest = latest.lock().unwrap();
-                    latest.active = active;
-                    latest.compaction_percent = compaction_percent;
+                if let Ok(session) = source.session_status(&session_id, QUERY_TIMEOUT).await {
+                    latest.lock().unwrap().session = session;
                 }
                 if polls.is_multiple_of(MCP_EVERY) {
                     if let Ok(mcp) = source.mcp_servers(&project, QUERY_TIMEOUT).await {
@@ -187,14 +205,13 @@ impl AccountBar {
             }
         });
         Self {
+            painter,
             _poller: AbortOnDropHandle::new(poller),
         }
     }
-}
 
-impl Drop for AccountBar {
-    fn drop(&mut self) {
-        relay::set_header(None);
+    pub fn painter(&self) -> relay::Painter {
+        self.painter.clone()
     }
 }
 
@@ -218,18 +235,24 @@ pub fn header_lines(
     let account = active
         .and_then(|id| accounts.iter().find(|account| account.id == id))
         .map(|account| {
-            let figures = account.usage.as_ref().map(|usage| match usage.max_percent {
-                Some(max) => format!("{}%/{max}%", usage.percent),
-                None => format!("{}%", usage.percent),
-            });
-            let detail = match (&account.plan, figures) {
-                (Some(plan), Some(figures)) => format!(" ({plan}: {figures})"),
-                (Some(plan), None) => format!(" ({plan})"),
-                (None, Some(figures)) => format!(" ({figures})"),
-                (None, None) => String::new(),
+            let figures = [&account.usage.session, &account.usage.weekly]
+                .into_iter()
+                .flatten()
+                .map(|usage| format!("{}%/{}%", usage.percent, usage.max_percent))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let usage = if figures.is_empty() {
+                String::new()
+            } else {
+                format!(" [{figures}]")
             };
+            let plan = account
+                .plan
+                .as_ref()
+                .map(|plan| format!(" ({plan})"))
+                .unwrap_or_default();
             format!(
-                "{GREEN}{ACTIVE}{GRAY} {}: {}{detail}",
+                "{GREEN}{ACTIVE}{GRAY} {}: {}{plan}{usage}",
                 account.provider, account.label
             )
         });
@@ -320,7 +343,7 @@ mod tests {
             label: label.into(),
             plan: None,
             state,
-            usage: None,
+            usage: Default::default(),
         }
     }
 
@@ -478,9 +501,9 @@ mod tests {
         )
         .unwrap();
         for (id, label) in [
-            ("claude@a", "claude: zane@chordzy.com (45%/80%)"),
-            ("codex@b", "codex: codex@b (34%/85%)"),
-            ("claude@c", "claude: claude@c (0%)"),
+            ("claude@a", "claude: zane@chordzy.com [45%/80% + 92%/90%]"),
+            ("codex@b", "codex: codex@b [34%/85%]"),
+            ("claude@c", "claude: claude@c [0%/100% + 60%/100%]"),
             ("grok@d", "grok: grok@d"),
         ] {
             let lines = header_lines(&accounts, Some(id), &[], None, 120);
@@ -492,6 +515,99 @@ mod tests {
     }
 
     #[test]
+    fn gemini_shows_both_windows_and_omits_a_missing_session_window() {
+        let accounts = goose::providers::router_acp::parse_accounts(
+            br#"{"accounts":[
+            {"id":"gemini@both","label":"zaneclaes@gmail.com","plan":"Personal Ultra",
+             "routing":{"available":true},"reserveCapacity":{"session":10,"weekly":0},
+             "usage":{"windows":[
+                {"id":"gemini-weekly","percent":10,"reserveKind":"weekly"},
+                {"id":"gemini-5h","percent":5,"reserveKind":"session"}]}},
+            {"id":"gemini@weekly","label":"weekly@example.com","plan":"Pro",
+             "routing":{"available":true},"reserveCapacity":{"session":20,"weekly":5},
+             "usage":{"windows":[
+                {"id":"gemini-weekly","percent":9,"reserveKind":"weekly"}]}},
+            {"id":"gemini@unknown","label":"unknown@example.com","plan":"Pro",
+             "routing":{"available":true},"usage":{"windows":[
+                {"id":"gemini-5h","percent":-1,"reserveKind":"session"},
+                {"id":"gemini-weekly","percent":null,"reserveKind":"weekly"}]}}
+        ]}"#,
+        )
+        .unwrap();
+        for (id, expected) in [
+            (
+                "gemini@both",
+                "gemini: zaneclaes@gmail.com (Personal Ultra) [5%/90% + 10%/100%]",
+            ),
+            ("gemini@weekly", "gemini: weekly@example.com (Pro) [9%/95%]"),
+            ("gemini@unknown", "gemini: unknown@example.com (Pro)"),
+        ] {
+            let lines = header_lines(&accounts, Some(id), &[], None, 120);
+            let top = plain(&lines[0]);
+            assert!(top.starts_with(&format!(" ▶ {expected} ")), "{top}");
+            assert!(top.ends_with("● gemini x3"), "{top}");
+            assert_eq!(top.contains('['), id != "gemini@unknown");
+        }
+    }
+
+    #[test]
+    fn child_header_uses_its_own_account_model_context_and_compaction_threshold() {
+        let accounts = goose::providers::router_acp::parse_accounts(
+            br#"{"accounts":[
+            {"id":"gemini@parent","label":"parent@example.com","plan":"Ultra",
+             "routing":{"available":true},"usage":{"windows":[
+                {"id":"gemini-weekly","percent":9,"reserveKind":"weekly"}]}},
+            {"id":"claude@child","label":"child@example.com","plan":"Max",
+             "routing":{"available":true},"reserveCapacity":{"session":10,"weekly":0},
+             "usage":{"windows":[
+                {"id":"session","percent":5,"reserveKind":"session"},
+                {"id":"weekly","percent":10,"reserveKind":"weekly"}]}}
+        ]}"#,
+        )
+        .unwrap();
+        let parent = Snapshot {
+            accounts: accounts.clone(),
+            session: RouterSessionStatus {
+                agent: Some("gemini@parent".into()),
+                model: "neon-4.0".into(),
+                context: Some((165_000, 1_000_000)),
+                compaction_percent: Some(50),
+            },
+            ..Default::default()
+        };
+        let mut child = Snapshot {
+            accounts,
+            session: RouterSessionStatus {
+                agent: Some("claude@child".into()),
+                model: "opus-5.5".into(),
+                context: Some((32_000, 200_000)),
+                compaction_percent: Some(80),
+            },
+            ..Default::default()
+        };
+        let original = parent.lines(Some((170_000, 1_000_000)), 120);
+        let lines = child.lines(None, 120);
+        assert!(
+            plain(&lines[0]).starts_with(" ▶ claude: child@example.com (Max) [5%/90% + 10%/100%] ")
+        );
+        assert!(plain(&lines[1]).starts_with(" 20% opus-5.5 (32k/160k) [200k] "));
+        assert!(plain(&original[1]).starts_with(" 34% neon-4.0 (170k/500k) [1M] "));
+        child.session.context = Some((48_000, 200_000));
+        assert!(plain(&child.lines(None, 120)[1]).starts_with(" 30% opus-5.5 (48k/160k) [200k] "));
+        assert_eq!(parent.lines(Some((170_000, 1_000_000)), 120), original);
+        child.session = RouterSessionStatus::default();
+        let missing = child.lines(None, 120);
+        assert!(!plain(&missing[0]).contains('▶'));
+        assert!(!plain(&missing[1]).contains('%'));
+        for cols in [4, 20, 40, 80] {
+            assert!(parent
+                .lines(None, cols)
+                .iter()
+                .all(|line| console::measure_text_width(line) < cols));
+        }
+    }
+
+    #[test]
     fn the_context_and_its_fill_are_the_divider() {
         let accounts = goose::providers::router_acp::parse_accounts(
             br#"{"accounts":[{"id":"claude","label":"zane@chordzy.com","plan":"Personal Max",
@@ -499,20 +615,20 @@ mod tests {
              "usage":{"windows":[{"id":"session","percent":29,"reserveKind":"session"}]}}]}"#,
         )
         .unwrap();
-        let context = ContextUse::new(100_000, 1_000_000, Some(40));
+        let context = ContextUse::new(100_000, 1_000_000, Some(40), "opus-5.5");
         let lines = header_lines(&accounts, Some("claude"), &[], Some(context), 120);
         let top = plain(&lines[0]);
         assert!(
-            top.starts_with(" ▶ claude: zane@chordzy.com (Personal Max: 29%/80%) "),
+            top.starts_with(" ▶ claude: zane@chordzy.com (Personal Max) [29%/80%] "),
             "{top}"
         );
         let divider = plain(&lines[1]);
         assert_eq!(
             divider,
             format!(
-                " 25% (100k/400k) [1.0M] {}{}",
-                "━".repeat(24),
-                "╌".repeat(71)
+                " 25% opus-5.5 (100k/400k) [1M] {}{}",
+                "━".repeat(22),
+                "╌".repeat(66)
             )
         );
         assert_eq!(console::measure_text_width(&divider), 119);
@@ -521,22 +637,22 @@ mod tests {
 
     #[test]
     fn a_window_with_no_earlier_compaction_point_is_not_repeated() {
-        let context = ContextUse::new(232_000, 258_000, None);
-        assert_eq!(plain(&context.text()), "90% (232k/258k)");
+        let context = ContextUse::new(232_000, 258_000, None, "sol-6.2");
+        assert_eq!(plain(&context.text()), "90% sol-6.2 (232k/258k)");
         assert!(context.rule(10).starts_with(AMBER));
         assert_eq!(plain(&context.rule(10)), "━━━━━━━━━╌");
     }
 
     #[test]
     fn the_fill_warns_near_the_compaction_point_and_counts_past_it() {
-        let at = |used| ContextUse::new(used, 1_000_000, Some(40));
+        let at = |used| ContextUse::new(used, 1_000_000, Some(40), "neon-4.0");
         assert!(at(316_000).rule(10).starts_with(GREEN));
         assert!(at(320_000).rule(10).starts_with(AMBER));
         assert!(at(392_000).rule(10).starts_with(AMBER));
         assert!(at(396_000).rule(10).starts_with(RED));
         // A handoff can land late, so use runs past the budget.
         let over = at(500_000);
-        assert_eq!(plain(&over.text()), "125% (500k/400k) [1.0M]");
+        assert_eq!(plain(&over.text()), "125% neon-4.0 (500k/400k) [1M]");
         assert!(over.text().starts_with(RED));
         assert_eq!(plain(&over.rule(10)), "━━━━━━━━━━");
     }

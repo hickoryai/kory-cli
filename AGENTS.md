@@ -89,18 +89,23 @@ ui/text/            # deprecated ACP TUI (see ui/text/README.md)
 Some workspace crates, including those that make up the GDK, are published to crates.io and expose public APIs. The authoritative list of GDK crates is the `release = true`, `version_group = "gdk"` package set in `release-plz.toml`, which drives the GDK release; run `python3 crates/goose-sdk/scripts/gdk-release.py crates` to print it. Other crates, such as `goose` and `goose-cli`, do not provide stable public APIs; their `pub` items are internal implementation details and may change without notice.
 
 ## Development Loop
+
+Every change must be formatted, built, tested as appropriate, installed locally, and pushed to a pull request before the task is complete. These steps are required by default; do not wait for a separate request to build, test, install, or open/update a PR. Preserve unrelated local edits and keep the PR scoped to the requested work.
+
 ```bash
 # 1. source bin/activate-hermit
-# 2. Make changes
-# 3. cargo fmt
+# 2. On macOS: export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+# 3. Make changes
+# 4. cargo fmt
+# 5. GOOSE_DISABLE_KEYRING=1 cargo test -p <affected-crate>
+# 6. cargo clippy --all-targets -- -D warnings
+# 7. cargo build --locked --release -p goose-cli --bin kory
+# 8. Install target/release/kory to the active kory location using an atomic rename
+# 9. Verify the installed binary with kory --version and kory --help
+# 10. Commit the changes, push a branch, and open or update a pull request
 ```
 
-### Run these only if the user has asked you to build/test your changes:
-```
-# 1. cargo build
-# 2. GOOSE_DISABLE_KEYRING=1 cargo test -p <crate>
-# 3. cargo clippy --all-targets -- -D warnings
-```
+Record the validation performed in the PR. If a required step fails, resolve it or report the concrete blocker; do not describe the task as complete while a required step remains unfinished. Opening a PR does not authorize merging it.
 
 ## Rules
 

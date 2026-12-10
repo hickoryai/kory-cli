@@ -230,50 +230,97 @@ impl RouterStateSource {
         Ok(parse_mcp_servers(&status))
     }
 
-    /// The share of its context window at which `agent`'s adapter compacts on its own, which
-    /// is also the budget a planner handoff is measured against.
-    pub async fn compaction_percent(&self, agent: &str) -> Result<Option<u8>> {
-        let cfg = self.load().await?;
-        Ok(cfg
-            .agents
-            .iter()
-            .find(|a| a.name == agent)
-            .and_then(|a| a.compaction_percent))
-    }
-
     async fn load(&self) -> Result<kory_router::config::Config> {
         let config_path = self.config.clone();
         let explicit = self.explicit;
         tokio::task::spawn_blocking(move || load_router_config(&config_path, explicit)).await?
     }
 
-    pub async fn session_agent(
+    pub async fn session_status(
         &self,
         session_id: &str,
         timeout: Duration,
-    ) -> Result<Option<String>> {
+    ) -> Result<RouterSessionStatus> {
         let config_path = self.config.clone();
         let explicit = self.explicit;
         let session_id = session_id.to_string();
         tokio::time::timeout(
             timeout,
-            tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            tokio::task::spawn_blocking(move || -> Result<RouterSessionStatus> {
                 let cfg = load_router_config(&config_path, explicit)?;
                 if kory_router::state::StateStore::state_absent(&cfg.state_file) {
-                    return Ok(None);
+                    return Ok(RouterSessionStatus::default());
                 }
                 let store = kory_router::state::StateStore::open_readonly(
                     &cfg.state_file,
                     cfg.retention(),
                 )?;
-                Ok(store
-                    .session_metadata(&session_id)
-                    .map(|record| record.session.agent)
-                    .filter(|agent| !agent.is_empty()))
+                let Some(record) = store.session_metadata(&session_id) else {
+                    return Ok(RouterSessionStatus::default());
+                };
+                let scores = match &cfg.score_table {
+                    Some(path) => kory_router::candidate::ScoreTable::from_file(path)
+                        .map_err(anyhow::Error::msg)?,
+                    None => kory_router::candidate::ScoreTable::builtin(),
+                }
+                .with_pinned_versions(&cfg);
+                Ok(RouterSessionStatus::from_session(
+                    &record.session,
+                    &cfg,
+                    &scores,
+                ))
             }),
         )
         .await
         .map_err(|_| anyhow::anyhow!("kory state-query timed out"))??
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouterSessionStatus {
+    pub agent: Option<String>,
+    pub model: String,
+    pub context: Option<(usize, usize)>,
+    pub compaction_percent: Option<u8>,
+}
+
+impl RouterSessionStatus {
+    fn from_session(
+        session: &kory_router::state::PersistedSession,
+        cfg: &kory_router::config::Config,
+        scores: &kory_router::candidate::ScoreTable,
+    ) -> Self {
+        let candidate = kory_router::candidate::CandidateId::new(&session.agent, &session.model);
+        let wire = kory_router::candidate::CandidateId::new(
+            &session.agent,
+            cfg.wire_api_model(&candidate),
+        );
+        let model = scores
+            .row(&wire)
+            .and_then(|row| row.family.as_ref().zip(row.version.as_ref()))
+            .map(|(family, version)| {
+                let version = if version.contains('.') {
+                    version.clone()
+                } else {
+                    format!("{version}.0")
+                };
+                format!("{family}-{version}")
+            })
+            .unwrap_or_else(|| session.model.clone());
+        Self {
+            agent: (!session.agent.is_empty()).then(|| session.agent.clone()),
+            model,
+            context: scores
+                .lookup(&candidate)
+                .context_window
+                .filter(|limit| *limit > 0)
+                .map(|limit| (session.context_used as usize, limit as usize)),
+            compaction_percent: cfg
+                .agents
+                .iter()
+                .find(|agent| agent.name == session.agent)
+                .and_then(|agent| agent.compaction_percent),
+        }
     }
 }
 
@@ -317,13 +364,19 @@ pub struct RouterAccount {
     pub label: String,
     pub plan: Option<String>,
     pub state: AccountState,
-    pub usage: Option<AccountUsage>,
+    pub usage: AccountUsage,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccountUsage {
+    pub session: Option<AccountUsageWindow>,
+    pub weekly: Option<AccountUsageWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct AccountUsage {
+pub struct AccountUsageWindow {
     pub percent: i64,
-    pub max_percent: Option<f64>,
+    pub max_percent: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,38 +441,33 @@ pub fn parse_accounts(json: &[u8]) -> Result<Vec<RouterAccount>> {
             } else {
                 AccountState::Paused
             };
-            let usage = account.usage.as_ref().and_then(|usage| {
-                let window = usage
+            let window_usage = |kind: &str, reserve: Option<f64>| {
+                let window = account
+                    .usage
+                    .as_ref()?
                     .windows
                     .iter()
                     .filter(|window| {
                         window.scope.is_none()
                             && window.id.as_deref() != Some("weekly_scoped")
                             && window.percent.is_some_and(|percent| percent >= 0)
-                            && matches!(window.reserve_kind.as_deref(), Some("session" | "weekly"))
+                            && window.reserve_kind.as_deref() == Some(kind)
                     })
-                    .max_by_key(|window| {
-                        (
-                            window.reserve_kind.as_deref() == Some("session"),
-                            window.percent,
-                        )
-                    })?;
-                let reserve = account.reserve_capacity.as_ref().and_then(|reserve| {
-                    if window.reserve_kind.as_deref() == Some("session") {
-                        reserve.session
-                    } else {
-                        reserve.weekly
-                    }
-                });
-                Some(AccountUsage {
+                    .max_by_key(|window| window.percent)?;
+                Some(AccountUsageWindow {
                     percent: window.percent?,
                     max_percent: reserve
                         .filter(|reserve| {
                             reserve.is_finite() && *reserve > 0.0 && *reserve <= 100.0
                         })
-                        .map(|reserve| 100.0 - reserve),
+                        .map_or(100.0, |reserve| 100.0 - reserve),
                 })
-            });
+            };
+            let reserve = account.reserve_capacity.as_ref();
+            let usage = AccountUsage {
+                session: window_usage("session", reserve.and_then(|r| r.session)),
+                weekly: window_usage("weekly", reserve.and_then(|r| r.weekly)),
+            };
             let provider = account
                 .provider
                 .unwrap_or_else(|| account.id.split('@').next().unwrap_or_default().to_string());
@@ -701,6 +749,125 @@ impl ProviderDef for RouterAcpProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_status_follows_the_requested_session_and_its_model_changes() {
+        use kory_router::state::{PersistedSession, StateStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("router.yaml");
+        let state = dir.path().join("state.db");
+        let scores = dir.path().join("scores.yaml");
+        std::fs::write(
+            &scores,
+            r#"
+models:
+  - {id: gemini-4-neon, family: neon, version: '4', context_window: 1000000}
+  - {id: claude-opus-5-5, family: opus, version: '5.5', context_window: 200000}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+state_file: {}
+score_table: {}
+agents:
+  - name: gemini@personal
+    command: {{type: stdio, command: unused}}
+    model_selection: {{type: config-option}}
+    compaction_percent: 50
+    models: [{{id: gemini-4-neon, cost_rank: 1}}]
+  - name: claude@work
+    command: {{type: stdio, command: unused}}
+    model_selection: {{type: config-option}}
+    compaction_percent: 80
+    models: [{{id: opus, api_model: claude-opus-5-5, cost_rank: 1}}]
+"#,
+                state.display(),
+                scores.display()
+            ),
+        )
+        .unwrap();
+        let cfg = kory_router::config::Config::load_or_default(&config).unwrap();
+        let store = StateStore::load(&state, cfg.retention());
+        store.upsert(
+            "parent".into(),
+            PersistedSession {
+                agent: "gemini@personal".into(),
+                model: "gemini-4-neon".into(),
+                context_used: 165_000,
+                ..Default::default()
+            },
+        );
+        let child_id = "parent::delegate-child";
+        store.upsert(
+            child_id.into(),
+            PersistedSession {
+                agent: "claude@work".into(),
+                model: "opus".into(),
+                context_used: 32_000,
+                parent_session_id: Some("parent".into()),
+                ..Default::default()
+            },
+        );
+        let source = RouterStateSource {
+            config,
+            explicit: true,
+        };
+        let timeout = Duration::from_secs(5);
+        let parent = source.session_status("parent", timeout).await.unwrap();
+        let child = source.session_status(child_id, timeout).await.unwrap();
+        assert_eq!(
+            parent,
+            RouterSessionStatus {
+                agent: Some("gemini@personal".into()),
+                model: "neon-4.0".into(),
+                context: Some((165_000, 1_000_000)),
+                compaction_percent: Some(50),
+            }
+        );
+        assert_eq!(
+            child,
+            RouterSessionStatus {
+                agent: Some("claude@work".into()),
+                model: "opus-5.5".into(),
+                context: Some((32_000, 200_000)),
+                compaction_percent: Some(80),
+            }
+        );
+        store.set_context_used(child_id, 48_000);
+        assert_eq!(
+            source
+                .session_status(child_id, timeout)
+                .await
+                .unwrap()
+                .context,
+            Some((48_000, 200_000))
+        );
+        assert_eq!(
+            source.session_status("parent", timeout).await.unwrap(),
+            parent
+        );
+        store.upsert(
+            child_id.into(),
+            PersistedSession {
+                agent: "gemini@personal".into(),
+                model: "gemini-4-neon".into(),
+                ..Default::default()
+            },
+        );
+        let switched = source.session_status(child_id, timeout).await.unwrap();
+        assert_eq!(switched.agent, parent.agent);
+        assert_eq!(switched.model, parent.model);
+        assert_eq!(switched.context.unwrap().1, 1_000_000);
+        assert_eq!(switched.compaction_percent, Some(50));
+        assert_eq!(
+            source.session_status("missing", timeout).await.unwrap(),
+            RouterSessionStatus::default()
+        );
+    }
 
     #[test]
     fn account_status_preserves_authentication_and_routing_evidence() {
