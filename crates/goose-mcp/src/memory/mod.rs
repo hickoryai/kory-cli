@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const WORKING_DIR_HEADER: &str = "agent-working-dir";
@@ -120,7 +120,7 @@ impl MemoryServer {
              This extension stores and retrieves categorized information with tagging support.
 
              Storage:
-             - Local: .goose/memory/ (project-specific)
+             - Local: .kory/memory/ (project-specific; an existing .goose/memory/ is still used)
              - Global: ~/.config/goose/memory/ (user-wide)
 
              Save proactively when users share preferences, project configurations, workflow patterns,
@@ -209,7 +209,7 @@ impl MemoryServer {
                 .cloned()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            local_base.join(".goose").join("memory")
+            local_memory_dir(&local_base)
         };
         Ok(base_dir.join(format!("{}.txt", category)))
     }
@@ -226,7 +226,7 @@ impl MemoryServer {
                 .cloned()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            local_base.join(".goose").join("memory")
+            local_memory_dir(&local_base)
         };
         let mut memories = HashMap::new();
         if base_dir.exists() {
@@ -378,7 +378,7 @@ impl MemoryServer {
                 .cloned()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            local_base.join(".goose").join("memory")
+            local_memory_dir(&local_base)
         };
         if base_dir.exists() {
             fs::remove_dir_all(&base_dir)?;
@@ -521,6 +521,17 @@ impl ServerHandler for MemoryServer {
 
 // Remove the old MemoryArgs struct since we're using the new parameter structs
 
+/// A project's memory folder: `.kory/memory`, unless only a legacy goose `.goose/memory` exists.
+fn local_memory_dir(base: &Path) -> PathBuf {
+    let kory = base.join(".kory").join("memory");
+    let goose = base.join(".goose").join("memory");
+    if !kory.exists() && goose.exists() {
+        goose
+    } else {
+        kory
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +549,7 @@ mod tests {
             global_memory_dir: memory_base.join("global"),
         };
 
-        let local_memory_dir = working_dir.join(".goose").join("memory");
+        let local_memory_dir = working_dir.join(".kory").join("memory");
 
         assert!(!router.global_memory_dir.exists());
         assert!(!local_memory_dir.exists());
@@ -647,7 +658,7 @@ mod tests {
             global_memory_dir: memory_base.join("global"),
         };
 
-        let local_memory_dir = working_dir.join(".goose").join("memory");
+        let local_memory_dir = working_dir.join(".kory").join("memory");
         assert!(!local_memory_dir.exists());
 
         router
@@ -789,6 +800,7 @@ mod tests {
 
         assert_eq!(fs::read_to_string(outside_file).unwrap(), "secret");
         assert!(!working_dir.join(".goose").exists());
+        assert!(!working_dir.join(".kory").exists());
     }
 
     #[test]
@@ -813,7 +825,7 @@ mod tests {
             .unwrap();
 
         assert!(working_dir
-            .join(".goose/memory/project notes_2026.txt")
+            .join(".kory/memory/project notes_2026.txt")
             .is_file());
     }
 
