@@ -1,9 +1,9 @@
 //! `planner` strategy: two-phase (planning → implementation) routing.
 //!
 //! Each phase has its own candidate pool (frontier planners vs workhorse
-//! implementers). A complexity-gated crossover lets the other phase's pool
-//! bleed in at the extremes, and per-model `model_boosts` entries bias
-//! ordering within a pool. Ranking inside the assembled pool delegates to
+//! implementers). A turn only ever routes inside its phase's pool, at every
+//! complexity, and per-model `model_boosts` entries bias ordering within a
+//! pool. Ranking inside the assembled pool delegates to
 //! [`AutoStrategy`], so the quality/cost tradeoff mechanism is shared with
 //! `router: auto` (no parallel tuning surface).
 
@@ -43,44 +43,27 @@ impl RouterStrategy for PlannerStrategy {
         candidates: &[CandidateView],
     ) -> Result<Vec<RankedCandidate>, RouteError> {
         let phase = ctx.planner_phase.unwrap_or(PlannerPhase::Planning);
-        let complexity = ctx.profile.complexity.clamp(0.0, 1.0);
         let cfg = &self.planner_cfg;
 
-        // 1. Assemble the pool for this phase. A `hard:` / `easy:` prefix
-        //    subsets the planning pool and skips floor crossover — the
-        //    prefix is an explicit pool choice, not "also admit workers".
-        let (primary, crossover_ok, difficulty_tag) = match phase {
+        // 1. Assemble the pool for this phase. Pools are hard bounds: a model
+        //    listed for one phase only never serves the other, because some
+        //    providers' terms permit a model only in its listed role.
+        let (primary, difficulty_tag) = match phase {
             PlannerPhase::Planning => match ctx.planner_difficulty {
-                Some(PlannerDifficulty::Easy) => {
-                    (&cfg.easy_planning_candidates, false, " · easy: prefix")
-                }
-                Some(PlannerDifficulty::Hard) => {
-                    (&cfg.hard_planning_candidates, false, " · hard: prefix")
-                }
-                None if ctx.planner_explicit => {
-                    (&cfg.planning_candidates, false, " · explicit command")
-                }
-                None => {
-                    let cross = complexity <= cfg.floor_complexity;
-                    (&cfg.planning_candidates, cross, "")
-                }
+                Some(PlannerDifficulty::Easy) => (&cfg.easy_planning_candidates, " · easy: prefix"),
+                Some(PlannerDifficulty::Hard) => (&cfg.hard_planning_candidates, " · hard: prefix"),
+                None if ctx.planner_explicit => (&cfg.planning_candidates, " · explicit command"),
+                None => (&cfg.planning_candidates, ""),
             },
             PlannerPhase::Implementation if ctx.planner_explicit => {
-                (&cfg.implementation_candidates, false, " · explicit command")
+                (&cfg.implementation_candidates, " · explicit command")
             }
-            PlannerPhase::Implementation => {
-                let cross = complexity >= cfg.apex_complexity;
-                (&cfg.implementation_candidates, cross, "")
-            }
-        };
-        let secondary = match phase {
-            PlannerPhase::Planning => &cfg.implementation_candidates,
-            PlannerPhase::Implementation => &cfg.planning_candidates,
+            PlannerPhase::Implementation => (&cfg.implementation_candidates, ""),
         };
 
         let mut pool: Vec<CandidateView> = candidates
             .iter()
-            .filter(|c| matches_any(c, primary) || (crossover_ok && matches_any(c, secondary)))
+            .filter(|c| matches_any(c, primary))
             .cloned()
             .collect();
         // Prefix globs that match nothing in the live catalog (e.g. `*astra*`
@@ -94,17 +77,6 @@ impl RouterStrategy for PlannerStrategy {
                 .cloned()
                 .collect();
             difficulty_tag.push_str(" (empty subset; full planning pool)");
-        }
-        // A planning turn may still fail over into the configured
-        // implementation pool (coordinators refuse that upstream), never
-        // outside both pools.
-        if pool.is_empty() && phase == PlannerPhase::Planning {
-            pool = candidates
-                .iter()
-                .filter(|c| matches_any(c, &cfg.implementation_candidates))
-                .cloned()
-                .collect();
-            difficulty_tag.push_str(" (planning pool empty; implementation pool)");
         }
 
         // Explicit phase preferences must reach scoring even below the soft
@@ -145,14 +117,6 @@ impl RouterStrategy for PlannerStrategy {
             .auto
             .rank_with_phase_boosts(&phase_ctx, &pool, &boosts)?;
         let phase_str = phase_label(phase);
-        let crossover_tag = if crossover_ok {
-            match phase {
-                PlannerPhase::Planning => " + implementation crossover",
-                PlannerPhase::Implementation => " + planning crossover",
-            }
-        } else {
-            ""
-        };
         for r in &mut result {
             let boost_note = boosts
                 .get(&r.candidate)
@@ -166,7 +130,7 @@ impl RouterStrategy for PlannerStrategy {
                 .unwrap_or_default();
             r.reason = format!(
                 "planner → {} · phase={phase_str} \
-                 (pool: {phase_str}_candidates{crossover_tag}{difficulty_tag}{boost_note}) · {}",
+                 (pool: {phase_str}_candidates{difficulty_tag}{boost_note}) · {}",
                 r.candidate, r.reason
             );
         }
@@ -291,16 +255,100 @@ mod tests {
         assert_eq!(ranked.len(), 2);
     }
 
+    const EVERY_COMPLEXITY: [f64; 5] = [0.0, 0.15, 0.5, 0.85, 1.0];
+
+    fn ungated_auto_cfg() -> AutoRouterConfig {
+        // Disable the auto p75 quality gate so phase-pool membership is the
+        // only filter.
+        AutoRouterConfig {
+            complexity_floor: 2.0,
+            ..auto_cfg()
+        }
+    }
+
     #[test]
-    fn apex_crossover_admits_planning_candidates_during_implementation() {
-        // Disable the auto p75 quality gate so crossover pool membership is
-        // the only filter.
-        let mut acfg = auto_cfg();
-        acfg.complexity_floor = 2.0;
-        let s = PlannerStrategy::new(planner_cfg(), acfg, 0.1);
-        let ctx = ctx_with_phase(PlannerPhase::Implementation, 0.90);
-        let ranked = s.rank(&ctx, &pool()).unwrap();
-        assert_eq!(ranked.len(), 4, "all candidates should be in the pool");
+    fn implementation_never_admits_planning_only_models() {
+        let cfg = PlannerRouterConfig {
+            planning_candidates: vec!["*neon*".into(), "*fable*".into()],
+            implementation_candidates: vec!["*opus*".into(), "*grok*".into()],
+            ..planner_cfg()
+        };
+        let s = PlannerStrategy::new(cfg, ungated_auto_cfg(), 0.1);
+        let mut candidates = pool();
+        candidates.push(view(
+            "antigravity",
+            "gemini-4-neon",
+            5,
+            4,
+            3.30,
+            CodingTier::High,
+            1.0,
+        ));
+        for complexity in EVERY_COMPLEXITY {
+            let ranked = s
+                .rank(
+                    &ctx_with_phase(PlannerPhase::Implementation, complexity),
+                    &candidates,
+                )
+                .unwrap();
+            let ids: Vec<String> = ranked.iter().map(|r| r.candidate.to_string()).collect();
+            assert!(
+                ids.iter()
+                    .all(|id| id.contains("opus") || id.contains("grok")),
+                "complexity {complexity}: {ids:?}"
+            );
+            assert!(ranked.iter().all(|r| !r.reason.contains("crossover")));
+        }
+    }
+
+    #[test]
+    fn planning_never_admits_implementation_only_models() {
+        let s = PlannerStrategy::new(planner_cfg(), ungated_auto_cfg(), 0.1);
+        for complexity in EVERY_COMPLEXITY {
+            let ranked = s
+                .rank(&ctx_with_phase(PlannerPhase::Planning, complexity), &pool())
+                .unwrap();
+            let ids: Vec<String> = ranked.iter().map(|r| r.candidate.to_string()).collect();
+            assert!(
+                ids.iter()
+                    .all(|id| id.contains("fable") || id.contains("sol")),
+                "complexity {complexity}: {ids:?}"
+            );
+            assert!(ranked.iter().all(|r| !r.reason.contains("crossover")));
+        }
+    }
+
+    #[test]
+    fn empty_planning_pool_refuses_without_implementation_fallback() {
+        let cfg = PlannerRouterConfig {
+            planning_candidates: vec!["*nonexistent*".into()],
+            ..planner_cfg()
+        };
+        let s = PlannerStrategy::new(cfg, ungated_auto_cfg(), 0.1);
+        for complexity in EVERY_COMPLEXITY {
+            let err = s
+                .rank(&ctx_with_phase(PlannerPhase::Planning, complexity), &pool())
+                .unwrap_err();
+            assert!(err.0.contains("refusing to route outside"), "{}", err.0);
+        }
+    }
+
+    #[test]
+    fn empty_implementation_pool_refuses_without_planning_fallback() {
+        let cfg = PlannerRouterConfig {
+            implementation_candidates: vec!["*nonexistent*".into()],
+            ..planner_cfg()
+        };
+        let s = PlannerStrategy::new(cfg, ungated_auto_cfg(), 0.1);
+        for complexity in EVERY_COMPLEXITY {
+            let err = s
+                .rank(
+                    &ctx_with_phase(PlannerPhase::Implementation, complexity),
+                    &pool(),
+                )
+                .unwrap_err();
+            assert!(err.0.contains("refusing to route outside"), "{}", err.0);
+        }
     }
 
     #[test]
@@ -359,24 +407,6 @@ mod tests {
             let id = r.candidate.to_string();
             (id.contains("opus") || id.contains("grok")) && r.reason.contains("explicit command")
         }));
-    }
-
-    #[test]
-    fn floor_crossover_admits_implementation_candidates_during_planning() {
-        let mut acfg = auto_cfg();
-        acfg.complexity_floor = 2.0;
-        let s = PlannerStrategy::new(planner_cfg(), acfg, 0.1);
-        let ctx = ctx_with_phase(PlannerPhase::Planning, 0.10);
-        let ranked = s.rank(&ctx, &pool()).unwrap();
-        assert_eq!(ranked.len(), 4, "all candidates should be in the pool");
-    }
-
-    #[test]
-    fn no_crossover_at_normal_complexity() {
-        let s = PlannerStrategy::new(planner_cfg(), auto_cfg(), 0.1);
-        let ctx = ctx_with_phase(PlannerPhase::Implementation, 0.5);
-        let ranked = s.rank(&ctx, &pool()).unwrap();
-        assert_eq!(ranked.len(), 2);
     }
 
     #[test]

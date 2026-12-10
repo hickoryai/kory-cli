@@ -337,14 +337,22 @@ sees it):
 A prefix on a pinned planning session switches if the current pin is
 outside the requested pool. It is ignored in the implementation phase.
 
-### Crossover
+### Phase pools are hard bounds
 
-At the extremes, models from the other phase's pool are admitted:
+A turn routes only inside its phase's pool, at every complexity. A model
+listed only in `planning_candidates` never serves an implementation turn,
+and a model listed only in `implementation_candidates` never serves a
+planning turn. List a model in both pools to let it serve both phases.
 
-- **Implementation** + `complexity ≥ apex_complexity` → planning candidates
-  also enter (frontier for genuinely hard execution).
-- **Planning** + `complexity ≤ floor_complexity` → implementation candidates
-  also enter (workhorse for trivial planning).
+When none of a phase's candidates is routeable (signed out, capped,
+unverified), the turn fails with "refusing to route outside the configured
+pool". It never falls back to the other phase's pool. The only fallback is
+inside planning: a `hard:`/`easy:` subset that matches nothing uses the
+full planning pool. A human's own model pick is unaffected.
+
+`routers.planner.apex_complexity` and `routers.planner.floor_complexity`
+used to admit the other phase's pool at the complexity extremes. They are
+retired: still accepted so existing configs load, and ignored.
 
 ### Model boosts
 
@@ -579,8 +587,6 @@ routers:
       - pattern: "*grok*"
         implementation: 2.0
         planning: 0.0
-    apex_complexity: 0.85
-    floor_complexity: 0.15
 ```
 
 ## `static` — no routing at all

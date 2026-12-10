@@ -1423,8 +1423,8 @@ fn default_hard_planning_candidates() -> Vec<String> {
 }
 
 /// Two-phase routing: separate candidate pools for planning (frontier) and
-/// implementation (workhorse), with complexity-gated crossover and per-model
-/// score boosts. Ranking within each pool delegates to `AutoStrategy`.
+/// implementation (workhorse), each a hard bound at every complexity, and
+/// per-model score boosts. Ranking within each pool delegates to `AutoStrategy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlannerRouterConfig {
@@ -1517,12 +1517,14 @@ pub struct PlannerRouterConfig {
     /// Accepted so existing configs still parse; the value is ignored.
     #[serde(default = "default_phase_upgrade_confidence")]
     pub phase_upgrade_confidence: f64,
-    /// Complexity at or above which implementation-phase routing also admits
-    /// planning candidates (frontier for genuinely hard execution work).
+    /// Retired: implementation turns no longer admit planning candidates at
+    /// any complexity. Accepted so existing configs still parse; the value is
+    /// ignored.
     #[serde(default = "default_planner_apex_complexity")]
     pub apex_complexity: f64,
-    /// Complexity at or below which planning-phase routing also admits
-    /// implementation candidates (workhorse for trivial planning).
+    /// Retired: planning turns no longer admit implementation candidates at
+    /// any complexity. Accepted so existing configs still parse; the value is
+    /// ignored.
     #[serde(default = "default_planner_floor_complexity")]
     pub floor_complexity: f64,
     /// Planning-pool subset for an `easy:` prefix. Intersected with
