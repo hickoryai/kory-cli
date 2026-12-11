@@ -20281,6 +20281,71 @@ async fn quota_wait_is_not_a_stalled_planner_turn() {
     .await;
 }
 
+/// Live 2026-12-11: an Antigravity parent's foreground fold test streamed
+/// nothing for 10 minutes and the watchdog cancelled it and restarted the
+/// adapter, killing the test. A silent tool call whose command still runs
+/// under the adapter outlasts the stuck limit and finishes normally.
+#[tokio::test]
+async fn a_running_foreground_command_is_not_a_stalled_parent_turn() {
+    let state = temp_state_file("silent-command");
+    let log = temp_log("silent-command");
+    let repo = planner_wire_repository();
+    run_test_shared(
+        planner_watchdog_yaml(&state, &log, 1, 1),
+        async |cx, observed, _shared| {
+            let sid = open_planner_parent(&cx, &repo).await?;
+            let resp = tokio::time::timeout(
+                Duration::from_secs(20),
+                prompt_text(&cx, &sid, "RUN_SILENT:3"),
+            )
+            .await
+            .expect("the command's turn finishes")?;
+            assert_eq!(resp.stop_reason, StopReason::EndTurn);
+            let text = agent_text(&observed, &sid);
+            assert!(text.contains("ran-silent"), "{text}");
+            assert!(
+                !text.contains("parent turn stalled"),
+                "a running command is not a stall: {text}"
+            );
+            assert!(
+                !read_log(&log).iter().any(|e| e["event"] == "cancel"),
+                "the running command was not cancelled"
+            );
+            Ok(())
+        },
+    )
+    .await;
+}
+
+/// An open tool call with no command behind it is still silence: the stuck
+/// limit cancels it, releases the turn and restarts the adapter.
+#[tokio::test]
+async fn an_open_tool_call_without_a_command_still_stalls() {
+    let state = temp_state_file("open-tool-stall");
+    let log = temp_log("open-tool-stall");
+    let repo = planner_wire_repository();
+    run_test_shared(
+        planner_watchdog_yaml(&state, &log, 1, 1),
+        async |cx, observed, _shared| {
+            let sid = open_planner_parent(&cx, &repo).await?;
+            let resp = tokio::time::timeout(
+                Duration::from_secs(20),
+                prompt_text(&cx, &sid, "TOOL:pending-edit\nHANG_IGNORING_CANCEL"),
+            )
+            .await
+            .expect("the stalled turn was released")?;
+            assert_eq!(resp.stop_reason, StopReason::Cancelled);
+            let text = agent_text(&observed, &sid);
+            assert!(
+                text.contains("parent turn stalled") && text.contains("restarting its adapter"),
+                "{text}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_silent_parent_turn_is_cancelled_released_and_queued_input_runs_next() {
     let state = temp_state_file("stuck-parent");

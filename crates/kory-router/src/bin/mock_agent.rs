@@ -53,6 +53,9 @@
 //!   creating the file
 //! - `TEXT:<message>` — stream text before the remaining directives
 //! - `HANG_IGNORING_CANCEL` — go silent forever and ignore `session/cancel`
+//! - `RUN_SILENT:<secs>` — open an execute tool call, run `/bin/sleep <secs>`
+//!   as this process's child with no frames until it exits, then complete
+//!   the call and reply `ran-silent` (Antigravity's `run_command`)
 //! - `WAIT_FILE_IGNORING_CANCEL:<path>` — delay cancellation completion until released
 //! - `DETACH_ON_CANCEL:<ms>` — go silent until `session/cancel`, answer the
 //!   prompt `cancelled`, then stream `detached-after-cancel` `<ms>` later
@@ -596,6 +599,48 @@ async fn run_prompt(
                 "update": {"sessionUpdate":"usage_update", "used":used.parse::<u64>().unwrap(), "size":size.parse::<u64>().unwrap()}}),
             )?;
             cx.send_notification(frame)?;
+        } else if let Some(secs) = line.strip_prefix("RUN_SILENT:") {
+            // Antigravity's run_command: an open execute call whose shell
+            // command runs as this adapter's child and streams nothing until
+            // it exits. A cancel kills the command and ends the turn.
+            tool_seq += 1;
+            let id = format!("tc-{tool_seq}");
+            let started = |status| {
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::ToolCall(
+                        ToolCall::new(id.clone(), "run_command")
+                            .kind(ToolKind::Execute)
+                            .status(status),
+                    ),
+                )
+            };
+            let _ = cx.send_notification(started(ToolCallStatus::InProgress));
+            let mut command = tokio::process::Command::new("/bin/sleep")
+                .arg(secs)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn the silent command");
+            mock.log(json!({"event": "run_silent", "sessionId": session_id}));
+            loop {
+                if let Ok(Some(_)) = command.try_wait() {
+                    break;
+                }
+                if mock
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|s| s.cancelled)
+                {
+                    let _ = command.kill().await;
+                    return responder.respond(PromptResponse::new(StopReason::Cancelled));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let _ = cx.send_notification(started(ToolCallStatus::Completed));
+            reply.push("ran-silent".to_string());
         } else if line == "HANG_IGNORING_CANCEL" {
             // A wedged adapter: alive, silent, never answers, ignores cancel.
             mock.log(json!({"event": "hang", "sessionId": session_id}));
