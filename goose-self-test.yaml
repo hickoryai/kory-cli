@@ -80,7 +80,12 @@ instructions: |
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol steering -- --test-threads=4`
   and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router skill -- --test-threads=4`
   from the checkout after sourcing bin/activate-hermit and, on macOS, setting
-  OPENSSL_ROOT_DIR to the output of `brew --prefix openssl@3`. Verify native
+  OPENSSL_ROOT_DIR to the output of `brew --prefix openssl@3`. Run these commands
+  with `env -i`, preserving only HOME, PATH, TMPDIR, and OPENSSL_ROOT_DIR plus
+  GOOSE_DISABLE_KEYRING=1: a router-spawned agent's adapter environment must not
+  leak into mock routers or their helper processes. These tests spawn mock
+  adapters and local Unix-socket MCP helpers; distinguish sandbox denials from
+  assertion failures. Verify native
   Antigravity prompt replacement keeps the original turn open, repeated input
   reaches the same conversation once, rejected or unsupported input retains
   custody, and queued planner input runs at the natural boundary before wakes.
