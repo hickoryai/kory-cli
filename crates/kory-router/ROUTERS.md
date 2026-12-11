@@ -694,8 +694,11 @@ Three ways it happens:
    always works regardless of this setting.
 
 3. **A skill demands a model class.** Some skills should always run on capable
-   models. `skill_routing` maps a skill pattern to a preferred set of candidate
-   globs; when a prompt invokes that skill (as `/name` or a standalone token)
+   models. Ordinary mentions never invoke it. Planner coordinators apply only
+   their assigned planner role's skill policy, never a skill named in prompt text.
+   `skill_routing` maps a skill pattern to a preferred set of candidate
+   globs; when a human prompt invokes that skill (a leading `/name`, a bare command,
+   or an instruction such as `run name`)
    and the pinned model is not already acceptable, the session switches to the
    best available match. Before the pin it steers the initial routing instead,
    unless `candidate_override_source` is already `UserPick` (an explicit

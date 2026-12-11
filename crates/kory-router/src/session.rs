@@ -9456,23 +9456,65 @@ fn strip_code_spans(text: &str) -> String {
     out
 }
 
-/// True when the prompt invokes `pattern` — as a whole word, either bare or as
-/// a `/slash-command` (so "ship-pr" matches "run ship-pr" and "then /ship-pr?"
-/// but not "membership-provider"). A word carrying any further `/` is a PATH,
-/// not an invocation: `.claude/skills/ship-pr/SKILL.md` names the skill without
-/// asking for it, and clients that list every skill file must not steer routing.
-/// The caller passes text with code spans already stripped, so a skill name
-/// mentioned inside backticks does not count either.
+/// Recognize a command or an explicit instruction to invoke a skill. Ordinary
+/// descriptions (such as "smokescreen credentials") carry no routing authority.
 fn prompt_mentions_skill(text_lower: &str, pattern: &str) -> bool {
-    let p = pattern.to_lowercase();
-    if p.is_empty() {
+    let pattern = pattern.to_lowercase();
+    if pattern.is_empty() {
         return false;
     }
-    text_lower.split_whitespace().any(|word| {
-        let word =
-            word.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '/'));
-        let bare = word.strip_prefix('/').unwrap_or(word);
-        !bare.contains('/') && bare == p
+    text_lower.lines().any(|line| {
+        let words: Vec<_> = line
+            .split_whitespace()
+            .map(|word| {
+                word.trim_matches(|c: char| {
+                    !c.is_alphanumeric() && !matches!(c, '-' | '_' | '/' | '\'')
+                })
+            })
+            .filter(|word| !word.is_empty())
+            .collect();
+        let mut words = words.as_slice();
+        while matches!(words.first(), Some(&"please" | &"now" | &"then" | &"let's")) {
+            words = &words[1..];
+        }
+        if matches!(words, ["can" | "could" | "would", "you", ..]) {
+            words = &words[2..];
+            if words.first() == Some(&"please") {
+                words = &words[1..];
+            }
+        }
+        let Some(first) = words.first() else {
+            return false;
+        };
+        if first.strip_prefix('/') == Some(pattern.as_str()) || words == [pattern.as_str()] {
+            return true;
+        }
+        let require_skill = match words {
+            ["run" | "invoke" | "execute", ..] => {
+                words = &words[1..];
+                false
+            }
+            ["use" | "follow", ..] => {
+                words = &words[1..];
+                true
+            }
+            ["read", "and", "follow", ..] => {
+                words = &words[3..];
+                true
+            }
+            _ => return false,
+        };
+        if words.first() == Some(&"the") {
+            words = &words[1..];
+        }
+        if words.first() == Some(&"checked-in") {
+            words = &words[1..];
+        }
+        let Some(name) = words.first() else {
+            return false;
+        };
+        name.strip_prefix('/') == Some(pattern.as_str())
+            || (*name == pattern && (!require_skill || words.get(1) == Some(&"skill")))
     })
 }
 
@@ -13089,6 +13131,14 @@ fn detect_prompt_skill_route<'a>(
                 .iter()
                 .find(|r| prompt_mentions_skill(&format!("/{skill}"), &r.pattern))
         })
+    } else if shared
+        .with_session(router_sid, |s| s.coordinator)
+        .unwrap_or(false)
+        || !crate::planner_workflow::human_prompt(req)
+    {
+        // A coordinator follows its assigned planner role, never arbitrary
+        // skill names in operator guidance, monitor messages, or wake payloads.
+        None
     } else {
         detect_skill_route(&shared.cfg, &req.prompt)
     }
@@ -14677,6 +14727,30 @@ agents:
             "read and follow the checked-in ship-pr skill at ",
             "ship-pr"
         ));
+    }
+
+    #[test]
+    fn skill_descriptions_and_negated_commands_do_not_invoke_a_route() {
+        for text in [
+            "the agents.env file has the smokescreen credentials",
+            "smokescreen credentials are missing",
+            "use smokescreen credentials from the file",
+            "do not run smokescreen",
+            "never invoke the smokescreen skill",
+            "the smokescreen skill is available",
+            "document /smokescreen and its arguments",
+            "search smokescreen in plans",
+        ] {
+            assert!(!prompt_mentions_skill(text, "smokescreen"), "{text}");
+        }
+        for text in [
+            "/smokescreen development",
+            "run smokescreen development",
+            "please use the smokescreen skill",
+            "could you invoke smokescreen",
+        ] {
+            assert!(prompt_mentions_skill(text, "smokescreen"), "{text}");
+        }
     }
 
     #[test]

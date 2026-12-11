@@ -466,6 +466,11 @@ SDK traps below, which were all discovered the hard way.
   the added entry becomes the target for every genuine switch instead.
   Regression-tested in `skill_routing_leaves_also_acceptable_pin_alone` and
   `skill_routing_never_switches_to_an_also_acceptable_model`.
+  Coordinator prompts never infer a skill route from their text: only an
+  explicit internal planner role can select that role's configured skill policy,
+  even if the unrelated skill targets another model inside the planning pool.
+  Ordinary skill routing requires a command or explicit invocation; descriptions
+  such as "smokescreen credentials" and agent-origin prose carry no authority.
   `detect_skill_route` strips
   code spans (`strip_code_spans`) before matching so a skill *named* in
   backticks/examples doesn't count as invoking it — **LESSON (hickory-ai6):** a

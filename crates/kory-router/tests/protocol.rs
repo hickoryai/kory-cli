@@ -8162,6 +8162,14 @@ async fn skill_routing_switches_pinned_session_to_required_class() {
         let sid = new_session(&cx).await?.session_id.0.to_string();
         // Pin to a/m1, a model NOT in the skill's required class.
         prompt_text(&cx, &sid, "[router: candidate=a/m1]\nwarm up").await?;
+        for text in [
+            "the ship-pr credentials are already configured",
+            "do not run ship-pr",
+            "document /ship-pr and its arguments",
+        ] {
+            prompt_text(&cx, &sid, text).await?;
+            assert!(!agent_text(&observed, &sid).contains("switched a/m1 → b/m2"));
+        }
         // Invoking ship-pr must steer the session onto the *m2* class.
         let resp = prompt_text(&cx, &sid, "please run ship-pr on this branch").await?;
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
@@ -13793,7 +13801,7 @@ async fn coordinator_role_on_a_prompt_is_sticky_and_pulls_back_to_planning() {
 }
 
 #[tokio::test]
-async fn coordinator_refuses_a_skill_route_to_an_implementation_model() {
+async fn coordinator_ignores_prompt_skill_routes() {
     let yaml = coordinator_yaml(
         "coord-skill",
         PLANNING_PRECLASS,
@@ -13812,8 +13820,8 @@ async fn coordinator_refuses_a_skill_route_to_an_implementation_model() {
             "skill moved the coordinator: {text}"
         );
         assert!(
-            text.contains("coordinator: refused switch to work/opus"),
-            "refusal is disclosed: {text}"
+            !text.contains("skill `ship-pr` requires"),
+            "coordinator prose must not request a skill handoff: {text}"
         );
         assert_eq!(
             shared.with_session(&sid, |s| s.planner_phase).flatten(),
@@ -16847,6 +16855,56 @@ async fn queued_planner_commands_keep_fifo_controls_and_original_images() {
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn planner_coordinator_never_routes_incidental_skills_even_within_the_planning_pool() {
+    let state = temp_state_file("planner-incidental-skill");
+    let log = temp_log("planner-incidental-skill");
+    let repo = planner_wire_repository();
+    let yaml = format!(
+        "state_file: {}\nrouter: planner\nauto_upgrade: {{enabled: false}}\nrouters:\n  planner:\n    planning_candidates: ['plan/sol', 'review/opus']\n    implementation_candidates: ['work/sol']\nskill_routing:\n  - pattern: smokescreen\n    candidates: ['review/opus']\nagents:\n{}{}{}",
+        state.display(),
+        agent_yaml(
+            "plan",
+            &[("sol", 2)],
+            &[("MOCK_LOG", log.to_str().unwrap())]
+        ),
+        agent_yaml("work", &[("sol", 2)], &[]),
+        agent_yaml(
+            "review",
+            &[("opus", 3)],
+            &[("MOCK_LOG", log.to_str().unwrap())]
+        ),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = cx.send_request(NewSessionRequest::new(repo.path().join("repo"))).block_task().await?.session_id.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=plan/sol] /implement initial scope").await?;
+        assert!(shared.with_session(&sid, |s| s.coordinator).unwrap());
+        let original = shared.with_session(&sid, |s| s.pin.as_ref().unwrap().downstream_sid.clone()).unwrap();
+        for text in [
+            "The NAS mount and agents.env file with the smokescreen credentials are unchanged. Fix the code.",
+            "Please run smokescreen on the child, not on the coordinator.",
+            "/smokescreen development",
+        ] {
+            prompt_text(&cx, &sid, text).await?;
+        }
+        cx.send_request(PromptRequest::new(sid.clone(), vec![ContentBlock::from("run smokescreen")])
+            .meta(serde_json::from_value(serde_json::json!({"router_acp":{"agent_origin":true}})).ok()))
+            .block_task().await?;
+        shared.with_session(&sid, |s| {
+            let pin = s.pin.as_ref().unwrap();
+            assert_eq!(pin.candidate, CandidateId::new("plan", "sol"));
+            assert_eq!(pin.downstream_sid, original);
+            assert!(s.elevation_skill.is_none());
+            assert!(s.pending_switch.is_none());
+        }).unwrap();
+        let text = agent_text(&observed, &sid);
+        assert!(!text.contains("skill `smokescreen` requires"));
+        assert!(!text.contains("switched plan/sol"));
+        Ok(())
+    }).await;
 }
 
 #[tokio::test]
