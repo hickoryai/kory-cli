@@ -1436,3 +1436,32 @@ async fn a_delegate_waits_again_once_its_parents_lease_ends() {
     );
     assert!(book.get(&session.sid).is_some(), "but stays saved");
 }
+
+#[test]
+fn a_registered_delegate_keeps_its_parent_while_the_parent_is_between_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = AddressBook::new(&dir.path().join("state.db"), "source");
+    let parent = ParentAddress::default();
+    assert_eq!(parent.current(&book, Some("rtr-p")), "");
+    let first = Lease {
+        session_id: "s-parent".into(),
+        lease: "lease-1".into(),
+    };
+    book.publish("rtr-p", &first);
+    assert_eq!(parent.current(&book, Some("rtr-p")), "s-parent");
+    book.retire("rtr-p", &first);
+    assert_eq!(
+        parent.current(&book, Some("rtr-p")),
+        "s-parent",
+        "kept between leases"
+    );
+    book.publish(
+        "rtr-p",
+        &Lease {
+            session_id: "s-parent-2".into(),
+            lease: "lease-2".into(),
+        },
+    );
+    assert_eq!(parent.current(&book, Some("rtr-p")), "s-parent-2");
+    assert_eq!(ParentAddress::default().current(&book, None), "");
+}

@@ -1055,6 +1055,21 @@ impl<I: Inbox> Link<I> {
 // The router's sessions
 // ----------------------------------------------------------------------
 
+/// A delegate's parent address, last seen live: kept while the parent is
+/// between leases, so a registered delegate never loses its parent.
+#[derive(Default)]
+pub struct ParentAddress(Mutex<String>);
+
+impl ParentAddress {
+    pub fn current(&self, book: &AddressBook, parent: Option<&str>) -> String {
+        let mut known = self.0.lock().unwrap();
+        if let Some(live) = parent.and_then(|p| book.live(p)) {
+            *known = live;
+        }
+        known.clone()
+    }
+}
+
 struct SessionInbox {
     shared: Arc<Shared>,
     sid: String,
@@ -1064,6 +1079,7 @@ struct SessionInbox {
     book: AddressBook,
     /// The parent's checkout joins this same network.
     parent_joins: bool,
+    parent_address: ParentAddress,
     repo: String,
     workstation: String,
     pr: PrLookup,
@@ -1156,10 +1172,8 @@ impl Inbox for SessionInbox {
         };
         let pr = self.pr.number(branch.as_deref(), &cwd).await;
         let parent_session = self
-            .parent
-            .as_deref()
-            .and_then(|parent| self.book.live(parent))
-            .unwrap_or_default();
+            .parent_address
+            .current(&self.book, self.parent.as_deref());
         let ticket = ticket_in(
             &self.shared.cfg.ticket_context,
             &[branch.as_deref().unwrap_or_default(), &task],
@@ -1220,6 +1234,7 @@ fn start(
         parent: crate::session_input::delegate_parent(sid).map(str::to_string),
         book: AddressBook::new(&state_file, &source.key()),
         parent_joins,
+        parent_address: ParentAddress::default(),
         repo,
         workstation: network.workstation.clone().unwrap_or_else(hostname),
         pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
