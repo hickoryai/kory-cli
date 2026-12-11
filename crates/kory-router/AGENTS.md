@@ -164,6 +164,15 @@ SDK traps below, which were all discovered the hard way.
   Tests: `chained_hot_failover_*`, `downstream_death_between_turns_*`.
 - Relaying is raw-JSON with only `sessionId` rewritten; `_meta` is
   preserved; router metadata lives under `_meta.router_acp` only.
+- **Live steering** (`src/steering.rs`): keep ordinary declined/unsupported
+  input in the client or durable parent queue; never cancel merely to deliver
+  it. Antigravity identifies itself as `Antigravity ACP Server` and steers via
+  concurrent `session/prompt`: acceptance settles the previous request, while
+  the newest carries the remaining output and final usage. Primary and delegate
+  turns must retain that replacement request before acknowledging injection.
+  Idle sessions decline steering so the caller retains custody. Other adapters
+  use `_session/steering` with `idleBehavior: promptRequired`. Explicit user
+  interrupts remain separate from unsupported steering.
 - Delegation: strictly lower `cost_rank` than the parent, depth capped at 1
   (the delegate MCP server is stripped from sub-sessions), concurrency
   bounded by a semaphore, parent cancel propagates.

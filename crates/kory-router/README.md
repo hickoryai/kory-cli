@@ -131,6 +131,16 @@ updating Kory Code. Keep source builds for development and testing.
 
 Logging goes to stderr (stdout carries the ACP protocol): set `RUST_LOG=router_acp=debug` for verbose routing/model-discovery logs.
 
+Mid-turn client input uses `_session/steering` for adapters such as Claude and
+Codex. Antigravity's ACP server (including Gemini Neon) receives a concurrent
+`session/prompt`; the router keeps the original client turn open through its
+replacement requests, so output and final usage remain attached to that turn.
+Unsupported or declined steering leaves the message with the client's queue.
+Ordinary operator prompts arriving during router-owned planner work use the
+durable parent queue if steering is unavailable, ahead of later wakes. Neither
+fallback cancels the current turn. Explicit cancellation, model controls and
+`send-input --interrupt` retain their existing behavior.
+
 Planner health readers can inspect `planner_wake_observation` session-log events.
 They report the wake loop's current decision, owning process identity, observation
 time and the time the selected wake became continuously eligible for steering.

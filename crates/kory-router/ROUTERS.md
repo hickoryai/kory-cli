@@ -494,6 +494,13 @@ While a running parent waits on a managed terminal, eligible planner steering us
 that wait's interrupt channel. Urgent audit findings and queued corrections can therefore
 resume the parent even though its downstream model turn has already ended.
 
+Operator input can steer a running model through its native ACP mechanism:
+the steering extension for Claude/Codex, or concurrent prompts for Antigravity.
+When an adapter declines steering, ordinary operator input waits in the durable
+parent queue and runs before subsequent wakes after the current turn ends.
+Unsupported steering never implies permission to cancel that turn. Explicit
+interrupt commands and model-switch controls still follow their interrupt paths.
+
 After adoption, historical input is replayed to the new parent for receipt
 reconciliation. Once that replay is delivered, an explicit acknowledgment or a
 normally answered parent turn closes its input and wake records while retaining

@@ -3091,7 +3091,7 @@ async fn prompt_unless_stalled_inner(
     let downstream_sid = prompt.session_id.clone();
     let sent_at = std::time::Instant::now();
     crate::planner_watchdog::begin(shared, sub_sid);
-    let reply = conn.send_request(prompt).block_task();
+    let reply = crate::steering::prompt(shared, sub_sid, conn, prompt, None);
     tokio::pin!(reply);
     // A planner child runs under the stuck-turn watchdog: silence for
     // `stuck_turn_secs` stalls it, an open tool call included, unless that

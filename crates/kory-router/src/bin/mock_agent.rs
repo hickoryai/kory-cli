@@ -162,6 +162,7 @@ struct Mock {
     log_path: Option<String>,
     list_delegate_tools: bool,
     state: Mutex<MockState>,
+    native_prompts: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Mock {
@@ -173,6 +174,7 @@ impl Mock {
             .filter(|s| !s.is_empty())
             .collect();
         Arc::new(Self {
+            native_prompts: Mutex::new(HashMap::new()),
             name: std::env::var("MOCK_NAME").unwrap_or_else(|_| "mock".into()),
             supports_lifecycle: std::env::var("MOCK_SUPPORTS_LIFECYCLE").is_ok(),
             session_modes: std::env::var("MOCK_SESSION_MODES")
@@ -394,6 +396,69 @@ async fn list_router_delegate_tools(servers: &[McpServer]) -> Result<Vec<String>
         .iter()
         .filter_map(|tool| tool["name"].as_str().map(str::to_string))
         .collect())
+}
+
+async fn run_native_prompt(
+    mock: Arc<Mock>,
+    req: PromptRequest,
+    responder: Responder<PromptResponse>,
+    cx: ConnectionTo<ClientRole>,
+) -> Result<(), AcpError> {
+    let sid = req.session_id.to_string();
+    let text = prompt_text(&req.prompt);
+    mock.log(json!({"event": "prompt", "sessionId": sid, "text": text, "blocks": req.prompt, "meta": req.meta}));
+    if text.contains("REJECT_NATIVE_STEER") {
+        return responder
+            .respond_with_error(AcpError::invalid_request().data("native steering rejected"));
+    }
+    if let Some(session) = mock.state.lock().unwrap().sessions.get_mut(&sid) {
+        session.cancelled = false;
+    }
+    let (replaced, replacement) = tokio::sync::oneshot::channel();
+    if let Some(previous) = mock
+        .native_prompts
+        .lock()
+        .unwrap()
+        .insert(sid.clone(), replaced)
+    {
+        let _ = previous.send(());
+    }
+    let wait = async {
+        if let Some(path) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("WAIT_FILE:"))
+        {
+            while !std::path::Path::new(path).exists() {
+                if mock
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|s| s.cancelled)
+                {
+                    return StopReason::Cancelled;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        let _ = cx.send_notification(chunk(&sid, format!("native-complete:{text}")));
+        StopReason::EndTurn
+    };
+    let reason = tokio::select! {
+        reason = wait => reason,
+        _ = replacement => {
+            mock.log(json!({"event": "prompt_replaced", "sessionId": sid}));
+            StopReason::EndTurn
+        }
+    };
+    responder.respond(
+        serde_json::from_value(json!({
+            "stopReason": reason,
+            "usage": {"totalTokens": 47, "inputTokens": 40, "outputTokens": 7}
+        }))
+        .unwrap(),
+    )
 }
 
 async fn run_prompt(
@@ -1411,9 +1476,14 @@ async fn main() {
                                 .embedded_context(true),
                         )
                         .session_capabilities(session_caps);
+                    let info = if std::env::var_os("MOCK_PROMPT_STEERING").is_some() {
+                        Implementation::new("Antigravity ACP Server", "1.5.29")
+                    } else {
+                        Implementation::new(mock.name.clone(), "0.1")
+                    };
                     let mut resp = InitializeResponse::new(req.protocol_version)
                         .agent_capabilities(caps)
-                        .agent_info(Implementation::new(mock.name.clone(), "0.1"));
+                        .agent_info(info);
                     if mock.auth_required {
                         resp = resp.auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
                             "mock-login",
@@ -1607,7 +1677,11 @@ async fn main() {
                 async move {
                     // Heavy work happens in a task so cancel notifications
                     // keep flowing.
-                    cx.spawn(run_prompt(mock, req, responder, cx.clone()))
+                    if std::env::var_os("MOCK_PROMPT_STEERING").is_some() {
+                        cx.spawn(run_native_prompt(mock, req, responder, cx.clone()))
+                    } else {
+                        cx.spawn(run_prompt(mock, req, responder, cx.clone()))
+                    }
                 }
             },
             on_receive_request!(),
