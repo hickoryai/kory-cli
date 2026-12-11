@@ -1854,6 +1854,10 @@ pub struct Config {
     /// (`decision_evidence`). Absent attaches none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_evidence: Option<DecisionEvidenceConfig>,
+    /// The Kory Source instances whose agent network sessions in participating
+    /// repositories join (`agent_network`). Empty joins none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_networks: Vec<AgentNetworkConfig>,
     /// Project-selected MCP identities, keyed by resource URL (or server name).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub mcp_accounts: std::collections::HashMap<String, McpAccountConfig>,
@@ -1901,6 +1905,34 @@ pub struct DecisionEvidenceConfig {
     /// Exact URLs, compared after URL normalization.
     pub gateways: Vec<String>,
     pub meta_key: String,
+}
+
+/// One Kory Source instance's agent network. A session joins the first
+/// network whose `repositories` match its checkout's `origin` and whose
+/// `server` its project `.mcp.json` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentNetworkConfig {
+    /// The project `.mcp.json` server that carries the agent-network tools.
+    pub server: String,
+    /// `owner/name` globs (`*` wildcard, case-insensitive) of participating
+    /// repositories.
+    pub repositories: Vec<String>,
+    /// The receive stream (`ws://` or `wss://`). Default: the server URL with
+    /// `/agent-stream` appended to its `/mcp` path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_url: Option<String>,
+    /// A tool on `server` that answers `{token, stream_url?}` for the receive
+    /// stream. Without it the stream uses the server's own bearer, and only
+    /// on the server's origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_token_tool: Option<String>,
+    /// Argv run in the checkout that prints the branch's pull request number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_command: Vec<String>,
+    /// The workstation name sessions report. Default: the host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstation: Option<String>,
 }
 
 fn default_mcp_credential_timeout_ms() -> u64 {
@@ -2926,6 +2958,29 @@ impl Config {
                 ));
             }
         }
+        for network in &self.agent_networks {
+            if network.server.trim().is_empty() {
+                return Err(ConfigError("agent_networks: server must be named".into()));
+            }
+            if network.repositories.is_empty()
+                || network
+                    .repositories
+                    .iter()
+                    .any(|r| r.split('/').count() != 2 || r.split('/').any(str::is_empty))
+            {
+                return Err(ConfigError(format!(
+                    "agent_networks: `{}` repositories must be `owner/name` globs",
+                    network.server
+                )));
+            }
+            if let Some(url) = &network.stream_url
+                && !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ws" | "wss"))
+            {
+                return Err(ConfigError(format!(
+                    "agent_networks: stream_url `{url}` must be a ws:// or wss:// URL"
+                )));
+            }
+        }
         if self.orchestration.is_some() {
             return Err(ConfigError(
                 "`orchestration` was removed: auto-orchestration is superseded by the `planner` \
@@ -3521,6 +3576,33 @@ routers:
             "  gateways: [https://gateway.example/mcp]\n  meta_key: /decisionEvidence\n",
             "  gateways: [https://gateway.example/mcp]\n  meta_key: example/\n",
             "  gateways: [https://gateway.example/mcp]\n",
+        ] {
+            assert!(Config::from_yaml(&with(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_agent_networks() {
+        assert!(
+            Config::from_yaml(minimal_yaml())
+                .unwrap()
+                .agent_networks
+                .is_empty()
+        );
+        let with = |body: &str| format!("agent_networks:\n{body}{}", minimal_yaml());
+        let cfg = Config::from_yaml(&with(
+            "  - server: source\n    repositories: [example/*]\n    \
+             stream_url: wss://source.example/mcp/agent-stream\n",
+        ))
+        .unwrap();
+        assert_eq!(cfg.agent_networks[0].server, "source");
+        assert_eq!(cfg.agent_networks[0].repositories, ["example/*"]);
+        for bad in [
+            "  - server: ''\n    repositories: [example/*]\n",
+            "  - server: source\n    repositories: []\n",
+            "  - server: source\n    repositories: [example]\n",
+            "  - server: source\n    repositories: [example/*]\n    stream_url: https://x/y\n",
+            "  - server: source\n    repositories: [example/*]\n    unknown: 1\n",
         ] {
             assert!(Config::from_yaml(&with(bad)).is_err(), "{bad}");
         }

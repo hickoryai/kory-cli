@@ -21758,3 +21758,335 @@ async fn a_worker_the_network_interrupted_continues_in_its_own_session() {
     })
     .await;
 }
+
+/// A Kory Source agent network as far as a polling router sees it: the MCP
+/// tools, and no receive stream (its handshake is refused), so messages arrive
+/// through `receive_agent_messages`.
+#[derive(Clone, Default)]
+struct FakeAgentNetwork {
+    calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    messages: Arc<Mutex<Vec<FakeAgentMessage>>>,
+}
+
+/// (id, to, body, mode, status)
+type FakeAgentMessage = (String, String, String, String, String);
+
+impl FakeAgentNetwork {
+    async fn serve(&self) -> String {
+        use axum::extract::State;
+        async fn mcp(
+            State(fake): State<FakeAgentNetwork>,
+            body: String,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let message: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let id = message["id"].clone();
+            let ok = |payload: serde_json::Value| {
+                serde_json::json!({"content": [{"type": "text", "text": payload.to_string()}],
+                    "structuredContent": payload, "isError": false})
+            };
+            let result = match message["method"].as_str().unwrap_or_default() {
+                "initialize" => serde_json::json!({"protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}),
+                "tools/call" => {
+                    let name = message["params"]["name"].as_str().unwrap_or_default();
+                    let args = message["params"]["arguments"].clone();
+                    fake.calls
+                        .lock()
+                        .unwrap()
+                        .push((name.to_string(), args.clone()));
+                    let registered = fake
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(n, _)| n == "register_agent_session")
+                        .count();
+                    let mut messages = fake.messages.lock().unwrap();
+                    match name {
+                        "register_agent_session" => {
+                            let address = match args["session_id"].as_str() {
+                                Some(held) => held.to_string(),
+                                None => format!("s-{registered}"),
+                            };
+                            ok(serde_json::json!({"session_id": address,
+                                "lease": format!("lease-{registered}"), "epoch": 1}))
+                        }
+                        "receive_agent_messages" => ok(serde_json::json!({"items": messages
+                            .iter()
+                            .filter(|m| m.1 == args["session_id"] && m.4 == "queued")
+                            .map(|m| serde_json::json!({"id": m.0, "to": m.1, "body": m.2,
+                                "mode": m.3, "status": m.4, "sender": {"kind": "agent",
+                                "sub": "agent-9", "owner": "pat@example.org",
+                                "session": "s-peer"}}))
+                            .collect::<Vec<_>>()})),
+                        "ack_agent_message" => {
+                            for m in messages.iter_mut() {
+                                if m.0 == args["message_id"] && m.4 == "queued" {
+                                    m.4 = args["outcome"].as_str().unwrap().to_string();
+                                }
+                            }
+                            ok(serde_json::json!({}))
+                        }
+                        _ => ok(serde_json::json!({})),
+                    }
+                }
+                _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+            };
+            axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                .into_response()
+        }
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(mcp))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/mcp")
+    }
+
+    fn calls(&self, tool: &str) -> Vec<serde_json::Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+
+    fn status(&self, id: &str) -> String {
+        self.messages
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.0 == id)
+            .map(|m| m.4.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn checkout_with(origin: &str, mcp_url: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [vec!["init", "-q"], vec!["remote", "add", "origin", origin]] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(&args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    std::fs::write(
+        dir.path().join(".mcp.json"),
+        serde_json::json!({"mcpServers": {"source": {"type": "http", "url": mcp_url}}}).to_string(),
+    )
+    .unwrap();
+    dir
+}
+
+/// A delegate in a participating checkout registers its own address, names
+/// its parent's, and closes with the delegate.
+#[tokio::test]
+async fn a_delegate_registers_under_its_parent_and_closes_with_it() {
+    use kory_router::delegate_mcp::{
+        DelegateCloseArgs, DelegateTaskArgs, run_delegate_close, run_delegate_task,
+    };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-delegate");
+    let delegate_log = temp_log("agent-network-delegate");
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         workstation: box-1\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml(
+            "a",
+            &[("haiku", 1)],
+            &[("MOCK_LOG", delegate_log.to_str().unwrap())]
+        ),
+    );
+    let observer = fake.clone();
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+        for _ in 0..300 {
+            if !observer.calls("register_agent_session").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(observer.calls("register_agent_session").len(), 1);
+
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "check the build", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        run_delegate_task(&shared, &sid, args).await.unwrap();
+        let (delegate_id, sub_sid) = {
+            let live = shared.live_delegates.lock().unwrap();
+            let (id, delegate) = live.iter().next().unwrap();
+            (id.clone(), delegate.sub_sid.clone())
+        };
+        for _ in 0..300 {
+            if observer.calls("register_agent_session").len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let registered = observer.calls("register_agent_session");
+        assert_eq!(
+            registered.len(),
+            2,
+            "the delegate registers: {registered:?}"
+        );
+        assert_eq!(registered[1]["parent_session"], "s-1");
+        assert_eq!(registered[1]["repo"], "example/app");
+        assert!(registered[1].get("session_id").is_none());
+        let mut joined_now = kory_router::agent_network::joined_sessions(&shared);
+        joined_now.sort();
+        let mut expected = vec![sid.clone(), sub_sid.clone()];
+        expected.sort();
+        assert_eq!(joined_now, expected);
+
+        observer.messages.lock().unwrap().push((
+            "m-d".into(),
+            "s-2".into(),
+            "TEXT:delegate-hello".into(),
+            "queue".into(),
+            "queued".into(),
+        ));
+        wait_for_mock_prompt(&delegate_log, "delegate-hello").await;
+        for _ in 0..100 {
+            if observer.status("m-d") == "accepted" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(observer.status("m-d"), "accepted");
+
+        run_delegate_close(&shared, &sid, DelegateCloseArgs { delegate_id }).unwrap();
+        for _ in 0..200 {
+            if !observer.calls("close_agent_session").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let closed = observer.calls("close_agent_session");
+        assert_eq!(closed.len(), 1, "only the delegate's registration closes");
+        assert_eq!(closed[0]["session_id"], "s-2");
+        assert_eq!(
+            kory_router::agent_network::joined_sessions(&shared),
+            vec![sid.clone()]
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// A session in a participating checkout registers, takes a message from
+/// another workstation while idle as its own turn, acknowledges it, and ends
+/// its registration with the router. A session elsewhere never joins.
+#[tokio::test]
+async fn an_idle_session_receives_a_message_from_another_workstation() {
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let elsewhere = checkout_with("git@github.com:unrelated/app.git", &url);
+    let state = temp_state_file("agent-network");
+    let log = temp_log("agent-network");
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         workstation: box-1\nagents:\n{}",
+        state.display(),
+        agent_yaml("mock", &[("m1", 1)], &[("MOCK_LOG", log.to_str().unwrap())])
+    );
+    let observer = fake.clone();
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let open = async |dir: &std::path::Path| {
+            cx.send_request(NewSessionRequest::new(dir.to_path_buf()))
+                .block_task()
+                .await
+                .map(|r| r.session_id.0.to_string())
+        };
+        let sid = open(joined.path()).await?;
+        let other = open(elsewhere.path()).await?;
+        prompt_text(&cx, &sid, "ready").await?;
+        prompt_text(&cx, &other, "ready").await?;
+        for _ in 0..300 {
+            if !observer.calls("receive_agent_messages").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let registered = observer.calls("register_agent_session");
+        assert_eq!(registered.len(), 1, "only the participating checkout joins");
+        assert_eq!(registered[0]["repo"], "example/app");
+        assert_eq!(registered[0]["workstation"], "box-1");
+        assert_eq!(registered[0]["client"], "kory");
+        assert_eq!(
+            kory_router::agent_network::joined_sessions(&shared),
+            vec![sid.clone()]
+        );
+
+        observer.messages.lock().unwrap().push((
+            "m-1".into(),
+            "s-1".into(),
+            "TEXT:remote-hello".into(),
+            "queue".into(),
+            "queued".into(),
+        ));
+        let events = wait_for_mock_prompt(&log, "remote-hello").await;
+        let text = events
+            .iter()
+            .filter(|e| e["event"] == "prompt")
+            .filter_map(|e| e["text"].as_str())
+            .find(|t| t.contains("remote-hello"))
+            .unwrap()
+            .to_string();
+        assert!(text.contains("Agent network message from pat@example.org"));
+        assert!(text.contains(&format!("--session {sid} --to-agent s-peer")));
+        for _ in 0..100 {
+            if observer.status("m-1") == "accepted" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(observer.status("m-1"), "accepted");
+
+        cx.send_request(CloseSessionRequest::new(sid.clone()))
+            .block_task()
+            .await?;
+        for _ in 0..200 {
+            if !observer.calls("close_agent_session").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let closed = observer.calls("close_agent_session");
+        assert_eq!(closed.len(), 1, "closing the session ends its registration");
+        assert_eq!(closed[0]["session_id"], "s-1");
+        assert_eq!(closed[0]["lease"], "lease-1");
+        Ok(())
+    })
+    .await;
+}
