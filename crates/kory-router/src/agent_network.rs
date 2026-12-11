@@ -61,6 +61,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUPERVISE_EVERY: Duration = Duration::from_secs(2);
+/// Source refuses a metadata field longer than this many characters.
+const MAX_FIELD: usize = 300;
+/// How often the pull request is looked up again while the branch is unchanged.
+const PR_EVERY: Duration = Duration::from_secs(60);
 
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -341,6 +345,20 @@ fn classify(text: &str) -> SourceError {
     }
 }
 
+/// Whether a refused registration is about the held address itself: another
+/// caller holds it, or it is no longer registrable (Source retired it).
+fn refuses_address(why: &str) -> bool {
+    why.contains("held by another caller")
+        || why.contains("are issued by the server")
+        || why.starts_with("session_id must be")
+}
+
+/// A metadata field as Source accepts it: trimmed and cut to `MAX_FIELD`
+/// characters on a character boundary.
+fn field(text: &str) -> String {
+    text.trim().chars().take(MAX_FIELD).collect()
+}
+
 fn tool_text(result: &Value) -> String {
     result
         .get("content")
@@ -466,6 +484,9 @@ pub struct Metadata {
     pub ticket: String,
     pub pr: String,
     pub client: String,
+    /// The address of the session that spawned this one (a delegate's parent).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub parent_session: String,
 }
 
 /// The session a link serves.
@@ -668,10 +689,16 @@ impl<I: Inbox> Link<I> {
     }
 
     fn metadata_args(meta: &Metadata) -> serde_json::Map<String, Value> {
-        match serde_json::to_value(meta) {
+        let mut map = match serde_json::to_value(meta) {
             Ok(Value::Object(map)) => map,
             _ => serde_json::Map::new(),
+        };
+        for value in map.values_mut() {
+            if let Value::String(text) = value {
+                *text = field(text);
+            }
         }
+        map
     }
 
     async fn register(&self, meta: &Metadata) -> Result<Lease, SourceError> {
@@ -685,8 +712,7 @@ impl<I: Inbox> Link<I> {
             .call("register_agent_session", args.into())
             .await
         {
-            // An address this caller can no longer register: take a new one.
-            Err(SourceError::Refused(_)) if held.is_some() => {
+            Err(SourceError::Refused(why)) if held.is_some() && refuses_address(&why) => {
                 self.book.forget(&self.sid);
                 let args = Self::metadata_args(meta);
                 self.source
@@ -972,11 +998,46 @@ impl<I: Inbox> Link<I> {
 struct SessionInbox {
     shared: Arc<Shared>,
     sid: String,
+    /// A delegate's parent router session.
+    parent: Option<String>,
+    /// The addresses on this network, for the parent's.
+    book: AddressBook,
     repo: String,
     workstation: String,
-    pr_command: Vec<String>,
-    /// The branch last seen and its pull request.
-    git: tokio::sync::Mutex<(Option<String>, String)>,
+    pr: PrLookup,
+}
+
+/// The pull request of a checkout's branch: looked up again when the branch
+/// changes, and every `every` while it does not, so a pull request opened,
+/// closed or replaced later is followed.
+pub struct PrLookup {
+    command: Vec<String>,
+    every: Duration,
+    /// The branch last looked up, when, and its pull request.
+    last: tokio::sync::Mutex<Option<(Option<String>, Instant, String)>>,
+}
+
+impl PrLookup {
+    pub fn new(command: Vec<String>, every: Duration) -> Self {
+        Self {
+            command,
+            every,
+            last: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub async fn number(&self, branch: Option<&str>, cwd: &Path) -> String {
+        let mut last = self.last.lock().await;
+        if let Some((seen, at, pr)) = &*last
+            && seen.as_deref() == branch
+            && at.elapsed() < self.every
+        {
+            return pr.clone();
+        }
+        let pr = pr_number(&self.command, cwd).await;
+        *last = Some((branch.map(str::to_string), Instant::now(), pr.clone()));
+        pr
+    }
 }
 
 async fn pr_number(command: &[String], cwd: &Path) -> String {
@@ -1007,7 +1068,11 @@ async fn pr_number(command: &[String], cwd: &Path) -> String {
 
 impl Inbox for SessionInbox {
     async fn metadata(&self) -> Option<Metadata> {
-        if !self.shared.sessions.lock().unwrap().contains_key(&self.sid) {
+        let live = match &self.parent {
+            Some(parent) => crate::delegate_message::runs(&self.shared, parent, &self.sid),
+            None => self.shared.sessions.lock().unwrap().contains_key(&self.sid),
+        };
+        if !live {
             return None;
         }
         let session = self.shared.state.lock().unwrap().get(&self.sid)?;
@@ -1020,11 +1085,12 @@ impl Inbox for SessionInbox {
                 .ok()
                 .flatten()
         };
-        let mut git_state = self.git.lock().await;
-        if git_state.0 != branch {
-            git_state.1 = pr_number(&self.pr_command, &cwd).await;
-            git_state.0 = branch.clone();
-        }
+        let pr = self.pr.number(branch.as_deref(), &cwd).await;
+        let parent_session = self
+            .parent
+            .as_deref()
+            .and_then(|parent| self.book.get(parent))
+            .unwrap_or_default();
         let ticket = ticket_in(
             &self.shared.cfg.ticket_context,
             &[branch.as_deref().unwrap_or_default(), &task],
@@ -1034,8 +1100,9 @@ impl Inbox for SessionInbox {
             repo: self.repo.clone(),
             workstation: self.workstation.clone(),
             ticket,
-            pr: git_state.1.clone(),
+            pr,
             client: CLIENT.into(),
+            parent_session,
         })
     }
 
@@ -1072,10 +1139,11 @@ fn start(
     let inbox = SessionInbox {
         shared: shared.clone(),
         sid: sid.to_string(),
+        parent: crate::session_input::delegate_parent(sid).map(str::to_string),
+        book: AddressBook::new(&state_file, &source.key()),
         repo,
         workstation: network.workstation.clone().unwrap_or_else(hostname),
-        pr_command: network.pr_command.clone(),
-        git: tokio::sync::Mutex::new((None, String::new())),
+        pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
     };
     let (stop, stopped) = watch::channel(false);
     let link = Link::new(source, book, sid.to_string(), inbox);
@@ -1086,7 +1154,7 @@ fn start(
 }
 
 async fn reconcile(shared: &Arc<Shared>) {
-    let loaded: Vec<String> = shared
+    let mut loaded: Vec<String> = shared
         .sessions
         .lock()
         .unwrap()
@@ -1094,6 +1162,7 @@ async fn reconcile(shared: &Arc<Shared>) {
         .filter(|sid| crate::session_input::delegate_parent(sid).is_none())
         .cloned()
         .collect();
+    loaded.extend(crate::delegate_message::children(shared));
     let fresh: Vec<String> = {
         let mut joined = shared.agent_network.joined.lock().unwrap();
         let mut closing = shared.agent_network.closing.lock().unwrap();

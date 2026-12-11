@@ -21795,13 +21795,26 @@ impl FakeAgentNetwork {
                         .lock()
                         .unwrap()
                         .push((name.to_string(), args.clone()));
+                    let registered = fake
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(n, _)| n == "register_agent_session")
+                        .count();
                     let mut messages = fake.messages.lock().unwrap();
                     match name {
-                        "register_agent_session" => ok(serde_json::json!({
-                            "session_id": "s-1", "lease": "lease-1", "epoch": 1})),
+                        "register_agent_session" => {
+                            let address = match args["session_id"].as_str() {
+                                Some(held) => held.to_string(),
+                                None => format!("s-{registered}"),
+                            };
+                            ok(serde_json::json!({"session_id": address,
+                                "lease": format!("lease-{registered}"), "epoch": 1}))
+                        }
                         "receive_agent_messages" => ok(serde_json::json!({"items": messages
                             .iter()
-                            .filter(|m| m.1 == "s-1" && m.4 == "queued")
+                            .filter(|m| m.1 == args["session_id"] && m.4 == "queued")
                             .map(|m| serde_json::json!({"id": m.0, "to": m.1, "body": m.2,
                                 "mode": m.3, "status": m.4, "sender": {"kind": "agent",
                                 "sub": "agent-9", "owner": "pat@example.org",
@@ -21870,6 +21883,119 @@ fn checkout_with(origin: &str, mcp_url: &str) -> tempfile::TempDir {
     )
     .unwrap();
     dir
+}
+
+/// A delegate in a participating checkout registers its own address, names
+/// its parent's, and closes with the delegate.
+#[tokio::test]
+async fn a_delegate_registers_under_its_parent_and_closes_with_it() {
+    use kory_router::delegate_mcp::{
+        DelegateCloseArgs, DelegateTaskArgs, run_delegate_close, run_delegate_task,
+    };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-delegate");
+    let delegate_log = temp_log("agent-network-delegate");
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         workstation: box-1\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml(
+            "a",
+            &[("haiku", 1)],
+            &[("MOCK_LOG", delegate_log.to_str().unwrap())]
+        ),
+    );
+    let observer = fake.clone();
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+        for _ in 0..300 {
+            if !observer.calls("register_agent_session").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(observer.calls("register_agent_session").len(), 1);
+
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "check the build", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        run_delegate_task(&shared, &sid, args).await.unwrap();
+        let (delegate_id, sub_sid) = {
+            let live = shared.live_delegates.lock().unwrap();
+            let (id, delegate) = live.iter().next().unwrap();
+            (id.clone(), delegate.sub_sid.clone())
+        };
+        for _ in 0..300 {
+            if observer.calls("register_agent_session").len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let registered = observer.calls("register_agent_session");
+        assert_eq!(
+            registered.len(),
+            2,
+            "the delegate registers: {registered:?}"
+        );
+        assert_eq!(registered[1]["parent_session"], "s-1");
+        assert_eq!(registered[1]["repo"], "example/app");
+        assert!(registered[1].get("session_id").is_none());
+        let mut joined_now = kory_router::agent_network::joined_sessions(&shared);
+        joined_now.sort();
+        let mut expected = vec![sid.clone(), sub_sid.clone()];
+        expected.sort();
+        assert_eq!(joined_now, expected);
+
+        observer.messages.lock().unwrap().push((
+            "m-d".into(),
+            "s-2".into(),
+            "TEXT:delegate-hello".into(),
+            "queue".into(),
+            "queued".into(),
+        ));
+        wait_for_mock_prompt(&delegate_log, "delegate-hello").await;
+        for _ in 0..100 {
+            if observer.status("m-d") == "accepted" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(observer.status("m-d"), "accepted");
+
+        run_delegate_close(&shared, &sid, DelegateCloseArgs { delegate_id }).unwrap();
+        for _ in 0..200 {
+            if !observer.calls("close_agent_session").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let closed = observer.calls("close_agent_session");
+        assert_eq!(closed.len(), 1, "only the delegate's registration closes");
+        assert_eq!(closed[0]["session_id"], "s-2");
+        assert_eq!(
+            kory_router::agent_network::joined_sessions(&shared),
+            vec![sid.clone()]
+        );
+        Ok(())
+    })
+    .await;
 }
 
 /// A session in a participating checkout registers, takes a message from

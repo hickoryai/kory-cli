@@ -49,6 +49,8 @@ struct FakeState {
     /// Close every open stream with this code (0 drops it without a frame).
     kill: Option<u16>,
     kill_generation: usize,
+    /// Refuse the next registrations with these texts, in order.
+    register_refusals: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -147,7 +149,15 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
     state.calls.push((name.to_string(), args.clone()));
     let meta = |args: &Value| {
         let mut meta = serde_json::Map::new();
-        for key in ["task", "repo", "workstation", "ticket", "pr", "client"] {
+        for key in [
+            "task",
+            "repo",
+            "workstation",
+            "ticket",
+            "pr",
+            "client",
+            "parent_session",
+        ] {
             if let Some(v) = args.get(key) {
                 meta.insert(key.into(), v.clone());
             }
@@ -156,6 +166,14 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
     };
     match name {
         "register_agent_session" => {
+            if !state.register_refusals.is_empty() {
+                return tool_error(&state.register_refusals.remove(0));
+            }
+            for (key, value) in meta(args) {
+                if value.as_str().is_some_and(|v| v.chars().count() > 300) {
+                    return tool_error(&format!("{key} is longer than 300 characters"));
+                }
+            }
             state.counter += 1;
             let lease = format!("lease-{}", state.counter);
             let address = match args["session_id"].as_str() {
@@ -446,6 +464,7 @@ impl Session {
                 ticket: "EX-1".into(),
                 pr: "12".into(),
                 client: CLIENT.into(),
+                ..Default::default()
             }))),
             accepted: Arc::default(),
         }
@@ -462,6 +481,14 @@ impl Session {
             meta: self.meta.clone(),
             accepted: self.accepted.clone(),
         };
+        self.start_with(source, inbox)
+    }
+
+    fn start_with(
+        &self,
+        source: &Arc<Source>,
+        inbox: impl Inbox,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let link = Link::new(source.clone(), self.book(source), self.sid.clone(), inbox)
             .with_timing(fast());
         let (stop, stopped) = watch::channel(false);
@@ -732,6 +759,141 @@ async fn a_restarted_session_keeps_its_address_and_fences_the_old_lease() {
     stop.send(true).unwrap();
     restarted.await.unwrap();
     assert!(!fake.session(&address).unwrap().live);
+}
+
+/// A session whose pull request comes from `pr_command` on an unchanged branch.
+struct PrInbox {
+    meta: Metadata,
+    cwd: PathBuf,
+    pr: PrLookup,
+}
+
+impl Inbox for PrInbox {
+    async fn metadata(&self) -> Option<Metadata> {
+        let pr = self.pr.number(Some("feature"), &self.cwd).await;
+        Some(Metadata {
+            pr,
+            ..self.meta.clone()
+        })
+    }
+
+    fn accept(&self, _: &Value) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_opened_after_the_branch_reaches_the_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let session = Session::new();
+    let cwd = session.dir.path().join("checkout");
+    let mut meta = session.meta.lock().unwrap().clone().unwrap();
+    meta.pr = String::new();
+    let command = ["/bin/sh", "-c", "cat pr.txt 2>/dev/null || true"];
+    let inbox = PrInbox {
+        meta,
+        cwd: cwd.clone(),
+        pr: PrLookup::new(
+            command.iter().map(|a| a.to_string()).collect(),
+            Duration::from_millis(100),
+        ),
+    };
+    let (stop, task) = session.start_with(&source, inbox);
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    assert_eq!(fake.calls("register_agent_session")[0]["pr"], "");
+
+    std::fs::write(cwd.join("pr.txt"), "#42\n").unwrap();
+    until("renewal with the pull request", || {
+        fake.calls("renew_agent_session")
+            .iter()
+            .any(|a| a["pr"] == "42")
+    })
+    .await;
+    let address = session.book(&source).get(&session.sid).unwrap();
+    assert_eq!(fake.session(&address).unwrap().meta["pr"], "42");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_long_title_is_cut_to_what_source_accepts() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let session = Session::new();
+    session.meta.lock().unwrap().as_mut().unwrap().task = "é".repeat(400);
+    let (stop, task) = session.start(&source);
+    until("registration", || {
+        session.book(&source).get(&session.sid).is_some()
+    })
+    .await;
+    let register = &fake.calls("register_agent_session")[0];
+    assert_eq!(register["task"].as_str().unwrap(), "é".repeat(300));
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_refusal_of_the_address_itself_forgets_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let session = Session::new();
+    session.book(&source).put(&session.sid, "s-kept");
+    fake.state.lock().unwrap().register_refusals = vec![
+        "this caller holds too many session addresses; register an address it already holds".into(),
+    ];
+    let (stop, task) = session.start(&source);
+    until("registration after the refusal", || {
+        fake.calls("register_agent_session").len() == 2
+    })
+    .await;
+    let calls = fake.calls("register_agent_session");
+    assert_eq!(calls[0]["session_id"], "s-kept");
+    assert_eq!(calls[1]["session_id"], "s-kept", "the address is kept");
+    assert!(fake.session("s-kept").unwrap().live);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+
+    let session = Session::new();
+    session.book(&source).put(&session.sid, "s-taken");
+    fake.state.lock().unwrap().register_refusals =
+        vec!["that session address is held by another caller".into()];
+    let (stop, task) = session.start(&source);
+    until("a new address", || {
+        session
+            .book(&source)
+            .get(&session.sid)
+            .is_some_and(|a| a != "s-taken")
+    })
+    .await;
+    let calls = fake.calls("register_agent_session");
+    assert_eq!(calls[2]["session_id"], "s-taken");
+    assert!(
+        calls[3].get("session_id").is_none(),
+        "Source issues another"
+    );
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[test]
+fn address_refusals_follow_the_contract_wording() {
+    assert!(refuses_address(
+        "that session address is held by another caller"
+    ));
+    assert!(refuses_address(
+        "addresses starting with 'agent-' are issued by the server; omit session_id for a new one"
+    ));
+    assert!(refuses_address(
+        "session_id must be 1-200 characters of letters, digits, '.', '_', ':' or '-'"
+    ));
+    assert!(!refuses_address("task is longer than 300 characters"));
+    assert!(!refuses_address(
+        "this caller holds too many session addresses; register an address it already holds"
+    ));
 }
 
 #[tokio::test]
