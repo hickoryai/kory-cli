@@ -1247,6 +1247,17 @@ fn delegate_ids_differing_only_in_punctuation_keep_distinct_addresses() {
         dir.path().join("agent-network/source/rtr-a-1").exists(),
         "a primary session keeps its existing file"
     );
+    let long = format!("rtr-a-1::delegate-{}", "w.".repeat(200));
+    book.put(&long, "s-long");
+    assert_eq!(
+        AddressBook::new(&dir.path().join("state.db"), "source")
+            .get(&long)
+            .as_deref(),
+        Some("s-long")
+    );
+    let name = book.file(&long);
+    assert!(name.exists(), "a long id is saved");
+    assert_eq!(name.file_name().unwrap().len(), 65);
 }
 
 #[tokio::test]
@@ -1280,7 +1291,7 @@ struct DelegateInbox {
 impl Inbox for DelegateInbox {
     async fn metadata(&self) -> Option<Metadata> {
         let mut meta = self.inner.metadata().await?;
-        meta.parent_session = self.book.get(&self.parent).unwrap_or_default();
+        meta.parent_session = self.book.live(&self.parent).unwrap_or_default();
         Some(meta)
     }
 
@@ -1289,7 +1300,7 @@ impl Inbox for DelegateInbox {
     }
 
     fn awaiting_parent(&self) -> bool {
-        self.book.get(&self.parent).is_none()
+        self.book.live(&self.parent).is_none()
     }
 }
 
@@ -1299,6 +1310,9 @@ async fn a_delegate_registers_only_once_its_parent_has_an_address() {
     let (fake, source) = fake_source(root.path(), "source").await;
     let session = Session::new();
     let parent = "rtr-parent".to_string();
+    let stale = session.book(&source).file(&parent);
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, "s-stale").unwrap();
     let inbox = DelegateInbox {
         inner: TestInbox {
             store: session.store.clone(),
@@ -1313,7 +1327,7 @@ async fn a_delegate_registers_only_once_its_parent_has_an_address() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         fake.calls("register_agent_session").is_empty(),
-        "no registration before the parent's address"
+        "a file from an earlier process is not the parent's address"
     );
 
     session.book(&source).put(&parent, "s-parent");

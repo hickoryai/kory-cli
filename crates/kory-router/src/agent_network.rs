@@ -255,6 +255,10 @@ fn hostname() -> String {
 // Addresses
 // ----------------------------------------------------------------------
 
+/// Addresses registered by this process, by address-book file.
+static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 /// The address each router session holds on one network, beside the state
 /// file. Keyed by the server's sign-in key, so two networks never share one.
 pub struct AddressBook {
@@ -269,32 +273,46 @@ impl AddressBook {
         }
     }
 
-    /// A file-safe id keeps its name; any other id (a delegate's carries
-    /// its downstream session id) gets a digest of the whole id appended
-    /// after `=`, which no file-safe id contains, so distinct ids never
-    /// share a file.
+    /// A file-safe id keeps its name. Any other id (a delegate's carries
+    /// its opaque downstream session id) is named `=` and the hex SHA-256 of
+    /// the whole id: no file-safe id contains `=`, distinct ids never share
+    /// a file, and the name stays within filesystem limits however long the
+    /// id is.
     fn file(&self, sid: &str) -> PathBuf {
         let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         if sid.chars().all(safe) {
             return self.dir.join(sid);
         }
-        let name: String = sid.chars().map(|c| if safe(c) { c } else { '_' }).collect();
         let digest = Sha256::digest(sid.as_bytes());
-        let tag: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        self.dir.join(format!("{name}={tag}"))
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        self.dir.join(format!("={hex}"))
+    }
+
+    /// The address a link in this process registered, saved or not. A file
+    /// left by an earlier process does not count until it registers again.
+    pub fn live(&self, sid: &str) -> Option<String> {
+        LIVE_ADDRESSES.lock().unwrap().get(&self.file(sid)).cloned()
     }
 
     pub fn get(&self, sid: &str) -> Option<String> {
+        if let Some(address) = self.live(sid) {
+            return Some(address);
+        }
         let text = std::fs::read_to_string(self.file(sid)).ok()?;
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_string())
     }
 
     pub fn put(&self, sid: &str, address: &str) {
-        if self.get(sid).as_deref() == Some(address) {
+        let path = self.file(sid);
+        LIVE_ADDRESSES
+            .lock()
+            .unwrap()
+            .insert(path.clone(), address.to_string());
+        let saved = std::fs::read_to_string(&path).ok();
+        if saved.as_deref().map(str::trim) == Some(address) {
             return;
         }
-        let path = self.file(sid);
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
         let written = std::fs::create_dir_all(&self.dir)
             .and_then(|()| std::fs::write(&tmp, address))
@@ -305,7 +323,9 @@ impl AddressBook {
     }
 
     pub fn forget(&self, sid: &str) {
-        let _ = std::fs::remove_file(self.file(sid));
+        let path = self.file(sid);
+        LIVE_ADDRESSES.lock().unwrap().remove(&path);
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1111,7 +1131,7 @@ impl Inbox for SessionInbox {
         let parent_session = self
             .parent
             .as_deref()
-            .and_then(|parent| self.book.get(parent))
+            .and_then(|parent| self.book.live(parent))
             .unwrap_or_default();
         let ticket = ticket_in(
             &self.shared.cfg.ticket_context,
@@ -1137,7 +1157,7 @@ impl Inbox for SessionInbox {
             && self
                 .parent
                 .as_deref()
-                .is_some_and(|parent| self.book.get(parent).is_none())
+                .is_some_and(|parent| self.book.live(parent).is_none())
     }
 }
 
