@@ -22,7 +22,10 @@ impl Paths {
 
     /// `<base>/<dir>/<sub>` for every project folder, `.kory` first.
     pub fn project_dirs(base: &Path, sub: &str) -> Vec<PathBuf> {
-        PROJECT_DIRS.iter().map(|dir| base.join(dir).join(sub)).collect()
+        PROJECT_DIRS
+            .iter()
+            .map(|dir| base.join(dir).join(sub))
+            .collect()
     }
 
     fn get_dir(dir_type: DirType) -> PathBuf {
@@ -142,11 +145,20 @@ mod tests {
     fn project_dir_prefers_kory_and_keeps_an_existing_goose_folder() {
         let project = tempfile::tempdir().unwrap();
         let base = project.path();
-        assert_eq!(Paths::project_dir(base, "recipes"), base.join(".kory/recipes"));
+        assert_eq!(
+            Paths::project_dir(base, "recipes"),
+            base.join(".kory/recipes")
+        );
         std::fs::create_dir_all(base.join(".goose/recipes")).unwrap();
-        assert_eq!(Paths::project_dir(base, "recipes"), base.join(".goose/recipes"));
+        assert_eq!(
+            Paths::project_dir(base, "recipes"),
+            base.join(".goose/recipes")
+        );
         std::fs::create_dir_all(base.join(".kory/recipes")).unwrap();
-        assert_eq!(Paths::project_dir(base, "recipes"), base.join(".kory/recipes"));
+        assert_eq!(
+            Paths::project_dir(base, "recipes"),
+            base.join(".kory/recipes")
+        );
         assert_eq!(
             Paths::project_dirs(base, "recipes"),
             [base.join(".kory/recipes"), base.join(".goose/recipes")]

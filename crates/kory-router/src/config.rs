@@ -1850,7 +1850,7 @@ pub struct Config {
     /// for: a host helper that supplies a bearer (`mcp_broker::supply`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_credential_command: Option<McpCredentialCommand>,
-    /// Where the MCP broker attaches person evidence to `put_decision`
+    /// Where the MCP broker attaches person evidence to decision writes
     /// (`decision_evidence`). Absent attaches none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_evidence: Option<DecisionEvidenceConfig>,
@@ -1891,7 +1891,7 @@ impl McpCredentialCommand {
     }
 }
 
-/// The gateways whose `put_decision` carries person evidence, and the
+/// The gateways whose decision writes carry person evidence, and the
 /// `params._meta` key it travels under. Session-sent metadata in the key's
 /// namespace (everything up to and including its last `/`) is stripped from
 /// every brokered request.

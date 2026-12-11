@@ -1,4 +1,6 @@
-//! Person evidence the broker attaches to the Kory gateway's `put_decision`.
+//! Person evidence the broker attaches to the Kory gateway's decision writes:
+//! `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` and
+//! `link_anchor`.
 //!
 //! Kory Source labels a decision human when a span it quotes appears in a
 //! person event of the record's session or of a session that spawned it. The
@@ -13,7 +15,7 @@
 //!
 //! The model never supplies it: every request through the broker loses any
 //! metadata in the key's namespace, whatever the server or tool. The broker
-//! adds it only to `tools/call put_decision` sent to exactly a configured
+//! adds it only to a `tools/call` of one of those tools sent to exactly a configured
 //! gateway URL, for the Kory Code session that owns the calling router session.
 //! The gateway adds the box owner's subject itself.
 //!
@@ -38,7 +40,14 @@ use serde_json::{Map, Value, json};
 
 use crate::config::DecisionEvidenceConfig;
 
-const TOOL: &str = "put_decision";
+/// The gateway tools whose call is authorized by the person's own words.
+const TOOLS: [&str; 5] = [
+    "put_decision",
+    "supersede_decision",
+    "resolve_conflict",
+    "link_work",
+    "link_anchor",
+];
 const PERSON_TYPES: [&[u8]; 2] = [
     b"{\"type\":\"user\",",
     b"{\"type\":\"elicitation_answered\",",
@@ -95,16 +104,19 @@ pub fn strip_reserved(config: &DecisionEvidenceConfig, message: &mut Value) -> b
     }
 }
 
-pub fn is_put_decision(message: &Value) -> bool {
+pub fn is_evidence_call(message: &Value) -> bool {
     message.get("method").and_then(Value::as_str) == Some("tools/call")
-        && message.pointer("/params/name").and_then(Value::as_str) == Some(TOOL)
+        && message
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| TOOLS.contains(&name))
 }
 
-/// Whether the message, or any message of a batch, calls `put_decision`.
-pub fn mentions_put_decision(message: &Value) -> bool {
+/// Whether the message, or any message of a batch, calls an evidence tool.
+pub fn mentions_evidence_call(message: &Value) -> bool {
     match message {
-        Value::Array(batch) => batch.iter().any(is_put_decision),
-        other => is_put_decision(other),
+        Value::Array(batch) => batch.iter().any(is_evidence_call),
+        other => is_evidence_call(other),
     }
 }
 
@@ -591,7 +603,30 @@ pub(crate) mod tests {
             json!([{"method":"ping"}, {"method":"tools/call","params":{"_meta":spoof}}]);
         assert!(strip_reserved(&config, &mut batch));
         assert_eq!(batch[1]["params"]["_meta"], json!({"progressToken": 7}));
-        assert!(mentions_put_decision(&json!([{"method":"ping"}, one])));
+        assert!(mentions_evidence_call(&json!([{"method":"ping"}, one])));
+    }
+
+    #[test]
+    fn only_the_decision_write_tools_carry_evidence() {
+        for tool in TOOLS {
+            let call = json!({"method":"tools/call","params":{"name":tool}});
+            assert!(is_evidence_call(&call), "{tool}");
+            assert!(mentions_evidence_call(&json!([{"method":"ping"}, call])));
+        }
+        for tool in [
+            "search_decisions",
+            "get_decision_chain",
+            "put_work",
+            "put_evidence",
+            "Put_decision",
+            "link_anchor ",
+        ] {
+            let call = json!({"method":"tools/call","params":{"name":tool}});
+            assert!(!is_evidence_call(&call), "{tool}");
+        }
+        assert!(!is_evidence_call(
+            &json!({"method":"tools/list","params":{"name":"put_decision"}})
+        ));
     }
 
     #[test]
