@@ -1330,7 +1330,11 @@ async fn a_delegate_registers_only_once_its_parent_has_an_address() {
         "a file from an earlier process is not the parent's address"
     );
 
-    session.book(&source).put(&parent, "s-parent");
+    let parent_lease = Lease {
+        session_id: "s-parent".into(),
+        lease: "lease-1".into(),
+    };
+    session.book(&source).publish(&parent, &parent_lease);
     until("registration", || {
         !fake.calls("register_agent_session").is_empty()
     })
@@ -1360,4 +1364,75 @@ async fn a_delegate_registers_only_once_its_parent_has_an_address() {
         .await
         .expect("a waiting delegate stops when closed")
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_delegate_waits_again_once_its_parents_lease_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let session = Session::new();
+    let book = session.book(&source);
+    let parent = "rtr-parent-2";
+    let first = Lease {
+        session_id: "s-parent".into(),
+        lease: "lease-1".into(),
+    };
+    let second = Lease {
+        session_id: "s-parent".into(),
+        lease: "lease-2".into(),
+    };
+    book.publish(parent, &first);
+    book.publish(parent, &second);
+    book.retire(parent, &first);
+    assert_eq!(
+        book.live(parent).as_deref(),
+        Some("s-parent"),
+        "an older lease leaves its successor live"
+    );
+    book.retire(parent, &second);
+    assert_eq!(book.live(parent), None);
+
+    let inbox = DelegateInbox {
+        inner: TestInbox {
+            store: session.store.clone(),
+            sid: session.sid.clone(),
+            meta: session.meta.clone(),
+            accepted: session.accepted.clone(),
+        },
+        parent: parent.into(),
+        book: session.book(&source),
+    };
+    let (stop, task) = session.start_with(&source, inbox);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fake.calls("register_agent_session").is_empty(),
+        "an ended parent lease is not an address to register under"
+    );
+    book.publish(
+        parent,
+        &Lease {
+            session_id: "s-parent-again".into(),
+            lease: "lease-3".into(),
+        },
+    );
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.calls("register_agent_session")[0]["parent_session"],
+        "s-parent-again"
+    );
+    until("the delegate's own address", || {
+        book.live(&session.sid).is_some()
+    })
+    .await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(
+        book.live(&session.sid),
+        None,
+        "a stopped link's address is no longer live"
+    );
+    assert!(book.get(&session.sid).is_some(), "but stays saved");
 }

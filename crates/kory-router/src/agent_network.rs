@@ -255,8 +255,9 @@ fn hostname() -> String {
 // Addresses
 // ----------------------------------------------------------------------
 
-/// Addresses registered by this process, by address-book file.
-static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, String>>> =
+/// The address and lease of each registration this process currently
+/// holds, by address-book file.
+static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, (String, String)>>> =
     std::sync::LazyLock::new(Mutex::default);
 
 /// The address each router session holds on one network, beside the state
@@ -288,10 +289,36 @@ impl AddressBook {
         self.dir.join(format!("={hex}"))
     }
 
-    /// The address a link in this process registered, saved or not. A file
-    /// left by an earlier process does not count until it registers again.
+    /// The address of a lease a link in this process holds now, saved or
+    /// not. A file left by an earlier process or an ended lease does not
+    /// count until the session registers again.
     pub fn live(&self, sid: &str) -> Option<String> {
-        LIVE_ADDRESSES.lock().unwrap().get(&self.file(sid)).cloned()
+        LIVE_ADDRESSES
+            .lock()
+            .unwrap()
+            .get(&self.file(sid))
+            .map(|(address, _)| address.clone())
+    }
+
+    fn publish(&self, sid: &str, lease: &Lease) {
+        LIVE_ADDRESSES.lock().unwrap().insert(
+            self.file(sid),
+            (lease.session_id.clone(), lease.lease.clone()),
+        );
+    }
+
+    /// The lease ended: its address is no longer live, unless a newer
+    /// lease already replaced it. The saved address stays for registering
+    /// again.
+    fn retire(&self, sid: &str, lease: &Lease) {
+        let mut live = LIVE_ADDRESSES.lock().unwrap();
+        let path = self.file(sid);
+        if live
+            .get(&path)
+            .is_some_and(|(_, held)| *held == lease.lease)
+        {
+            live.remove(&path);
+        }
     }
 
     pub fn get(&self, sid: &str) -> Option<String> {
@@ -305,10 +332,6 @@ impl AddressBook {
 
     pub fn put(&self, sid: &str, address: &str) {
         let path = self.file(sid);
-        LIVE_ADDRESSES
-            .lock()
-            .unwrap()
-            .insert(path.clone(), address.to_string());
         let saved = std::fs::read_to_string(&path).ok();
         if saved.as_deref().map(str::trim) == Some(address) {
             return;
@@ -752,7 +775,9 @@ impl<I: Inbox> Link<I> {
         match (field("session_id"), field("lease")) {
             (Some(session_id), Some(lease)) => {
                 self.book.put(&self.sid, &session_id);
-                Ok(Lease { session_id, lease })
+                let lease = Lease { session_id, lease };
+                self.book.publish(&self.sid, &lease);
+                Ok(lease)
             }
             _ => Err(SourceError::Unavailable(
                 "register_agent_session answered no session_id or lease".into(),
@@ -1004,7 +1029,9 @@ impl<I: Inbox> Link<I> {
                     continue;
                 }
             };
-            match self.connected(&lease, &mut meta, &mut stop).await {
+            let exit = self.connected(&lease, &mut meta, &mut stop).await;
+            self.book.retire(&self.sid, &lease);
+            match exit {
                 Exit::Stop => {
                     self.close(&lease).await;
                     return;
