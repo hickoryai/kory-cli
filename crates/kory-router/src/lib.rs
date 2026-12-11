@@ -4,6 +4,7 @@
 pub mod account_scope;
 pub mod account_usage;
 pub mod accounts;
+pub mod agent_network;
 pub mod auth;
 pub mod candidate;
 pub mod classifier;

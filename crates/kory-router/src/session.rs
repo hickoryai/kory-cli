@@ -730,6 +730,8 @@ pub struct Shared {
     pub llm_proxy: Arc<crate::llm_proxy::LlmProxyRuntime>,
     /// Router-owned OAuth broker for `mcp_servers` (inert when none).
     pub mcp_broker: Arc<crate::mcp_broker::Broker>,
+    /// Each loaded session's agent-network link (`agent_network`).
+    pub agent_network: crate::agent_network::Links,
     pub headroom: Mutex<HeadroomTracker>,
     pub auth: Mutex<crate::auth::AuthTracker>,
     pub sessions: Mutex<HashMap<String, RouterSession>>,
@@ -937,6 +939,7 @@ impl Shared {
         let router_env = crate::transport::build_router_env(cfg.source_path.as_deref());
         Ok(Arc::new(Self {
             mcp_broker,
+            agent_network: Default::default(),
             account_config: Mutex::new(cfg.clone()),
             account_menus: Mutex::default(),
             account_login: Mutex::default(),
@@ -11143,9 +11146,14 @@ pub async fn serve_shared(
         crate::maintenance::TICK_EVERY,
     );
     let planner_wake_task = crate::planner_wake::spawn(&shared);
+    let agent_network_task = crate::agent_network::spawn(&shared);
 
     let result = build_agent(shared.clone()).connect_to(transport).await;
     crate::accounts::cancel_all(&shared);
+    if let Some(task) = agent_network_task {
+        task.abort();
+        crate::agent_network::shutdown(&shared, std::time::Duration::from_secs(5)).await;
+    }
 
     if let Some(task) = listener_task {
         task.abort();
