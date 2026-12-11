@@ -43,6 +43,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
@@ -268,18 +269,19 @@ impl AddressBook {
         }
     }
 
+    /// A file-safe id keeps its name; any other id (a delegate's carries
+    /// its downstream session id) gets a digest of the whole id appended
+    /// after `=`, which no file-safe id contains, so distinct ids never
+    /// share a file.
     fn file(&self, sid: &str) -> PathBuf {
-        let name: String = sid
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.dir.join(name)
+        let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if sid.chars().all(safe) {
+            return self.dir.join(sid);
+        }
+        let name: String = sid.chars().map(|c| if safe(c) { c } else { '_' }).collect();
+        let digest = Sha256::digest(sid.as_bytes());
+        let tag: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        self.dir.join(format!("{name}={tag}"))
     }
 
     pub fn get(&self, sid: &str) -> Option<String> {
@@ -495,6 +497,11 @@ pub trait Inbox: Send + Sync + 'static {
     fn metadata(&self) -> impl Future<Output = Option<Metadata>> + Send;
     /// Take one received message, durably. Must be idempotent by message id.
     fn accept(&self, message: &Value) -> Result<(), Refusal>;
+    /// Hold the first registration: a delegate waits for its parent's
+    /// address on the same network, so it registers with `parent_session`.
+    fn awaiting_parent(&self) -> bool {
+        false
+    }
 }
 
 /// The `--from` label of a message: its owner (else agent), reduced to the
@@ -947,6 +954,12 @@ impl<I: Inbox> Link<I> {
     /// Register, stay connected, and close on stop. Returns when the session
     /// stops or a newer registration owns its address.
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
+        while self.inbox.awaiting_parent() {
+            tokio::select! {
+                _ = stopped(&mut stop) => return,
+                _ = tokio::time::sleep(self.timing.backoff_min) => {}
+            }
+        }
         let Some(mut meta) = self.inbox.metadata().await else {
             return;
         };
@@ -1002,6 +1015,8 @@ struct SessionInbox {
     parent: Option<String>,
     /// The addresses on this network, for the parent's.
     book: AddressBook,
+    /// The parent's checkout joins this same network.
+    parent_joins: bool,
     repo: String,
     workstation: String,
     pr: PrLookup,
@@ -1034,16 +1049,23 @@ impl PrLookup {
         {
             return pr.clone();
         }
-        let pr = pr_number(&self.command, cwd).await;
+        let known = last
+            .take()
+            .filter(|(seen, _, _)| seen.as_deref() == branch)
+            .map(|(_, _, pr)| pr);
+        // A failed lookup keeps the branch's last known pull request.
+        let pr = match pr_number(&self.command, cwd).await {
+            Some(pr) => pr,
+            None => known.unwrap_or_default(),
+        };
         *last = Some((branch.map(str::to_string), Instant::now(), pr.clone()));
         pr
     }
 }
 
-async fn pr_number(command: &[String], cwd: &Path) -> String {
-    let Some((program, args)) = command.split_first() else {
-        return String::new();
-    };
+/// The pull request `command` reports (empty for none); `None` when it fails.
+async fn pr_number(command: &[String], cwd: &Path) -> Option<String> {
+    let (program, args) = command.split_first()?;
     let run = tokio::process::Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -1060,9 +1082,9 @@ async fn pr_number(command: &[String], cwd: &Path) -> String {
                 .chars()
                 .take_while(char::is_ascii_digit)
                 .collect();
-            digits
+            Some(digits)
         }
-        _ => String::new(),
+        _ => None,
     }
 }
 
@@ -1109,6 +1131,14 @@ impl Inbox for SessionInbox {
     fn accept(&self, message: &Value) -> Result<(), Refusal> {
         queue_message(&self.shared.state.lock().unwrap(), &self.sid, message)
     }
+
+    fn awaiting_parent(&self) -> bool {
+        self.parent_joins
+            && self
+                .parent
+                .as_deref()
+                .is_some_and(|parent| self.book.get(parent).is_none())
+    }
 }
 
 enum Joined {
@@ -1132,6 +1162,7 @@ fn start(
     shared: &Arc<Shared>,
     sid: &str,
     (network, server, repo): (AgentNetworkConfig, RemoteServer, String),
+    parent_joins: bool,
 ) -> Joined {
     let source = Arc::new(Source::new(shared.mcp_broker.clone(), server, &network));
     let state_file = shared.state.lock().unwrap().path().to_path_buf();
@@ -1141,6 +1172,7 @@ fn start(
         sid: sid.to_string(),
         parent: crate::session_input::delegate_parent(sid).map(str::to_string),
         book: AddressBook::new(&state_file, &source.key()),
+        parent_joins,
         repo,
         workstation: network.workstation.clone().unwrap_or_else(hostname),
         pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
@@ -1190,13 +1222,22 @@ async fn reconcile(shared: &Arc<Shared>) {
         let Some(cwd) = shared.state.lock().unwrap().get(&sid).map(|s| s.cwd) else {
             continue;
         };
+        let parent_cwd = crate::session_input::delegate_parent(&sid)
+            .and_then(|parent| shared.state.lock().unwrap().get(parent))
+            .map(|s| s.cwd);
         let networks = shared.cfg.agent_networks.clone();
-        let resolved = tokio::task::spawn_blocking(move || resolve(&networks, &cwd))
-            .await
-            .ok()
-            .flatten();
-        if let Some(resolved) = resolved {
-            let link = start(shared, &sid, resolved);
+        let resolved = tokio::task::spawn_blocking(move || {
+            let own = resolve(&networks, &cwd)?;
+            let parent_joins = parent_cwd
+                .and_then(|cwd| resolve(&networks, &cwd))
+                .is_some_and(|(_, server, _)| server.store_key() == own.1.store_key());
+            Some((own, parent_joins))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((resolved, parent_joins)) = resolved {
+            let link = start(shared, &sid, resolved, parent_joins);
             let mut joined = shared.agent_network.joined.lock().unwrap();
             match joined.get_mut(&sid) {
                 Some(slot) => *slot = link,

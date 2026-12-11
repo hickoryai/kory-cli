@@ -1224,3 +1224,126 @@ fn source_errors_follow_the_contract_wording() {
     );
     assert!(matches!(classify("not found"), SourceError::Refused(_)));
 }
+
+#[test]
+fn delegate_ids_differing_only_in_punctuation_keep_distinct_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = AddressBook::new(&dir.path().join("state.db"), "source");
+    book.put("rtr-a-1", "s-primary");
+    book.put("rtr-a-1::delegate-worker.1", "s-dot");
+    book.put("rtr-a-1::delegate-worker_1", "s-underscore");
+
+    let reopened = AddressBook::new(&dir.path().join("state.db"), "source");
+    assert_eq!(reopened.get("rtr-a-1").as_deref(), Some("s-primary"));
+    assert_eq!(
+        reopened.get("rtr-a-1::delegate-worker.1").as_deref(),
+        Some("s-dot")
+    );
+    assert_eq!(
+        reopened.get("rtr-a-1::delegate-worker_1").as_deref(),
+        Some("s-underscore")
+    );
+    assert!(
+        dir.path().join("agent-network/source/rtr-a-1").exists(),
+        "a primary session keeps its existing file"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_pull_request_lookup_keeps_the_known_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "n=$(cat step 2>/dev/null || echo 0); echo $((n+1)) > step; \
+                  case $n in 0) echo 42;; 1) exit 1;; *) true;; esac";
+    let lookup = PrLookup::new(
+        vec!["/bin/sh".into(), "-c".into(), script.into()],
+        Duration::ZERO,
+    );
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(lookup.number(Some("feature"), dir.path()).await);
+    }
+    assert_eq!(seen, ["42", "42", ""]);
+    assert_eq!(
+        lookup.number(Some("other"), dir.path()).await,
+        "",
+        "a known number belongs to its branch"
+    );
+}
+
+/// A delegate whose parent joins the same network.
+struct DelegateInbox {
+    inner: TestInbox,
+    parent: String,
+    book: AddressBook,
+}
+
+impl Inbox for DelegateInbox {
+    async fn metadata(&self) -> Option<Metadata> {
+        let mut meta = self.inner.metadata().await?;
+        meta.parent_session = self.book.get(&self.parent).unwrap_or_default();
+        Some(meta)
+    }
+
+    fn accept(&self, message: &Value) -> Result<(), Refusal> {
+        self.inner.accept(message)
+    }
+
+    fn awaiting_parent(&self) -> bool {
+        self.book.get(&self.parent).is_none()
+    }
+}
+
+#[tokio::test]
+async fn a_delegate_registers_only_once_its_parent_has_an_address() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let session = Session::new();
+    let parent = "rtr-parent".to_string();
+    let inbox = DelegateInbox {
+        inner: TestInbox {
+            store: session.store.clone(),
+            sid: session.sid.clone(),
+            meta: session.meta.clone(),
+            accepted: session.accepted.clone(),
+        },
+        parent: parent.clone(),
+        book: session.book(&source),
+    };
+    let (stop, task) = session.start_with(&source, inbox);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fake.calls("register_agent_session").is_empty(),
+        "no registration before the parent's address"
+    );
+
+    session.book(&source).put(&parent, "s-parent");
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.calls("register_agent_session")[0]["parent_session"],
+        "s-parent"
+    );
+    stop.send(true).unwrap();
+    task.await.unwrap();
+
+    let waiting = Session::new();
+    let inbox = DelegateInbox {
+        inner: TestInbox {
+            store: waiting.store.clone(),
+            sid: waiting.sid.clone(),
+            meta: waiting.meta.clone(),
+            accepted: waiting.accepted.clone(),
+        },
+        parent: "rtr-never".into(),
+        book: waiting.book(&source),
+    };
+    let (stop, task) = waiting.start_with(&source, inbox);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a waiting delegate stops when closed")
+        .unwrap();
+}
