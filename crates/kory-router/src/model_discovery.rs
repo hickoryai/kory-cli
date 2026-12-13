@@ -710,37 +710,67 @@ fn add_spawn_target(shared: &Arc<Shared>, agent: &AgentConfig, model: &ModelConf
 // ----------------------------------------------------------------------
 
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models?limit=1000";
+/// More pages than any real listing has; a provider that keeps paging past it is not trusted.
+const MAX_ANTHROPIC_PAGES: usize = 20;
 
-/// The model ids the Anthropic models list returns for `agent`'s router-managed sign-in.
-/// `None` on any failure.
+/// The model ids the Anthropic models list returns for `agent`'s router-managed sign-in, every
+/// page of it. `None` on any failure.
 pub async fn anthropic_models(agent: &AgentConfig) -> Option<Vec<String>> {
     let token = crate::usage::anthropic_oauth_credentials(Some(agent))?.access_token;
-    let config = format!(
-        "url = \"{ANTHROPIC_MODELS_URL}\"\n\
-         header = \"Authorization: Bearer {token}\"\n\
-         header = \"anthropic-beta: oauth-2025-04-20\"\n\
-         header = \"anthropic-version: 2023-06-01\"\n\
-         silent\n\
-         show-error\n\
-         fail\n\
-         max-time = 20\n"
-    );
-    let body = crate::usage::curl_with_config(&config).await.ok()?;
-    anthropic_model_ids(&body)
+    anthropic_listing(|after| {
+        let url = match &after {
+            Some(id) => format!("{ANTHROPIC_MODELS_URL}&after_id={id}"),
+            None => ANTHROPIC_MODELS_URL.to_string(),
+        };
+        let config = format!(
+            "url = \"{url}\"\n\
+             header = \"Authorization: Bearer {token}\"\n\
+             header = \"anthropic-beta: oauth-2025-04-20\"\n\
+             header = \"anthropic-version: 2023-06-01\"\n\
+             silent\n\
+             show-error\n\
+             fail\n\
+             max-time = 20\n"
+        );
+        async move { crate::usage::curl_with_config(&config).await.ok() }
+    })
+    .await
 }
 
-/// The `data[].id` values of an Anthropic models list (empty for an empty list). `None` when
-/// the body is not a models list, is one page of several (`has_more`), or any row lacks an id,
-/// since the list withdraws whatever it does not name.
-pub fn anthropic_model_ids(body: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    if value
-        .get("has_more")
-        .is_some_and(|has_more| has_more.as_bool() != Some(false))
-    {
-        return None;
+/// A whole Anthropic models listing, fetched page by page with `fetch(after_id)`. The listing
+/// withdraws whatever it does not name, so it stands only when every page was read and valid.
+pub async fn anthropic_listing<F, Fut>(mut fetch: F) -> Option<Vec<String>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let mut ids = Vec::new();
+    let mut after = None;
+    for _ in 0..MAX_ANTHROPIC_PAGES {
+        let page = anthropic_models_page(&fetch(after).await?)?;
+        ids.extend(page.ids);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Some(ids),
+        }
     }
-    value
+    None
+}
+
+/// One page of an Anthropic models list.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModelsPage {
+    pub ids: Vec<String>,
+    /// The `after_id` of the next page; `None` on the last page.
+    pub next: Option<String>,
+}
+
+/// Parse one Anthropic models page. `None` unless it is well formed: a boolean `has_more`, a
+/// nonblank `id` on every row, and a usable `last_id` when more pages follow.
+pub fn anthropic_models_page(body: &str) -> Option<ModelsPage> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let has_more = value.get("has_more")?.as_bool()?;
+    let ids = value
         .get("data")?
         .as_array()?
         .iter()
@@ -748,7 +778,18 @@ pub fn anthropic_model_ids(body: &str) -> Option<Vec<String>> {
             let id = m.get("id")?.as_str()?.trim();
             (!id.is_empty()).then(|| id.to_string())
         })
-        .collect()
+        .collect::<Option<Vec<String>>>()?;
+    let next = if has_more {
+        let last = value.get("last_id")?.as_str()?.trim();
+        let usable = !last.is_empty()
+            && last
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+        Some(usable.then(|| last.to_string())?)
+    } else {
+        None
+    };
+    Some(ModelsPage { ids, next })
 }
 
 /// Every token of a `grok models` listing that could be a model id.
@@ -920,37 +961,40 @@ mod tests {
 
     #[test]
     fn source_listings_parse_to_ids() {
+        let page = |body: &str| anthropic_models_page(body);
         assert_eq!(
-            anthropic_model_ids(
-                r#"{"data":[{"id":"claude-opus-5-6","type":"model"},{"id":"claude-haiku-5-5"}]}"#
+            page(
+                r#"{"data":[{"id":"claude-opus-5-6","type":"model"},{"id":"claude-haiku-5-5"}],"has_more":false}"#
             ),
-            Some(vec![
-                "claude-opus-5-6".to_string(),
-                "claude-haiku-5-5".to_string()
-            ])
+            Some(ModelsPage {
+                ids: vec![
+                    "claude-opus-5-6".to_string(),
+                    "claude-haiku-5-5".to_string()
+                ],
+                next: None
+            })
         );
-        assert_eq!(anthropic_model_ids("not json"), None);
         assert_eq!(
-            anthropic_model_ids(r#"{"data":[]}"#),
-            Some(vec![]),
+            page(r#"{"data":[],"has_more":false}"#),
+            Some(ModelsPage {
+                ids: vec![],
+                next: None
+            }),
             "a valid empty list withdraws every discovery"
         );
-        assert_eq!(anthropic_model_ids(r#"{"error":"x"}"#), None);
-        assert_eq!(
-            anthropic_model_ids(r#"{"data":[{"id":"claude-opus-5-6"},{"type":"model"}]}"#),
-            None,
-            "a malformed row voids the whole list"
-        );
-        assert_eq!(anthropic_model_ids(r#"{"data":[{"id":" "}]}"#), None);
-        assert_eq!(
-            anthropic_model_ids(r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true}"#),
-            None,
-            "a partial page is not a listing"
-        );
-        assert_eq!(
-            anthropic_model_ids(r#"{"data":[],"has_more":false}"#),
-            Some(vec![])
-        );
+        for malformed in [
+            "not json",
+            r#"{"error":"x"}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":[],"has_more":null}"#,
+            r#"{"data":[],"has_more":"false"}"#,
+            r#"{"data":[{"id":"claude-opus-5-6"},{"type":"model"}],"has_more":false}"#,
+            r#"{"data":[{"id":" "}],"has_more":false}"#,
+            r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true}"#,
+            r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true,"last_id":"a&b"}"#,
+        ] {
+            assert_eq!(page(malformed), None, "{malformed}");
+        }
         let grok = listed_ids(
             "Available models:\n  * grok-4.7 (default)\n  - grok-4.8\n  grok-4.6, grok-code-1\n",
         );
@@ -965,6 +1009,53 @@ mod tests {
         assert_eq!(kimi_model_ids("default_model = \"kimi-k2\"\n"), None);
         assert_eq!(kimi_model_ids("[models]\n"), Some(vec![]));
         assert_eq!(kimi_model_ids("[models\n"), None);
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_listing_stands_only_when_every_page_was_read() {
+        let pages = |bodies: Vec<Option<&'static str>>| {
+            let bodies = std::sync::Mutex::new(bodies.into_iter());
+            let seen = std::sync::Mutex::new(Vec::new());
+            (bodies, seen)
+        };
+        let first =
+            r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true,"last_id":"claude-opus-5-6"}"#;
+        let last = r#"{"data":[{"id":"claude-opus-5-7"}],"has_more":false}"#;
+
+        let (bodies, seen) = pages(vec![Some(first), Some(last)]);
+        let listing = anthropic_listing(|after| {
+            seen.lock().unwrap().push(after);
+            let body = bodies.lock().unwrap().next().flatten().map(str::to_string);
+            async move { body }
+        })
+        .await;
+        assert_eq!(
+            listing,
+            Some(vec![
+                "claude-opus-5-6".to_string(),
+                "claude-opus-5-7".to_string()
+            ])
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None, Some("claude-opus-5-6".to_string())]
+        );
+
+        for failing in [
+            vec![Some(first), None],
+            vec![Some(first), Some(r#"{"data":[]}"#)],
+        ] {
+            let (bodies, _) = pages(failing);
+            let listing = anthropic_listing(|_| {
+                let body = bodies.lock().unwrap().next().flatten().map(str::to_string);
+                async move { body }
+            })
+            .await;
+            assert_eq!(listing, None, "a failed later page voids the listing");
+        }
+
+        let endless = anthropic_listing(|_| async move { Some(first.to_string()) }).await;
+        assert_eq!(endless, None, "paging past the bound is not trusted");
     }
 
     #[test]
