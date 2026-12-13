@@ -10457,6 +10457,20 @@ impl<'a> SummaryCapture<'a> {
     }
 }
 
+// A summary is optional. Leave time for history fallback within the cutover deadline.
+async fn bounded_summary<T>(
+    request: impl std::future::Future<Output = T>,
+    cancel: impl FnOnce(),
+) -> Option<T> {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), request).await {
+        Ok(reply) => Some(reply),
+        Err(_) => {
+            cancel();
+            None
+        }
+    }
+}
+
 impl Drop for SummaryCapture<'_> {
     fn drop(&mut self) {
         self.shared.with_session(self.sid, |s| {
@@ -10573,25 +10587,29 @@ async fn handoff_pin(
             old_candidate.clone(),
             class,
         );
-        let (result, _) = send_primary_prompt(
+        let request = send_primary_prompt(
             shared,
             router_sid,
             &old_candidate,
             Some(conn.clone()),
             summary_prompt,
             None,
-        )
+        );
+        let reply = bounded_summary(request, || {
+            let _ = conn.send_notification(CancelNotification::new(old_down_sid.clone()));
+        })
         .await;
         drop(capture);
         // A refused summary is still a real failure of the outgoing model
         // (a spend cap, a usage limit): record it so the model is cordoned.
-        if let Err(err) = &result {
+        if let Some((Err(err), _)) = &reply {
             let failure = crate::limits::classify_failure(err);
             apply_failure(shared, &old_candidate, err, &failure);
         }
+        let ok = matches!(reply, Some((Ok(_), _)));
         let captured = buffer.lock().unwrap().clone();
         // A capacity notice in place of the summary is the same failure.
-        let at_capacity = result.is_ok() && crate::limits::response_is_model_capacity(&captured);
+        let at_capacity = ok && crate::limits::response_is_model_capacity(&captured);
         if at_capacity {
             let err = AcpError::internal_error().data(captured.trim().to_string());
             apply_failure(
@@ -10603,13 +10621,14 @@ async fn handoff_pin(
         }
         // Accept only a real summary; a too-short/empty capture or an error
         // means the model didn't actually summarize.
-        if result.is_ok() && !at_capacity && captured.trim().len() >= 20 {
+        if ok && !at_capacity && captured.trim().len() >= 20 {
             Some(captured)
         } else {
             tracing::warn!(
                 session = router_sid,
                 from = %old_candidate,
-                ok = result.is_ok(),
+                ok,
+                timed_out = reply.is_none(),
                 len = captured.trim().len(),
                 "handoff summary failed; providing SQLite history lookup"
             );
@@ -11013,7 +11032,18 @@ async fn handle_meta_prompt(
     responder.respond(PromptResponse::new(StopReason::EndTurn))
 }
 
+// Only the prompt that acquired the initial route may release it, including
+// when checkpointing fails or the routing future is cancelled.
+struct InitialPin<'a>(&'a Shared, &'a str);
+
+impl Drop for InitialPin<'_> {
+    fn drop(&mut self) {
+        self.0.with_session(self.1, |s| s.pinning = false);
+    }
+}
+
 async fn route_and_pin(
+    pin: InitialPin<'_>,
     shared: Arc<Shared>,
     router_sid: String,
     req: PromptRequest,
@@ -11048,7 +11078,7 @@ async fn route_and_pin(
         }
     };
     end_hold(&shared, &router_sid, &mut guard);
-    shared.with_session(&router_sid, |s| s.pinning = false);
+    drop(pin);
     match outcome {
         Ok(PinOutcome::Pinned) => {
             send_prompt_with_failover(shared, router_sid, req, responder).await
@@ -13093,9 +13123,9 @@ async fn dispatch_prompt(
     // The proactive switch off a usage-cordoned pin runs in
     // `run_primary_turn`, which router-owned turns enter too.
 
-    enum Action {
+    enum Action<'a> {
         Relay,
-        Pin,
+        Pin(InitialPin<'a>),
         Unknown,
         Busy,
     }
@@ -13110,7 +13140,7 @@ async fn dispatch_prompt(
                 None => {
                     session.pinning = true;
                     session.cancelled = false;
-                    Action::Pin
+                    Action::Pin(InitialPin(&shared, &router_sid))
                 }
             },
         }
@@ -13127,7 +13157,7 @@ async fn dispatch_prompt(
             shared.with_session(&router_sid, |s| s.cancelled = false);
             send_prompt_with_failover(shared.clone(), router_sid, req, responder).await
         }
-        Action::Pin => route_and_pin(shared.clone(), router_sid, req, responder).await,
+        Action::Pin(pin) => route_and_pin(pin, shared.clone(), router_sid, req, responder).await,
         Action::Busy => responder.respond_with_error(AcpError::invalid_request().data(
             "a routing decision for this session is already in flight; await the first prompt's \
              response",
@@ -14531,6 +14561,43 @@ agents:
             .lock()
             .unwrap()
             .insert(id.to_string(), session);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_summary_cancels_and_releases_parent_for_history_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = skill_route_shared(dir.path());
+        let sid = "silent";
+        session_for(&shared, sid);
+        let mut cancelled = false;
+        let capture = SummaryCapture::begin(&shared, sid);
+        let reply = bounded_summary(std::future::pending::<()>(), || cancelled = true).await;
+        drop(capture);
+        assert!(reply.is_none() && cancelled);
+        assert_eq!(
+            shared.with_session(sid, |s| s.capturing_summary.is_none()),
+            Some(true)
+        );
+        assert_eq!(
+            bounded_summary(async { 7 }, || panic!("cancelled completed summary")).await,
+            Some(7)
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_pin_released_on_early_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = skill_route_shared(dir.path());
+        let sid = "initial";
+        session_for(&shared, sid);
+        shared.with_session(sid, |s| s.pinning = true);
+        let route = async {
+            let _pin = InitialPin(&shared, sid);
+            Err::<(), _>("checkpoint")?;
+            Ok::<(), &str>(())
+        };
+        assert_eq!(route.await, Err("checkpoint"));
+        assert_eq!(shared.with_session(sid, |s| s.pinning), Some(false));
     }
 
     #[tokio::test]
