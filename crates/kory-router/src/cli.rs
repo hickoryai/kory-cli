@@ -846,7 +846,11 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                     Some(version) => format!("  → pinned version {}", version.api_model),
                     None => String::new(),
                 };
-                println!("  candidate: {id}{manual}{pinned}");
+                let provisional = match cfg.model_config(&id).and_then(|m| m.provisional.as_ref()) {
+                    Some(p) => format!("  (provisional: {}'s numbers)", p.inherited_from),
+                    None => String::new(),
+                };
+                println!("  candidate: {id}{manual}{pinned}{provisional}");
             }
             Ok(())
         }

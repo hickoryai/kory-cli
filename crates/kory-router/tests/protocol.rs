@@ -22090,3 +22090,82 @@ async fn an_idle_session_receives_a_message_from_another_workstation() {
     })
     .await;
 }
+
+/// A provider binary that offers a newer version of a catalogued family routes it in the same
+/// process: the probe adds it on the predecessor's settings, it takes the automatic pool, its
+/// first pin says so, and the discovery cache keeps it for the next start.
+#[tokio::test]
+async fn a_probe_offering_a_new_family_version_makes_it_routeable_at_once() {
+    let state = temp_state_file("discovered-version");
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/providers/codex.yaml")
+            .display(),
+        agent_yaml("codex", &[("gpt-6.2-sol", 5)], &[]).replace(
+            "MOCK_MODELS, value: \"gpt-6.2-sol\"",
+            "MOCK_MODELS, value: \"gpt-6.2-sol,gpt-6.3-sol,gpt-6.3-sol-preview\""
+        )
+        .replace(
+            "{ id: \"gpt-6.2-sol\", cost_rank: 5 }",
+            "{ id: \"gpt-6.2-sol\", family: sol, version: 6.2, display_name: GPT-6.2 Sol, cost_rank: 5 }"
+        )
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let new = CandidateId::new("codex", "gpt-6.3-sol");
+        let old = CandidateId::new("codex", "gpt-6.2-sol");
+        let status = |id: &CandidateId| {
+            shared
+                .candidates
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| (c.status.clone(), c.auto_eligible))
+        };
+        for _ in 0..100 {
+            if status(&new).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            status(&new),
+            Some((kory_router::session::CandidateStatus::Routeable, true)),
+            "the offered newer version is routeable and automatic"
+        );
+        assert_eq!(
+            status(&old).map(|(_, auto)| auto),
+            Some(false),
+            "its predecessor leaves the automatic pool"
+        );
+        assert!(
+            status(&CandidateId::new("codex", "gpt-6.3-sol-preview")).is_none(),
+            "a preview id is ignored"
+        );
+        let row = shared.scores().row(&new).cloned().expect("scored");
+        assert_eq!(
+            row.provisional.as_ref().map(|p| p.inherited_from.as_str()),
+            Some("gpt-6.2-sol")
+        );
+        let cache = std::fs::read_to_string(state.parent().unwrap().join("discovered-models.json"))
+            .expect("discovery cache written");
+        assert!(cache.contains("gpt-6.3-sol"), "{cache}");
+
+        let session = new_session(&cx).await?;
+        let sid = session.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=codex/gpt-6.3-sol] hello").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:gpt-6.3-sol:hello"), "got: {text}");
+        assert!(
+            text.contains(
+                "GPT-6.3 Sol is new. The router uses GPT-6.2 Sol's settings until kory-cli learns its own."
+            ),
+            "got: {text}"
+        );
+        Ok(())
+    })
+    .await;
+}

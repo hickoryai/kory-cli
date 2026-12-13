@@ -18,7 +18,8 @@
 #   * `evidence`: its own published results on the benchmarks classifier.yaml
 #     defines, each with its source. `quality` and `default_quality` are
 #     computed from it by scripts/update_models.py and nothing else; a model
-#     with no evidence is unscored and chosen only by an explicit pick.
+#     with no evidence carries no quality here, and the router ranks it on its
+#     family predecessor's quality plus 0.05 until it has its own.
 #   * `outranks` (models it must beat on every task class; `provider/id` for
 #     another provider) and `rank_exception` (why its cost_rank breaks price
 #     order).
@@ -213,6 +214,23 @@ models:
     # GPT-6 Astra (2026-09-03): OpenAI's flagship above the Sol line. One
     # published row with anchors here (DeepSWE v1.1 74.1), so every class
     # carries the aggregate.
+  - version: 6.3
+    id: gpt-6.3-astra
+    display_name: GPT-6.3 Astra
+    cost_rank: 5
+    # Released 2026-12-11 at 6.2 Astra's rates. Requests over 272k input
+    # tokens bill $16/$60.
+    pricing: { input_per_mtok: 8.0, output_per_mtok: 40.0, cache_read_per_mtok: 0.4 }
+    # Vals' own run at max effort (2026-12-11). Its Vibe Code row is v1.1.1,
+    # regraded with a stricter pass bar, and its Terminal-Bench row is 4.1;
+    # neither is a declared benchmark.
+    evidence:
+      - { benchmark: Terminal-Bench-Science-0.1, result: 81.43, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+    context_window: 1050000
+    max_output_tokens: 128000
+    effort_levels: [low, medium, high, xhigh, max]
+    default_quality: 3.50
+    quality: { UiTweak: 3.50, BugFix: 3.50, Feature: 3.50, Refactor: 3.50, Algorithms: 3.50, Architecture: 3.50, Research: 3.50, Writing: 3.50, Ops: 3.50, CodingGeneral: 3.50 }
   - version: 6.2
     id: gpt-6.2-astra
     display_name: GPT-6.2 Astra
