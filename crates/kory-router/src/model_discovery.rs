@@ -241,9 +241,17 @@ pub fn load_cache(cfg: &Config) -> Vec<Discovered> {
         .unwrap_or_default()
 }
 
-/// Replace `agent`'s cached discoveries with `models`, keeping every other agent's. Other router
-/// processes share the file, so the read-modify-write holds a lock beside it.
+/// Replace `agent`'s cached discoveries with `models`, keeping every other agent's.
 fn save_cache(cfg: &Config, agent: &str, models: &[Discovered]) {
+    update_cache(cfg, |all| {
+        all.retain(|d| d.agent != agent);
+        all.extend(models.iter().cloned());
+    });
+}
+
+/// Edit the cached discoveries as they are on disk now. Other router processes share the file,
+/// so the read-modify-write holds a lock beside it.
+fn update_cache(cfg: &Config, edit: impl FnOnce(&mut Vec<Discovered>)) {
     let path = cache_path(cfg);
     let lock = path
         .parent()
@@ -265,8 +273,7 @@ fn save_cache(cfg: &Config, agent: &str, models: &[Discovered]) {
         }
     };
     let mut all = load_cache(cfg);
-    all.retain(|d| d.agent != agent);
-    all.extend(models.iter().cloned());
+    edit(&mut all);
     let text = match serde_json::to_string_pretty(&CacheFile { models: all }) {
         Ok(text) => text,
         Err(_) => return,
@@ -383,7 +390,7 @@ fn resolve_cache(
 ) -> (Config, ScoreTable, Vec<DiscoveredRow>) {
     let cached = load_cache(&cfg);
     let mut present: Vec<DiscoveredRow> = Vec::new();
-    let mut stale: Vec<String> = Vec::new();
+    let mut stale: Vec<Discovered> = Vec::new();
     for entry in &cached {
         let Some(agent) = cfg.agents.iter().find(|a| a.name == entry.agent) else {
             continue;
@@ -393,17 +400,11 @@ fn resolve_cache(
                 entry: entry.clone(),
                 row,
             }),
-            None if !stale.contains(&entry.agent) => stale.push(entry.agent.clone()),
-            None => {}
+            None => stale.push(entry.clone()),
         }
     }
-    for agent in stale.iter().filter(|_| persist) {
-        let entries: Vec<Discovered> = present
-            .iter()
-            .filter(|d| &d.entry.agent == agent)
-            .map(|d| d.entry.clone())
-            .collect();
-        save_cache(&cfg, agent, &entries);
+    if persist && !stale.is_empty() {
+        update_cache(&cfg, |all| all.retain(|d| !stale.contains(d)));
     }
     for d in &present {
         scores = scores.with_row(d.row.clone());
@@ -729,16 +730,19 @@ pub async fn anthropic_models(agent: &AgentConfig) -> Option<Vec<String>> {
 }
 
 /// The `data[].id` values of an Anthropic models list (empty for an empty list). `None` when
-/// the body is not a models list.
+/// the body is not a models list or any row lacks an id, since the list withdraws whatever it
+/// does not name.
 pub fn anthropic_model_ids(body: &str) -> Option<Vec<String>> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let ids: Vec<String> = value
+    value
         .get("data")?
         .as_array()?
         .iter()
-        .filter_map(|m| m.get("id")?.as_str().map(str::to_string))
-        .collect();
-    Some(ids)
+        .map(|m| {
+            let id = m.get("id")?.as_str()?.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect()
 }
 
 /// Every token of a `grok models` listing that could be a model id.
@@ -926,6 +930,12 @@ mod tests {
             "a valid empty list withdraws every discovery"
         );
         assert_eq!(anthropic_model_ids(r#"{"error":"x"}"#), None);
+        assert_eq!(
+            anthropic_model_ids(r#"{"data":[{"id":"claude-opus-5-6"},{"type":"model"}]}"#),
+            None,
+            "a malformed row voids the whole list"
+        );
+        assert_eq!(anthropic_model_ids(r#"{"data":[{"id":" "}]}"#), None);
         let grok = listed_ids(
             "Available models:\n  * grok-4.7 (default)\n  - grok-4.8\n  grok-4.6, grok-code-1\n",
         );
@@ -1060,14 +1070,20 @@ mod tests {
             agent: "codex@elsewhere".into(),
             ..listed.clone()
         };
-        save_cache(&cfg, "codex", std::slice::from_ref(&listed));
+        let live = Discovered {
+            agent: "codex".into(),
+            family: "sol".into(),
+            id: "gpt-6.3-sol".into(),
+            version: "6.3".into(),
+        };
+        save_cache(&cfg, "codex", &[listed.clone(), live.clone()]);
         save_cache(&cfg, "codex@elsewhere", std::slice::from_ref(&other));
         let (cfg, _, kept) = startup(cfg, ScoreTable::builtin());
-        assert!(kept.is_empty());
+        assert_eq!(kept.len(), 1);
         assert_eq!(
             load_cache(&cfg),
-            vec![other],
-            "only this agent's stale entry is cleared"
+            vec![live, other],
+            "only the stale entry is cleared; the same agent's live one stays"
         );
         let provisional = cfg
             .model_config(&CandidateId::new("codex", "gpt-6.3-astra"))

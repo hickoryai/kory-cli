@@ -22262,9 +22262,18 @@ agents:
 
         let session = new_session(&cx).await?;
         let sid = session.session_id.0.to_string();
-        let _ = prompt_text(&cx, &sid, "[router: candidate=kimi/kimi-k3] hello").await;
+        let refused = prompt_text(&cx, &sid, "[router: candidate=kimi/kimi-k3] hello")
+            .await
+            .expect_err("an explicit pin to a withdrawn model is refused, not redirected");
+        assert!(
+            format!("{refused:?}").contains("No longer offered by its provider"),
+            "{refused:?}"
+        );
         let text = agent_text(&observed, &sid);
-        assert!(!text.contains("echo:kimi-k3"), "got: {text}");
+        assert!(
+            !text.contains("echo:"),
+            "nothing answered the refused pin: {text}"
+        );
         Ok(())
     })
     .await;
