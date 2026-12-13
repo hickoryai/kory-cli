@@ -83,10 +83,10 @@ pub fn status(config: &crate::config::Config) -> Value {
 /// no evidence of their own, and models a provider binary offered that the catalog lacks (the
 /// discovery cache a router wrote beside the state DB).
 fn provisional_models(config: &crate::config::Config) -> Vec<Value> {
-    let config = crate::model_discovery::cached_view(
-        config.clone(),
-        crate::candidate::ScoreTable::builtin(),
-    );
+    let Ok(scores) = crate::candidate::ScoreTable::configured(config) else {
+        return Vec::new();
+    };
+    let config = crate::model_discovery::cached_view(config.clone(), scores);
     config
         .agents
         .iter()

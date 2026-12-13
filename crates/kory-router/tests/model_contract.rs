@@ -37,6 +37,8 @@ struct Model {
     #[serde(default)]
     evidence: Vec<Evidence>,
     default_quality: Option<f64>,
+    #[serde(default)]
+    quality: serde_yaml::Mapping,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,6 +144,7 @@ fn violations(provider: &str, models: &[(String, Model)], classifier: &Classifie
         // (decision `dec_ea74fc44fd3e`), and it carries no quality of its own.
         let provisional = model.evidence.is_empty()
             && model.default_quality.is_none()
+            && model.quality.is_empty()
             && models.iter().any(|(other_family, other)| {
                 other_family == family
                     && !other.evidence.is_empty()
@@ -299,7 +302,7 @@ fn an_incomplete_model_fires_every_companion_check() {
     }
 }
 
-/// A newer version with no evidence and no quality is provisional when an older version of its
+/// A newer version with no evidence and no quality (overall or per class) is provisional when an older version of its
 /// family is scored; with a quality of its own, or no scored predecessor, it is still refused.
 #[test]
 fn a_version_without_evidence_is_provisional_only_above_a_scored_one() {
@@ -334,4 +337,15 @@ fn a_version_without_evidence_is_provisional_only_above_a_scored_one() {
         ..newer.clone()
     };
     assert_eq!(check(&[family(&with_quality), family(&scored)]), 1);
+    let mut classes = serde_yaml::Mapping::new();
+    classes.insert("BugFix".into(), 3.5.into());
+    let with_class_quality = Model {
+        quality: classes,
+        ..newer.clone()
+    };
+    assert_eq!(
+        check(&[family(&with_class_quality), family(&scored)]),
+        1,
+        "per-class quality is a quality of its own"
+    );
 }

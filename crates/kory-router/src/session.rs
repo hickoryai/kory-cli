@@ -729,6 +729,9 @@ pub struct Shared {
     scores: std::sync::RwLock<Arc<ScoreTable>>,
     /// Models a provider binary offered that the catalog does not list yet.
     pub discovered: Mutex<Vec<crate::model_discovery::DiscoveredRow>>,
+    /// Serializes discovery reconciliation (discoveries, cache, score table, runtime config,
+    /// targets, candidates) with runtime config reloads. Taken before any other `Shared` lock.
+    pub discovery_lock: Mutex<()>,
     /// Provisional models whose first pin in this process was already disclosed.
     pub provisional_noticed: Mutex<HashSet<String>>,
     pub rules: ClassifierRules,
@@ -835,13 +838,8 @@ impl Shared {
         observer: Option<Arc<dyn StartupObserver>>,
     ) -> Result<Arc<Self>, AcpError> {
         crate::transport::raise_open_file_limit();
-        let scores = match &cfg.score_table {
-            Some(path) => {
-                ScoreTable::from_file(path).map_err(|e| AcpError::invalid_params().data(e))?
-            }
-            None => ScoreTable::builtin(),
-        }
-        .with_pinned_versions(&cfg);
+        let scores =
+            ScoreTable::configured(&cfg).map_err(|e| AcpError::invalid_params().data(e))?;
         let (cfg, scores, discovered) = crate::model_discovery::startup(cfg, scores);
         let rules = match &cfg.classifier.rules_file {
             Some(path) => {
@@ -959,6 +957,7 @@ impl Shared {
             cfg,
             scores: std::sync::RwLock::new(Arc::new(scores)),
             discovered: Mutex::new(discovered),
+            discovery_lock: Mutex::new(()),
             provisional_noticed: Mutex::default(),
             rules,
             state: Mutex::new(state),
@@ -1042,6 +1041,12 @@ impl Shared {
         self.scores.read().unwrap().clone()
     }
 
+    pub fn discovery_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.discovery_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn set_scores(&self, table: ScoreTable) {
         *self.scores.write().unwrap() = Arc::new(table);
     }
@@ -1049,6 +1054,7 @@ impl Shared {
     /// Replace the runtime configuration (a reload from disk), keeping the models this router
     /// discovered.
     pub fn install_runtime_config(&self, cfg: Config) {
+        let _discovery = self.discovery_guard();
         let cfg = crate::model_discovery::reapply(self, cfg);
         *self.account_config.lock().unwrap() = cfg;
     }

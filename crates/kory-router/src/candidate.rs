@@ -732,6 +732,15 @@ impl ScoreTable {
     }
 
     /// This table with `row` added (replacing any row with the same id).
+    /// This table without the discovered row for `id`; catalogued rows stay.
+    pub fn without_discovered(&self, id: &str) -> Self {
+        let mut table = self.clone();
+        table.rows.retain(|r| {
+            !(r.answers_to(id) && r.provisional.as_ref().is_some_and(|p| p.discovered))
+        });
+        table
+    }
+
     pub fn with_row(&self, row: ModelRow) -> Self {
         let mut table = self.clone();
         table.rows.retain(|r| !r.answers_to(&row.id));
@@ -765,6 +774,16 @@ impl ScoreTable {
             })
             .collect();
         self
+    }
+
+    /// The table a router with `cfg` routes by: its `score_table` file, else the built-in
+    /// catalog, with its pinned versions applied.
+    pub fn configured(cfg: &crate::config::Config) -> Result<Self, String> {
+        let table = match &cfg.score_table {
+            Some(path) => Self::from_file(path)?,
+            None => Self::builtin(),
+        };
+        Ok(table.with_pinned_versions(cfg))
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
@@ -837,7 +856,9 @@ fn score_unscored_from_predecessors(rows: &mut [ModelRow]) {
             .iter()
             .rev()
             .map(|&i| &rows[i])
-            .find(|other| other.scored && same_family(other))
+            .find(|other| {
+                other.scored && same_family(other) && row_version(other) < row_version(&rows[index])
+            })
         else {
             continue;
         };
@@ -1027,6 +1048,19 @@ mod tests {
         assert_eq!(three.provisional.as_ref().unwrap().inherited_from, "f-2");
         assert!((three.scores.quality(TaskClass::BugFix) - 2.10).abs() < 1e-9);
         assert!(!row("g-1").scored && row("g-1").provisional.is_none());
+    }
+
+    /// A scored row at the same version is not a predecessor, in either row order.
+    #[test]
+    fn an_unscored_version_never_inherits_from_its_own_version() {
+        for yaml in [
+            "provider: p\nmodels:\n  f:\n  - { version: 2, id: f-2a }\n  - { version: 2, id: f-2b, default_quality: 3.0 }\n",
+            "provider: p\nmodels:\n  f:\n  - { version: 2, id: f-2b, default_quality: 3.0 }\n  - { version: 2, id: f-2a }\n",
+        ] {
+            let table = ScoreTable::from_yaml(yaml).unwrap();
+            let row = table.rows().iter().find(|r| r.id == "f-2a").unwrap();
+            assert!(!row.scored && row.provisional.is_none(), "{yaml}");
+        }
     }
 
     /// GPT-6.3 Astra ships without evidence, so it ranks on 6.2 Astra plus the bump in every

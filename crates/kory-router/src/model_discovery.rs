@@ -241,9 +241,29 @@ pub fn load_cache(cfg: &Config) -> Vec<Discovered> {
         .unwrap_or_default()
 }
 
-/// Replace `agent`'s cached discoveries with `models`, keeping every other agent's.
+/// Replace `agent`'s cached discoveries with `models`, keeping every other agent's. Other router
+/// processes share the file, so the read-modify-write holds a lock beside it.
 fn save_cache(cfg: &Config, agent: &str, models: &[Discovered]) {
     let path = cache_path(cfg);
+    let lock = path
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path.with_extension("lock"))
+        })
+        .and_then(|file| file.lock().map(|_| file));
+    let _lock = match lock {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "cannot lock the model discovery cache");
+            return;
+        }
+    };
     let mut all = load_cache(cfg);
     all.retain(|d| d.agent != agent);
     all.extend(models.iter().cloned());
@@ -317,17 +337,13 @@ fn derive(table: &ScoreTable, provider: &str, entry: &Discovered) -> Option<Mode
 
 /// Recompute which models are routed automatically, from scratch: `auto_eligible` is derived
 /// only by `Config::retire_superseded_versions_by`, which can only clear it.
-fn recompute_eligibility(cfg: &mut Config, discovered: &[DiscoveredRow]) {
+fn recompute_eligibility(cfg: &mut Config, catalog: &ScoreTable) {
     for agent in &mut cfg.agents {
         for model in &mut agent.models {
             model.auto_eligible = true;
         }
     }
-    let mut catalog = ScoreTable::builtin();
-    for d in discovered {
-        catalog = catalog.with_row(d.row.clone());
-    }
-    cfg.retire_superseded_versions_by(&catalog);
+    cfg.retire_superseded_versions_by(catalog);
 }
 
 /// Add `discovered` models to `cfg`'s agents. True when any was added.
@@ -393,17 +409,17 @@ fn resolve_cache(
         scores = scores.with_row(d.row.clone());
     }
     if add_to_config(&mut cfg, &present) {
-        recompute_eligibility(&mut cfg, &present);
+        recompute_eligibility(&mut cfg, &scores);
     }
     (cfg, scores, present)
 }
 
 /// Re-apply this router's discoveries to a configuration that replaces the runtime one (a
-/// sign-in or account change reloads it from disk).
+/// sign-in or account change reloads it from disk). The caller holds `Shared::discovery_guard`.
 pub fn reapply(shared: &Shared, mut cfg: Config) -> Config {
     let discovered = shared.discovered.lock().unwrap().clone();
     if add_to_config(&mut cfg, &discovered) {
-        recompute_eligibility(&mut cfg, &discovered);
+        recompute_eligibility(&mut cfg, &shared.scores());
     }
     cfg
 }
@@ -427,10 +443,29 @@ fn log_ignored_once(agent: &str, id: &str) {
 /// A successful read of the models `agent`'s binary offers. Adds every newer family version
 /// the catalog lacks, removes discovered models it no longer offers, and saves the cache.
 pub fn observe(shared: &Arc<Shared>, agent_name: &str, offered: &[String]) {
+    observe_if(shared, agent_name, offered, |_| true);
+}
+
+/// `observe`, applied only while `current` accepts the agent as it is configured now; checked
+/// under the discovery lock, so a read made with a since-replaced sign-in changes nothing.
+fn observe_if(
+    shared: &Arc<Shared>,
+    agent_name: &str,
+    offered: &[String],
+    current: impl FnOnce(&AgentConfig) -> bool,
+) {
+    let _discovery = shared.discovery_guard();
     let cfg = shared.runtime_config();
     let Some(agent) = cfg.agents.iter().find(|a| a.name == agent_name) else {
         return;
     };
+    if !current(agent) {
+        tracing::debug!(
+            agent = agent_name,
+            "model listing was read with a replaced sign-in; ignoring it"
+        );
+        return;
+    }
     let Some(provider) = agent_provider(agent) else {
         return;
     };
@@ -533,14 +568,20 @@ fn install(
     added: &[DiscoveredRow],
     removed: &[DiscoveredRow],
 ) {
-    let discovered = shared.discovered.lock().unwrap().clone();
-    {
+    let table = {
+        let discovered = shared.discovered.lock().unwrap();
         let mut table = (*shared.scores()).clone();
+        for d in removed {
+            if !discovered.iter().any(|other| other.entry.id == d.entry.id) {
+                table = table.without_discovered(&d.entry.id);
+            }
+        }
         for d in added {
             table = table.with_row(d.row.clone());
         }
-        shared.set_scores(table);
-    }
+        table
+    };
+    shared.set_scores(table.clone());
     let agent = {
         let mut cfg = shared.account_config.lock().unwrap();
         if let Some(agent) = cfg.agents.iter_mut().find(|a| a.name == agent_name) {
@@ -549,7 +590,7 @@ fn install(
                 .retain(|m| !removed.iter().any(|r| r.entry.id == m.id));
         }
         add_to_config(&mut cfg, added);
-        recompute_eligibility(&mut cfg, &discovered);
+        recompute_eligibility(&mut cfg, &table);
         cfg.agents.iter().find(|a| a.name == agent_name).cloned()
     };
     let Some(agent) = agent else {
@@ -562,6 +603,14 @@ fn install(
     for d in removed {
         let key = process_key(&agent, &d.entry.id, spawn);
         shared.set_model_invalid(&key, &d.entry.id, "No longer offered by its provider");
+        let mut targets = shared.targets.lock().unwrap();
+        if spawn {
+            if let Some(target) = targets.remove(&key) {
+                target.stop.cancel();
+            }
+        } else if let Some(target) = targets.get_mut(&key) {
+            target.spec.models.retain(|m| m.id != d.entry.id);
+        }
     }
     for d in added {
         let Some(model) = agent.models.iter().find(|m| m.id == d.entry.id) else {
@@ -679,7 +728,8 @@ pub async fn anthropic_models(agent: &AgentConfig) -> Option<Vec<String>> {
     anthropic_model_ids(&body)
 }
 
-/// The `data[].id` values of an Anthropic models list.
+/// The `data[].id` values of an Anthropic models list (empty for an empty list). `None` when
+/// the body is not a models list.
 pub fn anthropic_model_ids(body: &str) -> Option<Vec<String>> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let ids: Vec<String> = value
@@ -688,7 +738,7 @@ pub fn anthropic_model_ids(body: &str) -> Option<Vec<String>> {
         .iter()
         .filter_map(|m| m.get("id")?.as_str().map(str::to_string))
         .collect();
-    (!ids.is_empty()).then_some(ids)
+    Some(ids)
 }
 
 /// Every token of a `grok models` listing that could be a model id.
@@ -707,7 +757,7 @@ pub fn listed_ids(text: &str) -> Vec<String> {
 }
 
 /// The model ids kimi-cli saved for this account at login: the `model` of each `[models.*]`
-/// entry in its `config.toml`. `None` when the file cannot be read.
+/// entry in its `config.toml`. `None` when the file cannot be read or has no `[models]` table.
 pub fn kimi_saved_models(agent: &AgentConfig) -> Option<Vec<String>> {
     let path = crate::credentials::directory(agent)?.join("config.toml");
     kimi_model_ids(&std::fs::read_to_string(path).ok()?)
@@ -726,7 +776,7 @@ pub fn kimi_model_ids(text: &str) -> Option<Vec<String>> {
                 .to_string()
         })
         .collect();
-    (!ids.is_empty()).then_some(ids)
+    Some(ids)
 }
 
 /// Read the Anthropic models list for a claude agent in the background and apply it.
@@ -741,8 +791,13 @@ pub fn spawn_anthropic_read(shared: &Arc<Shared>, agent_name: &str) {
     };
     let shared = shared.clone();
     tokio::spawn(async move {
+        let generation = crate::credentials::request_generation(&agent);
+        let directory = crate::credentials::directory(&agent);
         if let Some(ids) = anthropic_models(&agent).await {
-            observe(&shared, &agent.name, &ids);
+            observe_if(&shared, &agent.name, &ids, |now| {
+                crate::credentials::directory(now) == directory
+                    && crate::credentials::request_generation(now) == generation
+            });
         }
     });
 }
@@ -865,7 +920,12 @@ mod tests {
             ])
         );
         assert_eq!(anthropic_model_ids("not json"), None);
-        assert_eq!(anthropic_model_ids(r#"{"data":[]}"#), None);
+        assert_eq!(
+            anthropic_model_ids(r#"{"data":[]}"#),
+            Some(vec![]),
+            "a valid empty list withdraws every discovery"
+        );
+        assert_eq!(anthropic_model_ids(r#"{"error":"x"}"#), None);
         let grok = listed_ids(
             "Available models:\n  * grok-4.7 (default)\n  - grok-4.8\n  grok-4.6, grok-code-1\n",
         );
@@ -878,6 +938,8 @@ mod tests {
             Some(vec!["kimi-k2".to_string(), "kimi-k2.5".to_string()])
         );
         assert_eq!(kimi_model_ids("default_model = \"kimi-k2\"\n"), None);
+        assert_eq!(kimi_model_ids("[models]\n"), Some(vec![]));
+        assert_eq!(kimi_model_ids("[models\n"), None);
     }
 
     #[test]
