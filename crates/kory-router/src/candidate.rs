@@ -1029,6 +1029,35 @@ mod tests {
         assert!(!row("g-1").scored && row("g-1").provisional.is_none());
     }
 
+    /// GPT-6.3 Astra ships without evidence, so it ranks on 6.2 Astra plus the bump in every
+    /// class rather than on a quality of its own.
+    #[test]
+    fn gpt_6_3_astra_ranks_provisionally_on_6_2_astra() {
+        let table = ScoreTable::builtin();
+        let row = |id: &str| {
+            table
+                .rows()
+                .iter()
+                .find(|r| r.provider.as_deref() == Some("codex") && r.id == id)
+                .unwrap()
+        };
+        let (new, old) = (row("gpt-6.3-astra"), row("gpt-6.2-astra"));
+        assert!(new.evidence.is_empty());
+        assert_eq!(
+            new.provisional.as_ref().unwrap().inherited_from,
+            "gpt-6.2-astra"
+        );
+        for class in TaskClass::ALL {
+            let expected = (old.scores.quality(class) + PROVISIONAL_BUMP).min(QUALITY_MAX);
+            assert!(
+                (new.scores.quality(class) - expected).abs() < 1e-9,
+                "{class:?}: {} vs {expected}",
+                new.scores.quality(class)
+            );
+            assert!(new.scores.quality(class) < QUALITY_MAX, "{class:?}");
+        }
+    }
+
     /// Every row states its family and version.
     #[test]
     fn every_row_states_its_family_and_version() {
