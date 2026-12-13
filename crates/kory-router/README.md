@@ -340,7 +340,7 @@ Runtime files and locks stay in machine-local state, never in `.router-acp`.
 
 ### Multiple accounts
 
-Type `/login` in any router session to manage your provider accounts. The router handles this command itself.
+Type `/login` in any router session to manage your provider accounts. The router handles this command itself. If browser sign-in completes while the code prompt is open, the router returns the result immediately. The CLI restores keyboard controls when the prompt closes, even if no further message arrives.
 
 ```text
 Manage logins
