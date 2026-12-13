@@ -745,12 +745,14 @@ where
     Fut: std::future::Future<Output = Option<String>>,
 {
     let mut ids = Vec::new();
+    let mut cursors = HashSet::new();
     let mut after = None;
     for _ in 0..MAX_ANTHROPIC_PAGES {
         let page = anthropic_models_page(&fetch(after).await?)?;
         ids.extend(page.ids);
         match page.next {
-            Some(next) => after = Some(next),
+            Some(next) if cursors.insert(next.clone()) => after = Some(next),
+            Some(_) => return None,
             None => return Some(ids),
         }
     }
@@ -766,7 +768,8 @@ pub struct ModelsPage {
 }
 
 /// Parse one Anthropic models page. `None` unless it is well formed: a boolean `has_more`, a
-/// nonblank `id` on every row, and a usable `last_id` when more pages follow.
+/// nonblank `id` on every row, and, when more pages follow, a `last_id` naming the page's last
+/// row (any other cursor could skip models).
 pub fn anthropic_models_page(body: &str) -> Option<ModelsPage> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let has_more = value.get("has_more")?.as_bool()?;
@@ -785,7 +788,8 @@ pub fn anthropic_models_page(body: &str) -> Option<ModelsPage> {
             && last
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
-        Some(usable.then(|| last.to_string())?)
+        let follows_the_page = ids.last().map(String::as_str) == Some(last);
+        Some((usable && follows_the_page).then(|| last.to_string())?)
     } else {
         None
     };
@@ -992,6 +996,8 @@ mod tests {
             r#"{"data":[{"id":" "}],"has_more":false}"#,
             r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true}"#,
             r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true,"last_id":"a&b"}"#,
+            r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true,"last_id":"claude-opus-5-9"}"#,
+            r#"{"data":[],"has_more":true,"last_id":"claude-opus-5-6"}"#,
         ] {
             assert_eq!(page(malformed), None, "{malformed}");
         }
@@ -1054,8 +1060,18 @@ mod tests {
             assert_eq!(listing, None, "a failed later page voids the listing");
         }
 
-        let endless = anthropic_listing(|_| async move { Some(first.to_string()) }).await;
-        assert_eq!(endless, None, "paging past the bound is not trusted");
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let repeating = anthropic_listing(|_| {
+            fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { Some(first.to_string()) }
+        })
+        .await;
+        assert_eq!(repeating, None, "a repeated cursor voids the listing");
+        assert_eq!(
+            fetches.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "and stops paging at once"
+        );
     }
 
     #[test]
