@@ -10438,6 +10438,38 @@ pub(crate) async fn switch_pin(
     handoff_pin(shared, router_sid, target, reason, style, user_pick, false).await
 }
 
+// The watchdog may drop the switch future while the adapter is summarizing.
+struct SummaryCapture<'a> {
+    shared: &'a Shared,
+    sid: &'a str,
+    buffer: Arc<Mutex<String>>,
+}
+
+impl<'a> SummaryCapture<'a> {
+    fn begin(shared: &'a Shared, sid: &'a str) -> Self {
+        let buffer = Arc::new(Mutex::new(String::new()));
+        shared.with_session(sid, |s| s.capturing_summary = Some(buffer.clone()));
+        Self {
+            shared,
+            sid,
+            buffer,
+        }
+    }
+}
+
+impl Drop for SummaryCapture<'_> {
+    fn drop(&mut self) {
+        self.shared.with_session(self.sid, |s| {
+            if s.capturing_summary
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &self.buffer))
+            {
+                s.capturing_summary = None;
+            }
+        });
+    }
+}
+
 async fn handoff_pin(
     shared: &Arc<Shared>,
     router_sid: &str,
@@ -10523,8 +10555,8 @@ async fn handoff_pin(
         .and_then(|_| shared.route_for(&old_process_key, &old_down_sid))
         .and_then(|_| shared.target_conn(&old_process_key));
     let summary = if let Some(conn) = &live_conn {
-        let buffer = Arc::new(Mutex::new(String::new()));
-        shared.with_session(router_sid, |s| s.capturing_summary = Some(buffer.clone()));
+        let capture = SummaryCapture::begin(shared, router_sid);
+        let buffer = capture.buffer.clone();
         let instruction = match style {
             HandoffStyle::Full => HANDOFF_SUMMARY_INSTRUCTION,
             HandoffStyle::Terse => HANDOFF_TERSE_INSTRUCTION,
@@ -10550,7 +10582,7 @@ async fn handoff_pin(
             None,
         )
         .await;
-        shared.with_session(router_sid, |s| s.capturing_summary = None);
+        drop(capture);
         // A refused summary is still a real failure of the outgoing model
         // (a spend cap, a usage limit): record it so the model is cordoned.
         if let Err(err) = &result {
@@ -14499,6 +14531,48 @@ agents:
             .lock()
             .unwrap()
             .insert(id.to_string(), session);
+    }
+
+    #[tokio::test]
+    async fn idle_wake_recovers_after_cancelled_summary_and_respects_live_activity() {
+        use crate::planner_wake::PromptActivity;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = skill_route_shared(dir.path());
+        let sid = "wake";
+        let refusal = || PromptActivity::try_idle(&shared, sid).err();
+        assert_eq!(refusal(), Some("missing-session"));
+        session_for(&shared, sid);
+        assert_eq!(refusal(), Some("missing-pin"));
+        shared.with_session(sid, |s| s.pinning = true);
+        assert_eq!(refusal(), Some("pinning"));
+        shared.with_session(sid, |s| {
+            s.pinning = false;
+            s.pin = Some(PinInfo {
+                candidate: CandidateId::new("grok", "grok-4.7"),
+                process_key: ProcessKey("grok".into()),
+                downstream_sid: "down".into(),
+                available_modes: Vec::new(),
+            });
+            s.parent_handoff.cutting_over = true;
+        });
+        assert_eq!(refusal(), Some("context-handoff"));
+        shared.with_session(sid, |s| s.parent_handoff.cutting_over = false);
+        let client = PromptActivity::client(&shared, sid);
+        assert_eq!(refusal(), Some("prompt-activity"));
+        shared.with_session(sid, |s| s.activity_busy = true);
+        assert_eq!(refusal(), Some("protected-turn"));
+        let stale = SummaryCapture::begin(&shared, sid);
+        let current = SummaryCapture::begin(&shared, sid);
+        drop(stale);
+        assert_eq!(refusal(), Some("summary-capture"));
+        drop(current);
+        assert_eq!(refusal(), Some("protected-turn"));
+        shared.with_session(sid, |s| s.activity_busy = false);
+        drop(client);
+        let wake = PromptActivity::try_idle(&shared, sid).unwrap();
+        assert!(PromptActivity::idle(&shared, sid).is_none());
+        drop(wake);
+        assert!(PromptActivity::idle(&shared, sid).is_some());
     }
 
     #[test]

@@ -144,6 +144,9 @@ fallback cancels the current turn. Explicit cancellation, model controls and
 Planner health readers can inspect `planner_wake_observation` session-log events.
 They report the wake loop's current decision, owning process identity, observation
 time and the time the selected wake became continuously eligible for steering.
+Outside router and command turns, a busy primary prompt reports `protected-turn`.
+Other activity reports `prompt-activity`. The loop distinguishes `pinning`,
+`missing-pin`, `summary-capture`, `context-handoff` and `missing-session`.
 Tool waits, protected turns and items already steered are deferred work, not
 delivery failures. The loop refreshes unchanged decisions every 30 seconds;
 missing or stale observations mean eligibility is unknown. Wake bodies and
