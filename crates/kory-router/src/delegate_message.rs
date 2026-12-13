@@ -83,6 +83,33 @@ fn target(shared: &Shared, parent: &str, child: &str) -> Option<Target> {
     })
 }
 
+/// Every delegate this router runs, as `<parent>::delegate-<id>`: the kept-open
+/// ones, and each loaded session's open delegate sessions.
+pub(crate) fn children(shared: &Shared) -> Vec<String> {
+    let mut children: Vec<String> = shared
+        .live_delegates
+        .lock()
+        .unwrap()
+        .values()
+        .map(|delegate| delegate.sub_sid.clone())
+        .collect();
+    children.extend(
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(parent, s)| {
+                s.delegates
+                    .iter()
+                    .map(move |handle| format!("{parent}::delegate-{}", handle.downstream_sid))
+            }),
+    );
+    children.sort();
+    children.dedup();
+    children
+}
+
 /// Whether this router runs the child `child` of `parent`.
 pub(crate) fn runs(shared: &Shared, parent: &str, child: &str) -> bool {
     target(shared, parent, child).is_some()

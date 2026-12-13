@@ -276,6 +276,37 @@ impl Broker {
         }
     }
 
+    /// One router-owned `tools/call` on `server` with its sign-in (the agent
+    /// network's own calls).
+    pub(crate) async fn call_server(
+        &self,
+        server: &RemoteServer,
+        tool: &str,
+        arguments: &Value,
+        timeout: Duration,
+    ) -> Result<ToolCall, CallFailure> {
+        let entry = self.entry_for(server);
+        match tokio::time::timeout(timeout, self.call(&entry, tool, arguments, timeout)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(CallFailure::Transient("timed out".into())),
+        }
+    }
+
+    /// The current bearer for `server`. With `rejected`, the upstream refused
+    /// that bearer: refresh unless another request already replaced it.
+    pub(crate) async fn bearer_for(
+        &self,
+        server: &RemoteServer,
+        rejected: Option<&str>,
+    ) -> Result<String, String> {
+        self.source_for(server)
+            .access_token(rejected.is_some(), rejected)
+            .await
+            .map_err(|e| match e {
+                AccessError::SignedOut(why) | AccessError::Unavailable(why) => why,
+            })
+    }
+
     /// The project servers in `cwd` the broker serves (none while unbound):
     /// signed in or helper-covered, plus explicit account profiles.
     fn brokered(&self, cwd: &FsPath) -> Vec<(crate::mcp_oauth::RemoteServer, Arc<TokenSource>)> {

@@ -1052,7 +1052,9 @@ mod tests {
 
         assert_eq!(report.shards_swept, 2, "{report:?}");
         assert_eq!(report.shards_deferred, 1, "{report:?}");
-        assert_eq!(rows_for(&open(&shard_b), &b), 0);
+        // The idle shard was pruned in this tick, though a slow disk may
+        // leave the rest of its quarter second's work to the next one.
+        assert!(rows_for(&open(&shard_b), &b) < 3 * 3 + 1);
         assert_eq!(rows_for(&open(&shard_a), &a), 3 * 3 + 1);
         // The busy shard is stamped too, so it waits behind the others.
         let (at, result) = shard_row(&legacy, &shard_a);
@@ -1064,11 +1066,12 @@ mod tests {
         for tick in 1..=10 {
             let report = worker.tick_at(now + tick, TICK_BUDGET).unwrap();
             assert_eq!(report.shards_deferred, 0, "{report:?}");
-            if rows_for(&open(&shard_a), &a) == 0 {
+            if rows_for(&open(&shard_a), &a) == 0 && rows_for(&open(&shard_b), &b) == 0 {
                 break;
             }
         }
         assert_eq!(rows_for(&open(&shard_a), &a), 0);
+        assert_eq!(rows_for(&open(&shard_b), &b), 0);
     }
 
     #[test]

@@ -180,3 +180,15 @@ routers:
     escalate_on_refusal: true
     min_start_score: 0.0               # optional floor on the starting model
     max_escalations: 3
+
+# Cross-workstation agent messaging through Kory Source (agent_network). A
+# session whose checkout's `origin` matches `repositories` and whose project
+# .mcp.json names `server` registers, receives messages and interrupts from
+# agents on other workstations, and can send with `send-input --to-agent`.
+# agent_networks:
+#   - server: source                     # the project .mcp.json server name
+#     repositories: [example-org/*]      # owner/name globs
+#     # stream_url: wss://source.example/mcp/agent-stream
+#     # stream_token_tool: <tool answering {token, stream_url?}>
+#     # pr_command: [gh, pr, view, --json, number, -q, .number]
+#     # workstation: build-box-1

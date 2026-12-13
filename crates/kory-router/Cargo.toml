@@ -61,7 +61,9 @@ getrandom = "0.2"
 zstd = "0.14"
 flate2 = "1"
 tempfile = { workspace = true }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = "0.23"
 
 [dev-dependencies]
-axum = { workspace = true, features = ["form"] }
+axum = { workspace = true, features = ["form", "ws"] }
 tokio = { workspace = true, features = ["test-util"] }

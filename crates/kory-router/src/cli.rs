@@ -305,6 +305,15 @@ pub enum RouterSubcommand {
         /// Steer into a running turn at once.
         #[arg(long, requires = "message_file")]
         interrupt: bool,
+        /// Send to (or read the status of a message sent to) the agent at this
+        /// agent-network address, found through Kory Source. `--session` is the
+        /// sender, `--cwd` its checkout, and `--status --id` takes the
+        /// `message_id` the send reported.
+        #[arg(long, conflicts_with_all = ["list", "delete", "drain", "sender"])]
+        to_agent: Option<String>,
+        /// Router configuration naming the `agent_networks` (for --to-agent).
+        #[arg(long, requires = "to_agent")]
+        config: Option<PathBuf>,
         /// Read delivery/acknowledgment metadata without modifying state.
         #[arg(long)]
         status: bool,
@@ -999,6 +1008,8 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             message_file,
             sender,
             interrupt,
+            to_agent,
+            config,
             status,
             list,
             delete,
@@ -1008,7 +1019,38 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             apply,
         } => {
             use crate::{planner_input, session_input};
+            let explicit_state = state.is_some();
             let path = resolve_state_path(state);
+            if let Some(to) = to_agent {
+                let (_, cfg) = load_selected_config(config.as_deref())?;
+                let path = if explicit_state {
+                    path
+                } else {
+                    crate::config::expand_tilde(&cfg.state_file)
+                };
+                let cwd = cwd.ok_or_else(|| anyhow::anyhow!("--to-agent requires --cwd"))?;
+                let id = id.as_deref().expect("clap requires id");
+                let report = if status {
+                    crate::agent_network::remote_status(&cfg, &cwd, &to, id).await
+                } else {
+                    use std::io::Read;
+                    let file = message_file.expect("clap requires a message file");
+                    let reader: Box<dyn Read> = if file.as_os_str() == "-" {
+                        Box::new(std::io::stdin())
+                    } else {
+                        Box::new(std::fs::File::open(file)?)
+                    };
+                    let mut message = String::new();
+                    reader.take(65537).read_to_string(&mut message)?;
+                    crate::agent_network::send_remote(
+                        &cfg, &path, &session, &cwd, &to, id, &message, interrupt,
+                    )
+                    .await
+                }
+                .map_err(anyhow::Error::msg)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
             let retention = crate::state::Retention {
                 max_age: std::time::Duration::MAX,
             };
