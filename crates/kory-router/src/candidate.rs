@@ -857,7 +857,9 @@ fn score_unscored_from_predecessors(rows: &mut [ModelRow]) {
             .rev()
             .map(|&i| &rows[i])
             .find(|other| {
-                other.scored && same_family(other) && row_version(other) < row_version(&rows[index])
+                other.scored
+                    && same_family(other)
+                    && row_version(other).is_some_and(|v| Some(v) < row_version(&rows[index]))
             })
         else {
             continue;
@@ -1048,6 +1050,23 @@ mod tests {
         assert_eq!(three.provisional.as_ref().unwrap().inherited_from, "f-2");
         assert!((three.scores.quality(TaskClass::BugFix) - 2.10).abs() < 1e-9);
         assert!(!row("g-1").scored && row("g-1").provisional.is_none());
+    }
+
+    /// A scored row without a parseable version is never a predecessor; a parsed older one is.
+    #[test]
+    fn an_unversioned_row_is_never_a_predecessor() {
+        let only = ScoreTable::from_yaml(
+            "provider: p\nmodels:\n  f:\n  - { version: 2, id: f-2 }\n  - { version: x, id: f-x, default_quality: 3.0 }\n",
+        )
+        .unwrap();
+        let row = only.rows().iter().find(|r| r.id == "f-2").unwrap();
+        assert!(!row.scored && row.provisional.is_none());
+        let both = ScoreTable::from_yaml(
+            "provider: p\nmodels:\n  f:\n  - { version: 2, id: f-2 }\n  - { version: x, id: f-x, default_quality: 3.0 }\n  - { version: 1, id: f-1, default_quality: 2.0 }\n",
+        )
+        .unwrap();
+        let row = both.rows().iter().find(|r| r.id == "f-2").unwrap();
+        assert_eq!(row.provisional.as_ref().unwrap().inherited_from, "f-1");
     }
 
     /// A scored row at the same version is not a predecessor, in either row order.

@@ -730,10 +730,16 @@ pub async fn anthropic_models(agent: &AgentConfig) -> Option<Vec<String>> {
 }
 
 /// The `data[].id` values of an Anthropic models list (empty for an empty list). `None` when
-/// the body is not a models list or any row lacks an id, since the list withdraws whatever it
-/// does not name.
+/// the body is not a models list, is one page of several (`has_more`), or any row lacks an id,
+/// since the list withdraws whatever it does not name.
 pub fn anthropic_model_ids(body: &str) -> Option<Vec<String>> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value
+        .get("has_more")
+        .is_some_and(|has_more| has_more.as_bool() != Some(false))
+    {
+        return None;
+    }
     value
         .get("data")?
         .as_array()?
@@ -936,6 +942,15 @@ mod tests {
             "a malformed row voids the whole list"
         );
         assert_eq!(anthropic_model_ids(r#"{"data":[{"id":" "}]}"#), None);
+        assert_eq!(
+            anthropic_model_ids(r#"{"data":[{"id":"claude-opus-5-6"}],"has_more":true}"#),
+            None,
+            "a partial page is not a listing"
+        );
+        assert_eq!(
+            anthropic_model_ids(r#"{"data":[],"has_more":false}"#),
+            Some(vec![])
+        );
         let grok = listed_ids(
             "Available models:\n  * grok-4.7 (default)\n  - grok-4.8\n  grok-4.6, grok-code-1\n",
         );
