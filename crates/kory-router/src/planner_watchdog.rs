@@ -284,7 +284,9 @@ impl CommandWatch {
     /// The same adapter still runs a process it started after the snapshot.
     pub(crate) fn command_running(&self) -> bool {
         crate::resource_guard::process_birth(self.adapter.pid) == Some(self.adapter.birth)
-            && self.running_in(crate::resource_guard::descendant_identities(self.adapter.pid))
+            && self.running_in(crate::resource_guard::descendant_identities(
+                self.adapter.pid,
+            ))
     }
 
     fn running_in(&self, now: Option<BTreeSet<(i32, u64)>>) -> bool {

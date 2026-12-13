@@ -3009,7 +3009,11 @@ async fn operate_once(
             if let Some((previous, release)) = checkpoint
                 .evidence
                 .get(crate::planner_release::SUPERSEDES_PRODUCTION)
-                .and_then(|previous| run.releases.get(previous).map(|release| (previous, release)))
+                .and_then(|previous| {
+                    run.releases
+                        .get(previous)
+                        .map(|release| (previous, release))
+                })
             {
                 check["superseded_release"] = json!({"release_id": previous, "record": release});
             }

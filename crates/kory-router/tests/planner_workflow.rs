@@ -7377,7 +7377,9 @@ async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it()
 // when the merge revision descends from that round's production revision.
 #[tokio::test]
 async fn a_production_merge_supersedes_the_round_it_carries_only_with_verified_ancestry() {
-    use kory_router::planner_release::{self, Checkpoint, SUPERSEDES_PRODUCTION, Stage, record_in_checkout};
+    use kory_router::planner_release::{
+        self, Checkpoint, SUPERSEDES_PRODUCTION, Stage, record_in_checkout,
+    };
     let f = fixture(|_| {});
     let revision = finished_work(&f.shared).await;
     let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();

@@ -112,7 +112,15 @@ fn evidence_key(stage: Stage) -> &'static str {
 }
 
 pub fn record(run: &mut PlannerRun, id: &str, checkpoint: &Checkpoint) -> Result<(), String> {
-    record_with_carried(run, id, checkpoint, &BTreeSet::new(), false, ROUND_LIMIT, None)
+    record_with_carried(
+        run,
+        id,
+        checkpoint,
+        &BTreeSet::new(),
+        false,
+        ROUND_LIMIT,
+        None,
+    )
 }
 
 /// Evidence naming the production-lane release a production merge carries forward.
@@ -170,7 +178,12 @@ async fn production_supersession(
     };
     if git_read(
         checkout,
-        &["merge-base", "--is-ancestor", production, &checkpoint.revision],
+        &[
+            "merge-base",
+            "--is-ancestor",
+            production,
+            &checkpoint.revision,
+        ],
     )
     .await
     .is_none()
