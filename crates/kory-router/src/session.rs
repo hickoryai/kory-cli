@@ -11034,16 +11034,16 @@ async fn handle_meta_prompt(
 
 // Only the prompt that acquired the initial route may release it, including
 // when checkpointing fails or the routing future is cancelled.
-struct InitialPin<'a>(&'a Shared, &'a str);
+struct InitialPin(Arc<Shared>, String);
 
-impl Drop for InitialPin<'_> {
+impl Drop for InitialPin {
     fn drop(&mut self) {
-        self.0.with_session(self.1, |s| s.pinning = false);
+        self.0.with_session(&self.1, |s| s.pinning = false);
     }
 }
 
 async fn route_and_pin(
-    pin: InitialPin<'_>,
+    pin: InitialPin,
     shared: Arc<Shared>,
     router_sid: String,
     req: PromptRequest,
@@ -13123,9 +13123,9 @@ async fn dispatch_prompt(
     // The proactive switch off a usage-cordoned pin runs in
     // `run_primary_turn`, which router-owned turns enter too.
 
-    enum Action<'a> {
+    enum Action {
         Relay,
-        Pin(InitialPin<'a>),
+        Pin(InitialPin),
         Unknown,
         Busy,
     }
@@ -13140,7 +13140,7 @@ async fn dispatch_prompt(
                 None => {
                     session.pinning = true;
                     session.cancelled = false;
-                    Action::Pin(InitialPin(&shared, &router_sid))
+                    Action::Pin(InitialPin(shared.clone(), router_sid.clone()))
                 }
             },
         }
@@ -14592,7 +14592,7 @@ agents:
         session_for(&shared, sid);
         shared.with_session(sid, |s| s.pinning = true);
         let route = async {
-            let _pin = InitialPin(&shared, sid);
+            let _pin = InitialPin(shared.clone(), sid.into());
             Err::<(), _>("checkpoint")?;
             Ok::<(), &str>(())
         };
