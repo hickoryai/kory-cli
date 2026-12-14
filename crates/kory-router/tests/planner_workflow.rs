@@ -10586,6 +10586,59 @@ async fn actionable_audit_cannot_be_acknowledged_until_fresh_evidence_clears_it(
 }
 
 #[tokio::test]
+async fn repeated_idle_duty_survives_turn_end_until_a_fresh_audit_clears_it() {
+    use kory_router::planner_guard;
+    let tmp = tempfile::tempdir().unwrap();
+    let reply = tmp.path().join("reply");
+    let log = tmp.path().join("audit-log");
+    let f = fixture(|cfg| audit_host(cfg, audit_script(&reply, &log)));
+    authorize(&f.shared);
+    let at = parent_turn_ended(&f.shared) + 10;
+    std::fs::write(
+        &reply,
+        json!({"defects":[
+            {"code":"IDLE_UNDER_LIMIT","detail":"live=0/50","urgent":true},
+            {"code":"DISPATCH_DUE","urgent":true,"blocks_acknowledgement":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    planner_guard::parent_turn_ended(&f.shared, SID, at);
+    tick(&f.shared, at).await;
+    let gates = || {
+        wakes_with(&f.shared, "gate:")
+            .into_iter()
+            .filter(|(_, wake)| !wake.acknowledged)
+            .collect::<Vec<_>>()
+    };
+    let first = gates();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].1.reason.contains("DISPATCH_DUE"));
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.wakes.get_mut(&first[0].0).unwrap().deliveries = 1;
+        Ok(())
+    })
+    .unwrap();
+    planner_guard::parent_turn_ended(&f.shared, SID, at + 61);
+    tick(&f.shared, at + 61).await;
+    assert_eq!(gates().len(), 1);
+    assert_eq!(gates()[0].0, first[0].0);
+    std::fs::write(&reply, "not-json").unwrap();
+    planner_guard::audit_tick(&f.shared, SID, at + 122).await;
+    assert_eq!(gates().len(), 1);
+    std::fs::write(&reply, defects(&["CI_PENDING"])).unwrap();
+    planner_guard::audit_tick(&f.shared, SID, at + 183).await;
+    assert!(gates().is_empty());
+    assert!(
+        planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .works
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn changed_urgent_audit_replaces_an_unacknowledged_obsolete_wake() {
     let tmp = tempfile::tempdir().unwrap();
     let reply = tmp.path().join("reply");

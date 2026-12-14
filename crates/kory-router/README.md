@@ -1017,6 +1017,11 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   evidence also refuses acknowledgement. Ordinary worker and operator receipts stay
   independent. A parent turn ending on an actionable duty is re-prompted immediately;
   a pending build alone is not an actionable duty. Eligibility remains repository policy.
+  A reply alone cannot dismiss a blocking audit. Its turn-end gate remains pending
+  on a 30-second retry until a successful audit clears or replaces the duty.
+  Operator input and release transitions lead the delivery batch, followed by
+  blocking gates before routine branch results. Waiting for a retry does not
+  count as a parent turn.
   A successful repository audit may also set `urgent: true` on a defect to deliver a due
   transition while environments are healthy, including inside a long implementation turn.
   This is delivery metadata, not permission to admit, dispatch, deploy or bypass a gate.

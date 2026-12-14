@@ -103,6 +103,14 @@ pub struct AuditSnapshot {
     pub completed_guides: Option<BTreeSet<String>>,
 }
 
+impl AuditSnapshot {
+    pub(crate) fn actionable(&self) -> bool {
+        self.ok && self.defects.iter().any(|d| d.blocks_acknowledgement)
+    }
+}
+
+pub(crate) const ACTIONABLE_GATE: &str = "gate:actionable:";
+
 /// Turn-end gate state: the backoff step of the next re-prompt. (Which turn
 /// end was last judged is in-process, like the turn ends themselves.)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -550,6 +558,28 @@ pub async fn audit_tick(shared: &Arc<Shared>, sid: &str, now: i64) {
         if current.completed_guides_at_start.is_none() {
             current.completed_guides_at_start = accepted.completed_guides.clone();
         }
+        // A turn returning is not evidence that its blocking duties cleared.
+        // Retire delivered reminders only on a successful recheck. A changed
+        // duty needs a fresh gate rather than the previous gate's stale text.
+        if accepted.ok {
+            let cleared = !accepted.actionable();
+            let changed = current.capacity.audit.as_ref().is_none_or(|previous| {
+                previous
+                    .defects
+                    .iter()
+                    .filter(|d| d.blocks_acknowledgement)
+                    .ne(accepted.defects.iter().filter(|d| d.blocks_acknowledgement))
+            });
+            for (id, wake) in &mut current.wakes {
+                if !wake.acknowledged
+                    && wake.claim_pid == 0
+                    && ((id.starts_with(ACTIONABLE_GATE) && (cleared || changed))
+                        || (cleared && wake.deliveries > 0 && id.starts_with("audit:")))
+                {
+                    wake.acknowledged = true;
+                }
+            }
+        }
         current.capacity.audit = Some(accepted);
         Ok(())
     }) {
@@ -965,19 +995,18 @@ pub fn gate_tick(shared: &Shared, sid: &str, run: &PlannerRun, now: i64) {
         }
         return;
     }
-    let actionable = run.capacity.audit.as_ref().is_some_and(|audit| {
-        audit.ok
-            && audit
-                .defects
-                .iter()
-                .any(|defect| defect.blocks_acknowledgement)
-    });
+    let actionable = run
+        .capacity
+        .audit
+        .as_ref()
+        .is_some_and(AuditSnapshot::actionable);
+    let prefix = if actionable { ACTIONABLE_GATE } else { "gate:" };
     let step = if actionable {
         0
     } else {
         (run.capacity.gate.count as usize).min(GATE_BACKOFF_SECS.len() - 1)
     };
-    if now < ended_at + GATE_BACKOFF_SECS[step] || pending_wake(run, "gate:") {
+    if now < ended_at + GATE_BACKOFF_SECS[step] || pending_wake(run, prefix) {
         return;
     }
     let next = GATE_BACKOFF_SECS[(step + 1).min(GATE_BACKOFF_SECS.len() - 1)];
@@ -1016,19 +1045,23 @@ pub fn gate_tick(shared: &Shared, sid: &str, run: &PlannerRun, now: i64) {
              (source-conflict, dependency or disk-floor) for each one you skip.\n"
         ));
     }
-    text.push_str(&format!(
-        "Do not end your turn on these. This is turn-end re-prompt {}; while any remains, the \
+    if actionable {
+        text.push_str("Resolve the blocking duties before acknowledging. An unchanged audit still requires action.\n");
+    } else {
+        text.push_str(&format!(
+            "Do not end your turn on these. This is turn-end re-prompt {}; while any remains, the \
          next comes {next} s after your next turn end (immediately, then 30 s, 2 min, then \
          every 5 min, with no limit).",
-        run.capacity.gate.count + 1
-    ));
+            run.capacity.gate.count + 1
+        ));
+    }
     let saved = planner_workflow::mutate(shared, sid, |run| {
-        if pending_wake(run, "gate:") {
+        if pending_wake(run, prefix) {
             return Ok(());
         }
         run.capacity.gate.count += 1;
         run.capacity.gate.last_at = now;
-        insert_wake(run, "gate:", sid, text.clone());
+        insert_wake(run, prefix, sid, text.clone());
         Ok(())
     });
     if saved.is_ok() {

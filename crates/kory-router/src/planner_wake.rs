@@ -6,6 +6,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest};
 use serde_json::{Value, json};
 
+use crate::planner_guard::{ACTIONABLE_GATE, AuditSnapshot};
 use crate::planner_skills::PlannerRole;
 use crate::planner_workflow::{self, RunStatus, WorkerIdentity};
 use crate::session::Shared;
@@ -253,6 +254,15 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                 if run.status != RunStatus::Running
                     || !run.approval_waits.is_empty()
                     || (!queued_input && run.pending_wakes().next().is_none())
+                {
+                    observe_delivery(&shared, &sid, "run-or-approval-gate", None);
+                    continue;
+                }
+                // Dropping an idle claim records a turn end. A retry timer
+                // alone must not keep moving the gate's post-turn audit fence.
+                if !queued_input
+                    && shared.with_session(&sid, |s| s.prompt_activity == 0) == Some(true)
+                    && !run.pending_wakes().any(|(id, wake)| due(wake, id, now))
                 {
                     observe_delivery(&shared, &sid, "run-or-approval-gate", None);
                     continue;
@@ -767,6 +777,21 @@ pub(crate) fn pending_steer(
     pending_steer_at_boundary(queue, wakes, steered, works, None)
 }
 
+fn claimed(wake: &planner_workflow::Wake, id: &str) -> bool {
+    wake.claim_pid != 0
+        && planner_workflow::owner_alive(&planner_workflow::Attempt {
+            id: id.to_string(),
+            router_pid: wake.claim_pid,
+            router_started_at_ms: wake.claim_started_at_ms,
+            delegate_id: None,
+            ended: false,
+        })
+}
+
+fn due(wake: &planner_workflow::Wake, id: &str, now: i64) -> bool {
+    wake.retry_after <= now && !claimed(wake, id)
+}
+
 fn pending_steer_at_boundary(
     queue: &[planner_workflow::QueuedParentInput],
     wakes: &std::collections::BTreeMap<String, planner_workflow::Wake>,
@@ -774,16 +799,6 @@ fn pending_steer_at_boundary(
     works: &std::collections::BTreeMap<String, planner_workflow::Work>,
     parked_at: Option<i64>,
 ) -> Option<(String, String)> {
-    fn claimed(wake: &planner_workflow::Wake, id: &str) -> bool {
-        wake.claim_pid != 0
-            && planner_workflow::owner_alive(&planner_workflow::Attempt {
-                id: id.to_string(),
-                router_pid: wake.claim_pid,
-                router_started_at_ms: wake.claim_started_at_ms,
-                delegate_id: None,
-                ended: false,
-            })
-    }
     let unacknowledged = |input: &&planner_workflow::QueuedParentInput| {
         !wakes
             .get(&format!("input:{}", input.input_id))
@@ -1329,6 +1344,10 @@ fn wake_priority(id: &str) -> u8 {
 }
 
 fn delivery_priority(id: &str, work_status: Option<planner_workflow::WorkStatus>) -> u8 {
+    if id.starts_with(ACTIONABLE_GATE) {
+        // After operator and release transitions, before routine branch results.
+        return 3;
+    }
     // Adoption can leave many recovery notices for already-qualified work.
     // Preserve those custody checks, but let stopped repairs and fresh artifacts
     // reach the bounded delivery batch before historical acknowledgments.
@@ -1384,6 +1403,26 @@ pub(crate) fn parent_role(
     )
 }
 
+fn finish_router_wake(
+    id: &str,
+    wake: &mut planner_workflow::Wake,
+    audit: Option<&AuditSnapshot>,
+    now: i64,
+) {
+    if (id.starts_with(ACTIONABLE_GATE) || id.starts_with("audit:"))
+        && audit.is_some_and(|a| !a.ok || a.actionable())
+    {
+        // The durable retry must survive an answer that dismissed the audit.
+        // Do not let an unchanged actionable duty reach hourly child backoff.
+        wake.retry_after = now + crate::planner_guard::wake_retry_secs(1);
+    } else if crate::planner_capacity::ROUTER_WAKE_PREFIXES
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+    {
+        wake.acknowledged = true;
+    }
+}
+
 async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
     let run = planner_workflow::load(shared, sid)?.ok_or("planner state missing")?;
     if run.status != RunStatus::Running || !run.approval_waits.is_empty() {
@@ -1420,20 +1459,8 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         });
         for id in ordered {
             let wake = run.wakes.get_mut(&id).expect("listed above");
-            if wake.retry_after > now {
+            if !due(wake, &id, now) {
                 continue;
-            }
-            if wake.claim_pid != 0 {
-                let claim = crate::planner_workflow::Attempt {
-                    id: id.clone(),
-                    router_pid: wake.claim_pid,
-                    router_started_at_ms: wake.claim_started_at_ms,
-                    delegate_id: None,
-                    ended: false,
-                };
-                if planner_workflow::owner_alive(&claim) {
-                    continue;
-                }
             }
             wake.claim_pid = pid;
             wake.claim_started_at_ms = started;
@@ -1525,14 +1552,12 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
                     wake.retry_after = 0;
                     continue;
                 }
-                // Router-owned capacity/in-flight wakes are recreated while
-                // their condition holds; one delivery answers each.
-                if crate::planner_capacity::ROUTER_WAKE_PREFIXES
-                    .iter()
-                    .any(|prefix| id.starts_with(prefix))
-                {
-                    wake.acknowledged = true;
-                }
+                finish_router_wake(
+                    id,
+                    wake,
+                    run.capacity.audit.as_ref(),
+                    chrono::Utc::now().timestamp(),
+                );
             }
         }
         Ok(())
@@ -2315,6 +2340,46 @@ mod steer_tests {
                 "release:corrective"
             ]
         );
+    }
+
+    #[test]
+    fn dismissed_capacity_audit_and_gate_retry_ahead_of_branch_backlog() {
+        let mut audit: AuditSnapshot = serde_json::from_value(json!({
+            "at_ms": 1000, "ok": true, "defects": [
+                {"code":"IDLE_UNDER_LIMIT","detail":"live=0/50","urgent":true},
+                {"code":"RECONCILE_DUE","urgent":true,"blocks_acknowledgement":true}
+            ]
+        }))
+        .unwrap();
+        let gate = format!("{ACTIONABLE_GATE}1");
+        for id in ["audit:release:1", gate.as_str()] {
+            let mut reminder = wake("capacity");
+            reminder.deliveries = 8;
+            reminder.retry_after = 3700;
+            finish_router_wake(id, &mut reminder, Some(&audit), 100);
+            assert!(!reminder.acknowledged);
+            assert!(!due(&reminder, id, 129));
+            assert!(due(&reminder, id, 130));
+        }
+        let mut batch: Vec<_> = (0..40)
+            .map(|i| format!("observation:ci:branch-{i}"))
+            .collect();
+        batch.extend([
+            gate.clone(),
+            "gate:routine".into(),
+            "release:1".into(),
+            "input:1".into(),
+        ]);
+        batch.sort_by_key(|id| delivery_priority(id, None));
+        assert_eq!(&batch[..3], &["input:1", "release:1", gate.as_str()]);
+        assert!(!batch[..32].iter().any(|id| id == "gate:routine"));
+        let mut ordinary = wake("refill");
+        finish_router_wake("capacity:1", &mut ordinary, Some(&audit), 100);
+        assert!(ordinary.acknowledged);
+        audit.defects.pop();
+        let mut advisory = wake("advisory");
+        finish_router_wake("audit:release:2", &mut advisory, Some(&audit), 100);
+        assert!(advisory.acknowledged);
     }
 
     #[test]
