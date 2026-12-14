@@ -2374,9 +2374,9 @@ async fn operate_once(
                 !terminal_correction && !proof_wait_reopen && !memberships.is_empty();
             let frozen_release = memberships
                 .iter()
-                .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
+                .find(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
             if !terminal_correction
-                && (frozen_release
+                && (frozen_release.is_some()
                     || (!proof_wait_reopen
                         && matches!(
                             existing.status,
@@ -2386,7 +2386,16 @@ async fn operate_once(
                                 | WorkStatus::Retired
                         )))
             {
-                return Err("reconcile cannot rewrite finished work or a frozen release; use its owning repair".into());
+                if let Some((release, _, stage, _, _)) = frozen_release {
+                    return Err(format!(
+                        "reconcile refused for {} by frozen release={release} stage={stage:?}. Use the release's owning repair.",
+                        work.work_id
+                    ));
+                }
+                return Err(format!(
+                    "reconcile refused for {} with status={:?}. Check the work's disposition before requesting a correction.",
+                    work.work_id, existing.status
+                ));
             }
             let artifact_revision = existing
                 .artifact
