@@ -9485,6 +9485,25 @@ async fn obsolete_worker_retirement_is_verified_terminal_and_not_integration() {
     let retired = &run.works["release-old"];
     assert_eq!(retired.status, WorkStatus::Retired);
     assert!(retired.integration.is_none() && retired.artifact.is_none() && workspace.path.exists());
+    let error = planner_workflow::operate(
+        &f.shared,
+        SID,
+        None,
+        Operation::Reconcile {
+            key: "reconcile-retired".into(),
+            work: retired.spec.clone(),
+            source_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            evidence: vec!["evidence.md".into()],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("release-old")
+            && error.contains("status=Retired")
+            && !error.contains("release="),
+        "{error}"
+    );
     assert!(
         planner_workflow::begin_work(&f.shared, SID, "release-old")
             .await
@@ -11634,7 +11653,9 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     .await
     .unwrap_err();
     assert!(
-        error.contains("cannot rewrite finished work or a frozen release"),
+        error.contains("work-1")
+            && error.contains("status=Watching")
+            && !error.contains("release="),
         "{error}"
     );
 
@@ -11680,10 +11701,7 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     )
     .await
     .unwrap_err();
-    assert!(
-        error.contains("cannot rewrite finished work or a frozen release"),
-        "{error}"
-    );
+    assert!(error.contains("status=Watching"), "{error}");
     let mut other_guide = correction.clone();
     other_guide.external_id = Some("Docs/Plans/OTHER.md".into());
     let error = reopen(
@@ -11694,10 +11712,7 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     )
     .await
     .unwrap_err();
-    assert!(
-        error.contains("cannot rewrite finished work or a frozen release"),
-        "{error}"
-    );
+    assert!(error.contains("status=Watching"), "{error}");
     let error = reopen(
         "other-source",
         correction.clone(),
@@ -11706,10 +11721,7 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     )
     .await
     .unwrap_err();
-    assert!(
-        error.contains("cannot rewrite finished work or a frozen release"),
-        "{error}"
-    );
+    assert!(error.contains("status=Watching"), "{error}");
 
     planner_workflow::mutate(shared, SID, |run| {
         run.works
@@ -11771,7 +11783,10 @@ async fn verified_proof_wait_reopens_for_runnable_scope_without_a_second_identit
     .await
     .unwrap_err();
     assert!(
-        error.contains("cannot rewrite finished work or a frozen release"),
+        error.contains("work-1")
+            && error.contains("release=frozen")
+            && error.contains("stage=StagingPassed")
+            && !error.contains("status="),
         "{error}"
     );
     let frozen_after = planner_workflow::load(shared, SID).unwrap().unwrap();
