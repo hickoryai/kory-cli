@@ -1097,6 +1097,11 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   Legacy attempts use the router's exact delegate/child result header to select the
   recorded account; unrelated historical attempts cannot make that choice ambiguous.
 
+  The router supplies the current UTC time on each framed planner parent turn,
+  including automatic wakes. The time belongs to this dispatch. For later entries,
+  read the clock again. A completed turn records the dispatch time and process
+  identity in `planner_turn_clock` without copying input text.
+
   Ordinary parent wakes and parent `planner_workflow status` also carry the recorded human
   execution input id and original command arguments (or accepted-plan request), independently
   of input pagination and acknowledgment. This preserves the invocation's provenance through
