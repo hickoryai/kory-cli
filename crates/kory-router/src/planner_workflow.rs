@@ -17,6 +17,8 @@ use crate::session::Shared;
 use crate::state::StateStore;
 
 pub const TOOL_NAME: &str = "planner_workflow";
+pub(crate) const REVIEW_BEFORE_DISPATCH: &str = "For a review-pending work_id, the parent must use planner_workflow review on the submitted revision \
+     before delegate_task. Accept for finish-work or reject with bounded corrections for implementation.";
 
 /// Inventory rows exclude accumulated handoffs, proofs and prior assignments. Those
 /// remain available through a targeted full status read. Even one reconciled work
@@ -42,12 +44,14 @@ pub fn work_census(
     let mut rows = Vec::new();
     let mut bytes = 0;
     for (id, work) in visible.iter().skip(offset).take(32) {
-        let row = json!({"work_id":id, "plan_id":work.spec.plan_id, "status":work.status,
+        let row = work.status.with_dispatch_guidance(
+            json!({"work_id":id, "plan_id":work.spec.plan_id, "status":work.status,
             "child_id":work.child_id, "attempt":work.attempt, "paused":work.paused,
             "revision":work.artifact.as_ref().map(|artifact| &artifact.revision),
             "accepted":work.review.as_ref().map(|review| review.accepted),
             "reconciliation_required":work.reconciliation.required,
-            "ready_at_ms":work.ready_at_ms});
+            "ready_at_ms":work.ready_at_ms}),
+        );
         let size = row.to_string().len();
         if size > 12_000 {
             return Err("planner census identity exceeds page allowance".into());
@@ -367,6 +371,13 @@ pub enum WorkStatus {
 }
 
 impl WorkStatus {
+    fn with_dispatch_guidance(self, mut row: Value) -> Value {
+        if self == Self::ReviewPending {
+            row["dispatch_blocker"] = json!(REVIEW_BEFORE_DISPATCH);
+        }
+        row
+    }
+
     pub(crate) fn dormant_disposition(self) -> bool {
         matches!(self, Self::Blocked | Self::Watching)
     }
@@ -2085,7 +2096,7 @@ async fn operate_once(
         };
         let matched_works = run.works.keys().filter(|id| visible(id)).count();
         let works = run.works.iter().filter(|(id, _)| visible(id)).skip(offset).take(32)
-            .map(|(id, work)| json!({"work_id":id,"plan_id":work.spec.plan_id,"child_id":work.child_id,"status":work.status,
+            .map(|(id, work)| work.status.with_dispatch_guidance(json!({"work_id":id,"plan_id":work.spec.plan_id,"child_id":work.child_id,"status":work.status,
                 "attempt":work.attempt,"workspace":work.workspace.as_ref().map(|w| json!({"path":w.path,"lease":w.lease})),"external_id":work.spec.external_id,
                 "revision":work.artifact.as_ref().map(|a| &a.revision),"review":work.review.as_ref().map(|r| json!({"revision":r.revision,"accepted":r.accepted})),
                 "paused":work.paused,"recovery":run.capacity.resumes.get(id),"reconciliation":work.reconciliation,
@@ -2096,7 +2107,7 @@ async fn operate_once(
                 "required_checks":work.spec.required_checks,"required_integration_evidence":work.spec.required_integration_evidence,
                 "unresolved":work.artifact.as_ref().map(|a| &a.unresolved),
                 "integration_requirements":work.artifact.as_ref().map(|a| &a.integration_requirements),"integration":work.integration,
-                "reason":work.reason.as_ref().map(|s| s.chars().take(500).collect::<String>())})).collect::<Vec<_>>();
+                "reason":work.reason.as_ref().map(|s| s.chars().take(500).collect::<String>())}))).collect::<Vec<_>>();
         let inputs = run.inputs.iter().filter(|(_, input)| actor.is_none_or(|a| input.owner.as_deref() == Some(&a.work_id))
                 && work_id.as_ref().is_none_or(|wanted| input.owner.as_ref() == Some(wanted)))
             .skip(offset).take(32).map(|(id, input)| json!({"input_id":id,"origin":input.origin,"replayed_from":input.replayed_from,"owner":input.owner,"acknowledged":input.acknowledged && crate::planner_input::withdrawal(&run, id).is_none(),"withdrawn":crate::planner_input::withdrawal(&run, id),
@@ -3668,6 +3679,9 @@ async fn begin_work_once(
         return Err(
             "assignment already has a live owning attempt; send corrections to that child".into(),
         );
+    }
+    if snapshot.status == WorkStatus::ReviewPending {
+        return Err(REVIEW_BEFORE_DISPATCH.into());
     }
     if !matches!(
         snapshot.status,

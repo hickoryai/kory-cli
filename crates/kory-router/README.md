@@ -836,6 +836,12 @@ wakes and are never held in `delegate_await`, but a completed background failure
 collected and records a parent wake. `delegate_result` also reports failed or queued jobs
 before a child session exists. A queued job is not proof that a worker is making progress.
 
+For `review-pending` work, both full and `works_only` status rows include a
+`dispatch_blocker`. Before retrying `delegate_task`, the parent records
+`planner_workflow review` with independent evidence for the submitted revision.
+Acceptance leads to finish-work. Rejection requires bounded corrections that the
+parent can dispatch on the same work ID.
+
 `delegate_followup` also accepts a running `b-…` job id. It queues an agent-origin correction
 named for the owning parent through the existing session-input delivery path, preserving the
 worker and its current attempt. The reply confirms queuing, not delivery; it does not start a

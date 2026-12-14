@@ -2602,6 +2602,40 @@ async fn changing_head_after_artifact_blocks_acceptance_but_allows_corrections()
     )
     .await
     .unwrap();
+    planner_workflow::attempt_ended(
+        &fixture.shared,
+        SID,
+        &identity,
+        None,
+        "submitted for review".into(),
+        false,
+    )
+    .unwrap();
+    let status = |works_only| {
+        planner_workflow::operate(
+            &fixture.shared,
+            SID,
+            None,
+            Operation::Status {
+                works_only,
+                offset: 0,
+                work_id: Some("work-1".into()),
+            },
+        )
+    };
+    for compact in [false, true] {
+        let page: serde_json::Value =
+            serde_json::from_str(&status(compact).await.unwrap()).unwrap();
+        let row = &page["works"][0];
+        assert_eq!(row["revision"], revision);
+        let blocker = row["dispatch_blocker"].as_str().unwrap();
+        assert!(blocker.contains("planner_workflow review"));
+        assert!(blocker.contains("delegate_task"));
+    }
+    let refusal = planner_workflow::begin_work(&fixture.shared, SID, "work-1")
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("planner_workflow review"), "{refusal}");
     std::fs::write(workspace.path.join("README.md"), "changed after artifact\n").unwrap();
     git(&workspace.path, &["add", "README.md"]);
     git(
@@ -2640,15 +2674,9 @@ async fn changing_head_after_artifact_blocks_acceptance_but_allows_corrections()
     )
     .await
     .unwrap();
-    planner_workflow::attempt_ended(
-        &fixture.shared,
-        SID,
-        &identity,
-        None,
-        "returned for fresh proof".into(),
-        false,
-    )
-    .unwrap();
+    let page: serde_json::Value = serde_json::from_str(&status(true).await.unwrap()).unwrap();
+    assert_eq!(page["works"][0]["status"], "corrections");
+    assert!(page["works"][0].get("dispatch_blocker").is_none());
     let (replacement, resumed, _, _) = planner_workflow::begin_work(&fixture.shared, SID, "work-1")
         .await
         .unwrap();
