@@ -580,16 +580,13 @@ pub(crate) fn startup(cfg: &Config) -> Option<Active> {
     }
 }
 
-pub(crate) fn spawn(shared: &Arc<Shared>) -> Option<tokio::task::JoinHandle<()>> {
-    if !shared.cfg.model_catalog.refresh {
-        return None;
-    }
+pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let shared = Arc::clone(shared);
-    Some(tokio::spawn(async move {
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(tick(&shared, Source::github).await).await;
         }
-    }))
+    })
 }
 
 pub async fn tick<F, Fut>(shared: &Arc<Shared>, source: F) -> Duration
@@ -597,7 +594,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Source>,
 {
-    if !shared.cfg.model_catalog.refresh {
+    if !shared.account_config.lock().unwrap().model_catalog.refresh {
         return REFRESH_EVERY;
     }
     let path = cache_path(&shared.cfg);
@@ -624,6 +621,10 @@ where
 
 fn activate(shared: &Arc<Shared>, snapshot: &Snapshot) {
     let _discovery = shared.discovery_guard();
+    let mut cfg = shared.account_config.lock().unwrap();
+    if !cfg.model_catalog.refresh {
+        return;
+    }
     {
         let mut active = shared.model_catalog.lock().unwrap();
         if let Some(active) = active
@@ -644,7 +645,6 @@ fn activate(shared: &Arc<Shared>, snapshot: &Snapshot) {
             }
         }
     }
-    let mut cfg = shared.account_config.lock().unwrap();
     shared.rebuild_model_scores(&mut cfg);
     shared.sync_model_eligibility(&cfg);
     drop(cfg);

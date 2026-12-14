@@ -282,10 +282,16 @@ agents:
 "#,
         state.display(),
     );
-    let cfg = Config::from_yaml(&config).unwrap();
-    let shared = Shared::new(cfg.clone()).unwrap();
     let existing = CandidateId::new("codex", "gpt-6.3-astra");
     let new = CandidateId::new("codex", "gpt-6.4-astra");
+    let alias = CandidateId::new("codex", "astra-custom");
+    let mut cfg = Config::from_yaml(&config).unwrap();
+    let mut alias_model = cfg.model_config(&existing).unwrap().clone();
+    alias_model.id.clone_from(&alias.model);
+    alias_model.api_model = Some(existing.model.clone());
+    alias_model.family = None;
+    cfg.agents[0].models.push(alias_model);
+    let shared = Shared::new(cfg.clone()).unwrap();
     let before = shared.scores().lookup(&existing).quality(TaskClass::Ops);
     let before_keys = shared.target_keys();
 
@@ -343,14 +349,51 @@ agents:
     let cached_only = Shared::new(cfg.clone()).unwrap();
     assert_eq!(cached_only.target_keys(), before_keys);
     assert_eq!(
-        cached_only
-            .scores()
-            .lookup(&existing)
-            .quality(TaskClass::Ops),
+        cached_only.scores().lookup(&alias).quality(TaskClass::Ops),
         3.49
     );
     let requests = fixture.lock().unwrap().requests.len();
     model_catalog::tick(&shared, || async { source(&api, None) }).await;
+    assert_eq!(fixture.lock().unwrap().requests.len(), requests);
+
+    let mut off = cfg.clone();
+    off.model_catalog.refresh = false;
+    off.pinned_versions
+        .insert("codex/astra".into(), "gpt-6.2-astra".into());
+    shared.install_runtime_config(off);
+    assert_eq!(
+        shared.scores().lookup(&alias).quality(TaskClass::Ops),
+        before
+    );
+    assert_ne!(
+        shared
+            .pricing_for("no-session", &existing)
+            .unwrap()
+            .input_per_mtok,
+        11.0
+    );
+    assert!(
+        !shared
+            .candidates
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate.id == existing)
+            .unwrap()
+            .auto_eligible
+    );
+    assert_eq!(
+        model_catalog::tick(&shared, || async { panic!("refresh disabled") }).await,
+        REFRESH_EVERY
+    );
+    assert_eq!(
+        shared.scores().lookup(&alias).quality(TaskClass::Ops),
+        before
+    );
+
+    shared.install_runtime_config(cfg.clone());
+    model_catalog::tick(&shared, || async { source(&api, None) }).await;
+    assert_eq!(shared.scores().lookup(&alias).quality(TaskClass::Ops), 3.49);
     assert_eq!(fixture.lock().unwrap().requests.len(), requests);
 
     kory_router::model_discovery::observe(&shared, "codex", std::slice::from_ref(&new.model));

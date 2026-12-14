@@ -234,7 +234,10 @@ fields. Explicit local prices and score-table overrides take precedence.
 
 `kory router check-config` and `kory router account-status` report the cached
 catalog source and its age. Set `model_catalog.refresh: false` to use the
-compiled-in provider catalog. The updater still validates the checked-in files.
+compiled-in provider catalog. A runtime configuration reload that turns
+refresh off restores the built-in scores and prices immediately. If a reload
+turns it back on, the next scheduled check can apply the downloaded catalog.
+The updater still validates the checked-in files.
 
 ## Phase 2 — scoring
 

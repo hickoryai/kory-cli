@@ -846,6 +846,7 @@ impl Shared {
             scores = active.apply_scores(&cfg, scores);
             crate::model_discovery::recompute_eligibility(&mut cfg, &scores);
         }
+        let scores = scores.with_pinned_versions(&cfg);
         let rules = match &cfg.classifier.rules_file {
             Some(path) => {
                 ClassifierRules::from_file(path).map_err(|e| AcpError::invalid_params().data(e))?
@@ -1061,7 +1062,9 @@ impl Shared {
         for model in self.discovered.lock().unwrap().iter() {
             table = table.with_row(model.row.clone());
         }
-        if let Some(active) = self.model_catalog.lock().unwrap().as_ref() {
+        if cfg.model_catalog.refresh
+            && let Some(active) = self.model_catalog.lock().unwrap().as_ref()
+        {
             table = active.apply_scores(cfg, table);
         }
         crate::model_discovery::recompute_eligibility(cfg, &table);
@@ -1081,7 +1084,11 @@ impl Shared {
     pub fn install_runtime_config(&self, cfg: Config) {
         let _discovery = self.discovery_guard();
         let mut cfg = crate::model_discovery::reapply(self, cfg);
+        if !cfg.model_catalog.refresh {
+            *self.model_catalog.lock().unwrap() = None;
+        }
         self.rebuild_model_scores(&mut cfg);
+        self.sync_model_eligibility(&cfg);
         *self.account_config.lock().unwrap() = cfg;
     }
 
@@ -11351,9 +11358,7 @@ pub async fn serve_shared(
     if let Some(task) = usage_task {
         task.abort();
     }
-    if let Some(task) = catalog_task {
-        task.abort();
-    }
+    catalog_task.abort();
     if let Some(task) = outbox_task {
         task.abort();
     }
