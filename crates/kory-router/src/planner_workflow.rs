@@ -2372,31 +2372,21 @@ async fn operate_once(
                 .collect();
             let historical_custody =
                 !terminal_correction && !proof_wait_reopen && !memberships.is_empty();
-            if !terminal_correction {
-                if let Some((release, _, stage, _, _)) = memberships
-                    .iter()
-                    .find(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed)
-                {
-                    return Err(format!(
-                        "reconcile refused for {} by frozen release={release} stage={stage:?}. Use the release's owning repair.",
-                        work.work_id
-                    ));
-                }
-                match existing.status {
-                    WorkStatus::Watching if !proof_wait_reopen => {
-                        return Err(format!(
-                            "reconcile refused for {} with status=Watching. Reopening requires a verified proof wait, changed scope on the same guide, the accepted revision and durable evidence.",
-                            work.work_id
-                        ));
-                    }
-                    WorkStatus::Retired => {
-                        return Err(format!(
-                            "reconcile refused for {} with status=Retired. Retirement is terminal.",
-                            work.work_id
-                        ));
-                    }
-                    _ => {}
-                }
+            let frozen_release = memberships
+                .iter()
+                .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
+            if !terminal_correction
+                && (frozen_release
+                    || (!proof_wait_reopen
+                        && matches!(
+                            existing.status,
+                            WorkStatus::Finished
+                                | WorkStatus::Integrated
+                                | WorkStatus::Watching
+                                | WorkStatus::Retired
+                        )))
+            {
+                return Err("reconcile cannot rewrite finished work or a frozen release; use its owning repair".into());
             }
             let artifact_revision = existing
                 .artifact
