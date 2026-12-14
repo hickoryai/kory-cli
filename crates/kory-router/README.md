@@ -1031,9 +1031,10 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   completed native adoption does not write planner state, so that allocation cannot invalidate
   its own reconciliation revision on every retry. First adoption still uses the existing claim.
 
-  A refused reconciliation names the work and reports the blocking frozen release
-  (`release=<id>` and `stage=<stage>`) or the work status (`status=Watching` or
-  `status=Retired`). A frozen release takes precedence. Retirement is terminal.
+  Reconciliation of finished or integrated work goes through the terminal correction
+  checks first. For other work, a frozen release refusal identifies the work,
+  `release=<id>` and `stage=<stage>`. When no release blocks the change, a disposition
+  refusal identifies the work and its `status=<work status>`. Retirement is terminal.
   A verified proof wait can reopen after the attempt ends with a changed scope on
   the same guide, its accepted revision and durable evidence.
 
