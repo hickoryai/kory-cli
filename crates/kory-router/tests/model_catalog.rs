@@ -94,7 +94,7 @@ fn files_with_a_new_astra() -> HashMap<String, String> {
     let astra = codex["models"]["astra"].as_sequence_mut().unwrap();
     let mut newer = astra
         .iter()
-        .find(|row| row["id"] == Value::from("gpt-6.2-astra"))
+        .find(|row| row["id"] == "gpt-6.2-astra")
         .unwrap()
         .clone();
     newer["id"] = "gpt-6.4-astra".into();
@@ -271,6 +271,7 @@ async fn downloaded_models_only_affect_scores_after_local_admission() {
         r#"state_file: {}
 agents:
   - name: codex
+    provider: codex
     command: {{type: stdio, command: mock-codex}}
     model_selection:
       type: spawn-config
