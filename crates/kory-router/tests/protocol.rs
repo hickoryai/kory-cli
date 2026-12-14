@@ -13666,7 +13666,12 @@ async fn interactive_only_routes_interactive_sessions_but_not_coordinators_or_wo
         init(&cx).await?;
         let sid = new_session(&cx).await?.session_id.0.to_string();
         prompt_text(&cx, &sid, "[router: candidate=plan/sol] hello").await?;
-        assert!(agent_text(&observed, &sid).contains("echo:sol:hello"));
+        let route = routing_meta_for(&observed, &sid).expect("interactive routing disclosure");
+        assert_eq!(route["candidate"], "plan/sol");
+        // The mock joins prompt blocks with newlines, including any router context.
+        let text = agent_text(&observed, &sid);
+        let (_, echo) = text.split_once("echo:sol:").expect("reply from sol");
+        assert!(echo.lines().any(|line| line == "hello"), "{text}");
 
         let coordinator = new_coordinator_session(&cx).await?;
         let error =
