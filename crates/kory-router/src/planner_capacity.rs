@@ -1176,22 +1176,24 @@ fn stopped_early(work: &planner_workflow::Work) -> bool {
 /// Opt-in exact observation identity in a waiting handoff. A stale or failed
 /// observer never parks work indefinitely; normal reconciliation resumes.
 pub(crate) fn waiting_on_build(run: &PlannerRun, work: &planner_workflow::Work, now: i64) -> bool {
+    fresh_build_state(run, work, now) == Some(crate::planner_guard::ObservationState::Pending)
+}
+
+pub(crate) fn fresh_build_state(
+    run: &PlannerRun,
+    work: &planner_workflow::Work,
+    now: i64,
+) -> Option<crate::planner_guard::ObservationState> {
+    let revision = own_build_revision(work)?;
     let id = format!("ci:{}", work.spec.work_id);
-    run.capacity.audit.as_ref().is_some_and(|audit| {
+    run.capacity.audit.as_ref().filter(|audit| {
         audit.ok
             && audit.observed.contains(&id)
             && now * 1000 >= audit.at_ms
             && now * 1000 - audit.at_ms < 120_000
-    }) && run.observations.get(&id).is_some_and(|observation| {
-        observation.state == crate::planner_guard::ObservationState::Pending
-            && work.handoff.as_ref().is_some_and(|handoff| {
-                handoff.kind == "waiting"
-                    && handoff
-                        .message
-                        .split_whitespace()
-                        .any(|word| word == format!("{id}@{}", observation.revision))
-            })
-    })
+    })?;
+    let observation = run.observations.get(&id)?;
+    (observation.revision == revision).then_some(observation.state)
 }
 
 pub(crate) fn own_build_revision(work: &planner_workflow::Work) -> Option<&str> {

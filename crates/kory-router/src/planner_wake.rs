@@ -946,31 +946,38 @@ pub fn live_workers(run: &planner_workflow::PlannerRun) -> usize {
 /// The worker census every wake carries, so a parent below its limit sees the
 /// free slots and the interrupted works waiting for a retry.
 pub fn capacity_line(shared: &Arc<Shared>, run: &planner_workflow::PlannerRun) -> String {
+    use crate::planner_guard::ObservationState;
+
     let cap = shared.delegate_limit();
     let live = live_workers(run);
     let now = chrono::Utc::now().timestamp();
-    let waiting = run
-        .works
-        .iter()
-        .filter(|(_, work)| crate::planner_capacity::waiting_on_build(run, work, now))
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>();
-    let mut interrupted = run
-        .works
-        .iter()
-        .filter(|(id, w)| {
-            w.status == planner_workflow::WorkStatus::Interrupted
-                && !w.paused
-                && !waiting.contains(&id.as_str())
-                && run
-                    .capacity
-                    .resumes
-                    .get(*id)
-                    .is_none_or(|r| r.suspended.is_none())
-        })
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>();
-    interrupted.sort_unstable();
+    let mut waiting = Vec::new();
+    let mut unknown = Vec::new();
+    let mut interrupted = Vec::new();
+    for (id, work) in &run.works {
+        let state = crate::planner_capacity::fresh_build_state(run, work, now);
+        if state == Some(ObservationState::Pending) {
+            waiting.push(id.as_str());
+        } else if work.status == planner_workflow::WorkStatus::Interrupted
+            && !work.paused
+            && run
+                .capacity
+                .resumes
+                .get(id)
+                .is_none_or(|r| r.suspended.is_none())
+        {
+            // Unavailable CI leaves automatic recovery on backoff. Asking the
+            // parent to retry every waiter here would bypass that backoff.
+            if state == Some(ObservationState::Unknown)
+                && work.attempt.as_ref().is_some_and(|attempt| attempt.ended)
+                && !work.reconciliation.required
+            {
+                unknown.push(id.as_str());
+            } else {
+                interrupted.push(id.as_str());
+            }
+        }
+    }
     let mut line = format!(
         "[Capacity] {live} of {cap} worker slots in use, {} free.",
         cap.saturating_sub(live)
@@ -983,6 +990,9 @@ pub fn capacity_line(shared: &Arc<Shared>, run: &planner_workflow::PlannerRun) -
     }
     if !waiting.is_empty() {
         line.push_str(&format!(" Waiting for exact-head CI: {}. These owners handed back for fresh pending builds; do not retry unchanged waits merely to occupy worker slots. Resume on changed CI evidence or independent runnable scope.", waiting.join(", ")));
+    }
+    if !unknown.is_empty() {
+        line.push_str(&format!(" Exact-head CI unknown: {}. Leave unchanged waits to automatic recovery with backoff. Recheck CI before manual retry.", unknown.join(", ")));
     }
     let recovery = run
         .capacity
@@ -1037,7 +1047,7 @@ pub fn capacity_line(shared: &Arc<Shared>, run: &planner_workflow::PlannerRun) -
         line.push_str(
             " Re-read the plan source for work that became runnable since your last turn (a \
              changed roadmap, a cleared blocker, recovered host memory or disk), retry \
-             interrupted works, and fill the free slots; a reason recorded in an earlier turn \
+             works listed as awaiting retry, and fill the free slots; a reason recorded in an earlier turn \
              does not hold a slot without being re-checked now. Stopping is correct only when \
              all of the work is done; a claimed blocker is a defect to investigate.",
         );

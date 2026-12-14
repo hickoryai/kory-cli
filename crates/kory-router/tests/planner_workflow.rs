@@ -8381,6 +8381,32 @@ async fn a_fresh_exact_ci_observation_parks_a_wait_without_spawning_a_retry() {
         kory_router::planner_guard::works_json(&parked)[0]["waiting_build_revision"],
         revision
     );
+    // The host can still audit a handoff when its provider read fails.
+    // Keep the ordinary interruption actionable in the same parent wake.
+    let mut outage = parked.clone();
+    outage.observations.get_mut("ci:work-1").unwrap().state =
+        kory_router::planner_guard::ObservationState::Unknown;
+    let mut neighbor = outage.works["work-1"].clone();
+    neighbor.spec.work_id = "other".into();
+    neighbor.handoff = None;
+    outage.works.insert("other".into(), neighbor);
+    let census = kory_router::planner_wake::capacity_line(&f.shared, &outage);
+    let retry = census
+        .split("awaiting retry: ")
+        .nth(1)
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    assert!(retry.contains("other") && !retry.contains("work-1"));
+    assert!(census.contains("CI unknown: work-1"));
+    outage.works.remove("other");
+    assert!(kory_router::planner_guard::works_json(&outage)[0]["waiting_build_revision"].is_null());
+    outage.capacity.audit.as_mut().unwrap().observed.clear();
+    assert!(
+        kory_router::planner_wake::capacity_line(&f.shared, &outage)
+            .contains("Interrupted, awaiting retry: work-1")
+    );
     for variant in 0..5 {
         let mut changed = parked.clone();
         match variant {
