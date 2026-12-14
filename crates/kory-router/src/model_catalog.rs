@@ -409,8 +409,19 @@ fn age(snapshot: &Snapshot, now: i64) -> Duration {
     age_since(snapshot.fetched_at, now)
 }
 
+fn validate_download(snapshot: &Snapshot) -> Result<(), String> {
+    let accepted = accept(snapshot, build_commit_time())?;
+    if !accepted.ignored.is_empty() {
+        return Err(accepted.ignored.join(", "));
+    }
+    if accepted.providers.len() != BUILTIN_PROVIDERS.len() {
+        return Err("the model catalog snapshot is missing provider files".into());
+    }
+    Ok(())
+}
+
 /// Download a fresh snapshot into the cache at `path` unless another router process is doing
-/// so (`Ok(None)`) or just did (its snapshot). A download this binary refuses is not saved.
+/// so (`Ok(None)`) or just did (its snapshot). Replace the cache only after all five files pass.
 pub async fn refresh_cache(
     path: &Path,
     source: &Source,
@@ -436,14 +447,12 @@ pub async fn refresh_cache(
         }
     }
     let cached = load_cache(path);
-    if let Some(cached) = cached.as_ref().filter(|c| {
-        age(c, now) < REFRESH_EVERY
-            && build_commit_time().is_none_or(|built| c.committed_at >= built)
-    }) {
+    let previous = cached.as_ref().filter(|c| validate_download(c).is_ok());
+    if let Some(cached) = previous.filter(|c| age(c, now) < REFRESH_EVERY) {
         return Ok(Some(cached.clone()));
     }
-    let snapshot = fetch(source, cached.as_ref(), now).await?;
-    accept(&snapshot, build_commit_time())?;
+    let snapshot = fetch(source, previous, now).await?;
+    validate_download(&snapshot)?;
     save_cache(path, &snapshot)?;
     Ok(Some(snapshot))
 }

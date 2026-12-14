@@ -220,10 +220,11 @@ evidence land, the catalog entry wins.
 With `model_catalog.refresh: true` (the default), the router checks the five
 provider YAML files on `hickoryai/kory-cli` main when its cache is due at startup
 and about every 24 hours thereafter. It downloads through the GitHub Contents
-API, using `GITHUB_TOKEN` or the GitHub CLI sign-in when available. A failed
-download leaves the last usable snapshot in place. The cache lives in
-`model-catalog.json` beside the state database. The binary ignores catalog data
-older than its build commit and skips individual provider files it cannot parse.
+API, using `GITHUB_TOKEN` or the GitHub CLI sign-in when available. The router
+replaces `model-catalog.json` beside the state database only after all five
+files download and parse successfully. A failed refresh leaves the last
+usable snapshot in place. When a binary starts, it ignores cached snapshots
+older than its build commit and skips cached provider files it cannot parse.
 
 Downloaded rows supply routing scores, benchmark evidence, and default prices
 for models admitted by local configuration or provider discovery. A row for

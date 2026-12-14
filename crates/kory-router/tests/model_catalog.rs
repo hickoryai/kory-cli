@@ -13,9 +13,9 @@ use serde_yaml::Value;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-#[derive(Default)]
 struct Fixture {
     files: HashMap<String, String>,
+    commit: String,
     committed: String,
     /// Every request: path, `ref` query, authorization header.
     requests: Vec<(String, Option<String>, Option<String>)>,
@@ -34,7 +34,7 @@ async fn head(
         .map(str::to_string);
     fixture.requests.push(("commits/main".into(), None, auth));
     axum::Json(serde_json::json!({
-        "sha": COMMIT,
+        "sha": fixture.commit,
         "commit": {"committer": {"date": fixture.committed}},
     }))
 }
@@ -108,6 +108,7 @@ fn files_with_a_new_astra() -> HashMap<String, String> {
 fn fixture(files: HashMap<String, String>) -> FixtureState {
     Arc::new(Mutex::new(Fixture {
         files,
+        commit: COMMIT.into(),
         committed: "2099-01-01T00:00:00Z".into(),
         requests: Vec::new(),
     }))
@@ -192,6 +193,74 @@ async fn a_failed_refresh_keeps_the_last_good_cache() {
             .is_err()
     );
     assert_eq!(model_catalog::load_cache(&path), Some(good));
+}
+
+#[tokio::test]
+async fn malformed_provider_data_keeps_the_last_good_metadata_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_yaml(&format!(
+        "state_file: {}\nagents:\n  - name: codex\n",
+        dir.path().join("router.db").display()
+    ))
+    .unwrap();
+    let path = dir.path().join("model-catalog.json");
+    let candidate = CandidateId::new("codex", "gpt-6.3-astra");
+    let baseline = Shared::new(cfg.clone()).unwrap();
+    assert_ne!(
+        baseline.scores().lookup(&candidate).quality(TaskClass::Ops),
+        3.49
+    );
+    drop(baseline);
+
+    let mut files = files_with_a_new_astra();
+    let mut codex: Value = serde_yaml::from_str(&files["codex"]).unwrap();
+    let astra = codex["models"]["astra"]
+        .as_sequence_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == candidate.model.as_str())
+        .unwrap();
+    astra.as_mapping_mut().unwrap().shift_remove("quality");
+    astra["default_quality"] = 3.49.into();
+    files.insert("codex".into(), serde_yaml::to_string(&codex).unwrap());
+
+    let fixture = fixture(files);
+    let api = serve(fixture.clone()).await;
+    let source = source(&api, None);
+    let good = model_catalog::refresh_cache(&path, &source, 1_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let running = Shared::new(cfg.clone()).unwrap();
+    assert_eq!(
+        running.scores().lookup(&candidate).quality(TaskClass::Ops),
+        3.49
+    );
+    {
+        let mut fixture = fixture.lock().unwrap();
+        fixture.commit = "e".repeat(40);
+        fixture.committed = "2099-01-02T00:00:00Z".into();
+        fixture.files.insert("codex".into(), "models: [".into());
+    }
+    let error =
+        model_catalog::refresh_cache(&path, &source, 1_000 + REFRESH_EVERY.as_secs() as i64)
+            .await
+            .unwrap_err();
+    assert!(
+        error.contains("codex.yaml") && error.contains("invalid YAML"),
+        "{error}"
+    );
+    assert_eq!(model_catalog::load_cache(&path), Some(good));
+
+    drop(running);
+    let restarted = Shared::new(cfg).unwrap();
+    assert_eq!(
+        restarted
+            .scores()
+            .lookup(&candidate)
+            .quality(TaskClass::Ops),
+        3.49
+    );
 }
 
 #[tokio::test]
