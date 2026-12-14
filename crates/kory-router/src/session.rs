@@ -721,7 +721,16 @@ pub struct Shared {
     pub mcp_menus: crate::mcp_menu::McpMenus,
     pub mcp_logins: crate::mcp_menu::McpLogins,
     pub model_menus: crate::model_menu::ModelMenus,
-    pub scores: ScoreTable,
+    /// The score table, replaced whole when a provider offers a new model version
+    /// (`crate::model_discovery`). Read through `scores()`.
+    scores: std::sync::RwLock<Arc<ScoreTable>>,
+    /// Models a provider binary offered that the catalog does not list yet.
+    pub discovered: Mutex<Vec<crate::model_discovery::DiscoveredRow>>,
+    /// Serializes discovery reconciliation (discoveries, cache, score table, runtime config,
+    /// targets, candidates) with runtime config reloads. Taken before any other `Shared` lock.
+    pub discovery_lock: Mutex<()>,
+    /// Provisional models whose first pin in this process was already disclosed.
+    pub provisional_noticed: Mutex<HashSet<String>>,
     pub rules: ClassifierRules,
     pub state: Mutex<StateStore>,
     pub llm_proxy: Arc<crate::llm_proxy::LlmProxyRuntime>,
@@ -826,13 +835,9 @@ impl Shared {
         observer: Option<Arc<dyn StartupObserver>>,
     ) -> Result<Arc<Self>, AcpError> {
         crate::transport::raise_open_file_limit();
-        let scores = match &cfg.score_table {
-            Some(path) => {
-                ScoreTable::from_file(path).map_err(|e| AcpError::invalid_params().data(e))?
-            }
-            None => ScoreTable::builtin(),
-        }
-        .with_pinned_versions(&cfg);
+        let scores =
+            ScoreTable::configured(&cfg).map_err(|e| AcpError::invalid_params().data(e))?;
+        let (cfg, scores, discovered) = crate::model_discovery::startup(cfg, scores);
         let rules = match &cfg.classifier.rules_file {
             Some(path) => {
                 ClassifierRules::from_file(path).map_err(|e| AcpError::invalid_params().data(e))?
@@ -948,7 +953,10 @@ impl Shared {
             mcp_logins: Default::default(),
             model_menus: Default::default(),
             cfg,
-            scores,
+            scores: std::sync::RwLock::new(Arc::new(scores)),
+            discovered: Mutex::new(discovered),
+            discovery_lock: Mutex::new(()),
+            provisional_noticed: Mutex::default(),
             rules,
             state: Mutex::new(state),
             llm_proxy,
@@ -1025,6 +1033,28 @@ impl Shared {
             .iter()
             .find(|a| a.name == agent)
             .and_then(|a| a.compaction_percent)
+    }
+
+    pub fn scores(&self) -> Arc<ScoreTable> {
+        self.scores.read().unwrap().clone()
+    }
+
+    pub fn discovery_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.discovery_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_scores(&self, table: ScoreTable) {
+        *self.scores.write().unwrap() = Arc::new(table);
+    }
+
+    /// Replace the runtime configuration (a reload from disk), keeping the models this router
+    /// discovered.
+    pub fn install_runtime_config(&self, cfg: Config) {
+        let _discovery = self.discovery_guard();
+        let cfg = crate::model_discovery::reapply(self, cfg);
+        *self.account_config.lock().unwrap() = cfg;
     }
 
     pub fn runtime_config(&self) -> Config {
@@ -1386,9 +1416,9 @@ impl Shared {
     ) -> crate::candidate::ResolvedScores {
         match self.version_for(router_sid, candidate) {
             Some(v) => self
-                .scores
+                .scores()
                 .lookup_exact(&CandidateId::new(&candidate.agent, &v.api_model)),
-            None => self.scores.lookup_exact(candidate),
+            None => self.scores().lookup_exact(candidate),
         }
     }
 
@@ -1740,10 +1770,10 @@ impl Shared {
             let scores = cfg
                 .resolve_version(&c.id, None)
                 .map(|version| {
-                    self.scores
+                    self.scores()
                         .lookup_exact(&CandidateId::new(&c.id.agent, &version.api_model))
                 })
-                .unwrap_or_else(|| self.scores.lookup(&c.id));
+                .unwrap_or_else(|| self.scores().lookup(&c.id));
             let static_preference = cfg
                 .agents
                 .iter()
@@ -4634,6 +4664,25 @@ fn client_title(shared: &Arc<Shared>, router_sid: &str) -> Option<String> {
         .flatten()
 }
 
+/// The first pin of a provisional model in this process says whose numbers it runs on.
+fn disclose_provisional_pin(shared: &Arc<Shared>, router_sid: &str, candidate: &CandidateId) {
+    let cfg = shared.runtime_config();
+    let Some(text) = cfg
+        .model_config(candidate)
+        .and_then(crate::model_discovery::pin_notice)
+    else {
+        return;
+    };
+    if shared
+        .provisional_noticed
+        .lock()
+        .unwrap()
+        .insert(candidate.model.clone())
+    {
+        notify_user(shared, router_sid, text);
+    }
+}
+
 /// Publish the title and whether the parent is running a turn
 /// (`_meta.routerAcp.busy`), so the host can show activity while working —
 /// including router-initiated wake turns the host never prompted.
@@ -6056,6 +6105,7 @@ async fn pin_ranked(
                     .unwrap_or((None, None));
                 let (mode_to_apply, previous_pin) = mode_to_apply;
                 republish_session_title(shared, router_sid);
+                disclose_provisional_pin(shared, router_sid, &candidate);
                 // A failover re-pin moved the parent to a new provider session.
                 if let Some(previous) = previous_pin {
                     // Remember where it came from, once, so the turn-end failback
@@ -10722,12 +10772,13 @@ async fn handoff_pin(
         s.pending_delegation_directive = None;
         s.delegation_directive_active = false;
         s.native_effort_options = opened.config_options.clone();
-        refresh_pinned_effort(&shared.runtime_config(), &shared.scores, s);
+        refresh_pinned_effort(&shared.runtime_config(), &shared.scores(), s);
         if delegate_attached && shared.cfg.delegation.inject_prompt {
             s.pending_delegation_directive = Some(target.clone());
         }
     });
     republish_session_title(shared, router_sid);
+    disclose_provisional_pin(shared, router_sid, target);
     report_repin(
         shared,
         router_sid,
@@ -11908,7 +11959,7 @@ async fn on_set_config_option(
                                 session.effort_request = None;
                                 refresh_pinned_effort(
                                     &shared.runtime_config(),
-                                    &shared.scores,
+                                    &shared.scores(),
                                     session,
                                 );
                                 Action::RouterUpdated
@@ -11917,7 +11968,7 @@ async fn on_set_config_option(
                                 session.effort_request = Some(level);
                                 refresh_pinned_effort(
                                     &shared.runtime_config(),
-                                    &shared.scores,
+                                    &shared.scores(),
                                     session,
                                 );
                                 Action::RouterUpdated
@@ -12748,7 +12799,7 @@ fn prepare_parent_prompt_inner(
                             s.effort_request = (effort != EffortLevel::Auto).then_some(effort);
                         }
                         if directives.effort.is_some() || directives.version.is_some() {
-                            refresh_pinned_effort(&shared.runtime_config(), &shared.scores, s);
+                            refresh_pinned_effort(&shared.runtime_config(), &shared.scores(), s);
                             true
                         } else {
                             false
