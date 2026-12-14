@@ -319,6 +319,37 @@ pub struct ModelRow {
     pub provisional: Option<Provisional>,
 }
 
+impl ModelRow {
+    pub(crate) fn metadata_only(source: &Self) -> Self {
+        let mut row = Self {
+            provider: source.provider.clone(),
+            id: source.id.clone(),
+            family: None,
+            version: None,
+            api_model: None,
+            scored: false,
+            outranks: Vec::new(),
+            evidence: Vec::new(),
+            catalog: serde_yaml::Mapping::new(),
+            scores: ResolvedScores::default(),
+            provisional: None,
+        };
+        row.apply_catalog_metadata(source);
+        row
+    }
+
+    pub(crate) fn apply_catalog_metadata(&mut self, source: &Self) {
+        self.scored = source.scored;
+        self.provisional.clone_from(&source.provisional);
+        self.outranks.clone_from(&source.outranks);
+        self.evidence.clone_from(&source.evidence);
+        self.scores.coding_tier = source.scores.coding_tier;
+        self.scores.coding_percentile = source.scores.coding_percentile;
+        self.scores.quality.clone_from(&source.scores.quality);
+        self.scores.default_quality = source.scores.default_quality;
+    }
+}
+
 /// Where a provisional row's numbers come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provisional {
@@ -758,6 +789,10 @@ impl ScoreTable {
     /// Every row, in file order.
     pub fn rows(&self) -> &[ModelRow] {
         &self.rows
+    }
+
+    pub(crate) fn rows_mut(&mut self) -> &mut [ModelRow] {
+        &mut self.rows
     }
 
     /// Score each `pinned_versions` candidate as its pinned version, and each candidate whose

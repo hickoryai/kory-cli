@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
-use kory_router::candidate::BUILTIN_PROVIDERS;
+use kory_router::candidate::{BUILTIN_PROVIDERS, CandidateId, TaskClass};
+use kory_router::config::Config;
 use kory_router::model_catalog::{self, REFRESH_EVERY, Snapshot, Source};
+use kory_router::session::Shared;
 use serde_yaml::Value;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -190,4 +192,135 @@ async fn a_failed_refresh_keeps_the_last_good_cache() {
             .is_err()
     );
     assert_eq!(model_catalog::load_cache(&path), Some(good));
+}
+
+#[tokio::test]
+async fn downloaded_models_only_affect_scores_after_local_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("router.db");
+    let config = format!(
+        r#"state_file: {}
+agents:
+  - name: codex
+    command: {{type: stdio, command: mock-codex}}
+    model_selection:
+      type: spawn-config
+      process_template:
+        args: ["--model", "${{model_id}}"]
+        env:
+          MODEL_ID: "${{model_id}}"
+"#,
+        state.display(),
+    );
+    let cfg = Config::from_yaml(&config).unwrap();
+    let shared = Shared::new(cfg.clone()).unwrap();
+    let existing = CandidateId::new("codex", "gpt-6.3-astra");
+    let new = CandidateId::new("codex", "gpt-6.4-astra");
+    let before = shared.scores().lookup(&existing).quality(TaskClass::Ops);
+    let before_keys = shared.target_keys();
+
+    let mut files = files_with_a_new_astra();
+    let mut codex: Value = serde_yaml::from_str(&files["codex"]).unwrap();
+    for row in codex["models"]["astra"].as_sequence_mut().unwrap() {
+        if row["id"] == existing.model.as_str() || row["id"] == new.model.as_str() {
+            row.as_mapping_mut().unwrap().shift_remove("quality");
+            row["default_quality"] = 3.49.into();
+            row["pricing"]["input_per_mtok"] = 11.0.into();
+            let alias = format!("remote-alias-{}", row["id"].as_str().unwrap());
+            row["api_model"] = alias.into();
+        }
+    }
+    files.insert("codex".into(), serde_yaml::to_string(&codex).unwrap());
+    let fixture = fixture(files);
+    let api = serve(fixture.clone()).await;
+
+    model_catalog::tick(&shared, || async { source(&api, None) }).await;
+    assert_ne!(before, 3.49);
+    assert_eq!(
+        shared.scores().lookup(&existing).quality(TaskClass::Ops),
+        3.49
+    );
+    assert_eq!(
+        shared
+            .pricing_for("no-session", &existing)
+            .unwrap()
+            .input_per_mtok,
+        11.0
+    );
+    assert_eq!(
+        shared.runtime_config().wire_api_model(&existing),
+        existing.model
+    );
+    assert!(shared.scores().row(&new).is_none());
+    assert_eq!(shared.target_keys(), before_keys);
+    for target in shared.targets.lock().unwrap().values() {
+        assert!(
+            !target
+                .spec
+                .args
+                .iter()
+                .any(|value| value.contains(&new.model))
+        );
+        assert!(
+            !target
+                .spec
+                .env
+                .iter()
+                .any(|(_, value)| value.contains(&new.model))
+        );
+    }
+
+    let cached_only = Shared::new(cfg.clone()).unwrap();
+    assert_eq!(cached_only.target_keys(), before_keys);
+    assert_eq!(
+        cached_only
+            .scores()
+            .lookup(&existing)
+            .quality(TaskClass::Ops),
+        3.49
+    );
+    let requests = fixture.lock().unwrap().requests.len();
+    model_catalog::tick(&shared, || async { source(&api, None) }).await;
+    assert_eq!(fixture.lock().unwrap().requests.len(), requests);
+
+    kory_router::model_discovery::observe(&shared, "codex", std::slice::from_ref(&new.model));
+    assert_eq!(shared.scores().lookup(&new).quality(TaskClass::Ops), 3.49);
+    assert!(
+        shared
+            .runtime_config()
+            .model_config(&new)
+            .unwrap()
+            .provisional
+            .is_none()
+    );
+    assert_eq!(shared.runtime_config().wire_api_model(&new), new.model);
+    let downstream_key = kory_router::downstream::ProcessKey(format!("codex#{}", new.model));
+    {
+        let targets = shared.targets.lock().unwrap();
+        let spec = &targets.get(&downstream_key).unwrap().spec;
+        assert!(spec.args.contains(&new.model));
+        assert!(
+            spec.env
+                .contains(&("MODEL_ID".to_string(), new.model.clone()))
+        );
+    }
+
+    let restarted = Shared::new(cfg.clone()).unwrap();
+    assert!(restarted.target_keys().contains(&downstream_key));
+    assert_eq!(
+        restarted.scores().lookup(&new).quality(TaskClass::Ops),
+        3.49
+    );
+
+    kory_router::model_discovery::observe(&shared, "codex", &[]);
+    assert!(!shared.target_keys().contains(&downstream_key));
+    assert!(shared.scores().row(&new).is_none());
+
+    let mut off = cfg;
+    off.model_catalog.refresh = false;
+    let off = Shared::new(off).unwrap();
+    assert_eq!(
+        off.scores().lookup(&existing).quality(TaskClass::Ops),
+        before
+    );
 }

@@ -1,20 +1,23 @@
 //! Fetch, validate, merge and cache snapshots of the model catalog on kory-cli main.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
-use crate::candidate::{BUILTIN_PROVIDERS, ScoreTable};
-use crate::config::{AgentConfig, ModelConfig};
+use crate::candidate::{BUILTIN_PROVIDERS, ModelRow, ScoreTable};
+use crate::config::{AgentConfig, Config, ModelConfig, PricingConfig};
+use crate::session::Shared;
 
 pub const GITHUB_API: &str = "https://api.github.com";
 pub const REPOSITORY: &str = "hickoryai/kory-cli";
 pub const BRANCH: &str = "main";
 pub const PROVIDERS_DIR: &str = "crates/kory-router/data/providers";
 pub const REFRESH_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const LOCK_BUSY_RETRY: Duration = Duration::from_secs(5 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -195,6 +198,22 @@ pub fn check(provider: &str, text: &str) -> Result<Value, String> {
     if !document.get("models").is_some_and(Value::is_mapping) {
         return Err("its `models:` does not group versions by family".to_string());
     }
+    if let Some(ratio) = document.get("cache_ratio") {
+        let rates = ratio
+            .as_mapping()
+            .ok_or("`cache_ratio` must be a mapping")?;
+        for (key, value) in rates {
+            if !matches!(key.as_str(), Some("read" | "write"))
+                || !value
+                    .as_f64()
+                    .is_some_and(|rate| rate.is_finite() && rate > 0.0)
+            {
+                return Err(
+                    "`cache_ratio` must provide positive numeric read or write rates".into(),
+                );
+            }
+        }
+    }
     let table = ScoreTable::from_values(std::slice::from_ref(&document))?;
     for row in table.rows() {
         serde_yaml::from_value::<ModelConfig>(Value::Mapping(row.catalog.clone()))
@@ -275,6 +294,7 @@ pub struct Accepted {
     pub table: ScoreTable,
     /// Provider files this binary could not parse, each with why; their built-in rows stand.
     pub ignored: Vec<String>,
+    providers: Vec<&'static str>,
 }
 
 /// Whether this binary (built from a commit at `built_at`) uses `snapshot`, and the merged
@@ -291,10 +311,14 @@ pub fn accept(snapshot: &Snapshot, built_at: Option<i64>) -> Result<Accepted, St
     }
     let mut ignored = Vec::new();
     let mut documents = Vec::new();
+    let mut providers = Vec::new();
     for (name, text) in BUILTIN_PROVIDERS {
         let builtin: Value = serde_yaml::from_str(text).expect("data/providers is valid YAML");
         let mut merged = match snapshot.files.get(name).map(|text| check(name, text)) {
-            Some(Ok(fetched)) => merge(&builtin, &fetched),
+            Some(Ok(fetched)) => {
+                providers.push(name);
+                merge(&builtin, &fetched)
+            }
             Some(Err(err)) => {
                 ignored.push(format!("{name}.yaml: {err}"));
                 builtin
@@ -316,7 +340,11 @@ pub fn accept(snapshot: &Snapshot, built_at: Option<i64>) -> Result<Accepted, St
         documents.push(merged);
     }
     let table = ScoreTable::from_values(&documents)?;
-    Ok(Accepted { table, ignored })
+    Ok(Accepted {
+        table,
+        ignored,
+        providers,
+    })
 }
 
 /// Price the cache rates `row` leaves unset from its provider's `cache_ratio` (multiples of its
@@ -408,13 +436,260 @@ pub async fn refresh_cache(
         }
     }
     let cached = load_cache(path);
-    if let Some(cached) = cached.as_ref().filter(|c| age(c, now) < REFRESH_EVERY) {
+    if let Some(cached) = cached.as_ref().filter(|c| {
+        age(c, now) < REFRESH_EVERY
+            && build_commit_time().is_none_or(|built| c.committed_at >= built)
+    }) {
         return Ok(Some(cached.clone()));
     }
     let snapshot = fetch(source, cached.as_ref(), now).await?;
     accept(&snapshot, build_commit_time())?;
     save_cache(path, &snapshot)?;
     Ok(Some(snapshot))
+}
+
+pub(crate) struct Active {
+    accepted: Accepted,
+    commit: String,
+    fetched_at: i64,
+}
+
+impl Active {
+    fn new(snapshot: &Snapshot) -> Result<Self, String> {
+        Ok(Self {
+            accepted: accept(snapshot, build_commit_time())?,
+            commit: snapshot.commit.clone(),
+            fetched_at: snapshot.fetched_at,
+        })
+    }
+
+    fn row(&self, provider: &str, model: &str) -> Option<&ModelRow> {
+        if !self.accepted.providers.contains(&provider) {
+            return None;
+        }
+        self.accepted
+            .table
+            .rows()
+            .iter()
+            .find(|row| row.provider.as_deref() == Some(provider) && row.id == model)
+    }
+
+    pub(crate) fn apply_scores(&self, cfg: &Config, mut table: ScoreTable) -> ScoreTable {
+        if cfg.score_table.is_some() {
+            return table;
+        }
+        let mut admitted = HashSet::new();
+        for agent in &cfg.agents {
+            let Some(provider) = crate::accounts::provider(agent) else {
+                continue;
+            };
+            for model in &agent.models {
+                admitted.insert((provider, model.id.as_str()));
+                if let Some(wire) = &model.api_model {
+                    admitted.insert((provider, wire.as_str()));
+                }
+                for version in &model.versions {
+                    admitted.insert((provider, version.api_model.as_str()));
+                }
+            }
+        }
+        for row in table.rows_mut() {
+            if let Some(provider) = row.provider.as_deref()
+                && admitted.contains(&(provider, row.id.as_str()))
+                && let Some(metadata) = self.row(provider, &row.id)
+            {
+                row.apply_catalog_metadata(metadata);
+            }
+        }
+        for metadata in self.accepted.table.rows() {
+            if let Some(provider) = metadata.provider.as_deref()
+                && admitted.contains(&(provider, metadata.id.as_str()))
+                && self.accepted.providers.contains(&provider)
+                && !table.rows().iter().any(|row| row.answers_to(&metadata.id))
+            {
+                table = table.with_row(ModelRow::metadata_only(metadata));
+            }
+        }
+        table
+    }
+
+    pub(crate) fn pricing(
+        &self,
+        provider: &str,
+        wire_model: &str,
+        local: Option<PricingConfig>,
+        original: Option<&ModelRow>,
+    ) -> Option<PricingConfig> {
+        let Some(metadata) = self.row(provider, wire_model) else {
+            return local;
+        };
+        let original = original
+            .filter(|row| row.provider.as_deref() == Some(provider))
+            .and_then(row_pricing);
+        if original != local {
+            return local;
+        }
+        row_pricing(metadata)
+    }
+
+    fn log_ignored(&self) {
+        for file in &self.accepted.ignored {
+            tracing::warn!(
+                file,
+                "ignoring a downloaded provider file this binary cannot parse"
+            );
+        }
+    }
+}
+
+fn row_pricing(row: &ModelRow) -> Option<PricingConfig> {
+    serde_yaml::from_value(row.catalog.get("pricing")?.clone()).ok()
+}
+
+fn unix_now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn cache_path(cfg: &Config) -> PathBuf {
+    cfg.state_file.with_file_name("model-catalog.json")
+}
+
+pub(crate) fn startup(cfg: &Config) -> Option<Active> {
+    if !cfg.model_catalog.refresh {
+        return None;
+    }
+    let snapshot = load_cache(&cache_path(cfg))?;
+    match Active::new(&snapshot) {
+        Ok(active) => {
+            active.log_ignored();
+            Some(active)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "ignoring the cached model catalog");
+            None
+        }
+    }
+}
+
+pub(crate) fn spawn(shared: &Arc<Shared>) -> Option<tokio::task::JoinHandle<()>> {
+    if !shared.cfg.model_catalog.refresh {
+        return None;
+    }
+    let shared = Arc::clone(shared);
+    Some(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(tick(&shared, Source::github).await).await;
+        }
+    }))
+}
+
+pub async fn tick<F, Fut>(shared: &Arc<Shared>, source: F) -> Duration
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Source>,
+{
+    if !shared.cfg.model_catalog.refresh {
+        return REFRESH_EVERY;
+    }
+    let path = cache_path(&shared.cfg);
+    let now = unix_now();
+    if let Some(snapshot) = load_cache(&path)
+        && build_commit_time().is_none_or(|built| snapshot.committed_at >= built)
+        && age(&snapshot, now) < REFRESH_EVERY
+    {
+        activate(shared, &snapshot);
+        return REFRESH_EVERY - age(&snapshot, now);
+    }
+    match refresh_cache(&path, &source().await, now).await {
+        Ok(Some(snapshot)) => {
+            activate(shared, &snapshot);
+            REFRESH_EVERY
+        }
+        Ok(None) => LOCK_BUSY_RETRY,
+        Err(err) => {
+            tracing::warn!(%err, "model catalog refresh failed; keeping the previous catalog");
+            REFRESH_EVERY
+        }
+    }
+}
+
+fn activate(shared: &Arc<Shared>, snapshot: &Snapshot) {
+    let _discovery = shared.discovery_guard();
+    {
+        let mut active = shared.model_catalog.lock().unwrap();
+        if let Some(active) = active
+            .as_mut()
+            .filter(|active| active.commit == snapshot.commit)
+        {
+            active.fetched_at = snapshot.fetched_at;
+            return;
+        }
+        match Active::new(snapshot) {
+            Ok(next) => {
+                next.log_ignored();
+                *active = Some(next);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "ignoring the cached model catalog");
+                return;
+            }
+        }
+    }
+    let mut cfg = shared.account_config.lock().unwrap();
+    shared.rebuild_model_scores(&mut cfg);
+    shared.sync_model_eligibility(&cfg);
+    drop(cfg);
+    shared.publish_config_options();
+}
+
+fn cached_status(cfg: &Config) -> Option<Active> {
+    if !cfg.model_catalog.refresh {
+        return None;
+    }
+    let snapshot = load_cache(&cache_path(cfg))?;
+    Active::new(&snapshot)
+        .ok()
+        .filter(|active| !active.accepted.providers.is_empty())
+}
+
+pub fn status_json(cfg: &Config) -> serde_json::Value {
+    let source = cached_status(cfg);
+    let checked_at = source.as_ref().map(|source| source.fetched_at);
+    let age = checked_at
+        .or_else(build_commit_time)
+        .map(|then| age_since(then, unix_now()).as_secs());
+    serde_json::json!({
+        "refresh": cfg.model_catalog.refresh,
+        "source": if source.is_some() { "kory-cli" } else { "built-in" },
+        "commit": source.as_ref().map(|source| &source.commit),
+        "ageSecs": age,
+    })
+}
+
+pub fn status_line(cfg: &Config) -> String {
+    match cached_status(cfg) {
+        Some(source) => format!(
+            "model catalog: kory-cli {BRANCH} {} (checked {} ago)",
+            short(&source.commit),
+            crate::limits::humanize(age_since(source.fetched_at, unix_now()))
+        ),
+        None => {
+            let reason = if cfg.model_catalog.refresh {
+                ""
+            } else {
+                " (refresh off)"
+            };
+            let age = build_commit_time()
+                .map(|then| {
+                    format!(
+                        " (built {} ago)",
+                        crate::limits::humanize(age_since(then, unix_now()))
+                    )
+                })
+                .unwrap_or_default();
+            format!("model catalog: built-in{reason}{age}")
+        }
+    }
 }
 
 #[cfg(test)]
