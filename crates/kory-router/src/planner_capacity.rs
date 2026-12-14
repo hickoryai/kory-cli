@@ -1194,6 +1194,15 @@ pub(crate) fn waiting_on_build(run: &PlannerRun, work: &planner_workflow::Work, 
     })
 }
 
+pub(crate) fn own_build_revision(work: &planner_workflow::Work) -> Option<&str> {
+    let handoff = work.handoff.as_ref().filter(|h| h.kind == "waiting")?;
+    let prefix = format!("ci:{}@", work.spec.work_id);
+    handoff.message.split_whitespace().find_map(|word| {
+        word.strip_prefix(&prefix)
+            .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 /// A `waiting` handoff that names this work's exact build (`ci:<work>@<revision>`) whose observation has not
 /// failed or passed: Pending, Unknown, or an observation of a different revision. Unlike `waiting_on_build`, this
 /// does not need a fresh audit: a stale or failed read must not turn a parked worker into a repeated failure
@@ -1201,14 +1210,7 @@ pub(crate) fn waiting_on_build(run: &PlannerRun, work: &planner_workflow::Work, 
 /// recorded Unknown).
 pub(crate) fn parked_on_own_build(run: &PlannerRun, work: &planner_workflow::Work) -> bool {
     let id = format!("ci:{}", work.spec.work_id);
-    let Some(handoff) = work.handoff.as_ref().filter(|h| h.kind == "waiting") else {
-        return false;
-    };
-    let prefix = format!("{id}@");
-    let Some(revision) = handoff.message.split_whitespace().find_map(|word| {
-        word.strip_prefix(&prefix)
-            .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-    }) else {
+    let Some(revision) = own_build_revision(work) else {
         return false;
     };
     match run.observations.get(&id) {

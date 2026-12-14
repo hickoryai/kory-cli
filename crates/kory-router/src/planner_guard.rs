@@ -168,13 +168,41 @@ fn validate_observations(observations: &BTreeMap<String, Observation>) -> Result
     Ok(())
 }
 
+// An audit can straddle a handoff. The host selects the provider from the
+// parked handoff, so an active attempt's branch result cannot answer it.
+fn current_ci_target(request: &PlannerRun, current: &PlannerRun, id: &str) -> bool {
+    let Some(work_id) = id.strip_prefix("ci:") else {
+        return true;
+    };
+    if matches!(work_id, "staging" | "production") {
+        return true;
+    }
+    let waiting =
+        |work: &&planner_workflow::Work| planner_capacity::own_build_revision(work).is_some();
+    match (
+        request.works.get(work_id).filter(waiting),
+        current.works.get(work_id).filter(waiting),
+    ) {
+        (None, None) => true,
+        (Some(before), Some(after)) => {
+            !before.reconciliation.required
+                && !after.reconciliation.required
+                && before.handoff == after.handoff
+                && matches!((&before.attempt, &after.attempt), (Some(a), Some(b))
+                    if a.ended && b.ended && a.id == b.id)
+        }
+        _ => false,
+    }
+}
+
 fn record_observations(
     run: &mut PlannerRun,
     sid: &str,
     observations: &BTreeMap<String, Observation>,
+    observed: &BTreeSet<String>,
 ) {
     for (id, observation) in observations {
-        if run.observations.get(id) == Some(observation) {
+        if !observed.contains(id) || run.observations.get(id) == Some(observation) {
             continue;
         }
         // One pending wake per observed target; the model sees the latest
@@ -513,12 +541,16 @@ pub async fn audit_tick(shared: &Arc<Shared>, sid: &str, now: i64) {
             completed_guides: None,
         },
     };
-    if let Err(error) = planner_workflow::mutate(shared, sid, |run| {
-        record_observations(run, sid, &observations);
-        if run.completed_guides_at_start.is_none() {
-            run.completed_guides_at_start = snapshot.completed_guides.clone();
+    if let Err(error) = planner_workflow::mutate(shared, sid, |current| {
+        let mut accepted = snapshot.clone();
+        accepted
+            .observed
+            .retain(|id| current_ci_target(&run, current, id));
+        record_observations(current, sid, &observations, &accepted.observed);
+        if current.completed_guides_at_start.is_none() {
+            current.completed_guides_at_start = accepted.completed_guides.clone();
         }
-        run.capacity.audit = Some(snapshot.clone());
+        current.capacity.audit = Some(accepted);
         Ok(())
     }) {
         tracing::warn!(session = sid, %error, "audit snapshot not saved");

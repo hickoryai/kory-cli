@@ -8235,6 +8235,99 @@ fn runtime_worker_capacity_increases_permits_without_disturbing_live_workers() {
 }
 
 #[tokio::test]
+async fn a_new_ci_wait_rejects_cached_and_inflight_branch_results_on_the_same_head() {
+    use kory_router::planner_guard::{ObservationState, audit_tick, works_json};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let reply = tmp.path().join("reply");
+    let log = tmp.path().join("requests");
+    let hold = tmp.path().join("hold");
+    let started = tmp.path().join("started");
+    let f = fixture(|cfg| {
+        let script = format!(
+            "if test -f '{0}'; then touch '{1}'; while test -f '{0}'; do sleep 0.01; done; fi; {2}",
+            hold.display(),
+            started.display(),
+            audit_script(&reply, &log)
+        );
+        audit_host(cfg, script);
+        cfg.routers.planner.audit.as_mut().unwrap().interval_secs = 0;
+    });
+    admit(&f.shared, work("work-1"));
+    let (actor, workspace, _, _) = planner_workflow::begin_work(&f.shared, SID, "work-1")
+        .await
+        .unwrap();
+    let revision = current_revision(&workspace.path);
+    let load = || planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let answer = |state: &str, evidence: &str, neighbor: &str| {
+        let result = json!({"defects":[], "observations":{
+            "ci:work-1":{"reference":"wip/work-1","revision":revision,"state":state,"evidence":evidence},
+            "ci:other":{"reference":"wip/other","revision":revision,"state":neighbor,"evidence":"other build"}
+        }});
+        std::fs::write(&reply, result.to_string()).unwrap();
+    };
+    let now = || chrono::Utc::now().timestamp();
+    answer("passed", "branch build 20074", "pending");
+    audit_tick(&f.shared, SID, now()).await;
+    assert_eq!(
+        load().observations["ci:work-1"].state,
+        ObservationState::Passed
+    );
+
+    // Hold the second answer until the worker has handed off and stopped.
+    answer("passed", "branch build 20074", "passed");
+    std::fs::write(&hold, "").unwrap();
+    let audit = audit_tick(&f.shared, SID, now());
+    tokio::pin!(audit);
+    tokio::select! {
+        _ = &mut audit => panic!("host returned before the handoff"),
+        _ = async { while !started.exists() { tokio::task::yield_now().await; } } => {}
+    }
+    planner_workflow::record_handoff(
+        &f.shared,
+        SID,
+        &actor,
+        kory_router::delegate_hook::Handoff {
+            kind: "waiting".into(),
+            message: format!("chordzy-gpu build 113 running ci:work-1@{revision}"),
+        },
+    )
+    .unwrap();
+    planner_workflow::attempt_ended(&f.shared, SID, &actor, None, "waiting".into(), false).unwrap();
+    let check_wait = || {
+        let run = load();
+        assert!(!run.observations.contains_key("ci:work-1"));
+        assert!(!run.capacity.audit.unwrap().observed.contains("ci:work-1"));
+        assert!(run.wakes["observation:ci:work-1"].acknowledged);
+    };
+    check_wait();
+    std::fs::remove_file(hold).unwrap();
+    audit.await;
+    check_wait();
+    assert_eq!(
+        load().observations["ci:other"].state,
+        ObservationState::Passed
+    );
+    assert!(!load().wakes["observation:ci:other"].acknowledged);
+
+    answer("pending", "GPU build 113 pending", "passed");
+    audit_tick(&f.shared, SID, now()).await;
+    assert_eq!(
+        load().observations["ci:work-1"].state,
+        ObservationState::Pending
+    );
+    assert_eq!(works_json(&load())[0]["waiting_build_revision"], revision);
+    answer("passed", "GPU build 113 passed", "passed");
+    audit_tick(&f.shared, SID, now()).await;
+    let finished = load();
+    assert_eq!(
+        finished.observations["ci:work-1"].state,
+        ObservationState::Passed
+    );
+    assert!(!finished.wakes["observation:ci:work-1"].acknowledged);
+}
+
+#[tokio::test]
 async fn a_fresh_exact_ci_observation_parks_a_wait_without_spawning_a_retry() {
     let f = fixture(|_| {});
     admit(&f.shared, work("work-1"));

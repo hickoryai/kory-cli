@@ -1029,6 +1029,8 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   The parent capacity census and host work snapshots use the same fresh exact-head CI wait
   as automatic recovery. A parked owner is shown as waiting for CI, not awaiting retry;
   `waiting_build_revision` exposes the verified pending revision for the host to recheck.
+  A new exact CI wait supersedes the previous result for that work, even at the same
+  revision. An audit started before the attempt parked cannot settle the new wait.
   Failed, completed, stale or mismatched observations restore normal recovery. Pending CI
   is neither a passed gate nor proof that an unrelated environment failure has an owner.
 

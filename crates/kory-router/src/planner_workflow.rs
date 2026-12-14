@@ -3999,6 +3999,20 @@ pub fn record_handoff(
             .is_some_and(|attempt| attempt.id == actor.attempt_id && !attempt.ended)
         {
             work.handoff = Some(handoff.clone());
+            // The repository may switch pipelines without changing the commit.
+            // Only an audit of the parked attempt can answer this new wait.
+            if !matches!(actor.work_id.as_str(), "staging" | "production")
+                && crate::planner_capacity::own_build_revision(work).is_some()
+            {
+                let id = format!("ci:{}", actor.work_id);
+                run.observations.remove(&id);
+                if let Some(audit) = &mut run.capacity.audit {
+                    audit.observed.remove(&id);
+                }
+                if let Some(wake) = run.wakes.get_mut(&format!("observation:{id}")) {
+                    wake.acknowledged = true;
+                }
+            }
             if matches!(
                 handoff.kind.as_str(),
                 "ownership_requested" | "reassignment_required"
