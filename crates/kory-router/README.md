@@ -142,6 +142,11 @@ durable parent queue if steering is unavailable, ahead of later wakes. Neither
 fallback cancels the current turn. Explicit cancellation, model controls and
 `send-input --interrupt` retain their existing behavior.
 
+Verified retirement settles the exact work's branch CI wake, including a
+late audit result or a pending notice restored from an older run. The wake
+retains `retired_ci_at_ms` and the original build verdict. Environment
+observations and unrelated delegate failures still require reconciliation.
+
 Planner health readers can inspect `planner_wake_observation` session-log events.
 They report the wake loop's current decision, owning process identity, observation
 time and the time the selected wake became continuously eligible for steering.

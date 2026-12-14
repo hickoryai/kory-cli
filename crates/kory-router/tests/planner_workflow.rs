@@ -9465,11 +9465,37 @@ async fn obsolete_worker_retirement_is_verified_terminal_and_not_integration() {
     );
     planner_workflow::attempt_ended(&f.shared, SID, &attempt, None, "stopped".into(), false)
         .unwrap();
+    let branch = "observation:ci:release-old";
+    let neighbors = [
+        "observation:ci:release-old-followup",
+        "observation:ci:staging",
+        "observation:ci:production",
+        "delegate-failed:b-123",
+    ];
+    let pending = || planner_workflow::Wake {
+        work_id: SID.into(),
+        reason: "failed".into(),
+        ..Default::default()
+    };
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        for id in [branch].into_iter().chain(neighbors) {
+            run.wakes.insert(id.into(), pending());
+        }
+        Ok(())
+    })
+    .unwrap();
     assert!(
         planner_workflow::operate(&f.shared, SID, None, operation.clone())
             .await
             .unwrap_err()
             .contains("explicitly acknowledge")
+    );
+    assert!(
+        !planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .wakes[branch]
+            .acknowledged
     );
     std::fs::write(&verdict, "ok").unwrap();
     planner_workflow::operate(&f.shared, SID, None, operation.clone())
@@ -9484,6 +9510,24 @@ async fn obsolete_worker_retirement_is_verified_terminal_and_not_integration() {
     let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let retired = &run.works["release-old"];
     assert_eq!(retired.status, WorkStatus::Retired);
+    assert!(run.wakes[branch].acknowledged);
+    assert!(run.wakes[branch].retired_ci_at_ms.is_some());
+    for id in neighbors {
+        assert!(!run.wakes[id].acknowledged, "retirement consumed {id}");
+    }
+    // A repository audit started before the retirement can arrive afterwards.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.wakes.insert(branch.into(), pending());
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .wakes[branch]
+            .acknowledged
+    );
     assert!(retired.integration.is_none() && retired.artifact.is_none() && workspace.path.exists());
     assert!(
         planner_workflow::begin_work(&f.shared, SID, "release-old")

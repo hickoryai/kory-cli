@@ -220,6 +220,27 @@ pub enum RunStatus {
 }
 
 impl PlannerRun {
+    // CI observations are addressed to the parent, so retiring the child's
+    // own notifications misses them. An audit can also finish after retirement.
+    // Keep the observation and wake as history without claiming a passing build.
+    fn settle_retired_ci(&mut self) {
+        for (id, wake) in &mut self.wakes {
+            if wake.acknowledged {
+                continue;
+            }
+            if let Some(work_id) = id.strip_prefix("observation:ci:")
+                && !matches!(work_id, "staging" | "production")
+                && self
+                    .works
+                    .get(work_id)
+                    .is_some_and(|work| work.status == WorkStatus::Retired)
+            {
+                wake.acknowledged = true;
+                wake.retired_ci_at_ms = Some(chrono::Utc::now().timestamp_millis());
+            }
+        }
+    }
+
     /// Recovery notices on a dormant disposition are historical until the
     /// work becomes runnable again. Keep the notice and the source fence.
     fn dormant_recovery_wake(&self, id: &str) -> bool {
@@ -651,6 +672,9 @@ pub struct Wake {
     pub reason: String,
     pub work_id: String,
     pub acknowledged: bool,
+    /// Exact branch CI notice settled by verified work retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_ci_at_ms: Option<i64>,
     #[serde(default)]
     pub deliveries: u32,
     #[serde(default)]
@@ -797,12 +821,15 @@ fn load_cached(state: &StateStore, sid: &str) -> Result<Option<Arc<PlannerRun>>,
     };
     let mut run: PlannerRun = serde_json::from_value(value).map_err(|e| e.to_string())?;
     run.revision = revision;
+    // Older runs can already contain a pending notice at first delivery.
+    run.settle_retired_ci();
     let run = Arc::new(run);
     state.cache_planner_run(sid, run.clone());
     Ok(Some(run))
 }
 
 pub fn save(shared: &Shared, sid: &str, run: &mut PlannerRun) -> Result<(), String> {
+    run.settle_retired_ci();
     let state = shared.state.lock().unwrap();
     let mut events = Vec::new();
     if shared.cfg.delegation.lifecycle_hook.is_some() {
@@ -810,9 +837,10 @@ pub fn save(shared: &Shared, sid: &str, run: &mut PlannerRun) -> Result<(), Stri
         // document it was loaded from is what this save replaces.
         let previous = load_cached(&state, sid)?;
         for (wake_id, wake) in &run.wakes {
-            if previous
-                .as_ref()
-                .is_none_or(|previous| !previous.wakes.contains_key(wake_id))
+            if wake.retired_ci_at_ms.is_none()
+                && previous
+                    .as_ref()
+                    .is_none_or(|previous| !previous.wakes.contains_key(wake_id))
             {
                 events.push(wake_event(sid, run, wake_id, wake).to_string());
             }
@@ -4046,12 +4074,7 @@ pub fn attempt_ended(
         let wake = run.wakes.entry(wake_id.clone()).or_insert(Wake {
             work_id: actor.work_id.clone(),
             reason: format!("child state: {:?}", work.status),
-            acknowledged: false,
-            deliveries: 0,
-            retry_after: 0,
-            claim_pid: 0,
-            claim_started_at_ms: 0,
-            announced: false,
+            ..Default::default()
         });
         if new_completion {
             wake.reason = format!("child state: {:?}", work.status);
