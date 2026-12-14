@@ -497,9 +497,7 @@ impl ScoreTable {
 
     /// The rows of one document, each as a mapping carrying its own
     /// `provider`, `family` and `version` keys.
-    fn document_rows(yaml: &str) -> Result<Vec<serde_yaml::Mapping>, String> {
-        let document: serde_yaml::Value =
-            serde_yaml::from_str(yaml).map_err(|e| format!("invalid models YAML: {e}"))?;
+    fn document_rows(document: &serde_yaml::Value) -> Result<Vec<serde_yaml::Mapping>, String> {
         let provider = document.get("provider").cloned();
         let as_row = |row: &serde_yaml::Value| {
             row.as_mapping()
@@ -535,6 +533,15 @@ impl ScoreTable {
     pub fn from_documents<'a>(
         documents: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, String> {
+        let documents = documents
+            .into_iter()
+            .map(|yaml| serde_yaml::from_str(yaml).map_err(|e| format!("invalid models YAML: {e}")))
+            .collect::<Result<Vec<serde_yaml::Value>, String>>()?;
+        Self::from_values(&documents)
+    }
+
+    /// [`Self::from_documents`] over parsed documents.
+    pub fn from_values(documents: &[serde_yaml::Value]) -> Result<Self, String> {
         let mut rows = Vec::new();
         for document in documents {
             rows.extend(Self::document_rows(document)?);
