@@ -16440,6 +16440,86 @@ async fn agent_origin_plan_checkpoint_child_starts_on_the_planning_pool() {
     .await;
 }
 
+/// The relay sends a coordinator's cancel of its own child as the same bare
+/// session/cancel a person's Stop sends, and the coordinator's correction is
+/// agent-origin. Only a coordinator is held, so the child's correction and its
+/// worker result both still reach it.
+#[tokio::test]
+async fn an_agent_cancel_of_a_child_leaves_its_wakes_delivering() {
+    let state = temp_state_file("planner-child-cancel");
+    let log = temp_log("planner-child-cancel");
+    let repo = planner_wire_repository();
+    let release = repo.path().join("release-worker");
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    run_test_shared(planner_wire_yaml(&state, &log), async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(repo.path().join("repo")))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        let agent = |id: &str, text: String, router: serde_json::Value| {
+            let mut router = router;
+            router["input_id"] = serde_json::json!(id);
+            router["agent_origin"] = serde_json::json!(true);
+            PromptRequest::new(sid.clone(), vec![ContentBlock::from(text)])
+                .meta(serde_json::from_value(serde_json::json!({ "router_acp": router })).ok())
+        };
+        let load = || {
+            kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap()
+        };
+        prompt_text(&cx, &sid, "/plan the child cancellation test").await?;
+        cx.send_request(agent(
+            "child-approval",
+            "[router: phase=implementation]\n[kory-code] Your plan is approved. Implement it now."
+                .into(),
+            serde_json::json!({"delegated_approval": {"by": "coordinator"}}),
+        ))
+        .block_task()
+        .await?;
+        assert!(!load().parent_role(), "a relay child is not a coordinator");
+        let active = cx
+            .send_request(agent(
+                "child-work",
+                format!(
+                    "{}DELEGATE_WORK:work-1:WAIT_FILE:{}",
+                    planner_admit_wire_prompt(),
+                    release.display()
+                ),
+                serde_json::json!({}),
+            ))
+            .block_task();
+        wait_for_mock_prompt(&log, &format!("\nWAIT_FILE:{}", release.display())).await;
+        // The coordinator stops its child (relay cancelSpawnedChild).
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            load().client_stop_at.is_none(),
+            "a cancel never holds a non-coordinator run"
+        );
+        std::fs::write(&release, "continue").unwrap();
+        active.await?;
+        cx.send_request(agent(
+            "child-correction",
+            "COORDINATOR-CORRECTION".into(),
+            serde_json::json!({}),
+        ))
+        .block_task()
+        .await?;
+        assert!(!mock_prompts(&log, "COORDINATOR-CORRECTION").is_empty());
+        wait_for_mock_prompt(&log, "[Router-owned child wake]").await;
+        let run = load();
+        assert!(!run.stopped_by_client());
+        assert!(run.client_stop_at.is_none());
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn planner_parent_cancel_stops_only_the_parent_turn() {
     let state = temp_state_file("planner-cancel-idle");

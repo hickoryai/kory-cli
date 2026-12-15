@@ -239,8 +239,8 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                     observe_delivery(&shared, &sid, "context-handoff", None);
                     continue;
                 }
-                // Neither a new turn nor a steer: the human stopped this parent.
-                if run.client_stop_at.is_some() {
+                // Neither a new turn nor a steer: the human stopped this coordinator.
+                if run.stopped_by_client() {
                     observe_delivery(&shared, &sid, "client-stop-hold", None);
                     continue;
                 }
@@ -1144,7 +1144,7 @@ pub fn parked_reason(run: &planner_workflow::PlannerRun) -> Option<String> {
     {
         return None;
     }
-    if run.client_stop_at.is_some() {
+    if run.stopped_by_client() {
         return Some(
             "your Stop. Your next message resumes the parent; until then its wakes and queued \
              agent input wait, while admitted workers continue."
@@ -1388,9 +1388,7 @@ pub(crate) fn parent_role(
 
 /// A Stop can land after the idle loop's read; the claim re-checks it.
 fn deliverable(run: &planner_workflow::PlannerRun) -> bool {
-    run.status == RunStatus::Running
-        && run.approval_waits.is_empty()
-        && run.client_stop_at.is_none()
+    run.status == RunStatus::Running && run.approval_waits.is_empty() && !run.stopped_by_client()
 }
 
 async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
@@ -1561,7 +1559,7 @@ fn claim_queued_input(
     let claimed = planner_workflow::mutate(shared, sid, |run| {
         // Shutdown can begin after the idle loop's read. A queued message
         // survives the drain; it does not authorize resuming the paused run.
-        if run.client_stop_at.is_some() {
+        if run.stopped_by_client() {
             return Err("planner input waits for the human's next message after Stop".into());
         }
         if run.status != RunStatus::Running || !run.approval_waits.is_empty() {
@@ -1881,6 +1879,7 @@ mod steer_tests {
         planner_workflow::enqueue_parent_input(&shared, sid, &agent).unwrap();
         planner_workflow::mutate(&shared, sid, |run| {
             run.phase = crate::config::PlannerPhase::Implementation;
+            run.coordinator = true;
             run.client_stop_at = Some(1);
             // A worker result that lands during the hold.
             run.wakes.insert(
@@ -1900,6 +1899,14 @@ mod steer_tests {
         assert_eq!(held.client_stop_at, Some(1), "the hold survives a restart");
         assert!(!deliverable(&held));
         assert!(parked_reason(&held).unwrap().contains("your Stop"));
+        let mut child = held.clone();
+        child.coordinator = false;
+        assert!(!child.parent_role());
+        assert!(
+            !child.stopped_by_client(),
+            "a saved Stop never holds a child"
+        );
+        assert!(deliverable(&child));
         let input = held.parent_queue[0].clone();
         assert!(claim_queued_input(&shared, sid, &input).is_err());
         deliver(&shared, sid).await.unwrap();

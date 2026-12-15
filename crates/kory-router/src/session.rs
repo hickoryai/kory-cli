@@ -13657,15 +13657,18 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
 fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpError> {
     let router_sid = sid_str(&notif.session_id);
     crate::accounts::cancel_login(&shared, &router_sid);
-    // Stop on a planner parent ends its turn and holds its router-started turns
-    // until the human's next message: a router wake used to start the next turn
-    // seconds later (2026-12-15, 51 actions after Stop). Workers keep running
-    // and their results wait as parked wakes; closing the session stops them.
+    // Cancelling a planner turn stops that turn only; the run, its workers and
+    // their wakes go on, and closing the session is what stops them. Stop on a
+    // coordinator also holds its router-started turns until the human's next
+    // message: a router wake used to start the next turn seconds later
+    // (2026-12-15, 51 actions after Stop). A child is never held: the relay
+    // sends its coordinator's cancel as the same bare session/cancel.
     // The hold is saved before the turn is cancelled, so no wake slips between.
-    let planner = crate::planner_workflow::load(&shared, &router_sid)
-        .map_err(|e| AcpError::internal_error().data(e))?
-        .is_some();
-    let held = if planner {
+    let run = crate::planner_workflow::load(&shared, &router_sid)
+        .map_err(|e| AcpError::internal_error().data(e))?;
+    let planner = run.is_some();
+    let coordinator = run.is_some_and(|run| run.parent_role());
+    let held = if coordinator {
         crate::planner_workflow::mutate(&shared, &router_sid, |run| {
             run.client_stop_at = Some(chrono::Utc::now().timestamp());
             Ok(())
@@ -13679,14 +13682,17 @@ fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpEr
         &crate::state::LogEntry {
             kind: "client_turn_cancel".into(),
             role: "client".into(),
-            summary: match (&held, planner) {
-                (Err(error), _) => format!(
+            summary: match (&held, coordinator, planner) {
+                (Err(error), ..) => format!(
                     "Client cancelled the current turn; the hold on router-started turns was not saved: {error}"
                 ),
-                (Ok(()), true) => "Client cancelled the current turn; router-started turns wait for \
-                                   the human's next message while workers continue"
+                (Ok(()), true, _) => "Client cancelled the current turn; router-started turns wait for \
+                                      the human's next message while workers continue"
                     .into(),
-                (Ok(()), false) => "Client cancelled the current turn and its delegates".into(),
+                (Ok(()), false, true) => {
+                    "Client cancelled the current turn; planner run and workers continue".into()
+                }
+                (Ok(()), false, false) => "Client cancelled the current turn and its delegates".into(),
             },
             ..Default::default()
         },
