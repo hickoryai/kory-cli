@@ -5568,6 +5568,7 @@ async fn a_pending_capacity_wake_follows_the_current_runnable_snapshot() {
         }
         run.capacity.audit = Some(AuditSnapshot {
             at_ms: (last + 61) * 1000,
+            host_defects: None,
             ok: true,
             error: None,
             defects: Vec::new(),
@@ -6380,6 +6381,7 @@ async fn a_waiting_build_rearms_repeat_suspension_only_without_its_terminal_resu
     ] {
         planner_workflow::mutate(shared, SID, |run| {
             run.capacity.audit = Some(kory_router::planner_guard::AuditSnapshot {
+                host_defects: None,
                 at_ms: now * 1000,
                 ok: true,
                 error: None,
@@ -8521,6 +8523,7 @@ async fn a_fresh_exact_ci_observation_parks_a_wait_without_spawning_a_retry() {
             },
         );
         run.capacity.audit = Some(kory_router::planner_guard::AuditSnapshot {
+            host_defects: None,
             at_ms: now * 1000,
             ok: true,
             error: None,
@@ -10824,11 +10827,17 @@ async fn starting_a_correction_supersedes_queued_and_late_dispatch_advice() {
         Ok(())
     })
     .unwrap();
-    planner_workflow::begin_work(&f.shared, SID, "alpha")
+    let (worker, ..) = planner_workflow::begin_work(&f.shared, SID, "alpha")
         .await
         .unwrap();
     let check = || {
-        let findings = audit_findings(&read());
+        let current = read();
+        let findings = audit_findings(&current);
+        let receipt = current.capacity.correction_started.unwrap();
+        assert_eq!(receipt.work_id, worker.work_id);
+        assert_eq!(receipt.attempt_id, worker.attempt_id);
+        let original = current.capacity.audit.unwrap().host_defects.unwrap();
+        assert_eq!(original[0].unstarted_correction.as_deref(), Some("alpha"));
         assert!(!findings.iter().any(|line| line.contains("resume alpha")));
         assert!(findings.iter().any(|line| line.contains("resume beta")));
         for prefix in ["audit:", "gate:"] {
@@ -11112,6 +11121,7 @@ async fn large_audit_bootstrap_is_bounded_and_findings_remain_losslessly_readabl
     planner_workflow::mutate(&f.shared, SID, |run| {
         run.capacity.audit = Some(AuditSnapshot {
             at_ms: (ended + 1) * 1000,
+            host_defects: None,
             ok: true,
             error: None,
             defects: defects.clone(),

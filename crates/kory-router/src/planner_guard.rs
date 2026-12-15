@@ -100,6 +100,10 @@ pub struct AuditSnapshot {
     pub error: Option<String>,
     #[serde(default)]
     pub defects: Vec<Defect>,
+    /// Keep the host's ordered answer available for receipt checks when the
+    /// actionable list has advanced since that answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_defects: Option<Vec<Defect>>,
     #[serde(default)]
     pub observed: BTreeSet<String>,
     #[serde(default)]
@@ -540,6 +544,7 @@ pub async fn audit_tick(shared: &Arc<Shared>, sid: &str, now: i64) {
             ok: true,
             error: None,
             defects: reply.defects,
+            host_defects: None,
             observed: reply.observations.keys().cloned().collect(),
             completed_guides: reply.completed_guides,
         },
@@ -548,13 +553,18 @@ pub async fn audit_tick(shared: &Arc<Shared>, sid: &str, now: i64) {
             ok: false,
             error: Some(error),
             defects: Vec::new(),
+            host_defects: None,
             observed: BTreeSet::new(),
             completed_guides: None,
         },
     };
     if let Err(error) = planner_workflow::mutate(shared, sid, |current| {
         let mut accepted = snapshot.clone();
-        retain_unstarted(&mut accepted, &current.works);
+        retain_unstarted(
+            &mut accepted,
+            &current.works,
+            &mut current.capacity.correction_started,
+        );
         accepted
             .observed
             .retain(|id| current_ci_target(&run, current, id));
@@ -753,15 +763,46 @@ pub struct CorrectionPreview {
     gate_tail: String,
 }
 
-fn retain_unstarted(audit: &mut AuditSnapshot, works: &BTreeMap<String, planner_workflow::Work>) {
-    audit.defects.retain(|d| {
-        d.unstarted_correction.as_ref().is_none_or(|id| {
-            works.get(id).is_none_or(|work| {
-                work.status == WorkStatus::Corrections
-                    && work.attempt.as_ref().is_none_or(|a| a.ended)
-            })
-        })
-    });
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorrectionStarted {
+    pub work_id: String,
+    pub attempt_id: String,
+    pub at_ms: i64,
+}
+
+fn retain_unstarted(
+    audit: &mut AuditSnapshot,
+    works: &BTreeMap<String, planner_workflow::Work>,
+    started: &mut Option<CorrectionStarted>,
+) {
+    let mut expired = BTreeSet::new();
+    for id in audit
+        .defects
+        .iter()
+        .filter_map(|d| d.unstarted_correction.as_ref())
+    {
+        let Some(work) = works.get(id) else { continue };
+        if let Some(attempt) = work.attempt.as_ref().filter(|a| !a.ended) {
+            *started = Some(CorrectionStarted {
+                work_id: id.clone(),
+                attempt_id: attempt.id.clone(),
+                at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+        } else if work.status == WorkStatus::Corrections {
+            continue;
+        }
+        expired.insert(id.clone());
+    }
+    if !expired.is_empty() {
+        audit
+            .host_defects
+            .get_or_insert_with(|| audit.defects.clone());
+        audit.defects.retain(|d| {
+            d.unstarted_correction
+                .as_ref()
+                .is_none_or(|id| !expired.contains(id))
+        });
+    }
 }
 
 fn correction_targets(run: &PlannerRun) -> BTreeSet<String> {
@@ -777,7 +818,7 @@ fn correction_targets(run: &PlannerRun) -> BTreeSet<String> {
 // that commits an attempt, preserving a claimed delivery until its owner releases it.
 pub(crate) fn reconcile_corrections(run: &mut PlannerRun) {
     if let Some(audit) = &mut run.capacity.audit {
-        retain_unstarted(audit, &run.works);
+        retain_unstarted(audit, &run.works, &mut run.capacity.correction_started);
     }
     let targets = correction_targets(run);
     let mut replacements = [None, None];

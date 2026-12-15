@@ -119,6 +119,9 @@ pub struct CapacityState {
     /// The audit host's last answer (`routers.planner.audit`).
     #[serde(default)]
     pub audit: Option<crate::planner_guard::AuditSnapshot>,
+    /// Most recent dispatch request withdrawn for a live attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_started: Option<crate::planner_guard::CorrectionStarted>,
     #[serde(default)]
     pub last_audit_wake_at: i64,
     /// Audit findings already delivered in full to the current parent context.
