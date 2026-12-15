@@ -14928,6 +14928,37 @@ async fn model_at_capacity_reply_cordons_and_moves_pick_to_nearest_quality() {
     .await;
 }
 
+/// A `router.candidate` pin at capacity never moves to the nearest-quality
+/// model, the way a prompt-directive pick does.
+#[tokio::test]
+async fn model_at_capacity_keeps_a_config_pin_on_its_model() {
+    let yaml = capacity_failover_yaml("capacity-config-pin", "{ pause: false, max_wait_secs: 0 }");
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("a/m1"),
+        ))
+        .block_task()
+        .await?;
+        let result = tokio::time::timeout(Duration::from_secs(60), prompt_text(&cx, &sid, "start"))
+            .await
+            .expect("the turn ended");
+        let text = agent_text(&observed, &sid);
+        assert!(
+            !text.contains("echo:m3:") && !text.contains("echo:m2:"),
+            "another model answered the pin: {text}"
+        );
+        if let Err(err) = result {
+            assert!(format!("{err}").contains("a/m1"), "pin named: {err}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn model_at_capacity_reply_passes_through_when_disabled() {
     let yaml = capacity_failover_yaml("capacity-off", "{ on_model_capacity: false }");

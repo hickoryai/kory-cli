@@ -9200,9 +9200,11 @@ fn seat_unavailable(shared: &Arc<Shared>, candidate: &CandidateId) -> Option<Str
 /// automatic routing. Ties prefer the stronger model, then config order. With
 /// no eligible substitute the pick stays and failover ranks normally.
 fn adopt_capacity_substitute(shared: &Arc<Shared>, router_sid: &str, failed: &CandidateId) {
+    // A `router.candidate` pin names its model exactly; it never moves to a
+    // nearby one.
     let Some((class, excluded, coordinator)) = shared
         .with_session(router_sid, |s| {
-            human_pick(s, failed).then(|| {
+            (human_pick(s, failed) && !s.config_pin).then(|| {
                 let mut excluded = s.excluded.clone();
                 excluded.push(failed.to_string());
                 (
