@@ -1409,6 +1409,9 @@ fn finish_router_wake(
     audit: Option<&AuditSnapshot>,
     now: i64,
 ) {
+    // Delivery has ended even when the duty remains actionable.
+    wake.claim_pid = 0;
+    wake.claim_started_at_ms = 0;
     if (id.starts_with(ACTIONABLE_GATE) || id.starts_with("audit:"))
         && audit.is_some_and(|a| !a.ok || a.actionable())
     {
@@ -1547,8 +1550,9 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
                 && wake.claim_pid == pid
                 && wake.claim_started_at_ms == started
             {
-                wake.claim_pid = 0;
                 if preempted {
+                    wake.claim_pid = 0;
+                    wake.claim_started_at_ms = 0;
                     wake.retry_after = 0;
                     continue;
                 }
@@ -2356,7 +2360,10 @@ mod steer_tests {
             let mut reminder = wake("capacity");
             reminder.deliveries = 8;
             reminder.retry_after = 3700;
+            reminder.claim_pid = std::process::id();
+            reminder.claim_started_at_ms = planner_workflow::process_identity().1;
             finish_router_wake(id, &mut reminder, Some(&audit), 100);
+            assert_eq!((reminder.claim_pid, reminder.claim_started_at_ms), (0, 0));
             assert!(!reminder.acknowledged);
             assert!(!due(&reminder, id, 129));
             assert!(due(&reminder, id, 130));
