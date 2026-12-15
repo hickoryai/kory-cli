@@ -16495,8 +16495,59 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         let after = run.works["work-1"].attempt.as_ref().unwrap();
         let before = attempt.as_ref().unwrap();
         assert_eq!((&after.id, after.ended), (&before.id, before.ended));
+        assert!(
+            run.client_stop_at.is_some(),
+            "Stop holds the parent's router-started turns"
+        );
         std::fs::write(&release, "continue").unwrap();
         active.await?;
+        // The worker's result arrives during the hold and waits for the parent.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap()
+                .works["work-1"]
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.ended)
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the worker finishes while the parent is held");
+        let parent_prompts = || {
+            let events = read_log(&log);
+            let parent = events
+                .iter()
+                .find(|e| {
+                    e["event"] == "prompt"
+                        && e["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("the cancellation test"))
+                })
+                .map(|e| e["sessionId"].clone())
+                .unwrap();
+            events
+                .iter()
+                .filter(|e| e["event"] == "prompt" && e["sessionId"] == parent)
+                .count()
+        };
+        let prompts = parent_prompts();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            mock_prompts(&log, "[Router-owned child wake]").is_empty(),
+            "no router wake reaches a stopped parent"
+        );
+        assert_eq!(parent_prompts(), prompts, "no router-started parent turn");
+        let held = kory_router::planner_workflow::load(&shared, &sid)
+            .unwrap()
+            .unwrap();
+        assert!(held.client_stop_at.is_some());
+        assert!(
+            !held.wakes.is_empty(),
+            "the worker result stays parked for the parent"
+        );
         // A run an older router paused, with a stale permission wait, resumes
         // on the person's next message, even a plain question.
         kory_router::planner_workflow::mutate(&shared, &sid, |run| {
@@ -16506,6 +16557,15 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         })
         .unwrap();
         prompt_text(&cx, &sid, "what is the worker doing?").await?;
+        // The human's message releases the hold and the parked worker result.
+        wait_for_mock_prompt(&log, "[Router-owned child wake]").await;
+        assert!(
+            kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap()
+                .client_stop_at
+                .is_none()
+        );
         // Under load a router wake turn can hold the parent when the message arrives; the
         // message is then queued and the run resumes when it is delivered, after prompt_text
         // returns. Wait for that delivery (bounded) instead of reading the status at once.
