@@ -7518,6 +7518,139 @@ async fn a_production_merge_supersedes_the_round_it_carries_only_with_verified_a
     .unwrap();
 }
 
+#[tokio::test]
+async fn release_reselects_only_the_identical_staging_tree_before_candidate_proof() {
+    use kory_router::planner_release::{Checkpoint, Stage, record_in_checkout};
+    let f = fixture(|_| {});
+    let work = finished_work(&f.shared).await;
+    let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let tree = git(&f.repo, &["rev-parse", &format!("{work}^{{tree}}")]);
+    let candidate = git(
+        &f.repo,
+        &["commit-tree", &tree, "-p", &work, "-m", "selected"],
+    );
+    let pushed = git(
+        &f.repo,
+        &["commit-tree", &tree, "-p", &work, "-m", "reordered"],
+    );
+    let orphan = git(
+        &f.repo,
+        &["commit-tree", &tree, "-m", "without reviewed source"],
+    );
+    let selected = Checkpoint {
+        stage: Stage::Selected,
+        revision: candidate.clone(),
+        works: BTreeMap::from([("work-1".into(), work)]),
+        replaces: None,
+        evidence: BTreeMap::from([("selection".into(), "round.md".into())]),
+    };
+    record_in_checkout(&mut run, "round", &selected, &f.repo)
+        .await
+        .unwrap();
+    let original = run.releases["round"].clone();
+    let push = |sha: &str| {
+        git(
+            &f.repo,
+            &["push", "origin", &format!("+{sha}:refs/heads/staging")],
+        );
+    };
+    let corrected = Checkpoint {
+        revision: pushed.clone(),
+        ..selected.clone()
+    };
+    push(&orphan);
+    for revision in [orphan, pushed.clone()] {
+        let invalid = Checkpoint {
+            revision,
+            ..selected.clone()
+        };
+        assert!(
+            record_in_checkout(&mut run, "round", &invalid, &f.repo)
+                .await
+                .is_err()
+        );
+    }
+    std::fs::write(f.repo.join("other"), "unreviewed").unwrap();
+    git(&f.repo, &["add", "other"]);
+    let changed_tree = git(&f.repo, &["write-tree"]);
+    let changed = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            &changed_tree,
+            "-p",
+            &candidate,
+            "-m",
+            "changed",
+        ],
+    );
+    push(&changed);
+    let invalid = Checkpoint {
+        revision: changed,
+        ..selected.clone()
+    };
+    assert!(
+        record_in_checkout(&mut run, "round", &invalid, &f.repo)
+            .await
+            .is_err()
+    );
+    push(&pushed);
+    for invalid in [
+        Checkpoint {
+            works: BTreeMap::from([("other".into(), pushed.clone())]),
+            ..corrected.clone()
+        },
+        Checkpoint {
+            replaces: Some("other".into()),
+            ..corrected.clone()
+        },
+        Checkpoint {
+            evidence: BTreeMap::from([("selection".into(), "other.md".into())]),
+            ..corrected.clone()
+        },
+    ] {
+        assert!(
+            record_in_checkout(&mut run, "round", &invalid, &f.repo)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(run.releases["round"], original);
+    let mut passed = Checkpoint {
+        stage: Stage::CandidatePassed,
+        revision: candidate,
+        works: BTreeMap::new(),
+        replaces: None,
+        evidence: BTreeMap::from([("candidate-build".into(), "build.md".into())]),
+    };
+    let mut advanced = run.clone();
+    record_in_checkout(&mut advanced, "round", &passed, &f.repo)
+        .await
+        .unwrap();
+    assert!(
+        record_in_checkout(&mut advanced, "round", &corrected, &f.repo)
+            .await
+            .is_err()
+    );
+    record_in_checkout(&mut run, "round", &corrected, &f.repo)
+        .await
+        .unwrap();
+    record_in_checkout(&mut run, "round", &corrected, &f.repo)
+        .await
+        .unwrap();
+    assert_eq!(run.releases["round"].candidate, pushed);
+    assert_eq!(run.releases["round"].checkpoints, [selected, corrected]);
+    assert!(
+        record_in_checkout(&mut run, "round", &passed, &f.repo)
+            .await
+            .is_err()
+    );
+    passed.revision = pushed;
+    record_in_checkout(&mut run, "round", &passed, &f.repo)
+        .await
+        .unwrap();
+}
+
 // Historical finished heads already on staging must not crowd out new source.
 #[tokio::test]
 async fn release_batching_excludes_only_verified_staging_ancestors() {

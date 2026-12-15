@@ -2960,7 +2960,10 @@ async fn operate_once(
                 .ok_or("unknown planner session")?;
             let (attestation, batch_target) = if checkpoint.stage
                 == crate::planner_release::Stage::Selected
-                && !run.releases.contains_key(&release_id)
+                && run
+                    .releases
+                    .get(&release_id)
+                    .is_none_or(|release| release.corrects_selection(&checkpoint))
             {
                 // Construct the authority request from durable state, not caller
                 // fields. The host must fail closed on an active unbound hold.
