@@ -16703,6 +16703,86 @@ async fn agent_origin_plan_checkpoint_child_starts_on_the_planning_pool() {
     .await;
 }
 
+/// The relay sends a coordinator's cancel of its own child as the same bare
+/// session/cancel a person's Stop sends, and the coordinator's correction is
+/// agent-origin. Only a coordinator is held, so the child's correction and its
+/// worker result both still reach it.
+#[tokio::test]
+async fn an_agent_cancel_of_a_child_leaves_its_wakes_delivering() {
+    let state = temp_state_file("planner-child-cancel");
+    let log = temp_log("planner-child-cancel");
+    let repo = planner_wire_repository();
+    let release = repo.path().join("release-worker");
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    run_test_shared(planner_wire_yaml(&state, &log), async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(repo.path().join("repo")))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        let agent = |id: &str, text: String, router: serde_json::Value| {
+            let mut router = router;
+            router["input_id"] = serde_json::json!(id);
+            router["agent_origin"] = serde_json::json!(true);
+            PromptRequest::new(sid.clone(), vec![ContentBlock::from(text)])
+                .meta(serde_json::from_value(serde_json::json!({ "router_acp": router })).ok())
+        };
+        let load = || {
+            kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap()
+        };
+        prompt_text(&cx, &sid, "/plan the child cancellation test").await?;
+        cx.send_request(agent(
+            "child-approval",
+            "[router: phase=implementation]\n[kory-code] Your plan is approved. Implement it now."
+                .into(),
+            serde_json::json!({"delegated_approval": {"by": "coordinator"}}),
+        ))
+        .block_task()
+        .await?;
+        assert!(!load().parent_role(), "a relay child is not a coordinator");
+        let active = cx
+            .send_request(agent(
+                "child-work",
+                format!(
+                    "{}DELEGATE_WORK:work-1:WAIT_FILE:{}",
+                    planner_admit_wire_prompt(),
+                    release.display()
+                ),
+                serde_json::json!({}),
+            ))
+            .block_task();
+        wait_for_mock_prompt(&log, &format!("\nWAIT_FILE:{}", release.display())).await;
+        // The coordinator stops its child (relay cancelSpawnedChild).
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            load().client_stop_at.is_none(),
+            "a cancel never holds a non-coordinator run"
+        );
+        std::fs::write(&release, "continue").unwrap();
+        active.await?;
+        cx.send_request(agent(
+            "child-correction",
+            "COORDINATOR-CORRECTION".into(),
+            serde_json::json!({}),
+        ))
+        .block_task()
+        .await?;
+        assert!(!mock_prompts(&log, "COORDINATOR-CORRECTION").is_empty());
+        wait_for_mock_prompt(&log, "[Router-owned child wake]").await;
+        let run = load();
+        assert!(!run.stopped_by_client());
+        assert!(run.client_stop_at.is_none());
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn planner_parent_cancel_stops_only_the_parent_turn() {
     let state = temp_state_file("planner-cancel-idle");
@@ -16758,8 +16838,59 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         let after = run.works["work-1"].attempt.as_ref().unwrap();
         let before = attempt.as_ref().unwrap();
         assert_eq!((&after.id, after.ended), (&before.id, before.ended));
+        assert!(
+            run.client_stop_at.is_some(),
+            "Stop holds the parent's router-started turns"
+        );
         std::fs::write(&release, "continue").unwrap();
         active.await?;
+        // The worker's result arrives during the hold and waits for the parent.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap()
+                .works["work-1"]
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.ended)
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the worker finishes while the parent is held");
+        let parent_prompts = || {
+            let events = read_log(&log);
+            let parent = events
+                .iter()
+                .find(|e| {
+                    e["event"] == "prompt"
+                        && e["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("the cancellation test"))
+                })
+                .map(|e| e["sessionId"].clone())
+                .unwrap();
+            events
+                .iter()
+                .filter(|e| e["event"] == "prompt" && e["sessionId"] == parent)
+                .count()
+        };
+        let prompts = parent_prompts();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            mock_prompts(&log, "[Router-owned child wake]").is_empty(),
+            "no router wake reaches a stopped parent"
+        );
+        assert_eq!(parent_prompts(), prompts, "no router-started parent turn");
+        let held = kory_router::planner_workflow::load(&shared, &sid)
+            .unwrap()
+            .unwrap();
+        assert!(held.client_stop_at.is_some());
+        assert!(
+            !held.wakes.is_empty(),
+            "the worker result stays parked for the parent"
+        );
         // A run an older router paused, with a stale permission wait, resumes
         // on the person's next message, even a plain question.
         kory_router::planner_workflow::mutate(&shared, &sid, |run| {
@@ -16769,6 +16900,15 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         })
         .unwrap();
         prompt_text(&cx, &sid, "what is the worker doing?").await?;
+        // The human's message releases the hold and the parked worker result.
+        wait_for_mock_prompt(&log, "[Router-owned child wake]").await;
+        assert!(
+            kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap()
+                .client_stop_at
+                .is_none()
+        );
         // Under load a router wake turn can hold the parent when the message arrives; the
         // message is then queued and the run resumes when it is delivered, after prompt_text
         // returns. Wait for that delivery (bounded) instead of reading the status at once.

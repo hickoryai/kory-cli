@@ -494,7 +494,8 @@ held by the source say why they are refused, and `status` exposes
 capacity census as `{"status":"running","live":2,"admissible":7}`. An unknown
 capacity-host answer gives `admissible:null`. Kory uses it after a turn cancellation
 and before exit: cancelling a parent turn leaves the run's admission and recovery
-loops active. Shutdown drains; exit disconnects and cuts workers off.
+loops active, but holds a coordinator's router-started turns until the human's next
+message; worker results wait as parked wakes. A child run is never held. Shutdown drains; exit disconnects and cuts workers off.
 The same distinction holds inside every delegate wait, opening, follow-up and
 failover: interrupting a parent turn preserves its durable planner workers.
 Ordinary delegates still stop with their parent turn. Explicit child stop,
