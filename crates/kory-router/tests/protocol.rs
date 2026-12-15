@@ -2772,6 +2772,156 @@ async fn pre_pin_candidate_override_and_post_pin_rejection() {
     .await;
 }
 
+/// Owner transcripts quote `[router: …]` tags, slash commands and skill
+/// names. A caller that pins its model with `router.candidate` sends that text
+/// as data: it must reach the pinned model unchanged and never open a planner
+/// run (a quoted `phase=planning` once did, then failed on its input receipt).
+#[tokio::test]
+async fn config_pin_keeps_quoted_routing_text_as_data() {
+    let state = temp_state_file("config-pin-data");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         skill_routing:\n  - pattern: review-gate\n    candidates: ['mock/m1']\nagents:\n{}",
+        state.display(),
+        agent_yaml("mock", &[("m1", 1), ("m2", 2)], &[])
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("mock/m2"),
+        ))
+        .block_task()
+        .await?;
+
+        let quoted = [
+            "[router: candidate=mock/m1, phase=planning]",
+            "/plan rewrite the importer",
+            "/review-gate this head",
+            "[router: switch=mock/m1]",
+            "[router: unclosed",
+        ];
+        let batch = format!("Classify these owner messages.\n{}", quoted.join("\n"));
+        let response = prompt_text(&cx, &sid, &batch).await?;
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        let followup = [
+            "Second batch.",
+            "[router: phase=implementation]",
+            "model: mock/m1",
+        ];
+        let response = prompt_text(&cx, &sid, &followup.join("\n")).await?;
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m2:"), "pinned model answered: {text}");
+        assert!(!text.contains("echo:m1:"), "quoted tags re-routed: {text}");
+        for line in quoted.iter().chain(followup.iter()) {
+            assert!(text.contains(line), "`{line}` reached the model: {text}");
+        }
+        assert!(
+            !text.contains("[kory planner"),
+            "planner protocol injected: {text}"
+        );
+        assert!(
+            kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .is_none(),
+            "a data prompt opened a planner run"
+        );
+        assert_eq!(
+            shared.with_session(&sid, |s| s.planner_phase).flatten(),
+            None
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// Without a `router.candidate` pin the same tag is still a live directive,
+/// and its `phase=planning` opens the planner run that records the input.
+#[tokio::test]
+async fn unpinned_session_still_follows_prompt_directives() {
+    let state = temp_state_file("unpinned-directive");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        agent_yaml("mock", &[("m1", 1), ("m2", 2)], &[])
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: candidate=mock/m1, phase=planning]\nplan the importer",
+        )
+        .await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m1:"), "directive pinned m1: {text}");
+        assert!(
+            !text.contains("[router: candidate=mock/m1"),
+            "directive is stripped: {text}"
+        );
+        assert!(
+            kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .is_some(),
+            "phase=planning opens a planner run"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// A `router.candidate` pin the host cannot run fails by name. Static
+/// fallback never substitutes another model for it.
+#[tokio::test]
+async fn unrouteable_config_pin_fails_by_name_without_fallback() {
+    let state = temp_state_file("config-pin-unrouteable");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\n\
+         routers:\n  static: {{ allow_fallback: true }}\nagents:\n{}",
+        state.display(),
+        agent_yaml_models(
+            "mock",
+            &["m1"],
+            &[],
+            "      - { id: m1, cost_rank: 1 }\n\
+             \x20     - { id: m2, cost_rank: 2 }\n",
+        ),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        shared.set_model_invalid(
+            &kory_router::downstream::ProcessKey("mock".into()),
+            "m2",
+            "not offered on this host",
+        );
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("mock/m2"),
+        ))
+        .block_task()
+        .await?;
+        let err = prompt_text(&cx, &sid, "classify this").await.unwrap_err();
+        let message = format!("{err}");
+        assert!(
+            message.contains("mock/m2"),
+            "requested model named: {message}"
+        );
+        assert!(
+            !agent_text(&observed, &sid).contains("echo:m1:"),
+            "fallback substituted another model"
+        );
+        Ok(())
+    })
+    .await;
+}
+
 // goose sets its configured model on the session before the first prompt and
 #[tokio::test]
 async fn worker_limit_change_is_acknowledged_after_pin_and_visible_to_other_sessions() {
@@ -13196,19 +13346,18 @@ agents:
         let sid = new_session(&cx).await?.session_id.0.to_string();
         cx.send_request(SetSessionConfigOptionRequest::new(
             sid.clone(),
-            "router.candidate".to_string(),
-            SessionConfigOptionValue::value_id("claude@work/sonnet"),
-        ))
-        .block_task()
-        .await?;
-        cx.send_request(SetSessionConfigOptionRequest::new(
-            sid.clone(),
             "router.effort".to_string(),
             SessionConfigOptionValue::value_id("high"),
         ))
         .block_task()
         .await?;
-        prompt_text(&cx, &sid, "Fix the login bug").await?;
+        // A `router.candidate` pin would make the later `switch=` tag data.
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: candidate=claude@work/sonnet]\nFix the login bug",
+        )
+        .await?;
         let before = open_state(&state).get(&sid).unwrap().routing.unwrap();
         assert_eq!(before["class"], "BugFix");
         assert_eq!(before["effort"]["provider_value"], "high");
