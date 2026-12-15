@@ -2875,68 +2875,89 @@ async fn unpinned_session_still_follows_prompt_directives() {
     .await;
 }
 
-/// A failing `router.candidate` seat moves only to a seat of the same model.
-/// With none left (and pausing off, which would otherwise wait for the pin)
-/// the turn fails by name; the configured static candidate never answers in
-/// its place.
+/// A `router.candidate` pin on a seat that always fails, beside a healthy
+/// configured static candidate that must never answer in its place.
+fn failing_config_pin_yaml(sibling: bool) -> String {
+    let state = temp_state_file("config-pin-failover");
+    let backup = if sibling {
+        agent_yaml("claude@backup", &[("sonnet", 2)], &[])
+    } else {
+        String::new()
+    };
+    format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\ncordon: {{ enabled: false }}\n\
+         failover: {{ pause: false, max_wait_secs: 0 }}\n\
+         router: static\nrouters:\n  static: {{ candidate: 'codex/gpt-5.6', allow_fallback: true }}\n\
+         agents:\n{}{}{}",
+        state.display(),
+        agent_yaml(
+            "claude@home",
+            &[("sonnet", 2)],
+            &[("MOCK_FAIL_PROMPT_MSG", "rate limit")]
+        ),
+        backup,
+        agent_yaml("codex", &[("gpt-5.6", 2)], &[]),
+    )
+}
+
+async fn prompt_failing_config_pin(
+    cx: &ConnectionTo<AgentPeer>,
+) -> Result<(String, Result<PromptResponse, AcpError>), AcpError> {
+    init(cx).await?;
+    let sid = new_session(cx).await?.session_id.0.to_string();
+    cx.send_request(SetSessionConfigOptionRequest::new(
+        sid.clone(),
+        "router.candidate".to_string(),
+        SessionConfigOptionValue::value_id("claude@home/sonnet"),
+    ))
+    .block_task()
+    .await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        prompt_text(cx, &sid, "classify this"),
+    )
+    .await
+    .expect("the turn ended");
+    Ok((sid, result))
+}
+
+/// A failing `router.candidate` seat moves to another account serving the
+/// same model.
 #[tokio::test]
-async fn failed_config_pin_keeps_its_model_or_fails_by_name() {
-    for sibling in [true, false] {
-        let state = temp_state_file("config-pin-failover");
-        let backup = if sibling {
-            agent_yaml("claude@backup", &[("sonnet", 2)], &[])
-        } else {
-            String::new()
-        };
-        let yaml = format!(
-            "state_file: {}\ndelegation: {{ enabled: false }}\ncordon: {{ enabled: false }}\n\
-             failover: {{ pause: false }}\n\
-             router: static\nrouters:\n  static: {{ candidate: 'codex/gpt-5.6', allow_fallback: true }}\n\
-             agents:\n{}{}{}",
-            state.display(),
-            agent_yaml(
-                "claude@home",
-                &[("sonnet", 2)],
-                &[("MOCK_FAIL_PROMPT_MSG", "rate limit")]
-            ),
-            backup,
-            agent_yaml("codex", &[("gpt-5.6", 2)], &[]),
+async fn failed_config_pin_moves_to_a_same_model_seat() {
+    run_test(failing_config_pin_yaml(true), async |cx, observed| {
+        let (sid, result) = prompt_failing_config_pin(&cx).await?;
+        let text = agent_text(&observed, &sid);
+        assert!(
+            !text.contains("echo:gpt-5.6:"),
+            "static candidate replaced the pin: {text}"
         );
-        run_test(yaml, async |cx, observed| {
-            init(&cx).await?;
-            let sid = new_session(&cx).await?.session_id.0.to_string();
-            cx.send_request(SetSessionConfigOptionRequest::new(
-                sid.clone(),
-                "router.candidate".to_string(),
-                SessionConfigOptionValue::value_id("claude@home/sonnet"),
-            ))
-            .block_task()
-            .await?;
-            let result = tokio::time::timeout(
-                Duration::from_secs(60),
-                prompt_text(&cx, &sid, "classify this"),
-            )
-            .await
-            .expect("the turn ended");
-            let text = agent_text(&observed, &sid);
-            assert!(
-                !text.contains("echo:gpt-5.6:"),
-                "static candidate replaced the pin: {text}"
-            );
-            if sibling {
-                result?;
-                assert!(text.contains("echo:sonnet:"), "sibling seat ran it: {text}");
-            } else {
-                let message = format!("{}", result.unwrap_err());
-                assert!(
-                    message.contains("claude@home/sonnet"),
-                    "pin named: {message}"
-                );
-            }
-            Ok(())
-        })
-        .await;
-    }
+        result?;
+        assert!(text.contains("echo:sonnet:"), "sibling seat ran it: {text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// With no other seat for the pinned model the turn fails by name; the
+/// configured static candidate never answers in its place.
+#[tokio::test]
+async fn failed_config_pin_without_a_same_model_seat_fails_by_name() {
+    run_test(failing_config_pin_yaml(false), async |cx, observed| {
+        let (sid, result) = prompt_failing_config_pin(&cx).await?;
+        let text = agent_text(&observed, &sid);
+        assert!(
+            !text.contains("echo:gpt-5.6:"),
+            "static candidate replaced the pin: {text}"
+        );
+        let message = format!("{}", result.unwrap_err());
+        assert!(
+            message.contains("claude@home/sonnet"),
+            "pin named: {message}"
+        );
+        Ok(())
+    })
+    .await;
 }
 
 /// A `router.candidate` pin the host cannot run fails by name. Static
@@ -2946,7 +2967,7 @@ async fn unrouteable_config_pin_fails_by_name_without_fallback() {
     let state = temp_state_file("config-pin-unrouteable");
     let yaml = format!(
         "state_file: {}\ndelegation: {{ enabled: false }}\nrouter: static\n\
-         routers:\n  static: {{ allow_fallback: true }}\nagents:\n{}",
+         routers:\n  static: {{ candidate: 'mock/m1', allow_fallback: true }}\nagents:\n{}",
         state.display(),
         agent_yaml_models(
             "mock",
