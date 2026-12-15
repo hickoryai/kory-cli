@@ -10803,14 +10803,27 @@ async fn starting_a_correction_supersedes_queued_and_late_dispatch_advice() {
     let read = || planner_workflow::load(&f.shared, SID).unwrap().unwrap();
     let sampled = read();
     audit_wake(&f.shared, SID, &sampled, start + 120, start);
+    kory_router::planner_guard::parent_turn_ended(&f.shared, SID, start);
     gate_tick(&f.shared, SID, &sampled, start + 120);
     for prefix in ["audit:", "gate:"] {
         assert!(
             wakes_with(&f.shared, prefix)
                 .iter()
-                .any(|(_, w)| w.reason.contains("resume alpha"))
+                .any(|(_, w)| w.reason.contains("resume alpha")),
+            "missing initial {prefix} dispatch request"
         );
     }
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        // An abandoned claim from an earlier owner cannot protect stale text.
+        for (id, wake) in &mut run.wakes {
+            if id.starts_with("audit:") {
+                wake.claim_pid = std::process::id();
+                wake.claim_started_at_ms = 1;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
     planner_workflow::begin_work(&f.shared, SID, "alpha")
         .await
         .unwrap();

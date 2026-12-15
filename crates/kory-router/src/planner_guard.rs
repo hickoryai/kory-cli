@@ -782,12 +782,10 @@ pub(crate) fn reconcile_corrections(run: &mut PlannerRun) {
     let targets = correction_targets(run);
     let mut replacements = [None, None];
     for (id, wake) in &mut run.wakes {
-        let Some(preview) = &mut wake.correction_preview else {
-            continue;
-        };
-        if wake.claim_pid != 0 {
+        if wake.correction_preview.is_none() || crate::planner_wake::claimed(wake, id) {
             continue;
         }
+        let preview = wake.correction_preview.as_mut().unwrap();
         if wake.acknowledged {
             wake.correction_preview = None;
             continue;

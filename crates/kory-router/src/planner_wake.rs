@@ -777,7 +777,7 @@ pub(crate) fn pending_steer(
     pending_steer_at_boundary(queue, wakes, steered, works, None)
 }
 
-fn claimed(wake: &planner_workflow::Wake, id: &str) -> bool {
+pub(crate) fn claimed(wake: &planner_workflow::Wake, id: &str) -> bool {
     wake.claim_pid != 0
         && planner_workflow::owner_alive(&planner_workflow::Attempt {
             id: id.to_string(),
