@@ -517,6 +517,7 @@ pub struct RouterDelegate {
     pub agent: Option<String>,
     pub model: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
+    pub turn_started_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub has_response: bool,
