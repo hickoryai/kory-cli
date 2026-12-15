@@ -5631,6 +5631,7 @@ fn plan_route(
     let config_pin = shared
         .with_session(router_sid, |s| s.config_pin)
         .unwrap_or(false);
+    let config_pinned = override_.clone().filter(|_| config_pin);
     // A failover must not keep re-selecting the failed candidate even when
     // it was explicitly pinned via router.candidate.
     let override_ = override_.filter(|o| !exclude.contains(o));
@@ -5670,10 +5671,31 @@ fn plan_route(
         (None, Some(pick))
             if exclude.contains(&pick) || seat_unavailable(shared, &pick).is_some() =>
         {
-            carry_human_pick(shared, router_sid, &pick, profile.class, &required, exclude)
+            carry_human_pick(
+                shared,
+                router_sid,
+                &pick,
+                profile.class,
+                &required,
+                exclude,
+                config_pin,
+            )
         }
         (override_, _) => override_,
     };
+    // `router.candidate` is an exact model request: only a seat of the same
+    // model may run it, never the static candidate or the strategy's pick.
+    if let Some(pin) = &config_pinned
+        && override_.is_none()
+    {
+        let why = seat_unavailable(shared, pin)
+            .unwrap_or_else(|| "it failed on this account".to_string());
+        return Err(AcpError::invalid_params().data(format!(
+            "router.candidate `{pin}` cannot run ({why}) and no other account serves {}; \
+             pick another model or set router.candidate to auto",
+            pin.model
+        )));
+    }
     // With Model=Auto, an explicit effort is a routing requirement rather
     // than a post-selection preference. A concrete candidate remains allowed
     // to normalize to its nearest provider-supported level.
@@ -9091,6 +9113,7 @@ fn carry_human_pick(
     class: TaskClass,
     required: &RequiredCaps,
     exclude: &[CandidateId],
+    exact: bool,
 ) -> Option<CandidateId> {
     let mut excluded = shared
         .with_session(router_sid, |s| s.excluded.clone())
@@ -9133,6 +9156,7 @@ fn carry_human_pick(
                 format!("kory · keeping your pick: {pick} cannot run ({why}); {seat} runs it"),
             );
         }
+        None if exact => {}
         None => {
             if recovers {
                 shared.with_session(router_sid, |s| {
