@@ -2876,8 +2876,9 @@ async fn unpinned_session_still_follows_prompt_directives() {
 }
 
 /// A failing `router.candidate` seat moves only to a seat of the same model.
-/// With none left the turn fails by name; the configured static candidate
-/// never answers in its place.
+/// With none left (and pausing off, which would otherwise wait for the pin)
+/// the turn fails by name; the configured static candidate never answers in
+/// its place.
 #[tokio::test]
 async fn failed_config_pin_keeps_its_model_or_fails_by_name() {
     for sibling in [true, false] {
@@ -2889,6 +2890,7 @@ async fn failed_config_pin_keeps_its_model_or_fails_by_name() {
         };
         let yaml = format!(
             "state_file: {}\ndelegation: {{ enabled: false }}\ncordon: {{ enabled: false }}\n\
+             failover: {{ pause: false }}\n\
              router: static\nrouters:\n  static: {{ candidate: 'codex/gpt-5.6', allow_fallback: true }}\n\
              agents:\n{}{}{}",
             state.display(),
@@ -2910,7 +2912,12 @@ async fn failed_config_pin_keeps_its_model_or_fails_by_name() {
             ))
             .block_task()
             .await?;
-            let result = prompt_text(&cx, &sid, "classify this").await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                prompt_text(&cx, &sid, "classify this"),
+            )
+            .await
+            .expect("the turn ended");
             let text = agent_text(&observed, &sid);
             assert!(
                 !text.contains("echo:gpt-5.6:"),
