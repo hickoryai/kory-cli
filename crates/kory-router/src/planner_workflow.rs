@@ -681,6 +681,8 @@ pub fn confirm_delivery(shared: &Shared, state_sid: &str) -> Result<(), String> 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Wake {
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_preview: Option<crate::planner_guard::CorrectionPreview>,
     pub work_id: String,
     pub acknowledged: bool,
     /// Exact branch CI notice settled by verified work retirement.
@@ -834,6 +836,7 @@ fn load_cached(state: &StateStore, sid: &str) -> Result<Option<Arc<PlannerRun>>,
     run.revision = revision;
     // Older runs can already contain a pending notice at first delivery.
     run.settle_retired_ci();
+    crate::planner_guard::reconcile_corrections(&mut run);
     let run = Arc::new(run);
     state.cache_planner_run(sid, run.clone());
     Ok(Some(run))
@@ -841,6 +844,7 @@ fn load_cached(state: &StateStore, sid: &str) -> Result<Option<Arc<PlannerRun>>,
 
 pub fn save(shared: &Shared, sid: &str, run: &mut PlannerRun) -> Result<(), String> {
     run.settle_retired_ci();
+    crate::planner_guard::reconcile_corrections(run);
     let state = shared.state.lock().unwrap();
     let mut events = Vec::new();
     if shared.cfg.delegation.lifecycle_hook.is_some() {

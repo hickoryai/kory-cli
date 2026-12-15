@@ -10772,6 +10772,78 @@ async fn repeated_idle_duty_survives_turn_end_until_a_fresh_audit_clears_it() {
 }
 
 #[tokio::test]
+async fn starting_a_correction_supersedes_queued_and_late_dispatch_advice() {
+    use kory_router::planner_guard::{audit_findings, audit_tick, audit_wake, gate_tick};
+    let response = json!({"defects":[
+        {"code":"DISPATCH","detail":"resume alpha","urgent":true,"unstarted_correction":"alpha"},
+        {"code":"DISPATCH","detail":"resume beta","urgent":true,"unstarted_correction":"beta"},
+        {"code":"ROUTINE","detail":"regular census"},
+        {"code":"REVIEW","detail":"check alpha artifact","urgent":true,"blocks_acknowledgement":true}
+    ]});
+    let f = fixture(|cfg| audit_host(cfg, format!("cat >/dev/null; echo '{response}'")));
+    admit(&f.shared, work("alpha"));
+    admit(
+        &f.shared,
+        WorkSpec {
+            plan_id: "plan-2".into(),
+            external_id: Some("external-2".into()),
+            ..work("beta")
+        },
+    );
+    pin_parent(&f.shared);
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        for w in run.works.values_mut() {
+            w.status = WorkStatus::Corrections;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let start = parent_turn_ended(&f.shared);
+    audit_tick(&f.shared, SID, start + 1).await;
+    let read = || planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let sampled = read();
+    audit_wake(&f.shared, SID, &sampled, start + 120, start);
+    gate_tick(&f.shared, SID, &sampled, start + 120);
+    for prefix in ["audit:", "gate:"] {
+        assert!(
+            wakes_with(&f.shared, prefix)
+                .iter()
+                .any(|(_, w)| w.reason.contains("resume alpha"))
+        );
+    }
+    planner_workflow::begin_work(&f.shared, SID, "alpha")
+        .await
+        .unwrap();
+    let check = || {
+        let findings = audit_findings(&read());
+        assert!(!findings.iter().any(|line| line.contains("resume alpha")));
+        assert!(findings.iter().any(|line| line.contains("resume beta")));
+        for prefix in ["audit:", "gate:"] {
+            let pending: Vec<_> = wakes_with(&f.shared, prefix)
+                .into_iter()
+                .filter(|(_, w)| !w.acknowledged)
+                .collect();
+            assert!(!pending.is_empty());
+            for (_, wake) in pending {
+                assert!(!wake.reason.contains("resume alpha"));
+                assert_eq!(wake.reason.contains("regular census"), prefix == "gate:");
+                assert!(
+                    wake.reason.contains("resume beta")
+                        && wake.reason.contains("check alpha artifact")
+                );
+            }
+        }
+    };
+    check();
+    // An old reader queuing a reminder and a slow host returning the same old
+    // answer must both respect the attempt already committed.
+    audit_wake(&f.shared, SID, &sampled, start + 240, start);
+    audit_tick(&f.shared, SID, start + 300).await;
+    assert!(read().capacity.audit.unwrap().at_ms >= (start + 300) * 1000);
+    check();
+}
+
+#[tokio::test]
 async fn changed_urgent_audit_replaces_an_unacknowledged_obsolete_wake() {
     let tmp = tempfile::tempdir().unwrap();
     let reply = tmp.path().join("reply");
@@ -11017,6 +11089,7 @@ async fn large_audit_bootstrap_is_bounded_and_findings_remain_losslessly_readabl
     let mut defects = (0..1300)
         .map(|i| Defect {
             code: format!("FINDING_{i}"),
+            unstarted_correction: None,
             detail: format!("{} end-{i}", "evidence ".repeat(70)),
             urgent: false,
             blocks_acknowledgement: false,

@@ -158,6 +158,12 @@ delivery failures. The loop refreshes unchanged decisions every 30 seconds;
 missing or stale observations mean eligibility is unknown. Wake bodies and
 operator messages are excluded from this evidence.
 
+Audit hosts can attach `unstarted_correction` to a dispatch finding. Give each
+correction its own finding with its exact work ID. When that work starts or
+leaves corrections, the router removes its request from late audit replies and
+refreshes pending audit and gate previews. Other findings remain actionable.
+Claimed deliveries keep their original evidence until the claim is released.
+
 Audit and gate wakes use bounded finding previews, including the first wake after
 a hot handoff. Status also bounds audit details and retained audit/gate wake text;
 it reports the total and whether its preview is complete. Complete findings remain
