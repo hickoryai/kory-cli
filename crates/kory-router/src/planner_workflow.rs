@@ -240,10 +240,6 @@ impl PlannerRun {
             .filter(|(id, wake)| !wake.acknowledged && !self.dormant_recovery_wake(id))
     }
 
-    /// The session is this run's durable parent and keeps the planning pool.
-    /// Runs recorded before the parent role was stored are recognized by an
-    /// execution request that an implementation command or the accepted-plan
-    /// handoff admitted.
     /// A Stop holds only a coordinator: a child's cancel comes from its
     /// coordinator as often as from a person, and the router cannot tell them
     /// apart, so holding a child would strand it until a human spoke to it.
@@ -251,6 +247,10 @@ impl PlannerRun {
         self.client_stop_at.is_some() && self.parent_role()
     }
 
+    /// The session is this run's durable parent and keeps the planning pool.
+    /// Runs recorded before the parent role was stored are recognized by an
+    /// execution request that an implementation command or the accepted-plan
+    /// handoff admitted.
     pub fn parent_role(&self) -> bool {
         self.coordinator
             || (self.phase == PlannerPhase::Implementation
