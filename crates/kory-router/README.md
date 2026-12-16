@@ -185,14 +185,6 @@ dormant recovery exclusions and per-turn deduplication still apply. If the termi
 finishes before delivery, an ordinary wake remains queued for the next boundary;
 it does not interrupt the newly active model or restart the terminal.
 
-On macOS a parent can finish streaming while an earlier foreground port
-lookup still holds the adapter prompt open. The normal stall watchdog can
-recover that turn after two full quiet intervals if the only open tool ends
-in a one-shot `lsof -i :PORT` and the same shell and blocked scan (including
-any lsof helper) are the only new adapter descendants at both checks.
-Other foreground commands, managed waits and operator questions retain
-their usual protection. An interrupted lookup leaves port availability unknown.
-
 `managed_background_wait` session-log events expose the owning process, wait
 identity, terminal identities and parked/woken/completed/interrupted/unavailable
 phases. An automatic woken event carries the delivered wake identity; a later
