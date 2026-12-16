@@ -211,9 +211,10 @@ least 8GiB memory headroom and 10GiB free disk; warning memory pressure, swap ab
 8GiB, or tree footprint above physical RAM minus headroom stops the owned tree.
 macOS accounting includes compressed memory; Linux includes resident and swapped
 memory. Unknown telemetry fails closed. During an active run, a permission-denied
-sample is retried once at the next 250ms interval to allow short setuid transitions
-such as macOS `ps`. The guard retains ownership, reports the denied sample, and
-requires fresh complete telemetry; a second denied sample stops the tree. Other
+sample triggers a fresh check partway through the 250ms interval and, if still
+denied, at the original deadline. This lets the guard sample between short setuid
+transitions such as macOS `ps`. The guard retains ownership and reports each denial.
+Only complete telemetry resets the deadline. A denial at or beyond it stops the tree. Other
 errors and unavailable startup telemetry stop immediately. Tracked processes, retained group leaders and
 the launcher's identity are reread even when absent from a process listing; denied
 reads preserve the tracked tree for cleanup instead of reporting an exit. Unreadable
