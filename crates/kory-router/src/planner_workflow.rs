@@ -143,10 +143,9 @@ pub struct PlannerRun {
     /// The last deterministic checkpoint (live, handoff or shutdown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<CheckpointReceipt>,
-    /// Unix second of the client's Stop on this coordinator. Until the human's
-    /// next message, no router-started turn reaches it: wakes and queued agent
-    /// input stay parked while workers keep running. Only `stopped_by_client`
-    /// reads it, so a hold saved on a child run is inert.
+    /// Unix second of a human Stop on this coordinator with Auto-ship off.
+    /// Router-started turns and queued agent input stay parked while workers
+    /// keep running. A hold saved on a non-coordinator run is inert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_stop_at: Option<i64>,
 }
@@ -265,9 +264,7 @@ impl PlannerRun {
             .filter(|(id, wake)| !wake.acknowledged && !self.dormant_recovery_wake(id))
     }
 
-    /// A Stop holds only a coordinator: a child's cancel comes from its
-    /// coordinator as often as from a person, and the router cannot tell them
-    /// apart, so holding a child would strand it until a human spoke to it.
+    /// Non-coordinator runs keep receiving corrections and wakes after cancel.
     pub fn stopped_by_client(&self) -> bool {
         self.client_stop_at.is_some() && self.parent_role()
     }

@@ -16783,6 +16783,75 @@ async fn an_agent_cancel_of_a_child_leaves_its_wakes_delivering() {
     .await;
 }
 
+fn coordinator_cancel(sid: &str, origin: &str, auto_ship_armed: bool) -> CancelNotification {
+    CancelNotification::new(sid.to_string()).meta(
+        serde_json::from_value::<agent_client_protocol::schema::v1::Meta>(serde_json::json!({
+            "router_acp": {"cancel_origin": origin, "auto_ship_armed": auto_ship_armed}
+        }))
+        .unwrap(),
+    )
+}
+
+const QUEUED_REVIEW: &str = "Review Sub-tasks after the stopped turn";
+const QUEUED_REVIEW_ID: &str = "stop-queued-review";
+
+fn queue_stop_review(shared: &kory_router::session::Shared, sid: &str, cwd: &std::path::Path) {
+    kory_router::planner_input::send(
+        &shared.state.lock().unwrap(),
+        sid,
+        cwd,
+        QUEUED_REVIEW_ID,
+        QUEUED_REVIEW,
+    )
+    .unwrap();
+}
+
+async fn coordinator_cancel_delivers_queued_review(origin: &str, auto_ship_armed: bool) {
+    let state = temp_state_file("planner-cancel-queued-review");
+    let log = temp_log("planner-cancel-queued-review");
+    let repo = planner_wire_repository();
+    let release = repo.path().join("release-parent");
+    let blocked = format!("WAIT_FILE:{}", release.display());
+    run_test_shared(
+        planner_gate_yaml(&state, &log, ""),
+        async |cx, _, shared| {
+            let sid = open_planner_parent(&cx, &repo).await?;
+            let active = cx
+                .send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::from(blocked.clone())],
+                ))
+                .block_task();
+            wait_for_mock_prompt(&log, &blocked).await;
+            queue_stop_review(&shared, &sid, &repo.path().join("repo"));
+            assert!(mock_prompts(&log, QUEUED_REVIEW).is_empty());
+            cx.send_notification(coordinator_cancel(&sid, origin, auto_ship_armed))?;
+            let response = tokio::time::timeout(Duration::from_secs(15), active)
+                .await
+                .expect("cancel did not settle the active turn")?;
+            assert_eq!(response.stop_reason, StopReason::Cancelled);
+            let run = kory_router::planner_workflow::load(&shared, &sid)
+                .unwrap()
+                .unwrap();
+            assert!(run.client_stop_at.is_none());
+            wait_for_mock_prompt(&log, QUEUED_REVIEW).await;
+            assert!(!release.exists());
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn planner_auto_ship_stop_delivers_queued_review_without_human_input() {
+    coordinator_cancel_delivers_queued_review("human_stop", true).await;
+}
+
+#[tokio::test]
+async fn planner_lifecycle_cancel_does_not_hold_queued_review() {
+    coordinator_cancel_delivers_queued_review("lifecycle", false).await;
+}
+
 #[tokio::test]
 async fn planner_parent_cancel_stops_only_the_parent_turn() {
     let state = temp_state_file("planner-cancel-idle");
@@ -16822,8 +16891,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
             !attempt.as_ref().unwrap().ended,
             "the cancellation control needs a live worker"
         );
-        // Interrupting the parent to ask something must not stop the run.
-        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        cx.send_notification(coordinator_cancel(&sid, "human_stop", false))?;
         tokio::time::sleep(Duration::from_millis(750)).await;
         assert!(!shared.planner_child_routes.lock().unwrap().is_empty());
         assert!(!shared.planner_child_targets.lock().unwrap().is_empty());
@@ -16842,6 +16910,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
             run.client_stop_at.is_some(),
             "Stop holds the parent's router-started turns"
         );
+        queue_stop_review(&shared, &sid, &repo.path().join("repo"));
         std::fs::write(&release, "continue").unwrap();
         active.await?;
         // The worker's result arrives during the hold and waits for the parent.
@@ -16883,10 +16952,16 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
             "no router wake reaches a stopped parent"
         );
         assert_eq!(parent_prompts(), prompts, "no router-started parent turn");
+        assert!(mock_prompts(&log, QUEUED_REVIEW).is_empty());
         let held = kory_router::planner_workflow::load(&shared, &sid)
             .unwrap()
             .unwrap();
         assert!(held.client_stop_at.is_some());
+        assert!(
+            held.parent_queue
+                .iter()
+                .any(|input| input.input_id == QUEUED_REVIEW_ID)
+        );
         assert!(
             !held.wakes.is_empty(),
             "the worker result stays parked for the parent"
@@ -16901,6 +16976,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         .unwrap();
         prompt_text(&cx, &sid, "what is the worker doing?").await?;
         // The human's message releases the hold and the parked worker result.
+        wait_for_mock_prompt(&log, QUEUED_REVIEW).await;
         wait_for_mock_prompt(&log, "[Router-owned child wake]").await;
         assert!(
             kory_router::planner_workflow::load(&shared, &sid)
@@ -19163,6 +19239,7 @@ async fn planner_shutdown_preempts_a_router_owned_turn_within_seconds() {
             let sid = open_planner_parent(&cx, &repo).await?;
             insert_wake(&shared, &sid, "audit:shutdown-preempt");
             wait_for_mock_prompt(&log, WAKE_MARKER).await;
+            let (_, downstream, _) = shared.pinned_route(&sid).unwrap();
             kory_router::planner_shutdown::request(&shared, &serde_json::json!({"sessionId":sid}))
                 .unwrap();
             let parent_prompt =
@@ -19171,14 +19248,20 @@ async fn planner_shutdown_preempts_a_router_owned_turn_within_seconds() {
                 parent_prompt.contains("record-continuation"),
                 "the database default: {parent_prompt}"
             );
-            tokio::time::timeout(Duration::from_secs(60), async {
+            // The database-only checkpoint can pause the run before the
+            // adapter receives the asynchronous cancellation.
+            tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
-                    if kory_router::planner_workflow::load(&shared, &sid)
+                    let paused = kory_router::planner_workflow::load(&shared, &sid)
                         .unwrap()
                         .unwrap()
                         .status
-                        == kory_router::planner_workflow::RunStatus::Paused
-                    {
+                        == kory_router::planner_workflow::RunStatus::Paused;
+                    let cancelled = read_log(&log).iter().any(|event| {
+                        event["event"] == "cancel" && event["sessionId"] == downstream
+                    });
+                    let idle = shared.with_session(&sid, |session| session.prompt_activity == 0);
+                    if paused && cancelled && idle == Some(true) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -19186,8 +19269,6 @@ async fn planner_shutdown_preempts_a_router_owned_turn_within_seconds() {
             })
             .await
             .expect("shutdown did not settle the router turn");
-            let events = read_log(&log);
-            assert!(events.iter().any(|e| e["event"] == "cancel"));
             assert!(
                 mock_prompts(&log, &parent_prompt).is_empty(),
                 "deterministic export needs no model turn"
