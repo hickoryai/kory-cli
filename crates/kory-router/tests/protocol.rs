@@ -21043,11 +21043,9 @@ async fn a_turn_resuming_from_a_long_background_wait_is_not_a_stall() {
     let state = temp_state_file("park-not-stall");
     let log = temp_log("park-not-stall");
     let repo = planner_wire_repository();
-    // SAFETY: every helper-enabled test uses the same executable.
-    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     run_test_shared(
         planner_watchdog_yaml(&state, &log, 1, 1),
-        async |cx, observed, _shared| {
+        async |cx, observed, shared| {
             init_with_terminals(&cx).await?;
             let sid = cx
                 .send_request(NewSessionRequest::new(repo.path().join("repo")))
@@ -21057,6 +21055,14 @@ async fn a_turn_resuming_from_a_long_background_wait_is_not_a_stall() {
                 .0
                 .to_string();
             prompt_text(&cx, &sid, "/implement prepare the assignment").await?;
+            // Start at the same boundary as a retained terminal after a wake.
+            // Launching an MCP helper here can consume the whole stall limit
+            // before the park, which tests startup instead of resumption.
+            shared
+                .managed_backgrounds
+                .lock()
+                .unwrap()
+                .insert(sid.clone(), vec!["managed-terminal-1".into()]);
             // Parked three times the stuck limit.
             // Like a real adapter, the resumed turn's first frame comes a
             // moment after its prompt: here 600 ms, inside the 1 s limit.
@@ -21067,7 +21073,7 @@ async fn a_turn_resuming_from_a_long_background_wait_is_not_a_stall() {
             }
             let resp = tokio::time::timeout(
                 Duration::from_secs(20),
-                prompt_text(&cx, &sid, "BACKGROUND_START:sleep 3"),
+                prompt_text(&cx, &sid, "wait for the retained terminal"),
             )
             .await
             .expect("the parked turn finishes")?;
