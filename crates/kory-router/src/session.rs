@@ -7331,6 +7331,14 @@ async fn wait_for_managed_backgrounds(
         .lock()
         .unwrap()
         .remove(router_sid);
+    // The watchdog's last tick may predate the end of a park by a full
+    // polling interval (or miss a short park entirely).
+    if matches!(
+        &outcome,
+        Ok(BackgroundWait::Completed(..) | BackgroundWait::Woken(..) | BackgroundWait::Steered(_))
+    ) {
+        crate::planner_watchdog::note_progress(shared, router_sid);
+    }
     if let Ok(BackgroundWait::Steered(_) | BackgroundWait::Cancelled) = &outcome {
         record("interrupted", None, None);
         // An interrupted wait owns its terminals: nothing would collect them,
@@ -7888,6 +7896,7 @@ async fn run_primary_turn_inner(
             });
         }
         let mut parent_dispatch = None;
+        let resuming_background = background_completion.is_some() && native_goal_text.is_none();
         let effective_prompt = if let Some(text) = native_goal_text {
             vec![ContentBlock::from(text)]
         } else {
@@ -8060,6 +8069,11 @@ async fn run_primary_turn_inner(
                 &router_sid,
                 vec![input_id.into()],
             );
+        }
+        // Preparing the continuation can itself take time. Give the resumed
+        // adapter its full quiet window from dispatch.
+        if resuming_background {
+            crate::planner_watchdog::note_progress(&shared, &router_sid);
         }
         let (result, unavailability) = send_primary_prompt(
             &shared,
