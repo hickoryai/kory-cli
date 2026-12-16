@@ -71,6 +71,8 @@ pub struct TurnProgress {
     pub autonomous_result_at: Option<Instant>,
     /// Foreground ACP tool calls that have not reported a terminal status.
     pub active_tools: BTreeSet<String>,
+    // Keep the call identity only. Shell input must not enter watchdog receipts.
+    port_probes: BTreeSet<String>,
     /// The turn started at least one tool call.
     pub tools_seen: bool,
     /// A router tool the adapter says does not exist.
@@ -89,6 +91,7 @@ impl TurnProgress {
             agent_at: None,
             autonomous_result_at: None,
             active_tools: BTreeSet::new(),
+            port_probes: BTreeSet::new(),
             tools_seen: false,
             missing_router_tool: None,
             adapter_notice: None,
@@ -146,12 +149,24 @@ impl TurnProgress {
             return;
         };
         self.tools_seen = true;
+        if kind == Some("tool_call") || update.pointer("/rawInput/CommandLine").is_some() {
+            self.port_probes.remove(id);
+            if update["name"] == "run_command"
+                && update
+                    .pointer("/rawInput/CommandLine")
+                    .and_then(Value::as_str)
+                    .is_some_and(ends_in_port_probe)
+            {
+                self.port_probes.insert(id.into());
+            }
+        }
         if let Some(tool) = missing_router_tool(update) {
             self.missing_router_tool = Some(tool);
         }
         match update.get("status").and_then(Value::as_str) {
             Some("completed" | "failed" | "cancelled") => {
                 self.active_tools.remove(id);
+                self.port_probes.remove(id);
             }
             Some("pending" | "in_progress") => {
                 self.active_tools.insert(id.into());
@@ -162,6 +177,27 @@ impl TurnProgress {
             _ => {}
         }
     }
+
+    fn sole_port_probe(&self) -> bool {
+        self.active_tools.len() == 1 && self.active_tools == self.port_probes
+    }
+}
+
+// Only a final, one-shot network lookup. Never classify a repeat scan, a
+// pipeline, a subsequent build, or a script mentioning lsof as a port probe.
+fn ends_in_port_probe(command: &str) -> bool {
+    let last = command.rsplit([';', '\n']).next().unwrap_or("").trim();
+    let last = last.strip_suffix("|| true").unwrap_or(last).trim_end();
+    let last = last.strip_suffix("2>&1").unwrap_or(last).trim_end();
+    let Some(port) = last
+        .strip_prefix("lsof -i")
+        .or_else(|| last.strip_prefix("/usr/sbin/lsof -i"))
+    else {
+        return false;
+    };
+    port.trim_start()
+        .strip_prefix(':')
+        .is_some_and(|p| p.parse::<u16>().is_ok())
 }
 
 /// The router tool a failed tool call names as not found.
@@ -291,6 +327,113 @@ impl CommandWatch {
 
     fn running_in(&self, now: Option<BTreeSet<(i32, u64)>>) -> bool {
         now.is_some_and(|now| now.difference(&self.before).next().is_some())
+    }
+
+    fn new_children(&self) -> Option<BTreeSet<(i32, u64)>> {
+        let now = crate::resource_guard::descendant_identities(self.adapter.pid)?;
+        (crate::resource_guard::process_birth(self.adapter.pid) == Some(self.adapter.birth))
+            .then(|| now.difference(&self.before).copied().collect())
+    }
+
+    async fn blocked_probe(&self) -> Option<BTreeSet<(i32, u64)>> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let children = self.new_children()?;
+        if !(2..=3).contains(&children.len()) {
+            return None;
+        }
+        let pids = children
+            .iter()
+            .map(|(pid, _)| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new("/bin/ps")
+                .args(["-p", &pids, "-o", "pid=,ppid=,state=,ucomm="])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        (output.status.success()
+            && blocked_port_scan(
+                self.adapter.pid,
+                &children,
+                std::str::from_utf8(&output.stdout).ok()?,
+            )
+            && self.new_children()? == children)
+            .then_some(children)
+    }
+}
+
+// macOS lsof may itself fork a helper. Require the whole new subtree to
+// be adapter -> shell -> uninterruptible lsof [-> lsof], in any row order.
+fn blocked_port_scan(adapter: u32, children: &BTreeSet<(i32, u64)>, rows: &str) -> bool {
+    let mut remaining = children
+        .iter()
+        .map(|&(pid, _)| pid)
+        .collect::<BTreeSet<_>>();
+    let mut chain = std::collections::BTreeMap::new();
+    for row in rows.lines() {
+        let fields = row.split_whitespace().collect::<Vec<_>>();
+        let [pid, parent, state, image] = fields.as_slice() else {
+            return false;
+        };
+        let (Ok(pid), Ok(parent)) = (pid.parse::<i32>(), parent.parse::<i32>()) else {
+            return false;
+        };
+        if !remaining.remove(&pid) || chain.insert(parent, (pid, *state, *image)).is_some() {
+            return false;
+        }
+    }
+    let Some((shell, _, "sh" | "bash" | "zsh")) = chain.remove(&(adapter as i32)) else {
+        return false;
+    };
+    let Some((probe, state, "lsof")) = chain.remove(&shell) else {
+        return false;
+    };
+    remaining.is_empty()
+        && state.starts_with('U')
+        && matches!(chain.remove(&probe), None | Some((_, _, "lsof")))
+        && chain.is_empty()
+}
+
+type ProbeSample = (Instant, BTreeSet<(i32, u64)>);
+
+#[derive(Default)]
+struct ProbeWatch(Option<ProbeSample>);
+
+impl ProbeWatch {
+    // A port lookup can wedge after the model launched a managed terminal.
+    // Only intervene after two full quiet intervals with the same custody.
+    async fn check(&mut self, shared: &Shared, sid: &str, watch: Option<&CommandWatch>) -> bool {
+        let progress = || {
+            shared
+                .turn_progress
+                .lock()
+                .unwrap()
+                .get(sid)
+                .filter(|p| p.sole_port_probe())
+                .map(|p| p.at)
+        };
+        let sample = match (progress(), watch) {
+            (Some(at), Some(watch)) => watch
+                .blocked_probe()
+                .await
+                .filter(|_| !waiting_on_client(shared, sid) && progress() == Some(at))
+                .map(|children| (at, children)),
+            _ => None,
+        };
+        self.still_blocked(sample)
+    }
+
+    fn still_blocked(&mut self, sample: Option<ProbeSample>) -> bool {
+        let repeated = sample.is_some() && self.0 == sample;
+        self.0 = sample;
+        repeated
     }
 }
 
@@ -440,6 +583,15 @@ fn awaiting_operator(shared: &Shared, sid: &str) -> bool {
         .is_some_and(|run| !run.approval_waits.is_empty())
 }
 
+fn waiting_on_client(shared: &Shared, sid: &str) -> bool {
+    let parked = shared
+        .background_interrupts
+        .lock()
+        .unwrap()
+        .contains_key(sid);
+    parked || awaiting_operator(shared, sid)
+}
+
 /// A replacement that also lacks the tools is not fixed by another one.
 const MAX_TOOL_REPLACEMENTS: u32 = 3;
 
@@ -458,6 +610,7 @@ where
     let mut started = Instant::now();
     begin(shared, sid);
     let mut commands = parent_command_watch(shared, sid);
+    let mut probe = ProbeWatch::default();
     crate::planner_guard::with_runtime(shared, sid, |rt| rt.stalled = false);
     tokio::pin!(turn);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -501,18 +654,26 @@ where
             // the router, not the adapter: that wait has its own completion.
             // An open question waits on the operator. Neither is silence, so
             // the quiet window starts over when the wait ends.
-            let parked = shared
-                .background_interrupts
-                .lock()
-                .unwrap()
-                .contains_key(sid);
-            if parked || awaiting_operator(shared, sid) {
+            if waiting_on_client(shared, sid) {
                 started = Instant::now();
+                probe = ProbeWatch::default();
                 continue;
             }
             let quiet = quiet_for(shared, sid, started);
             if quiet >= limit {
                 if foreground_command_running(shared, sid, commands.as_ref()) {
+                    let blocked = tokio::select! {
+                        biased;
+                        result = &mut turn => return result,
+                        blocked = probe.check(shared, sid, commands.as_ref()) => blocked,
+                    };
+                    if blocked {
+                        tracing::warn!(
+                            session = sid,
+                            "parent port probe blocked across quiet windows"
+                        );
+                        break quiet;
+                    }
                     tracing::info!(
                         session = sid,
                         quiet_secs = quiet.as_secs(),
@@ -586,6 +747,7 @@ where
             started = Instant::now();
             // A failover may have reopened the turn on another adapter.
             commands = parent_command_watch(shared, sid);
+            probe = ProbeWatch::default();
             continue;
         }
         tracing::error!(
@@ -648,7 +810,7 @@ fn turn_revived(
     cancelled_at: Instant,
     cancelled_pin: Option<&str>,
 ) -> bool {
-    awaiting_operator(shared, sid)
+    waiting_on_client(shared, sid)
         || current_pin(shared, sid).as_deref() != cancelled_pin
         || last_progress(shared, sid).is_some_and(|at| at > cancelled_at)
 }
@@ -838,6 +1000,63 @@ mod tests {
         serde_json::json!({"sessionId": "s", "update": update})
     }
     use serde_json::json;
+
+    #[test]
+    fn only_a_lone_final_port_lookup_can_lose_foreground_protection() {
+        let call = |id: &str, command: &str| {
+            json_update(json!({
+                "sessionUpdate":"tool_call", "toolCallId":id, "status":"in_progress",
+                "name":"run_command", "rawInput":{"CommandLine":command}
+            }))
+        };
+        let mut turn = TurnProgress::new(Instant::now());
+        for command in [
+            "lsof -i :3306; cargo test",
+            "lsof -i :3306 -r 1",
+            "echo lsof -i :3306",
+        ] {
+            turn.note_tool(&call("probe", command));
+            assert!(!turn.sole_port_probe());
+        }
+        turn.note_tool(&call("probe", "which mysql; lsof -i :3306 2>&1 || true"));
+        turn.note_tool(&call("build", "cargo test"));
+        assert!(!turn.sole_port_probe());
+        let finish = |id: &str| {
+            json_update(json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":id, "status":"completed"
+            }))
+        };
+        turn.note_tool(&finish("build"));
+        assert!(turn.sole_port_probe());
+        turn.note_tool(&finish("probe"));
+        assert!(!turn.sole_port_probe());
+    }
+
+    #[test]
+    fn blocked_scan_requires_two_quiet_windows_with_the_same_exclusive_tree() {
+        let children = BTreeSet::from([(24, 1), (80, 2), (81, 3)]);
+        let rows = "81 80 S+ lsof\n24 10 Ss+ zsh\n80 24 U+ lsof";
+        let at = Instant::now();
+        let mut watch = ProbeWatch::default();
+        let mut check = |time, ids: &BTreeSet<_>, rows: &str| {
+            watch.still_blocked(blocked_port_scan(10, ids, rows).then(|| (time, ids.clone())))
+        };
+        assert!(!check(at, &children, rows));
+        for other in [
+            rows.replace("U+", "S+"),
+            rows.replace("81 80", "81 24"),
+            rows.replace("81 80 S+ lsof", "81 80 S+ cargo"),
+            rows.lines().skip(1).collect::<Vec<_>>().join("\n"),
+        ] {
+            assert!(!check(at, &children, &other));
+            assert!(!check(at, &children, rows));
+        }
+        let recycled = BTreeSet::from([(24, 1), (80, 4), (81, 5)]);
+        assert!(!check(at, &recycled, rows));
+        let resumed = at + Duration::from_secs(1);
+        assert!(!check(resumed, &recycled, rows));
+        assert!(check(resumed, &recycled, rows));
+    }
 
     #[test]
     fn only_a_failed_lookup_of_a_router_tool_means_the_adapter_lost_its_tools() {
