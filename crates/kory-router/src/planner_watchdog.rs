@@ -48,7 +48,7 @@
 //!    parent without the router's tools cannot admit or finish anything and
 //!    waiting does not help, so the first such failure replaces the adapter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,8 +71,9 @@ pub struct TurnProgress {
     pub autonomous_result_at: Option<Instant>,
     /// Foreground ACP tool calls that have not reported a terminal status.
     pub active_tools: BTreeSet<String>,
-    // Keep the call identity only. Shell input must not enter watchdog receipts.
-    port_probes: BTreeSet<String>,
+    // run_command call ID -> whether its latest input ends in a port probe.
+    // ACP can send the name and the input in separate frames.
+    command_probes: BTreeMap<String, bool>,
     /// The turn started at least one tool call.
     pub tools_seen: bool,
     /// A router tool the adapter says does not exist.
@@ -91,7 +92,7 @@ impl TurnProgress {
             agent_at: None,
             autonomous_result_at: None,
             active_tools: BTreeSet::new(),
-            port_probes: BTreeSet::new(),
+            command_probes: BTreeMap::new(),
             tools_seen: false,
             missing_router_tool: None,
             adapter_notice: None,
@@ -149,16 +150,20 @@ impl TurnProgress {
             return;
         };
         self.tools_seen = true;
-        if kind == Some("tool_call") || update.pointer("/rawInput/CommandLine").is_some() {
-            self.port_probes.remove(id);
-            if update["name"] == "run_command"
-                && update
-                    .pointer("/rawInput/CommandLine")
-                    .and_then(Value::as_str)
-                    .is_some_and(ends_in_port_probe)
-            {
-                self.port_probes.insert(id.into());
+        if kind == Some("tool_call") {
+            self.command_probes.remove(id);
+        }
+        if update.get("name").is_some() {
+            if update["name"] == "run_command" {
+                self.command_probes.entry(id.into()).or_default();
+            } else {
+                self.command_probes.remove(id);
             }
+        }
+        if let Some(input) = update.pointer("/rawInput/CommandLine")
+            && let Some(probe) = self.command_probes.get_mut(id)
+        {
+            *probe = input.as_str().is_some_and(ends_in_port_probe);
         }
         if let Some(tool) = missing_router_tool(update) {
             self.missing_router_tool = Some(tool);
@@ -166,7 +171,7 @@ impl TurnProgress {
         match update.get("status").and_then(Value::as_str) {
             Some("completed" | "failed" | "cancelled") => {
                 self.active_tools.remove(id);
-                self.port_probes.remove(id);
+                self.command_probes.remove(id);
             }
             Some("pending" | "in_progress") => {
                 self.active_tools.insert(id.into());
@@ -179,14 +184,30 @@ impl TurnProgress {
     }
 
     fn sole_port_probe(&self) -> bool {
-        self.active_tools.len() == 1 && self.active_tools == self.port_probes
+        self.active_tools.len() == 1
+            && self
+                .active_tools
+                .first()
+                .and_then(|id| self.command_probes.get(id))
+                == Some(&true)
     }
 }
 
 // Only a final, one-shot network lookup. Never classify a repeat scan, a
 // pipeline, a subsequent build, or a script mentioning lsof as a port probe.
 fn ends_in_port_probe(command: &str) -> bool {
-    let last = command.rsplit([';', '\n']).next().unwrap_or("").trim();
+    // Only accept a simple, single-line prefix. In particular a semicolon
+    // inside a comment, quote or substitution is not a command boundary.
+    let (prefix, last) = command.trim().rsplit_once(';').unwrap_or(("", command));
+    if prefix.contains("lsof")
+        || !prefix
+            .replace("2>&1", "")
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " \t_-./:|;".contains(c))
+    {
+        return false;
+    }
+    let last = last.trim();
     let last = last.strip_suffix("|| true").unwrap_or(last).trim_end();
     let last = last.strip_suffix("2>&1").unwrap_or(last).trim_end();
     let Some(port) = last
@@ -376,7 +397,7 @@ fn blocked_port_scan(adapter: u32, children: &BTreeSet<(i32, u64)>, rows: &str) 
         .iter()
         .map(|&(pid, _)| pid)
         .collect::<BTreeSet<_>>();
-    let mut chain = std::collections::BTreeMap::new();
+    let mut chain = BTreeMap::new();
     for row in rows.lines() {
         let fields = row.split_whitespace().collect::<Vec<_>>();
         let [pid, parent, state, image] = fields.as_slice() else {
@@ -1012,13 +1033,18 @@ mod tests {
         let mut turn = TurnProgress::new(Instant::now());
         for command in [
             "lsof -i :3306; cargo test",
+            "lsof -i :3306; cargo build # ; lsof -i :3306",
+            "cargo build # ; lsof -i :3306",
             "lsof -i :3306 -r 1",
             "echo lsof -i :3306",
         ] {
             turn.note_tool(&call("probe", command));
             assert!(!turn.sole_port_probe());
         }
-        turn.note_tool(&call("probe", "which mysql; lsof -i :3306 2>&1 || true"));
+        turn.note_tool(&call(
+            "probe",
+            "which mysql 2>&1 || true; lsof -i :3306 2>&1 || true",
+        ));
         turn.note_tool(&call("build", "cargo test"));
         assert!(!turn.sole_port_probe());
         let finish = |id: &str| {
@@ -1029,6 +1055,31 @@ mod tests {
         turn.note_tool(&finish("build"));
         assert!(turn.sole_port_probe());
         turn.note_tool(&finish("probe"));
+        assert!(!turn.sole_port_probe());
+    }
+
+    #[test]
+    fn partial_command_updates_reclassify_only_the_active_shell_call() {
+        let mut turn = TurnProgress::new(Instant::now());
+        let frame = |fields: Value| {
+            let mut update = json!({"sessionUpdate":"tool_call_update", "toolCallId":"lookup"});
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            json_update(update)
+        };
+        let probe = frame(json!({"rawInput":{"CommandLine":"lsof -i :3306"}}));
+        turn.note_tool(&frame(
+            json!({"sessionUpdate":"tool_call", "name":"run_command"}),
+        ));
+        turn.note_tool(&probe);
+        assert!(turn.sole_port_probe());
+        turn.note_tool(&frame(json!({"rawInput":{"CommandLine":"cargo build"}})));
+        assert!(!turn.sole_port_probe());
+        turn.note_tool(&frame(json!({"status":"failed"})));
+        turn.note_tool(&frame(json!({"status":"pending"})));
+        turn.note_tool(&probe);
         assert!(!turn.sole_port_probe());
     }
 
