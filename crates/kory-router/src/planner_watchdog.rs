@@ -787,9 +787,6 @@ mod tests {
         assert!(wait_until(&|| !watch.command_running()));
     }
 
-    // A child that never starts names its adapter's notice, and a broken hook
-    // source wins over an earlier generic warning. A child that did work and
-    // then stalled keeps the stall message: startup is not blamed for it.
     #[test]
     fn warning_with_blank_description_uses_its_title() {
         let mut progress = TurnProgress::new(Instant::now());
@@ -805,6 +802,9 @@ mod tests {
         );
     }
 
+    // A child that never starts names its adapter's notice, and a broken hook
+    // source wins over an earlier generic warning. A child that did work and
+    // then stalled keeps the stall message: startup is not blamed for it.
     #[test]
     fn a_child_that_never_starts_reports_its_adapter_notice() {
         let notice = |text: &str| {
