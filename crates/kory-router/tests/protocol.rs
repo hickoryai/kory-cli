@@ -10897,10 +10897,7 @@ async fn codex_diagnostics_are_readable_live_and_on_replay() {
             json!({"sessionUpdate":"tool_call_update", "toolCallId":id, "status":status,
                    "_meta":{"terminal_exit":{"terminal_id":id, "exit_code":code, "signal":null}}})
         };
-        let script = |updates: &[Value]| {
-            format!("ACP_UPDATES:\n{}", updates.iter().map(Value::to_string)
-                .collect::<Vec<_>>().join("\n"))
-        };
+        let script = |updates: &[Value]| format!("ACP_UPDATES:{}", json!(updates));
         let title = "PreToolUse hook blocked the tool call";
         let ordinary = format!("{title}: This sentence is from the model.\n\n");
         let legacy = json!({"sessionUpdate":"agent_message_chunk",

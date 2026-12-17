@@ -510,10 +510,14 @@ async fn run_prompt(
         return responder.respond(PromptResponse::new(StopReason::EndTurn));
     }
 
-    if let Some(updates) = text.strip_prefix("ACP_UPDATES:\n") {
-        for line in updates.lines() {
-            let update: serde_json::Value = serde_json::from_str(line)
-                .map_err(|error| AcpError::invalid_params().data(error.to_string()))?;
+    if let Some(updates) = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("ACP_UPDATES:"))
+    {
+        let updates: Vec<serde_json::Value> = serde_json::from_str(updates)
+            .map_err(|error| AcpError::invalid_params().data(error.to_string()))?;
+        for update in updates {
             cx.send_notification(UntypedMessage::new(
                 "session/update",
                 json!({ "sessionId": session_id, "update": update }),
