@@ -10872,13 +10872,13 @@ async fn codex_diagnostics_are_readable_live_and_on_replay() {
     use serde_json::{Value, json};
 
     let state = temp_state_file("codex-diagnostics");
-    let log = temp_state_file("codex-diagnostics-mock");
+    let log = temp_log("codex-diagnostics");
     let yaml = format!(
         "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
         state.display(),
         agent_yaml(
             "codex",
-            &[("gpt-6-luna", 1)],
+            &[("gpt-5.6", 1)],
             &[("MOCK_LOG", log.to_str().unwrap())]
         )
     );
