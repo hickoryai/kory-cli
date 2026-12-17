@@ -105,6 +105,7 @@ pub enum DownstreamRoute {
     Delegate {
         parent_router_sid: String,
         capture: Arc<Mutex<String>>,
+        diagnostics: Arc<Mutex<crate::codex_diagnostics::Diagnostics>>,
     },
     /// A tool-free pre-classification session. Any attempted tool use or
     /// downstream callback is a safety violation, never a parent callback.
@@ -3553,6 +3554,7 @@ pub fn handle_downstream_dispatch(
         DownstreamRoute::Delegate {
             parent_router_sid,
             capture,
+            diagnostics,
         } => match message {
             Dispatch::Notification(msg) => {
                 crate::planner_watchdog::note_update(
@@ -3560,30 +3562,37 @@ pub fn handle_downstream_dispatch(
                     &format!("{parent_router_sid}::delegate-{down_sid}"),
                     msg.params(),
                 );
-                let msg = if msg.method() == "session/update"
-                    && msg.params()["update"]["sessionUpdate"] == "notice"
-                    && shared.is_codex_target(key)
-                    && let Some(notice) =
-                        crate::codex_diagnostics::Notice::from_update(&msg.params()["update"])
-                {
-                    // Delegates return their captured text through the parent
-                    // tool. Keep advisory details on that same client path.
-                    agent_client_protocol::UntypedMessage::new(
-                        msg.method(),
-                        json!({
-                            "sessionId": down_sid,
-                            "update": {
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": { "type": "text", "text": format!("{}\n\n", notice.text()) },
-                            },
-                        }),
-                    )?
-                } else {
-                    msg
-                };
                 // Sub-agent transcript streaming is not interleaved into the
                 // parent transcript; capture agent text for the tool result.
                 if msg.method() == "session/update" {
+                    let mut command_text = None;
+                    let mut msg = msg;
+                    if shared.is_codex_target(key) {
+                        let update = &msg.params()["update"];
+                        let mut diagnostics = diagnostics.lock().unwrap();
+                        if let Some(notice) = crate::codex_diagnostics::Notice::from_update(update)
+                        {
+                            if !diagnostics.first_notice(&notice) {
+                                return Ok(Handled::Yes);
+                            }
+                            if update["sessionUpdate"] == "notice" {
+                                msg = agent_client_protocol::UntypedMessage::new(
+                                    msg.method(),
+                                    json!({
+                                        "sessionId": down_sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("{}\n\n", notice.text()) },
+                                        },
+                                    }),
+                                )?;
+                            }
+                        } else if let Some((id, text, _)) =
+                            diagnostics.failed_command_preview(update)
+                        {
+                            command_text = Some(format!("\n\nTool call {id}: {text}\n\n"));
+                        }
+                    }
                     if relay::is_agent_text_chunk(&msg)
                         && let Some(text) = agent_chunk_text(msg.params())
                         && crate::limits::response_is_quota_notice(&text)
@@ -3611,6 +3620,9 @@ pub fn handle_downstream_dispatch(
                             "progress",
                             Some(msg.params().clone()),
                         )?;
+                    }
+                    if let Some(text) = command_text {
+                        capture.lock().unwrap().push_str(&text);
                     }
                     if let Some(text) = agent_chunk_text(msg.params()) {
                         capture.lock().unwrap().push_str(&text);

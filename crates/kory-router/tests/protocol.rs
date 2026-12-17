@@ -10890,8 +10890,12 @@ async fn codex_diagnostics_are_readable_live_and_on_replay() {
                    "title":title, "description":detail})
         };
         let delta = |id: &str, text: &str| {
-            json!({"sessionUpdate":"tool_call_update", "toolCallId":id,
-                   "_meta":{"terminal_output_delta":{"terminal_id":id, "data":text}}})
+            let mut update = json!({"sessionUpdate":"tool_call_update", "toolCallId":id,
+                   "_meta":{"terminal_output_delta":{"terminal_id":id, "data":text}}});
+            if id == "failed-b" {
+                update["content"] = json!([{"type":"terminal", "terminalId":id}]);
+            }
+            update
         };
         let finish = |id: &str, status: &str, code: i32| {
             json!({"sessionUpdate":"tool_call_update", "toolCallId":id, "status":status,
@@ -10904,9 +10908,12 @@ async fn codex_diagnostics_are_readable_live_and_on_replay() {
                             "content":{"type":"text", "text":format!("{title}: Check the file.\n\n")}});
         let mut updates = vec![notice(title, "Check the file."), legacy];
         for id in ["ok", "failed-a", "failed-b"] {
-            updates.push(json!({"sessionUpdate":"tool_call", "toolCallId":id, "kind":"execute",
-                                "name":"exec_command", "title":id, "status":"in_progress",
-                                "content":[{"type":"terminal", "terminalId":id}]}));
+            let mut update = json!({"sessionUpdate":"tool_call", "toolCallId":id, "kind":"execute",
+                                "name":"exec_command", "title":id, "status":"in_progress"});
+            if id != "failed-b" {
+                update["content"] = json!([{"type":"terminal", "terminalId":id}]);
+            }
+            updates.push(update);
         }
         updates.extend([
             delta("failed-a", "first "),
@@ -10959,6 +10966,64 @@ async fn codex_diagnostics_are_readable_live_and_on_replay() {
             sid.clone(), std::env::temp_dir(),
         )).block_task().await?;
         check_updates();
+        Ok(())
+    }).await;
+}
+
+#[tokio::test]
+async fn codex_delegate_returns_diagnostics_on_each_turn() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    use serde_json::json;
+
+    let state = temp_state_file("codex-delegate-diagnostics");
+    let yaml = format!(
+        "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true}}\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml("codex", &[("gpt-5.6", 1)], &[]),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+        let denial = "PreToolUse hook blocked the tool call: Check the file.";
+        let script = |output: &str, code: i32| {
+            format!(
+                "ACP_UPDATES:{}",
+                json!([
+                    {"sessionUpdate":"notice", "severity":"warning",
+                     "title":"PreToolUse hook blocked the tool call", "description":"Check the file."},
+                    {"sessionUpdate":"agent_message_chunk",
+                     "content":{"type":"text", "text":format!("{denial}\n\n")}},
+                    {"sessionUpdate":"tool_call_update", "toolCallId":"shell",
+                     "_meta":{"terminal_output_delta":{"terminal_id":"shell", "data":output}}},
+                    {"sessionUpdate":"tool_call_update", "toolCallId":"shell", "status":"failed",
+                     "_meta":{"terminal_exit":{"terminal_id":"shell", "exit_code":code}}},
+                    {"sessionUpdate":"agent_message_chunk", "messageId":"model-message",
+                     "content":{"type":"text", "text":"Model response."}}
+                ])
+            )
+        };
+        let args = serde_json::from_value::<DelegateTaskArgs>(json!({
+            "task": script("first stderr", 7),
+            "keep_open": true,
+            "hints": {"candidate": "codex/gpt-5.6"}
+        })).unwrap();
+        let first = run_delegate_task(&shared, &sid, args).await.unwrap();
+        assert_eq!(first.matches(denial).count(), 1, "{first}");
+        assert!(first.contains("Tool call shell: Command exited with code 7.\n\nfirst stderr"), "{first}");
+        assert!(first.contains("Model response."), "{first}");
+        let delegate_id = shared.live_delegates.lock().unwrap().keys().next().unwrap().clone();
+        let second = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
+            delegate_id,
+            message: script("second stderr", 9),
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(second.matches(denial).count(), 1, "{second}");
+        assert!(second.contains("Tool call shell: Command exited with code 9.\n\nsecond stderr"), "{second}");
+        assert!(!second.contains("first stderr"), "{second}");
         Ok(())
     }).await;
 }

@@ -102,6 +102,7 @@ impl TurnProgress {
         let text = match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("notice") if update["severity"] == "warning" => update["description"]
                 .as_str()
+                .filter(|description| !description.trim().is_empty())
                 .or_else(|| update["title"].as_str()),
             Some("agent_message_chunk" | "agent_thought_chunk") => update
                 .pointer("/content/text")
@@ -789,6 +790,21 @@ mod tests {
     // A child that never starts names its adapter's notice, and a broken hook
     // source wins over an earlier generic warning. A child that did work and
     // then stalled keeps the stall message: startup is not blamed for it.
+    #[test]
+    fn warning_with_blank_description_uses_its_title() {
+        let mut progress = TurnProgress::new(Instant::now());
+        progress.note_adapter_notice(&json_update(json!({
+            "sessionUpdate": "notice",
+            "severity": "warning",
+            "title": "PreToolUse hook blocked the tool call",
+            "description": " \n"
+        })));
+        assert_eq!(
+            progress.adapter_notice.as_deref(),
+            Some("PreToolUse hook blocked the tool call")
+        );
+    }
+
     #[test]
     fn a_child_that_never_starts_reports_its_adapter_notice() {
         let notice = |text: &str| {

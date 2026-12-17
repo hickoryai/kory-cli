@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
-pub(crate) struct Diagnostics {
+pub struct Diagnostics {
     commands: HashMap<String, CommandPreview>,
     hook_notices: HashSet<(String, String)>,
 }
@@ -29,9 +29,10 @@ impl Diagnostics {
                 .insert((notice.title.clone(), notice.detail.clone()))
     }
 
-    // Codex streams terminal data in _meta. A plain ACP client needs
-    // standard content on the failed result to display the diagnostic.
-    pub(crate) fn failed_command_result(&mut self, update: &Value) -> Option<Value> {
+    pub(crate) fn failed_command_preview<'a>(
+        &mut self,
+        update: &'a Value,
+    ) -> Option<(&'a str, String, bool)> {
         if !matches!(
             update.get("sessionUpdate").and_then(Value::as_str),
             Some("tool_call" | "tool_call_update")
@@ -40,7 +41,7 @@ impl Diagnostics {
         }
         let id = update.get("toolCallId").and_then(Value::as_str)?;
         let meta = &update["_meta"];
-        if update["sessionUpdate"] == "tool_call" && has_terminal_content(update, id) {
+        if has_terminal_content(update, id) {
             self.commands.entry(id.into()).or_default().has_terminal = true;
         }
         if let Some(delta) = terminal_field(meta, "terminal_output_delta", id, "data")
@@ -61,7 +62,7 @@ impl Diagnostics {
             output,
             has_terminal,
         } = self.commands.remove(id).unwrap_or_default();
-        if status != Some("failed") || has_readable_content(update) {
+        if status != Some("failed") {
             return None;
         }
         let exit_code = terminal_field(meta, "terminal_exit", id, "exit_code")
@@ -73,6 +74,16 @@ impl Diagnostics {
             (None, false) => output,
             (None, true) => return None,
         };
+        Some((id, text, has_terminal))
+    }
+
+    // Codex streams terminal data in _meta. A plain ACP client needs
+    // standard content on the failed result to display the diagnostic.
+    pub(crate) fn failed_command_result(&mut self, update: &Value) -> Option<Value> {
+        let (id, text, has_terminal) = self.failed_command_preview(update)?;
+        if has_readable_content(update) {
+            return None;
+        }
         let content = json!({ "type": "content", "content": { "type": "text", "text": text } });
         let mut update = update.clone();
         let preserve_terminal = has_terminal && !has_terminal_content(&update, id);
