@@ -252,6 +252,7 @@ pub struct RouterSession {
     /// Typed notices (`notice::Notice::to_json`) for the queued lines; they
     /// ride `_meta.router_acp.notices` on the chunk that carries the text.
     pub pending_notices: Vec<serde_json::Value>,
+    codex_diagnostics: crate::codex_diagnostics::Diagnostics,
     /// The last router-owned delivery failure recorded as a `router_notice`
     /// row, so a wake retried every few minutes against the same cause logs
     /// it once per change instead of failing silently or flooding the log.
@@ -526,6 +527,7 @@ impl RouterSession {
             pending_meta_disclosure: None,
             pending_disclosure: Vec::new(),
             pending_notices: Vec::new(),
+            codex_diagnostics: Default::default(),
             last_delivery_failure: None,
             pending_switch_notice: None,
             held_transport_text: None,
@@ -638,6 +640,7 @@ impl RouterSession {
             pending_meta_disclosure: None,
             pending_disclosure: Vec::new(),
             pending_notices: Vec::new(),
+            codex_diagnostics: Default::default(),
             last_delivery_failure: None,
             pending_switch_notice: None,
             held_transport_text: None,
@@ -1132,6 +1135,14 @@ impl Shared {
             .unwrap()
             .get(key)
             .map(|t| t.spec.clone())
+    }
+
+    fn is_codex_target(&self, key: &ProcessKey) -> bool {
+        self.targets
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|target| target.spec.is_codex)
     }
 
     pub fn target_conn(&self, key: &ProcessKey) -> Option<ConnectionTo<AgentPeer>> {
@@ -3181,6 +3192,36 @@ pub fn handle_downstream_dispatch(
                 // early return (a summary capture is progress too).
                 crate::planner_watchdog::note_update(shared, &router_sid, msg.params());
                 let msg = crate::accounts::merge_commands(msg)?;
+                let msg = if msg.method() == "session/update" && shared.is_codex_target(key) {
+                    if let Some(notice) =
+                        crate::codex_diagnostics::Notice::from_update(&msg.params()["update"])
+                    {
+                        shared.with_session(&router_sid, |s| {
+                            if s.codex_diagnostics.first_notice(&notice) {
+                                s.pending_disclosure
+                                    .push(format!("kory · {}", notice.text()));
+                                s.pending_notices.push(notice.metadata());
+                            }
+                        });
+                        return Ok(Handled::Yes);
+                    }
+                    if relay::is_tool_call_update(&msg)
+                        && let Some(update) = shared
+                            .with_session(&router_sid, |s| {
+                                s.codex_diagnostics
+                                    .failed_command_result(&msg.params()["update"])
+                            })
+                            .flatten()
+                    {
+                        let mut params = msg.params().clone();
+                        params["update"] = update;
+                        agent_client_protocol::UntypedMessage::new(msg.method(), params)?
+                    } else {
+                        msg
+                    }
+                } else {
+                    msg
+                };
                 // Claude's narration of its user-facing prose arrives as
                 // thinking; relay it as the message it is (see
                 // `relay::narration_as_message`), before anything below reads
@@ -3519,6 +3560,27 @@ pub fn handle_downstream_dispatch(
                     &format!("{parent_router_sid}::delegate-{down_sid}"),
                     msg.params(),
                 );
+                let msg = if msg.method() == "session/update"
+                    && msg.params()["update"]["sessionUpdate"] == "notice"
+                    && shared.is_codex_target(key)
+                    && let Some(notice) =
+                        crate::codex_diagnostics::Notice::from_update(&msg.params()["update"])
+                {
+                    // Delegates return their captured text through the parent
+                    // tool. Keep advisory details on that same client path.
+                    agent_client_protocol::UntypedMessage::new(
+                        msg.method(),
+                        json!({
+                            "sessionId": down_sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("{}\n\n", notice.text()) },
+                            },
+                        }),
+                    )?
+                } else {
+                    msg
+                };
                 // Sub-agent transcript streaming is not interleaved into the
                 // parent transcript; capture agent text for the tool result.
                 if msg.method() == "session/update" {
@@ -7819,6 +7881,7 @@ async fn run_primary_turn_inner(
             s.turn_tool_failures = 0;
             s.turn_counted_tools.clear();
             s.turn_failed_tools.clear();
+            s.codex_diagnostics.begin_turn();
             s.turn_tool_calls = 0;
             s.escalation_requested = None;
             s.turn_native_subagent_warned = false;

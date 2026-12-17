@@ -100,6 +100,9 @@ impl TurnProgress {
             return;
         };
         let text = match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("notice") if update["severity"] == "warning" => update["description"]
+                .as_str()
+                .or_else(|| update["title"].as_str()),
             Some("agent_message_chunk" | "agent_thought_chunk") => update
                 .pointer("/content/text")
                 .and_then(Value::as_str)
