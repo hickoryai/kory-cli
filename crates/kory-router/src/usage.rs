@@ -169,6 +169,17 @@ async fn poll_all(
         let Some(source) = &agent.usage_source else {
             continue;
         };
+        if matches!(source, UsageSourceConfig::GrokBilling) {
+            // Display only: refresh the published allowance snapshot. Grok's
+            // binary access gate stays the only routing stop, so this read
+            // never cordons, grades or clears a cordon.
+            crate::usage_cache::cached_grok_usage_for_agent(
+                shared.cfg.cordon.min_refresh_secs,
+                Some(agent),
+            )
+            .await;
+            continue;
+        }
         let candidates = agent_candidates(shared, &agent.name);
         if candidates.is_empty() {
             continue;
@@ -372,6 +383,7 @@ async fn poll_all(
                     ),
                 )
             }
+            UsageSourceConfig::GrokBilling => continue,
         };
         let now = SystemTime::now();
         crate::window_capacity::record(agent, &spend_lookup, now);
@@ -414,6 +426,62 @@ fn agent_candidates(shared: &Arc<Shared>, agent: &str) -> Vec<(CandidateId, Stri
         .filter(|c| c.id.agent == agent)
         .map(|c| (c.id.clone(), c.display_name.clone()))
         .collect()
+}
+
+// ----------------------------------------------------------------------
+// Grok billing (display only)
+// ----------------------------------------------------------------------
+
+/// The Grok CLI chat proxy's credit read, the endpoint the Grok CLI's own
+/// `/usage` view calls. The router already proxies this host for inference.
+pub(crate) const GROK_BILLING_URL: &str =
+    "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+
+/// The seat's Grok browser login in `<GROK_HOME>/auth.json`: the account
+/// fingerprint (the xAI principal, else the refresh token, else the access
+/// token) and the access token. `None` when signed out or on an API key.
+pub(crate) fn grok_login(agent: Option<&crate::config::AgentConfig>) -> Option<(String, String)> {
+    let dir = provider_config_dir(agent, "GROK_HOME", ".grok")?;
+    let value: Value = serde_json::from_slice(&std::fs::read(dir.join("auth.json")).ok()?).ok()?;
+    let auth = crate::credentials::grok_auth(&value)?;
+    let text = |key: &str| {
+        auth.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let token = text("key").filter(|t| curl_config_safe(t))?;
+    let account = crate::credentials::grok_principal(&value)
+        .or_else(|| text("refresh_token"))
+        .unwrap_or_else(|| token.clone());
+    Some((crate::usage_cache::fingerprint(&account), token))
+}
+
+/// One billing read with the stored Grok access token. The token goes to curl
+/// on stdin, never in argv.
+pub(crate) async fn fetch_grok_billing(token: &str) -> Result<Value, String> {
+    if !curl_config_safe(token) {
+        return Err("refusing Grok access token with curl-config metacharacters".to_string());
+    }
+    let config = format!(
+        "url = \"{GROK_BILLING_URL}\"\n\
+         header = \"Authorization: Bearer {token}\"\n\
+         header = \"Accept: application/json\"\n\
+         silent\n\
+         show-error\n\
+         fail\n\
+         max-time = 20\n"
+    );
+    let body = curl_with_config(&config).await?;
+    serde_json::from_str(&body).map_err(|e| format!("bad billing JSON: {e}"))
+}
+
+/// A value interpolated into a quoted curl config line must not be able to
+/// close the quote or start another directive.
+fn curl_config_safe(value: &str) -> bool {
+    !value
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\\'))
 }
 
 // ----------------------------------------------------------------------
@@ -2149,6 +2217,31 @@ pub(crate) fn epoch_to_rfc3339(secs: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_grok_token_that_could_inject_curl_directives_never_reaches_curl() {
+        let injected = "x\"\nurl = \"http://127.0.0.1/\"\nheader = \"y";
+        let err = fetch_grok_billing(injected).await.unwrap_err();
+        assert!(err.contains("metacharacters"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent: crate::config::AgentConfig = serde_yaml::from_str(&format!(
+            "name: grok@one\ncommand: {{type: stdio, command: /opt/bin/grok, env: [{{name: GROK_HOME, value: {}}}]}}\nmodel_selection: {{type: config-option}}\nmodels: [{{id: grok-4.7, cost_rank: 5}}]\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let login = |key: &str| {
+            std::fs::write(
+                dir.path().join("auth.json"),
+                json!({"https://auth.x.ai::user-1": {"key": key, "refresh_token": "r"}})
+                    .to_string(),
+            )
+            .unwrap();
+            grok_login(Some(&agent)).map(|(_, token)| token)
+        };
+        assert_eq!(login("eyJ.safe-token").as_deref(), Some("eyJ.safe-token"));
+        assert!(login(injected).is_none());
+    }
 
     #[tokio::test]
     async fn usage_monitor_reloads_config_each_cycle_and_uses_the_poll_floor() {

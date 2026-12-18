@@ -475,6 +475,13 @@ pub enum UsageSourceConfig {
     /// Antigravity runtime directory, shared box-wide through the usage
     /// snapshot cache (`usage/antigravity.json`).
     AntigravityUsage,
+    /// The signed-in Grok seat's credit allowance, read from the Grok CLI chat
+    /// proxy's billing endpoint (`GET <cli-chat-proxy>/billing?format=credits`)
+    /// with the browser login the router stores and refreshes, shared
+    /// box-wide through the usage snapshot cache (`usage/grok-billing.json`).
+    /// Display only: it never cordons a candidate; Grok's binary access gate
+    /// stays the only routing stop.
+    GrokBilling,
 }
 
 /// Parse a duration string like `30d`, `12h`, `90m`, `3600s`, or a bare
@@ -2624,10 +2631,14 @@ impl Config {
                 }
                 if reserve > 0.0
                     && reserve < 100.0
-                    && (!self.cordon.enabled || agent.usage_source.is_none())
+                    && (!self.cordon.enabled
+                        || matches!(
+                            agent.usage_source,
+                            None | Some(UsageSourceConfig::GrokBilling)
+                        ))
                 {
                     return Err(ConfigError(format!(
-                        "agent `{}`: reserve_capacity requires cordon.enabled and a usage_source",
+                        "agent `{}`: reserve_capacity requires cordon.enabled and a usage_source that can cordon (grok-billing is display only)",
                         agent.name
                     )));
                 }
@@ -4147,16 +4158,18 @@ agents:
                     .contains("reserve_capacity.weekly")
             );
         }
-        let yaml = format!(
-            "{}\n    reserve_capacity: {{session: 20}}\n",
-            minimal_yaml().trim_end()
-        );
-        assert!(
-            Config::from_yaml(&yaml)
-                .unwrap_err()
-                .0
-                .contains("usage_source")
-        );
+        for source in ["", "\n    usage_source: {type: grok-billing}"] {
+            let yaml = format!(
+                "{}{source}\n    reserve_capacity: {{session: 20}}\n",
+                minimal_yaml().trim_end()
+            );
+            assert!(
+                Config::from_yaml(&yaml)
+                    .unwrap_err()
+                    .0
+                    .contains("usage_source")
+            );
+        }
         let yaml = format!(
             "{}\n    accounts: [{{name: work}}, {{name: work}}]\n",
             minimal_yaml().trim_end()
