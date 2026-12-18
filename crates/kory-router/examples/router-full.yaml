@@ -196,3 +196,8 @@ routers:
 #     # stream_token_tool: <tool answering {token, stream_url?}>
 #     # pr_command: [gh, pr, view, --json, number, -q, .number]
 #     # workstation: build-box-1
+#     # The workstation integration's current Source association
+#     # ({token, expires_at}); sessions register under the verified
+#     # workstation. A host passes _meta.router_acp.launch_request on
+#     # session/new|load|resume for a session it started for a start request.
+#     # workstation_association_file: /run/kory/workstation-association.json

@@ -66,6 +66,7 @@ fn restore(
         } else {
             sessions.insert(sid.to_string(), session);
         }
+        crate::agent_network::note_launch_request(shared, sid, meta);
     }
     crate::restoration::checkpoint(shared, sid)
 }

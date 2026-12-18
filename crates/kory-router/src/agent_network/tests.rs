@@ -19,6 +19,8 @@ struct FakeSession {
     epoch: u64,
     live: bool,
     meta: serde_json::Map<String, Value>,
+    /// The verified workstation (`""`: unverified).
+    workstation: String,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,8 @@ struct FakeState {
     kill_generation: usize,
     /// Refuse the next registrations with these texts, in order.
     register_refusals: Vec<String>,
+    /// Association tokens Source verifies, as workstation `w-1`.
+    valid_associations: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -168,6 +172,18 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
         }
         meta
     };
+    let verify = |state: &FakeState, args: &Value| {
+        args["workstation_association"]
+            .as_str()
+            .map(|token| state.valid_associations.iter().any(|t| t == token))
+    };
+    let accepted = |workstation: &str, args: &Value| {
+        let launch = match workstation {
+            "" => "",
+            _ => args["launch_request"].as_str().unwrap_or_default(),
+        };
+        json!({"workstation_id": workstation, "launch_request": launch})
+    };
     match name {
         "register_agent_session" => {
             if !state.register_refusals.is_empty() {
@@ -188,6 +204,10 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
                 }
             };
             let epoch = state.sessions.get(&address).map_or(1, |s| s.epoch + 1);
+            let workstation = match verify(state, args) {
+                Some(true) => "w-1",
+                _ => "",
+            };
             state.sessions.insert(
                 address.clone(),
                 FakeSession {
@@ -195,18 +215,31 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
                     epoch,
                     live: true,
                     meta: meta(args),
+                    workstation: workstation.into(),
                 },
             );
-            tool_ok(state.registration_payload.take().unwrap_or_else(|| {
-                json!({"session_id": address, "lease": lease, "epoch": epoch,
-                "expires_at": 0, "renew_within_seconds": 30, "session_ttl_seconds": 90})
-            }))
+            let mut payload = json!({"session_id": address, "lease": lease, "epoch": epoch,
+                "expires_at": 0, "renew_within_seconds": 30, "session_ttl_seconds": 90});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(accepted(workstation, args).as_object().unwrap().clone());
+            tool_ok(state.registration_payload.take().unwrap_or(payload))
         }
         "renew_agent_session" => match bound(state, args) {
             Ok(address) => {
+                let verified = verify(state, args);
                 let session = state.sessions.get_mut(&address).unwrap();
                 session.meta.extend(meta(args));
-                tool_ok(json!({"ok": true}))
+                // Omitted on renewal: the association is kept.
+                match verified {
+                    Some(true) => session.workstation = "w-1".into(),
+                    Some(false) => session.workstation.clear(),
+                    None => {}
+                }
+                let mut reply = accepted(&session.workstation.clone(), args);
+                reply["ok"] = json!(true);
+                tool_ok(reply)
             }
             Err(e) => e,
         },
@@ -416,6 +449,7 @@ async fn fake_source(root: &Path, name: &str) -> (Fake, Arc<Source>) {
         stream_token_tool: None,
         pr_command: Vec::new(),
         workstation: None,
+        workstation_association_file: None,
     };
     (fake, Arc::new(Source::new(broker, remote, &network)))
 }
@@ -703,6 +737,16 @@ async fn a_session_registers_its_metadata_renews_changes_and_closes_on_stop() {
     })
     .await;
     assert_eq!(fake.session(&address).unwrap().meta["task"], "second task");
+    for call in fake
+        .calls("register_agent_session")
+        .iter()
+        .chain(&fake.calls("renew_agent_session"))
+    {
+        assert!(
+            call.get("workstation_association").is_none() && call.get("launch_request").is_none(),
+            "no association or launch request without one: {call}"
+        );
+    }
 
     stop.send(true).unwrap();
     task.await.unwrap();
@@ -1076,6 +1120,7 @@ async fn an_unreachable_source_leaves_the_session_alone() {
         stream_token_tool: None,
         pr_command: Vec::new(),
         workstation: None,
+        workstation_association_file: None,
     };
     let source = Arc::new(Source::new(
         Broker::new(root.path().into(), None, None),
@@ -1233,6 +1278,7 @@ fn network(server: &str, repositories: &[&str]) -> AgentNetworkConfig {
         stream_token_tool: None,
         pr_command: Vec::new(),
         workstation: None,
+        workstation_association_file: None,
     }
 }
 
@@ -1600,4 +1646,283 @@ fn a_registered_delegate_keeps_its_parent_while_the_parent_is_between_leases() {
     );
     assert_eq!(parent.current(&book, Some("rtr-p")), "s-parent-2");
     assert_eq!(ParentAddress::default().current(&book, None), "");
+}
+
+/// A session whose host hands it a workstation association and a start
+/// request.
+struct AttestedInbox {
+    inner: TestInbox,
+    attestation: Arc<Mutex<Attestation>>,
+}
+
+impl Inbox for AttestedInbox {
+    async fn metadata(&self) -> Option<Metadata> {
+        self.inner.metadata().await
+    }
+
+    fn accept(&self, message: &Value) -> Result<(), Refusal> {
+        self.inner.accept(message)
+    }
+
+    fn attestation(&self) -> Attestation {
+        self.attestation.lock().unwrap().clone()
+    }
+}
+
+impl Session {
+    fn start_attested(
+        &self,
+        source: &Arc<Source>,
+        attestation: Attestation,
+    ) -> (
+        Arc<Mutex<Attestation>>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let attestation = Arc::new(Mutex::new(attestation));
+        let inbox = AttestedInbox {
+            inner: TestInbox {
+                store: self.store.clone(),
+                sid: self.sid.clone(),
+                meta: self.meta.clone(),
+                accepted: self.accepted.clone(),
+            },
+            attestation: attestation.clone(),
+        };
+        let (stop, task) = self.start_with(source, inbox);
+        (attestation, stop, task)
+    }
+}
+
+fn attested(token: &str, launch_request: Option<&str>) -> Attestation {
+    Attestation {
+        association: Some(token.into()),
+        launch_request: launch_request.map(str::to_string),
+    }
+}
+
+fn carries_association(call: &Value) -> bool {
+    call.get("workstation_association").is_some()
+}
+
+#[test]
+fn an_association_file_counts_only_while_its_token_is_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("association.json");
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let read = |body: &str| {
+        std::fs::write(&path, body).unwrap();
+        association_token(&path, now)
+    };
+    assert_eq!(association_token(&path, now), None, "missing");
+    assert_eq!(
+        read(r#"{"token": "t-1", "expires_at": 1800000900}"#).as_deref(),
+        Some("t-1")
+    );
+    assert_eq!(
+        read(r#"{"token": "t-2", "expires_at": "2027-01-15T08:15:00Z"}"#).as_deref(),
+        Some("t-2")
+    );
+    for body in [
+        r#"{"token": "t-3", "expires_at": 1800000000}"#,
+        r#"{"token": "t-3", "expires_at": 1799999999}"#,
+        r#"{"token": "t-3"}"#,
+        r#"{"token": "", "expires_at": 1800000900}"#,
+        r#"{"token": 3, "expires_at": 1800000900}"#,
+        r#"{"token": "t-3", "expires_at": "tomorrow"}"#,
+        "not json",
+        "",
+    ] {
+        assert_eq!(read(body), None, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_verified_session_sends_its_association_on_every_registration_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let long = format!("t-{}", "a".repeat(400));
+    let rotated = "t-rotated".to_string();
+    fake.state.lock().unwrap().valid_associations = vec![long.clone(), rotated.clone()];
+    let session = Session::new();
+    let (attestation, stop, task) = session.start_attested(&source, attested(&long, Some("lr-1")));
+
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let register = &fake.calls("register_agent_session")[0];
+    assert_eq!(
+        register["workstation_association"], long,
+        "a token is never cut to the metadata limit"
+    );
+    assert_eq!(register["launch_request"], "lr-1");
+    let address = session.book(&source).get(&session.sid).unwrap();
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+
+    *attestation.lock().unwrap() = attested(&rotated, Some("lr-1"));
+    session.meta.lock().unwrap().as_mut().unwrap().task = "second task".into();
+    until("metadata renewal", || {
+        !fake.calls("renew_agent_session").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for renew in fake.calls("renew_agent_session") {
+        assert!(
+            !carries_association(&renew) && renew.get("launch_request").is_none(),
+            "a verified renewal keeps the association by omitting it: {renew}"
+        );
+    }
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+
+    fake.state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&address)
+        .unwrap()
+        .live = false;
+    until("registration again", || {
+        fake.calls("register_agent_session").len() >= 2
+    })
+    .await;
+    let again = &fake.calls("register_agent_session")[1];
+    assert_eq!(again["session_id"], address, "the same address");
+    assert_eq!(
+        again["workstation_association"], rotated,
+        "the file is read again"
+    );
+    assert_eq!(again["launch_request"], "lr-1");
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unverified_session_sends_a_newer_token_on_one_renewal() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    fake.state.lock().unwrap().valid_associations = vec!["t-good".into()];
+    let session = Session::new();
+    let (attestation, stop, task) =
+        session.start_attested(&source, attested("t-forged", Some("lr-1")));
+
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let address = session.book(&source).get(&session.sid).unwrap();
+    assert_eq!(fake.session(&address).unwrap().workstation, "");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        fake.calls("renew_agent_session")
+            .iter()
+            .all(|r| !carries_association(r)),
+        "the token already sent is not sent again"
+    );
+
+    *attestation.lock().unwrap() = attested("t-good", Some("lr-1"));
+    until("catch-up renewal", || {
+        fake.session(&address).unwrap().workstation == "w-1"
+    })
+    .await;
+    *attestation.lock().unwrap() = attested("t-good-2", Some("lr-1"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let catch_up: Vec<Value> = fake
+        .calls("renew_agent_session")
+        .into_iter()
+        .filter(carries_association)
+        .collect();
+    assert_eq!(catch_up.len(), 1, "{catch_up:?}");
+    assert_eq!(catch_up[0]["workstation_association"], "t-good");
+    assert_eq!(catch_up[0]["launch_request"], "lr-1");
+    assert_eq!(catch_up[0]["session_id"], address);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_without_a_current_token_registers_unverified_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let session = Session::new();
+    let (_attestation, stop, task) = session.start_attested(&source, Attestation::default());
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let register = &fake.calls("register_agent_session")[0];
+    assert!(!carries_association(register) && register.get("launch_request").is_none());
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_verified_lease_takes_a_late_start_request_once_without_its_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    fake.state.lock().unwrap().valid_associations = vec!["t-good".into()];
+    let session = Session::new();
+    let (attestation, stop, task) = session.start_attested(&source, attested("t-good", None));
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let address = session.book(&source).get(&session.sid).unwrap();
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+
+    *attestation.lock().unwrap() = attested("t-good", Some("lr-late"));
+    let carried = || {
+        fake.calls("renew_agent_session")
+            .into_iter()
+            .filter(|renew| renew.get("launch_request").is_some())
+            .collect::<Vec<_>>()
+    };
+    until("late start request", || !carried().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let carried = carried();
+    assert_eq!(carried.len(), 1, "{carried:?}");
+    assert_eq!(carried[0]["launch_request"], "lr-late");
+    assert_eq!(carried[0]["session_id"], address);
+    assert!(!carries_association(&carried[0]), "{}", carried[0]);
+    assert_eq!(fake.calls("register_agent_session").len(), 1);
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unverified_lease_holds_a_late_start_request_until_it_has_a_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    fake.state.lock().unwrap().valid_associations = vec!["t-good".into()];
+    let session = Session::new();
+    let (attestation, stop, task) = session.start_attested(&source, attested("t-forged", None));
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let address = session.book(&source).get(&session.sid).unwrap();
+    *attestation.lock().unwrap() = attested("t-forged", Some("lr-late"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fake.calls("renew_agent_session")
+            .iter()
+            .all(|r| r.get("launch_request").is_none()),
+        "nothing to attach a start request to"
+    );
+    *attestation.lock().unwrap() = attested("t-good", Some("lr-late"));
+    until("catch-up renewal", || {
+        fake.session(&address).unwrap().workstation == "w-1"
+    })
+    .await;
+    let catch_up: Vec<Value> = fake
+        .calls("renew_agent_session")
+        .into_iter()
+        .filter(carries_association)
+        .collect();
+    assert_eq!(catch_up.len(), 1, "{catch_up:?}");
+    assert_eq!(catch_up[0]["launch_request"], "lr-late");
+    stop.send(true).unwrap();
+    task.await.unwrap();
 }

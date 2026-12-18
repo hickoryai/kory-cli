@@ -22613,6 +22613,8 @@ async fn a_worker_the_network_interrupted_continues_in_its_own_session() {
 struct FakeAgentNetwork {
     calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     messages: Arc<Mutex<Vec<FakeAgentMessage>>>,
+    /// Addresses Source verified with the association `t-assoc`.
+    verified: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// (id, to, body, mode, status)
@@ -22656,8 +22658,25 @@ impl FakeAgentNetwork {
                                 Some(held) => held.to_string(),
                                 None => format!("s-{registered}"),
                             };
+                            let mut verified = fake.verified.lock().unwrap();
+                            match args["workstation_association"] == "t-assoc" {
+                                true => verified.insert(address.clone()),
+                                false => verified.remove(&address),
+                            };
+                            let workstation = if verified.contains(&address) {
+                                "w-1"
+                            } else {
+                                ""
+                            };
                             ok(serde_json::json!({"session_id": address,
-                                "lease": format!("lease-{registered}"), "epoch": 1}))
+                                "lease": format!("lease-{registered}"), "epoch": 1,
+                                "workstation_id": workstation}))
+                        }
+                        "renew_agent_session" => {
+                            let address = args["session_id"].as_str().unwrap_or_default();
+                            let verified = fake.verified.lock().unwrap().contains(address);
+                            ok(serde_json::json!({"ok": true,
+                                "workstation_id": if verified { "w-1" } else { "" }}))
                         }
                         "receive_agent_messages" => ok(serde_json::json!({"items": messages
                             .iter()
@@ -22840,6 +22859,194 @@ async fn a_delegate_registers_under_its_parent_and_closes_with_it() {
             kory_router::agent_network::joined_sessions(&shared),
             vec![sid.clone()]
         );
+        Ok(())
+    })
+    .await;
+}
+
+/// The workstation's association reaches every registration; the start
+/// request the host launched a session for reaches only that session's, never
+/// a second session's or its delegate's.
+#[tokio::test]
+async fn a_launched_session_registers_its_start_request_and_workstation_association() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-launch");
+    let association_dir = tempfile::tempdir().unwrap();
+    let association = association_dir.path().join("association.json");
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 900;
+    std::fs::write(
+        &association,
+        serde_json::json!({"token": "t-assoc", "expires_at": expires_at}).to_string(),
+    )
+    .unwrap();
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         workstation: box-1\n    workstation_association_file: {}\nagents:\n{}{}",
+        state.display(),
+        association.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml("a", &[("haiku", 1)], &[]),
+    );
+    let observer = fake.clone();
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let registrations = async |count: usize| {
+            for _ in 0..300 {
+                if observer.calls("register_agent_session").len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let registered = observer.calls("register_agent_session");
+            assert_eq!(registered.len(), count, "{registered:?}");
+            registered[count - 1].clone()
+        };
+        let mut launch = agent_client_protocol::schema::v1::Meta::new();
+        launch.insert(
+            "router_acp".to_string(),
+            serde_json::json!({"launch_request": "lr-7"}),
+        );
+        let launched = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()).meta(launch))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &launched, "[router: candidate=parent/opus]\nprepare").await?;
+        let first = registrations(1).await;
+        assert_eq!(first["workstation_association"], "t-assoc");
+        assert_eq!(first["launch_request"], "lr-7");
+
+        let other = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &other, "[router: candidate=parent/opus]\nready").await?;
+        let second = registrations(2).await;
+        assert_eq!(second["workstation_association"], "t-assoc");
+        assert!(second.get("launch_request").is_none(), "{second}");
+
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "check the build", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        run_delegate_task(&shared, &launched, args).await.unwrap();
+        let delegate = registrations(3).await;
+        assert_eq!(delegate["parent_session"], "s-1");
+        assert_eq!(delegate["workstation_association"], "t-assoc");
+        assert!(delegate.get("launch_request").is_none(), "{delegate}");
+        Ok(())
+    })
+    .await;
+}
+
+/// A session already registered and verified without a start request takes
+/// one a later resume or load hands it: Source receives it on a renewal of the
+/// same lease, without the association token, so the address and its
+/// verified workstation stay.
+#[tokio::test]
+async fn a_verified_session_sends_a_start_request_handed_to_it_later() {
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-late-launch");
+    let association_dir = tempfile::tempdir().unwrap();
+    let association = association_dir.path().join("association.json");
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 900;
+    std::fs::write(
+        &association,
+        serde_json::json!({"token": "t-assoc", "expires_at": expires_at}).to_string(),
+    )
+    .unwrap();
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         workstation: box-1\n    workstation_association_file: {}\nagents:\n{}",
+        state.display(),
+        association.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+    );
+    let observer = fake.clone();
+    run_test(yaml, async move |cx, _observed| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id;
+        prompt_text(&cx, &sid.0, "[router: candidate=parent/opus]\nprepare").await?;
+        for _ in 0..300 {
+            if !observer.calls("register_agent_session").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let registered = observer.calls("register_agent_session");
+        assert_eq!(registered.len(), 1, "{registered:?}");
+        assert_eq!(registered[0]["workstation_association"], "t-assoc");
+        assert!(registered[0].get("launch_request").is_none());
+        assert!(observer.verified.lock().unwrap().contains("s-1"));
+
+        let mut launch = agent_client_protocol::schema::v1::Meta::new();
+        launch.insert(
+            "router_acp".to_string(),
+            serde_json::json!({"launch_request": "lr-9"}),
+        );
+        cx.send_request(
+            agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                sid.clone(),
+                joined.path().to_path_buf(),
+            )
+            .meta(launch),
+        )
+        .block_task()
+        .await?;
+        let mut carried = Vec::new();
+        for _ in 0..100 {
+            carried = observer
+                .calls("renew_agent_session")
+                .into_iter()
+                .filter(|renew| renew.get("launch_request").is_some())
+                .collect();
+            if !carried.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(carried.len(), 1, "{carried:?}");
+        assert_eq!(carried[0]["launch_request"], "lr-9");
+        assert_eq!(carried[0]["session_id"], "s-1");
+        assert_eq!(carried[0]["lease"], "lease-1");
+        assert!(
+            carried[0].get("workstation_association").is_none(),
+            "a verified lease keeps its association by omitting the token: {}",
+            carried[0]
+        );
+        assert_eq!(observer.calls("register_agent_session").len(), 1);
+        assert!(observer.verified.lock().unwrap().contains("s-1"));
         Ok(())
     })
     .await;
