@@ -1856,3 +1856,73 @@ async fn a_session_without_a_current_token_registers_unverified_at_once() {
     stop.send(true).unwrap();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_verified_lease_takes_a_late_start_request_once_without_its_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    fake.state.lock().unwrap().valid_associations = vec!["t-good".into()];
+    let session = Session::new();
+    let (attestation, stop, task) = session.start_attested(&source, attested("t-good", None));
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let address = session.book(&source).get(&session.sid).unwrap();
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+
+    *attestation.lock().unwrap() = attested("t-good", Some("lr-late"));
+    let carried = || {
+        fake.calls("renew_agent_session")
+            .into_iter()
+            .filter(|renew| renew.get("launch_request").is_some())
+            .collect::<Vec<_>>()
+    };
+    until("late start request", || !carried().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let carried = carried();
+    assert_eq!(carried.len(), 1, "{carried:?}");
+    assert_eq!(carried[0]["launch_request"], "lr-late");
+    assert_eq!(carried[0]["session_id"], address);
+    assert!(!carries_association(&carried[0]), "{}", carried[0]);
+    assert_eq!(fake.calls("register_agent_session").len(), 1);
+    assert_eq!(fake.session(&address).unwrap().workstation, "w-1");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unverified_lease_holds_a_late_start_request_until_it_has_a_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    fake.state.lock().unwrap().valid_associations = vec!["t-good".into()];
+    let session = Session::new();
+    let (attestation, stop, task) = session.start_attested(&source, attested("t-forged", None));
+    until("registration", || {
+        !fake.calls("register_agent_session").is_empty()
+    })
+    .await;
+    let address = session.book(&source).get(&session.sid).unwrap();
+    *attestation.lock().unwrap() = attested("t-forged", Some("lr-late"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fake.calls("renew_agent_session")
+            .iter()
+            .all(|r| r.get("launch_request").is_none()),
+        "nothing to attach a start request to"
+    );
+    *attestation.lock().unwrap() = attested("t-good", Some("lr-late"));
+    until("catch-up renewal", || {
+        fake.session(&address).unwrap().workstation == "w-1"
+    })
+    .await;
+    let catch_up: Vec<Value> = fake
+        .calls("renew_agent_session")
+        .into_iter()
+        .filter(carries_association)
+        .collect();
+    assert_eq!(catch_up.len(), 1, "{catch_up:?}");
+    assert_eq!(catch_up[0]["launch_request"], "lr-late");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}

@@ -11990,12 +11990,11 @@ fn on_session_new(
                     .data(format!("cannot save continued conversation: {e}")));
             }
             drop(state);
-            shared
-                .sessions
-                .lock()
-                .unwrap()
-                .insert(router_sid.clone(), session);
-            crate::agent_network::note_launch_request(&shared, &router_sid, req.meta.as_ref());
+            {
+                let mut sessions = shared.sessions.lock().unwrap();
+                crate::agent_network::note_launch_request(&shared, &router_sid, req.meta.as_ref());
+                sessions.insert(router_sid.clone(), session);
+            }
             Ok(())
         })();
         if let Err(err) = created {

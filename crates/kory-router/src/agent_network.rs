@@ -21,7 +21,9 @@
 //!   renewals omit it, which keeps the association. A session the host
 //!   started for a start request (`_meta.router_acp.launch_request` on
 //!   session/new, load or resume) sends that request id as `launch_request`
-//!   on the same calls; a delegate never does. Both are credentials: never
+//!   on its registration; a lease Source already verified takes one handed
+//!   over later on its next renewal, sent alone so the association and
+//!   address stay. A delegate never sends one. Both are credentials: never
 //!   logged, stored or truncated.
 //! - **Receive stream.** One outbound WebSocket per session (`stream_url`).
 //!   Its token is the server's own bearer (only on the server's origin) or
@@ -609,9 +611,13 @@ pub trait Inbox: Send + Sync + 'static {
     fn awaiting_parent(&self) -> bool {
         false
     }
-    /// Read fresh for every registration and unverified renewal.
+    /// Read fresh for every registration and attested renewal.
     fn attestation(&self) -> Attestation {
         Attestation::default()
+    }
+    /// The start request alone, cheap enough to check every tick.
+    fn launch_request(&self) -> Option<String> {
+        self.attestation().launch_request
     }
 }
 
@@ -788,6 +794,8 @@ struct Verification {
     verified: bool,
     /// The association token last sent.
     sent: Option<String>,
+    /// The start request Source took on this lease: sent while verified.
+    launch_sent: Option<String>,
 }
 
 pub struct Link<I> {
@@ -829,27 +837,51 @@ impl<I: Inbox> Link<I> {
         map
     }
 
-    /// Note Source's answer on a call that sent `sent` (none: the token
-    /// was omitted, which on renewal keeps the association).
-    fn verified(&self, answer: &Value, sent: Option<&Attestation>) {
+    /// Note Source's answer on a call that sent `sent`. A registration
+    /// starts the lease afresh; a renewal that omits a field keeps it.
+    fn verified(&self, answer: &Value, sent: &Attestation, registration: bool) {
         let mut verification = self.verification.lock().unwrap();
         if let Some(workstation) = answer.get("workstation_id").and_then(Value::as_str) {
             verification.verified = !workstation.is_empty();
         }
-        if let Some(sent) = sent {
+        if registration {
             verification.sent = sent.association.clone();
+            verification.launch_sent = None;
+        } else if sent.association.is_some() {
+            verification.sent = sent.association.clone();
+        }
+        if verification.verified && sent.launch_request.is_some() {
+            verification.launch_sent = sent.launch_request.clone();
         }
     }
 
-    /// The attestation for one renewal: only while Source has not verified
-    /// the session and the workstation has issued a token not yet sent.
+    /// A start request Source has not taken yet, worth a renewal now: a
+    /// verified lease takes it alone, an unverified one only with a token.
+    fn launch_pending(&self) -> Option<String> {
+        let verification = self.verification.lock().unwrap();
+        self.inbox.launch_request().filter(|request| {
+            verification.verified && verification.launch_sent.as_ref() != Some(request)
+        })
+    }
+
+    /// The attestation for one renewal: a token while Source has not
+    /// verified the session and the workstation has issued one not yet
+    /// sent; a start request Source has not taken. Omitted fields keep the
+    /// association, so a late start request never replaces it.
     fn catch_up(&self) -> Option<Attestation> {
         let attestation = self.inbox.attestation();
         let verification = self.verification.lock().unwrap();
-        (!verification.verified
-            && attestation.association.is_some()
-            && attestation.association != verification.sent)
-            .then_some(attestation)
+        let association = attestation
+            .association
+            .filter(|token| !verification.verified && verification.sent.as_ref() != Some(token));
+        let launch_request = attestation.launch_request.filter(|request| {
+            verification.launch_sent.as_ref() != Some(request)
+                && (verification.verified || association.is_some())
+        });
+        (association.is_some() || launch_request.is_some()).then_some(Attestation {
+            association,
+            launch_request,
+        })
     }
 
     async fn register(&self, meta: &Metadata) -> Result<Lease, SourceError> {
@@ -875,7 +907,7 @@ impl<I: Inbox> Link<I> {
             }
             other => other?,
         };
-        self.verified(&answer, Some(&attestation));
+        self.verified(&answer, &attestation, true);
         let field = |k: &str| {
             answer
                 .get(k)
@@ -912,7 +944,11 @@ impl<I: Inbox> Link<I> {
         args.insert("session_id".into(), json!(lease.session_id));
         args.insert("lease".into(), json!(lease.lease));
         let answer = self.source.call("renew_agent_session", args.into()).await?;
-        self.verified(&answer, attestation);
+        self.verified(
+            &answer,
+            attestation.unwrap_or(&Attestation::default()),
+            false,
+        );
         Ok(())
     }
 
@@ -1003,6 +1039,7 @@ impl<I: Inbox> Link<I> {
         let mut renew_due = Instant::now() + t.renew_every;
         let mut poll_due = Instant::now();
         let mut meta_due = Instant::now() + t.metadata_every;
+        let mut launch_woken: Option<String> = None;
         let mut ticker = tokio::time::interval(t.tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1047,6 +1084,14 @@ impl<I: Inbox> Link<I> {
                     }
                 }
                 _ = ticker.tick() => {
+                    // Once per request: a failed renewal retries on the
+                    // metadata schedule.
+                    if let Some(request) = self.launch_pending()
+                        && launch_woken.as_ref() != Some(&request)
+                    {
+                        launch_woken = Some(request);
+                        meta_due = Instant::now();
+                    }
                     let now = Instant::now();
                     if stream.is_some() && now.duration_since(last_frame) > t.silence {
                         stream = None;
@@ -1325,7 +1370,17 @@ impl Inbox for SessionInbox {
     }
 
     fn attestation(&self) -> Attestation {
-        let launch_request = match self.parent {
+        Attestation {
+            association: self
+                .association_file
+                .as_deref()
+                .and_then(|path| association_token(path, chrono::Utc::now())),
+            launch_request: self.launch_request(),
+        }
+    }
+
+    fn launch_request(&self) -> Option<String> {
+        match self.parent {
             Some(_) => None,
             None => self
                 .shared
@@ -1335,13 +1390,6 @@ impl Inbox for SessionInbox {
                 .unwrap()
                 .get(&self.sid)
                 .cloned(),
-        };
-        Attestation {
-            association: self
-                .association_file
-                .as_deref()
-                .and_then(|path| association_token(path, chrono::Utc::now())),
-            launch_request,
         }
     }
 
@@ -1375,7 +1423,10 @@ pub struct Links {
 }
 
 /// Hold `_meta.router_acp.launch_request` of a session/new, load or resume
-/// for that session's registration. Call after the session is loaded.
+/// for that session's registration. Call under the `sessions` lock that
+/// makes the session visible, so its first registration already carries
+/// it and the supervisor's cleanup never drops it; a lease that registered
+/// earlier takes it on its next renewal.
 pub fn note_launch_request(
     shared: &Shared,
     sid: &str,
