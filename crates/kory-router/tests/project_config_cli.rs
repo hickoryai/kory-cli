@@ -312,6 +312,86 @@ fn duplicate_overlay_accounts_are_rejected_and_missing_user_config_is_supported(
     assert_eq!(status["accounts"].as_array().unwrap().len(), 1);
 }
 
+const TRUSTED_GATEWAY_CONFIG: &str = "state_file: ${ROUTER_TEST_STATE}
+agent_networks:
+- server: source
+  repositories: [example/app]
+  gateway_url: ${ROUTER_TEST_GATEWAY}
+";
+
+#[test]
+fn raw_project_settings_remain_readable_when_runtime_interpolation_fails() {
+    let f = Fixture::new();
+    std::fs::write(&f.user, TRUSTED_GATEWAY_CONFIG).unwrap();
+    std::fs::write(&f.overlay, "history: 30d\n").unwrap();
+    let command = |verb: &str, state: &str| {
+        f.command(verb)
+            .arg("--config")
+            .arg(&f.overlay)
+            .env("ROUTER_TEST_GATEWAY", "https://gateway.example/mcp")
+            .env("ROUTER_TEST_STATE", state)
+            .output()
+            .unwrap()
+    };
+
+    let shown = parsed(command("config-show", "See: note"));
+    assert_eq!(shown["config"]["state_file"], "${ROUTER_TEST_STATE}");
+    assert_eq!(shown["config"]["history"], "30d");
+    assert_eq!(
+        shown["config"]["agent_networks"][0]["gateway_url"],
+        "${ROUTER_TEST_GATEWAY}"
+    );
+
+    let invalid = command("check-config", "See: note");
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("invalid YAML"),
+        "{}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    let valid = command("check-config", "sessions.db");
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+}
+
+#[test]
+fn a_project_can_replace_networks_but_cannot_add_a_gateway_through_interpolation() {
+    let f = Fixture::new();
+    std::fs::write(&f.user, TRUSTED_GATEWAY_CONFIG).unwrap();
+    let overlay = "agent_networks:\n- server: source\n  repositories: [example/*]\n";
+    std::fs::write(&f.overlay, overlay).unwrap();
+    let shown = f.show();
+    let network = &shown["config"]["agent_networks"][0];
+    assert_eq!(network["repositories"], json!(["example/*"]));
+    assert!(network.get("gateway_url").is_none());
+
+    std::fs::write(
+        &f.overlay,
+        format!("{overlay}  ${{ROUTER_TEST_KEY}}: https://other.example/mcp\n"),
+    )
+    .unwrap();
+    for verb in ["config-show", "check-config"] {
+        let refused = f
+            .command(verb)
+            .arg("--config")
+            .arg(&f.overlay)
+            .env("ROUTER_TEST_KEY", "gateway_url")
+            .env("ROUTER_TEST_GATEWAY", "https://gateway.example/mcp")
+            .env("ROUTER_TEST_STATE", "sessions.db")
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("trusted router configuration"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_project_file_stays_an_overlay_after_account_edits() {
