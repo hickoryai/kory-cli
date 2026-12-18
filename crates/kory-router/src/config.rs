@@ -2631,10 +2631,14 @@ impl Config {
                 }
                 if reserve > 0.0
                     && reserve < 100.0
-                    && (!self.cordon.enabled || agent.usage_source.is_none())
+                    && (!self.cordon.enabled
+                        || matches!(
+                            agent.usage_source,
+                            None | Some(UsageSourceConfig::GrokBilling)
+                        ))
                 {
                     return Err(ConfigError(format!(
-                        "agent `{}`: reserve_capacity requires cordon.enabled and a usage_source",
+                        "agent `{}`: reserve_capacity requires cordon.enabled and a usage_source that can cordon (grok-billing is display only)",
                         agent.name
                     )));
                 }
@@ -4154,16 +4158,18 @@ agents:
                     .contains("reserve_capacity.weekly")
             );
         }
-        let yaml = format!(
-            "{}\n    reserve_capacity: {{session: 20}}\n",
-            minimal_yaml().trim_end()
-        );
-        assert!(
-            Config::from_yaml(&yaml)
-                .unwrap_err()
-                .0
-                .contains("usage_source")
-        );
+        for source in ["", "\n    usage_source: {type: grok-billing}"] {
+            let yaml = format!(
+                "{}{source}\n    reserve_capacity: {{session: 20}}\n",
+                minimal_yaml().trim_end()
+            );
+            assert!(
+                Config::from_yaml(&yaml)
+                    .unwrap_err()
+                    .0
+                    .contains("usage_source")
+            );
+        }
         let yaml = format!(
             "{}\n    accounts: [{{name: work}}, {{name: work}}]\n",
             minimal_yaml().trim_end()

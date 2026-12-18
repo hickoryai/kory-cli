@@ -261,8 +261,9 @@ SDK traps below, which were all discovered the hard way.
   sessions}/update`; the prompt-response `_meta.usage` carries per-turn *tokens*
   only). Its only limit signal is a **binary access gate** in the session-less
   `_x.ai/settings/update` notification (`allow_access: false` and/or a populated
-  `gate_message`). So there's no `codex-rollout`-style `usage_source` to poll;
-  instead `handle_downstream_dispatch` taps that frame *before* the sessionId
+  `gate_message`). That gate is the only Grok routing cordon (the display-only
+  `grok-billing` source below never cordons or grades the seat):
+  `handle_downstream_dispatch` taps that frame *before* the sessionId
   lookup (it has no sessionId → would otherwise drop unseen), resolves the
   owning agent via `target_spec(key)`, and `headroom.cordon`s it (per-agent
   reactive cordon; `cordon_default_secs` since grok reports no reset time),
