@@ -320,6 +320,44 @@ agent_networks:
 ";
 
 #[test]
+fn project_settings_cannot_authorize_an_agent_network_gateway() {
+    let f = Fixture::new();
+    let gateway_config = "agent_networks:
+- server: source
+  repositories: [example/*]
+  gateway_url: https://gateway.example/mcp
+";
+    let trusted = f.home.join("trusted-router.yaml");
+    std::fs::write(&trusted, gateway_config).unwrap();
+    let inspect = |path| {
+        f.command("config-show")
+            .arg("--config")
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let shown = parsed(inspect(&trusted));
+    assert_eq!(
+        shown["config"]["agent_networks"][0]["gateway_url"],
+        "https://gateway.example/mcp"
+    );
+
+    std::fs::write(&f.overlay, gateway_config).unwrap();
+    let assert_rejected = || {
+        let refused = inspect(&f.overlay);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("trusted router configuration"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    };
+    assert_rejected();
+    std::fs::remove_file(&f.user).unwrap();
+    assert_rejected();
+}
+
+#[test]
 fn raw_project_settings_remain_readable_when_runtime_interpolation_fails() {
     let f = Fixture::new();
     std::fs::write(&f.user, TRUSTED_GATEWAY_CONFIG).unwrap();

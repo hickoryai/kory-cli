@@ -395,24 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn project_settings_cannot_authorize_an_agent_network_gateway() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = "agent_networks:\n- server: source\n  repositories: [example/*]\n  gateway_url: https://gateway.example/mcp\n";
-        let system = dir.path().join("trusted-router.yaml");
-        std::fs::write(&system, text).unwrap();
-        assert_eq!(read(&system).unwrap().as_deref(), Some(text));
-
-        let project = dir.path().join(".kory/router.yaml");
-        std::fs::create_dir(project.parent().unwrap()).unwrap();
-        std::fs::write(&project, text).unwrap();
-        assert!(
-            read(&project)
-                .unwrap_err()
-                .contains("trusted router configuration")
-        );
-    }
-
-    #[test]
     fn nested_accounts_merge_but_model_lists_replace_and_null_resets_settings() {
         let mut base = json!({"history":"90d", "agents":[{"name":"claude", "models":[1,2],
             "accounts":[{"name":"work", "reserve_capacity":{"weekly":10,"session":5}}, {"name":"personal"}]}]});
