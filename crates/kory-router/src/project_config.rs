@@ -162,20 +162,38 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
         return Ok(Some(text));
     };
     let overlay = document(&text)?;
-    if overlay["agent_networks"]
-        .as_array()
-        .is_some_and(|networks| {
-            networks
-                .iter()
-                .any(|network| !network["gateway_url"].is_null())
-        })
-    {
+    check_gateway_policy(&overlay, &Value::Null)?;
+    let trusted = inherited.clone();
+    merge(&mut inherited, overlay, "");
+    let effective =
+        serde_yaml::to_string(&inherited).map_err(|_| "Could not combine configuration")?;
+    let expanded = crate::config::interpolate_env(&effective);
+    if expanded != effective {
+        let expanded = document(&expanded)?;
+        // Interpolation runs on YAML and can change the effective policy.
+        if has_gateway(&expanded) {
+            let trusted_yaml = serde_yaml::to_string(&trusted)
+                .map_err(|_| "Could not read trusted configuration")?;
+            let trusted = document(&crate::config::interpolate_env(&trusted_yaml))?;
+            check_gateway_policy(&expanded, &trusted)?;
+        }
+    }
+    Ok(Some(effective))
+}
+
+fn has_gateway(config: &Value) -> bool {
+    config["agent_networks"].as_array().is_some_and(|networks| {
+        networks
+            .iter()
+            .any(|network| !network["gateway_url"].is_null())
+    })
+}
+
+fn check_gateway_policy(effective: &Value, trusted: &Value) -> Result<(), String> {
+    if has_gateway(effective) && effective["agent_networks"] != trusted["agent_networks"] {
         return Err("agent_networks: gateway_url belongs in trusted router configuration".into());
     }
-    merge(&mut inherited, overlay, "");
-    serde_yaml::to_string(&inherited)
-        .map(Some)
-        .map_err(|_| "Could not combine configuration".into())
+    Ok(())
 }
 
 fn named(key: &str) -> bool {
@@ -386,6 +404,21 @@ mod tests {
                 .unwrap_err()
                 .contains("trusted router configuration")
         );
+    }
+
+    #[test]
+    fn effective_gateway_policy_must_match_trusted_settings() {
+        let trusted = json!({"agent_networks": [{
+            "server": "source",
+            "repositories": ["example/app"],
+            "gateway_url": "https://gateway.example/mcp",
+        }]});
+        let mut effective = trusted.clone();
+        effective["history"] = json!("30d");
+        assert!(check_gateway_policy(&effective, &trusted).is_ok());
+        effective["agent_networks"][0]["repositories"] = json!(["example/*"]);
+        assert!(check_gateway_policy(&effective, &trusted).is_err());
+        assert!(check_gateway_policy(&effective, &json!({})).is_err());
     }
 
     #[test]
