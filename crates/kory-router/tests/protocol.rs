@@ -22845,6 +22845,98 @@ async fn a_delegate_registers_under_its_parent_and_closes_with_it() {
     .await;
 }
 
+/// The workstation's association reaches every registration; the start
+/// request the host launched a session for reaches only that session's, never
+/// a second session's or its delegate's.
+#[tokio::test]
+async fn a_launched_session_registers_its_start_request_and_workstation_association() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-launch");
+    let association_dir = tempfile::tempdir().unwrap();
+    let association = association_dir.path().join("association.json");
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 900;
+    std::fs::write(
+        &association,
+        serde_json::json!({"token": "t-assoc", "expires_at": expires_at}).to_string(),
+    )
+    .unwrap();
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         workstation: box-1\n    workstation_association_file: {}\nagents:\n{}{}",
+        state.display(),
+        association.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml("a", &[("haiku", 1)], &[]),
+    );
+    let observer = fake.clone();
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let registrations = async |count: usize| {
+            for _ in 0..300 {
+                if observer.calls("register_agent_session").len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let registered = observer.calls("register_agent_session");
+            assert_eq!(registered.len(), count, "{registered:?}");
+            registered[count - 1].clone()
+        };
+        let mut launch = agent_client_protocol::schema::v1::Meta::new();
+        launch.insert(
+            "router_acp".to_string(),
+            serde_json::json!({"launch_request": "lr-7"}),
+        );
+        let launched = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()).meta(launch))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &launched, "[router: candidate=parent/opus]\nprepare").await?;
+        let first = registrations(1).await;
+        assert_eq!(first["workstation_association"], "t-assoc");
+        assert_eq!(first["launch_request"], "lr-7");
+
+        let other = cx
+            .send_request(NewSessionRequest::new(joined.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &other, "[router: candidate=parent/opus]\nready").await?;
+        let second = registrations(2).await;
+        assert_eq!(second["workstation_association"], "t-assoc");
+        assert!(second.get("launch_request").is_none(), "{second}");
+
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "check the build", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        run_delegate_task(&shared, &launched, args).await.unwrap();
+        let delegate = registrations(3).await;
+        assert_eq!(delegate["parent_session"], "s-1");
+        assert_eq!(delegate["workstation_association"], "t-assoc");
+        assert!(delegate.get("launch_request").is_none(), "{delegate}");
+        Ok(())
+    })
+    .await;
+}
+
 /// A session in a participating checkout registers, takes a message from
 /// another workstation while idle as its own turn, acknowledges it, and ends
 /// its registration with the router. A session elsewhere never joins.

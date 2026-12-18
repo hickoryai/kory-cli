@@ -78,11 +78,14 @@ pub fn on_session_resume(
 ) -> Result<(), AcpError> {
     let sid = sid_str(&req.session_id);
     match restore(&shared, &sid, req.cwd, req.mcp_servers, req.meta.as_ref()) {
-        Ok(()) => responder.respond(
-            ResumeSessionResponse::new()
-                .config_options(shared.router_config_options(&sid))
-                .meta(crate::restoration::response_meta(&shared, &sid)),
-        ),
+        Ok(()) => {
+            crate::agent_network::note_launch_request(&shared, &sid, req.meta.as_ref());
+            responder.respond(
+                ResumeSessionResponse::new()
+                    .config_options(shared.router_config_options(&sid))
+                    .meta(crate::restoration::response_meta(&shared, &sid)),
+            )
+        }
         Err(err) => responder.respond_with_error(err),
     }
 }
@@ -97,6 +100,7 @@ pub fn on_session_load(
     if let Err(err) = restore(&shared, &sid, req.cwd, req.mcp_servers, req.meta.as_ref()) {
         return responder.respond_with_error(err);
     }
+    crate::agent_network::note_launch_request(&shared, &sid, req.meta.as_ref());
     let entries = match shared.state.lock().unwrap().log_for_all(&sid) {
         Ok(entries) => entries,
         Err(err) => {

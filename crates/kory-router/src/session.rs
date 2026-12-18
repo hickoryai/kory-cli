@@ -11995,6 +11995,7 @@ fn on_session_new(
                 .lock()
                 .unwrap()
                 .insert(router_sid.clone(), session);
+            crate::agent_network::note_launch_request(&shared, &router_sid, req.meta.as_ref());
             Ok(())
         })();
         if let Err(err) = created {

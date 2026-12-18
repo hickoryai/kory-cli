@@ -11,6 +11,18 @@
 //!   kept per network and router session (`AddressBook`), so a restarted
 //!   router re-registers the same address; Source then fences every older
 //!   lease.
+//! - **Workstation association.** With `workstation_association_file`, every
+//!   registration (reconnect and restart included) reads the workstation's
+//!   current association token and sends it as `workstation_association`, so
+//!   Source lists the session under its verified workstation. A missing,
+//!   unreadable, malformed or expired file sends nothing and never delays or
+//!   fails registration. While Source still reports the session unverified
+//!   (`workstation_id` `""`), a newer token goes out on one renewal; verified
+//!   renewals omit it, which keeps the association. A session the host
+//!   started for a start request (`_meta.router_acp.launch_request` on
+//!   session/new, load or resume) sends that request id as `launch_request`
+//!   on the same calls; a delegate never does. Both are credentials: never
+//!   logged, stored or truncated.
 //! - **Receive stream.** One outbound WebSocket per session (`stream_url`).
 //!   Its token is the server's own bearer (only on the server's origin) or
 //!   the answer of `stream_token_tool`. A dropped connection reconnects with
@@ -547,6 +559,45 @@ pub struct Metadata {
     pub parent_session: String,
 }
 
+/// Where and why a session runs, as Source verifies it: credentials, so
+/// never metadata, never logged and never cut to `MAX_FIELD`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Attestation {
+    /// The workstation's current association token.
+    pub association: Option<String>,
+    /// The start request this session was launched for.
+    pub launch_request: Option<String>,
+}
+
+impl Attestation {
+    fn add_to(&self, args: &mut serde_json::Map<String, Value>) {
+        if let Some(token) = &self.association {
+            args.insert("workstation_association".into(), json!(token));
+        }
+        if let Some(request) = &self.launch_request {
+            args.insert("launch_request".into(), json!(request));
+        }
+    }
+}
+
+/// The token in a workstation association file (`{"token", "expires_at"}`,
+/// `expires_at` in Unix seconds or RFC 3339), while it has not expired.
+pub fn association_token(path: &Path, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let file: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let token = file
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())?;
+    let expires_at = match file.get("expires_at")? {
+        Value::Number(secs) => chrono::DateTime::from_timestamp(secs.as_f64()? as i64, 0)?,
+        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text)
+            .ok()?
+            .with_timezone(&chrono::Utc),
+        _ => return None,
+    };
+    (expires_at > now).then(|| token.to_string())
+}
+
 /// The session a link serves.
 pub trait Inbox: Send + Sync + 'static {
     /// Current metadata; none once the session is gone.
@@ -557,6 +608,10 @@ pub trait Inbox: Send + Sync + 'static {
     /// address on the same network, so it registers with `parent_session`.
     fn awaiting_parent(&self) -> bool {
         false
+    }
+    /// Read fresh for every registration and unverified renewal.
+    fn attestation(&self) -> Attestation {
+        Attestation::default()
     }
 }
 
@@ -727,12 +782,21 @@ fn install_crypto() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// What Source last answered about this session's workstation.
+#[derive(Default)]
+struct Verification {
+    verified: bool,
+    /// The association token last sent.
+    sent: Option<String>,
+}
+
 pub struct Link<I> {
     source: Arc<Source>,
     book: AddressBook,
     sid: String,
     inbox: I,
     timing: Timing,
+    verification: Mutex<Verification>,
 }
 
 impl<I: Inbox> Link<I> {
@@ -743,6 +807,7 @@ impl<I: Inbox> Link<I> {
             sid,
             inbox,
             timing: Timing::default(),
+            verification: Mutex::default(),
         }
     }
 
@@ -764,8 +829,33 @@ impl<I: Inbox> Link<I> {
         map
     }
 
+    /// Note Source's answer on a call that sent `sent` (none: the token
+    /// was omitted, which on renewal keeps the association).
+    fn verified(&self, answer: &Value, sent: Option<&Attestation>) {
+        let mut verification = self.verification.lock().unwrap();
+        if let Some(workstation) = answer.get("workstation_id").and_then(Value::as_str) {
+            verification.verified = !workstation.is_empty();
+        }
+        if let Some(sent) = sent {
+            verification.sent = sent.association.clone();
+        }
+    }
+
+    /// The attestation for one renewal: only while Source has not verified
+    /// the session and the workstation has issued a token not yet sent.
+    fn catch_up(&self) -> Option<Attestation> {
+        let attestation = self.inbox.attestation();
+        let verification = self.verification.lock().unwrap();
+        (!verification.verified
+            && attestation.association.is_some()
+            && attestation.association != verification.sent)
+            .then_some(attestation)
+    }
+
     async fn register(&self, meta: &Metadata) -> Result<Lease, SourceError> {
+        let attestation = self.inbox.attestation();
         let mut args = Self::metadata_args(meta);
+        attestation.add_to(&mut args);
         let held = self.book.get(&self.sid);
         if let Some(address) = &held {
             args.insert("session_id".into(), json!(address));
@@ -777,13 +867,15 @@ impl<I: Inbox> Link<I> {
         {
             Err(SourceError::Refused(why)) if held.is_some() && refuses_address(&why) => {
                 self.book.forget(&self.sid);
-                let args = Self::metadata_args(meta);
+                let mut args = Self::metadata_args(meta);
+                attestation.add_to(&mut args);
                 self.source
                     .call("register_agent_session", args.into())
                     .await?
             }
             other => other?,
         };
+        self.verified(&answer, Some(&attestation));
         let field = |k: &str| {
             answer
                 .get(k)
@@ -807,14 +899,21 @@ impl<I: Inbox> Link<I> {
         }
     }
 
-    async fn renew(&self, lease: &Lease, meta: &Metadata) -> Result<(), SourceError> {
+    async fn renew(
+        &self,
+        lease: &Lease,
+        meta: &Metadata,
+        attestation: Option<&Attestation>,
+    ) -> Result<(), SourceError> {
         let mut args = Self::metadata_args(meta);
+        if let Some(attestation) = attestation {
+            attestation.add_to(&mut args);
+        }
         args.insert("session_id".into(), json!(lease.session_id));
         args.insert("lease".into(), json!(lease.lease));
-        self.source
-            .call("renew_agent_session", args.into())
-            .await
-            .map(drop)
+        let answer = self.source.call("renew_agent_session", args.into()).await?;
+        self.verified(&answer, attestation);
+        Ok(())
     }
 
     async fn close(&self, lease: &Lease) {
@@ -982,8 +1081,9 @@ impl<I: Inbox> Link<I> {
                         let Some(current) = self.inbox.metadata().await else {
                             return Exit::Stop;
                         };
-                        if current != *meta {
-                            match self.renew(lease, &current).await {
+                        let catch_up = self.catch_up();
+                        if current != *meta || catch_up.is_some() {
+                            match self.renew(lease, &current, catch_up.as_ref()).await {
                                 Ok(()) => {
                                     *meta = current;
                                     renew_due = Instant::now() + t.renew_every;
@@ -998,7 +1098,7 @@ impl<I: Inbox> Link<I> {
                         let now = Instant::now();
                         if now >= renew_due {
                             renew_due = now + t.renew_every;
-                            match self.renew(lease, meta).await {
+                            match self.renew(lease, meta, None).await {
                                 Err(SourceError::Replaced) => return Exit::Obsolete,
                                 Err(SourceError::Ended) => return Exit::Ended,
                                 _ => {}
@@ -1113,6 +1213,7 @@ struct SessionInbox {
     repo: String,
     workstation: String,
     pr: PrLookup,
+    association_file: Option<PathBuf>,
 }
 
 /// The pull request of a checkout's branch: looked up again when the branch
@@ -1223,6 +1324,27 @@ impl Inbox for SessionInbox {
         queue_message(&self.shared.state.lock().unwrap(), &self.sid, message)
     }
 
+    fn attestation(&self) -> Attestation {
+        let launch_request = match self.parent {
+            Some(_) => None,
+            None => self
+                .shared
+                .agent_network
+                .launch_requests
+                .lock()
+                .unwrap()
+                .get(&self.sid)
+                .cloned(),
+        };
+        Attestation {
+            association: self
+                .association_file
+                .as_deref()
+                .and_then(|path| association_token(path, chrono::Utc::now())),
+            launch_request,
+        }
+    }
+
     fn awaiting_parent(&self) -> bool {
         self.parent_joins
             && self
@@ -1247,6 +1369,35 @@ pub struct Links {
     joined: Mutex<HashMap<String, Joined>>,
     /// Links told to stop that may still be closing their registration.
     closing: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The start request each session was launched for, held in memory
+    /// only: sent on that session's registration, never another's.
+    launch_requests: Mutex<HashMap<String, String>>,
+}
+
+/// Hold `_meta.router_acp.launch_request` of a session/new, load or resume
+/// for that session's registration. Call after the session is loaded.
+pub fn note_launch_request(
+    shared: &Shared,
+    sid: &str,
+    meta: Option<&agent_client_protocol::schema::v1::Meta>,
+) {
+    if shared.cfg.agent_networks.is_empty() {
+        return;
+    }
+    let Some(request) = meta
+        .and_then(|m| m.get("router_acp"))
+        .and_then(|r| r.get("launch_request"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.trim().is_empty())
+    else {
+        return;
+    };
+    shared
+        .agent_network
+        .launch_requests
+        .lock()
+        .unwrap()
+        .insert(sid.to_string(), request.to_string());
 }
 
 fn start(
@@ -1268,6 +1419,7 @@ fn start(
         repo,
         workstation: network.workstation.clone().unwrap_or_else(hostname),
         pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
+        association_file: network.workstation_association_file.clone(),
     };
     let (stop, stopped) = watch::channel(false);
     let link = Link::new(source, book, sid.to_string(), inbox);
@@ -1343,6 +1495,15 @@ async fn reconcile(shared: &Arc<Shared>) {
             }
         }
     }
+    // Under the sessions lock: a session loaded meanwhile notes its request
+    // only after it is in `sessions`.
+    let sessions = shared.sessions.lock().unwrap();
+    shared
+        .agent_network
+        .launch_requests
+        .lock()
+        .unwrap()
+        .retain(|sid, _| sessions.contains_key(sid));
 }
 
 /// The supervisor `serve` runs: each loaded session gets its link, each

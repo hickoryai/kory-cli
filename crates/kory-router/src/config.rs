@@ -1964,6 +1964,13 @@ pub struct AgentNetworkConfig {
     /// The workstation name sessions report. Default: the host name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstation: Option<String>,
+    /// A file the workstation integration keeps current with Kory Source's
+    /// workstation association, `{"token", "expires_at"}`. Read at every
+    /// registration and sent as `workstation_association`, so Source lists
+    /// the session under its verified workstation. Without it, or while it is
+    /// missing, unreadable or expired, sessions register unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstation_association_file: Option<PathBuf>,
 }
 
 fn default_mcp_credential_timeout_ms() -> u64 {
@@ -3636,6 +3643,16 @@ routers:
         .unwrap();
         assert_eq!(cfg.agent_networks[0].server, "source");
         assert_eq!(cfg.agent_networks[0].repositories, ["example/*"]);
+        assert!(cfg.agent_networks[0].workstation_association_file.is_none());
+        let cfg = Config::from_yaml(&with(
+            "  - server: source\n    repositories: [example/*]\n    \
+             workstation_association_file: /run/kory/association.json\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.agent_networks[0].workstation_association_file,
+            Some(PathBuf::from("/run/kory/association.json"))
+        );
         for bad in [
             "  - server: ''\n    repositories: [example/*]\n",
             "  - server: source\n    repositories: []\n",
