@@ -185,17 +185,62 @@ pub fn resolve(
         return None;
     }
     let repo = repo_slug(&git(cwd, &["remote", "get-url", "origin"])?)?;
-    let servers = crate::mcp_oauth::project_servers(cwd);
+    let legacy = std::cell::OnceCell::new();
+    let project = std::cell::OnceCell::new();
     networks.iter().find_map(|network| {
         if !participates(network, &repo) {
             return None;
         }
-        let server = servers
-            .iter()
-            .find(|s| s.name == network.server)?
-            .remote()?;
+        let server = if let Some(url) = &network.gateway_url {
+            let mut server = match project
+                .get_or_init(|| gateway_project_servers(cwd))
+                .as_ref()?
+            {
+                Some(servers) => servers
+                    .iter()
+                    .find(|server| server.name == network.server)
+                    .and_then(|server| server.remote())
+                    .filter(|server| &server.url == url)?,
+                None => RemoteServer::new(&network.server, url),
+            };
+            crate::mcp_oauth::apply_project_account(cwd, &mut server).ok()?;
+            server
+        } else {
+            legacy
+                .get_or_init(|| crate::mcp_oauth::project_servers(cwd))
+                .iter()
+                .find(|server| server.name == network.server)?
+                .remote()?
+        };
         Some((network.clone(), server, repo.clone()))
     })
+}
+
+/// The inner option represents confirmed absence. Inspection and read
+/// failures must never authorize a gateway fallback.
+fn gateway_project_servers(cwd: &Path) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
+    let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
+    let cwd = cwd.canonicalize().ok()?;
+    let root = root.canonicalize().ok()?;
+    cwd.strip_prefix(&root).ok()?;
+    for dir in cwd.ancestors() {
+        let path = dir.join(".mcp.json");
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                if !std::fs::metadata(&path).ok()?.is_file() {
+                    return None;
+                }
+                let text = std::fs::read_to_string(path).ok()?;
+                return Some(Some(crate::mcp_oauth::parse_project_servers(&text)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if dir == root {
+            return Some(None);
+        }
+    }
+    None
 }
 
 /// The receive stream beside an MCP endpoint: `<…>/mcp` → `<…>/mcp/agent-stream`.
@@ -452,6 +497,7 @@ fn tool_payload(result: &Value) -> Option<Value> {
 pub struct Source {
     broker: Arc<Broker>,
     server: RemoteServer,
+    configured_gateway: bool,
     stream_url: Option<String>,
     token_tool: Option<String>,
 }
@@ -473,6 +519,7 @@ impl Source {
         Self {
             broker,
             server,
+            configured_gateway: network.gateway_url.is_some(),
             stream_url,
             token_tool: network.stream_token_tool.clone(),
         }
@@ -486,7 +533,13 @@ impl Source {
     pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, SourceError> {
         match self
             .broker
-            .call_server(&self.server, tool, &arguments, CALL_TIMEOUT)
+            .call_server(
+                &self.server,
+                self.configured_gateway,
+                tool,
+                &arguments,
+                CALL_TIMEOUT,
+            )
             .await
         {
             Ok(call) if call.is_error => Err(classify(&tool_text(&call.result))),
@@ -527,7 +580,7 @@ impl Source {
             .ok_or(StreamError::Refused { token: None })?;
         let token = self
             .broker
-            .bearer_for(&self.server, rejected)
+            .bearer_for(&self.server, self.configured_gateway, rejected)
             .await
             .map_err(|_| StreamError::Unavailable)?;
         Ok((url, token))
@@ -1611,10 +1664,8 @@ pub fn joined_sessions(shared: &Shared) -> Vec<String> {
 // ----------------------------------------------------------------------
 
 fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
-    let (network, server, _) = resolve(&cfg.agent_networks, cwd).ok_or(
-        "this checkout joins no agent network: its repository is not in `agent_networks`, \
-         or its .mcp.json does not name the network's server",
-    )?;
+    let (network, server, _) = resolve(&cfg.agent_networks, cwd)
+        .ok_or("this checkout joins no agent network under the router's `agent_networks` policy")?;
     let broker = Broker::new(
         crate::mcp_oauth::store_root(),
         cfg.mcp_credential_command.clone(),

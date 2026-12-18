@@ -81,7 +81,7 @@ pub fn store_root() -> PathBuf {
 }
 
 /// A remote MCP server the router can sign in to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteServer {
     /// The name the project gives it (sessions see this name).
     pub name: String,
@@ -286,7 +286,7 @@ pub fn parse_project_servers(text: &str) -> Vec<ProjectServer> {
 
 /// The servers a session in `cwd` is configured with (empty without a file).
 pub fn project_servers(cwd: &Path) -> Vec<ProjectServer> {
-    let mut servers = project_file(cwd)
+    let servers = project_file(cwd)
         .and_then(|file| std::fs::read_to_string(file).ok())
         .map(|text| parse_project_servers(&text))
         .unwrap_or_default();
@@ -297,22 +297,38 @@ pub fn project_servers(cwd: &Path) -> Vec<ProjectServer> {
             return Vec::new();
         }
     };
-    for server in &mut servers {
-        if let Some(account) = server
-            .url
-            .as_ref()
-            .and_then(|url| overrides.get(&resource_indicator(url)))
-            .or_else(|| overrides.get(&server.name))
-        {
-            server.account = account.account.clone();
-        }
-    }
     servers
+        .into_iter()
+        .map(|mut server| {
+            if let Some(account) = account_override(&overrides, &server.name, server.url.as_deref())
+            {
+                server.account.clone_from(&account.account);
+            }
+            server
+        })
+        .collect()
 }
 
-fn project_accounts(
-    cwd: &Path,
-) -> Result<std::collections::HashMap<String, crate::config::McpAccountConfig>, String> {
+type ProjectAccounts = std::collections::HashMap<String, crate::config::McpAccountConfig>;
+
+fn account_override<'a>(
+    overrides: &'a ProjectAccounts,
+    name: &str,
+    url: Option<&str>,
+) -> Option<&'a crate::config::McpAccountConfig> {
+    url.and_then(|url| overrides.get(&resource_indicator(url)))
+        .or_else(|| overrides.get(name))
+}
+
+pub(crate) fn apply_project_account(cwd: &Path, server: &mut RemoteServer) -> Result<(), String> {
+    let overrides = project_accounts(cwd)?;
+    if let Some(account) = account_override(&overrides, &server.name, Some(&server.url)) {
+        server.account.clone_from(&account.account);
+    }
+    Ok(())
+}
+
+fn project_accounts(cwd: &Path) -> Result<ProjectAccounts, String> {
     // MCP belongs to the session's project, including when the process was
     // launched with an explicit router strategy file for a planner worker.
     let project = crate::account_scope::project_path(cwd);

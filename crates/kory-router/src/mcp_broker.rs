@@ -130,6 +130,9 @@ pub struct Broker {
     /// Token sources by store key: every entry for one server shares one
     /// single-flight refresh.
     sources: Mutex<HashMap<String, Arc<TokenSource>>>,
+    // The host helper receives the exact name and URL. Keep its answers
+    // separate from sources for project aliases and query variants.
+    network_gateway_sources: Mutex<HashMap<RemoteServer, Arc<TokenSource>>>,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     captures: Mutex<Captures>,
     runtimes: Mutex<HashMap<ProcessKey, ClaudeRuntime>>,
@@ -156,6 +159,7 @@ impl Broker {
                 .build()
                 .expect("build Kory gateway client"),
             sources: Mutex::default(),
+            network_gateway_sources: Mutex::default(),
             entries: Mutex::default(),
             captures: Mutex::default(),
             runtimes: Mutex::default(),
@@ -197,21 +201,35 @@ impl Broker {
             .lock()
             .unwrap()
             .entry(server.store_key())
-            .or_insert_with(|| {
-                Arc::new(
-                    TokenSource::new(server.store(&self.root), self.http.clone()).with_supplier(
-                        crate::mcp_oauth::Supplier::for_server(self.helper.as_ref(), server),
-                    ),
-                )
-            })
+            .or_insert_with(|| self.token_source(server))
             .clone()
     }
 
-    fn entry_for(&self, server: &RemoteServer) -> Entry {
+    fn token_source(&self, server: &RemoteServer) -> Arc<TokenSource> {
+        Arc::new(
+            TokenSource::new(server.store(&self.root), self.http.clone()).with_supplier(
+                crate::mcp_oauth::Supplier::for_server(self.helper.as_ref(), server),
+            ),
+        )
+    }
+
+    fn network_source(&self, server: &RemoteServer, configured_gateway: bool) -> Arc<TokenSource> {
+        if !configured_gateway {
+            return self.source_for(server);
+        }
+        self.network_gateway_sources
+            .lock()
+            .unwrap()
+            .entry(server.clone())
+            .or_insert_with(|| self.token_source(server))
+            .clone()
+    }
+
+    fn entry_for(&self, server: &RemoteServer, configured_gateway: bool) -> Entry {
         Entry {
             name: server.name.clone(),
             upstream: server.url.clone(),
-            source: self.source_for(server),
+            source: self.network_source(server, configured_gateway),
             session: None,
             model: None,
             gateway: false,
@@ -224,6 +242,7 @@ impl Broker {
     /// refuses marks the server reconnect-needed, as the proxy does.
     async fn call(
         &self,
+        http: &reqwest::Client,
         entry: &Entry,
         tool: &str,
         arguments: &Value,
@@ -237,16 +256,7 @@ impl Broker {
         if source.denies(&token, tool).await {
             return Err(CallFailure::SignedOut(denied_message(&entry.name, tool)));
         }
-        match call_once(
-            &self.http,
-            &entry.upstream,
-            &token,
-            tool,
-            arguments,
-            timeout,
-        )
-        .await
-        {
+        match call_once(http, &entry.upstream, &token, tool, arguments, timeout).await {
             Err(RpcError::Refused) => {}
             outcome => return outcome.map_err(rpc_failure),
         }
@@ -255,16 +265,7 @@ impl Broker {
             .access_token(true, Some(&rejected))
             .await
             .map_err(|e| access_failure_cli(entry, e))?;
-        match call_once(
-            &self.http,
-            &entry.upstream,
-            &token,
-            tool,
-            arguments,
-            timeout,
-        )
-        .await
-        {
+        match call_once(http, &entry.upstream, &token, tool, arguments, timeout).await {
             Err(RpcError::Refused) => {
                 source.mark_access_rejected(&token).await;
                 Err(CallFailure::SignedOut(format!(
@@ -281,12 +282,19 @@ impl Broker {
     pub(crate) async fn call_server(
         &self,
         server: &RemoteServer,
+        configured_gateway: bool,
         tool: &str,
         arguments: &Value,
         timeout: Duration,
     ) -> Result<ToolCall, CallFailure> {
-        let entry = self.entry_for(server);
-        match tokio::time::timeout(timeout, self.call(&entry, tool, arguments, timeout)).await {
+        let entry = self.entry_for(server, configured_gateway);
+        let http = if configured_gateway {
+            &self.gateway_http
+        } else {
+            &self.http
+        };
+        match tokio::time::timeout(timeout, self.call(http, &entry, tool, arguments, timeout)).await
+        {
             Ok(outcome) => outcome,
             Err(_) => Err(CallFailure::Transient("timed out".into())),
         }
@@ -297,9 +305,10 @@ impl Broker {
     pub(crate) async fn bearer_for(
         &self,
         server: &RemoteServer,
+        configured_gateway: bool,
         rejected: Option<&str>,
     ) -> Result<String, String> {
-        self.source_for(server)
+        self.network_source(server, configured_gateway)
             .access_token(rejected.is_some(), rejected)
             .await
             .map_err(|e| match e {
@@ -1330,8 +1339,13 @@ pub async fn call_tool(
     timeout: Duration,
 ) -> Result<ToolCall, CallFailure> {
     let broker = Broker::new(root.to_path_buf(), helper, None);
-    let entry = broker.entry_for(server);
-    match tokio::time::timeout(timeout, broker.call(&entry, tool, arguments, timeout)).await {
+    let entry = broker.entry_for(server, false);
+    match tokio::time::timeout(
+        timeout,
+        broker.call(&broker.http, &entry, tool, arguments, timeout),
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(_) => Err(CallFailure::Transient(format!(
             "timed out after {} ms",

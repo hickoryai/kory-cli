@@ -161,11 +161,46 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
     let Some(mut inherited) = base(path)? else {
         return Ok(Some(text));
     };
-    merge(&mut inherited, document(&text)?, "");
-    serde_yaml::to_string(&inherited)
-        .map(Some)
-        .map_err(|_| "Could not combine configuration".into())
+    let overlay = document(&text)?;
+    let overlay_networks = overlay["agent_networks"].as_array();
+    if overlay_networks.is_some_and(|networks| {
+        networks
+            .iter()
+            .any(|network| !network["gateway_url"].is_null())
+    }) {
+        return Err(GATEWAY_POLICY_ERROR.into());
+    }
+    let trusted_networks = inherited["agent_networks"].clone();
+    merge(&mut inherited, overlay, "");
+    let effective =
+        serde_yaml::to_string(&inherited).map_err(|_| "Could not combine configuration")?;
+    let expanded = crate::config::interpolate_env(&effective);
+    // Runtime loading rejects invalid interpolated YAML. Raw settings readers
+    // still need the uninterpolated document so they can display or repair it.
+    if let Ok(expanded) = serde_yaml::from_str::<serde_yaml::Value>(&expanded) {
+        let networks = &expanded["agent_networks"];
+        if networks.as_sequence().is_some_and(|networks| {
+            networks
+                .iter()
+                .any(|network| !network["gateway_url"].is_null())
+        }) {
+            let trusted_yaml = serde_yaml::to_string(&serde_json::json!({
+                "agent_networks": trusted_networks
+            }))
+            .map_err(|_| GATEWAY_POLICY_ERROR)?;
+            let trusted: serde_yaml::Value =
+                serde_yaml::from_str(&crate::config::interpolate_env(&trusted_yaml))
+                    .map_err(|_| GATEWAY_POLICY_ERROR)?;
+            if networks != &trusted["agent_networks"] {
+                return Err(GATEWAY_POLICY_ERROR.into());
+            }
+        }
+    }
+    Ok(Some(effective))
 }
+
+const GATEWAY_POLICY_ERROR: &str =
+    "agent_networks: gateway_url belongs in trusted router configuration";
 
 fn named(key: &str) -> bool {
     matches!(key, "agents" | "accounts")
