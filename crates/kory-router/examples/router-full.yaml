@@ -186,12 +186,13 @@ routers:
     max_escalations: 3
 
 # Cross-workstation agent messaging through Kory Source (agent_network). A
-# session whose checkout's `origin` matches `repositories` and whose project
-# .mcp.json names `server` registers, receives messages and interrupts from
-# agents on other workstations, and can send with `send-input --to-agent`.
+# session whose checkout's `origin` matches `repositories` can register and
+# exchange messages with agents on other workstations. The project normally
+# supplies `server` in .mcp.json.
 # agent_networks:
 #   - server: source                     # the project .mcp.json server name
 #     repositories: [example-org/*]      # owner/name globs
+#     # gateway_url: https://source.example/mcp  # router-owned fallback when .mcp.json is absent
 #     # stream_url: wss://source.example/mcp/agent-stream
 #     # stream_token_tool: <tool answering {token, stream_url?}>
 #     # pr_command: [gh, pr, view, --json, number, -q, .number]

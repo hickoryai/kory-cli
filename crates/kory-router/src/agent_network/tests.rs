@@ -428,13 +428,30 @@ async fn serve_stream(fake: Fake, mut socket: WebSocket, address: String, lease:
 
 /// A fake Source and the router-side `Source` signed in to it.
 async fn fake_source(root: &Path, name: &str) -> (Fake, Arc<Source>) {
+    fake_source_with_network(root, network(name, &["example/*"]), None).await
+}
+
+async fn fake_source_with_network(
+    root: &Path,
+    mut network: AgentNetworkConfig,
+    checkout: Option<&Path>,
+) -> (Fake, Arc<Source>) {
     let fake = Fake::default();
     let app = Router::new()
         .route("/mcp", post(mcp))
         .route("/mcp/agent-stream", get(stream))
         .with_state(fake.clone());
     let base = serve(app).await;
-    let remote = server(name, &format!("{base}/mcp"));
+    let url = format!("{base}/mcp");
+    let remote = match checkout {
+        Some(cwd) => {
+            // The loopback fixture uses plain HTTP. Config validation tests
+            // exercise the HTTPS requirement at the YAML entry point.
+            network.gateway_url = Some(url);
+            resolve(std::slice::from_ref(&network), cwd).unwrap().1
+        }
+        None => server(&network.server, &url),
+    };
     let (token_url, _) = token_endpoint((
         200,
         json!({"access_token": "bearer-2", "refresh_token": "refresh-2", "expires_in": 3600}),
@@ -442,15 +459,6 @@ async fn fake_source(root: &Path, name: &str) -> (Fake, Arc<Source>) {
     .await;
     signed_in(root, &remote, &token_url, &tokens("bearer-1", 3_600_000));
     let broker = Broker::new(root.to_path_buf(), None, None);
-    let network = AgentNetworkConfig {
-        server: name.into(),
-        repositories: vec!["example/*".into()],
-        stream_url: None,
-        stream_token_tool: None,
-        pr_command: Vec::new(),
-        workstation: None,
-        workstation_association_file: None,
-    };
     (fake, Arc::new(Source::new(broker, remote, &network)))
 }
 
@@ -595,7 +603,13 @@ fn tool_payload_reads_native_and_gateway_results() {
 #[tokio::test]
 async fn gateway_registration_persists_one_address_for_renewal_and_reconnection() {
     let root = tempfile::tempdir().unwrap();
-    let (fake, source) = fake_source(root.path(), "source").await;
+    let checkout = git_checkout("git@github.com:example/app.git", None);
+    let (fake, source) = fake_source_with_network(
+        root.path(),
+        network("source", &["example/*"]),
+        Some(checkout.path()),
+    )
+    .await;
     fake.state.lock().unwrap().gateway_replies = true;
     let session = Session::new();
     let book = session.book(&source);
@@ -1113,15 +1127,7 @@ async fn an_unreachable_source_leaves_the_session_alone() {
         "http://127.0.0.1:1/token",
         &tokens("bearer-1", 3_600_000),
     );
-    let network = AgentNetworkConfig {
-        server: "source".into(),
-        repositories: vec!["example/*".into()],
-        stream_url: None,
-        stream_token_tool: None,
-        pr_command: Vec::new(),
-        workstation: None,
-        workstation_association_file: None,
-    };
+    let network = network("source", &["example/*"]);
     let source = Arc::new(Source::new(
         Broker::new(root.path().into(), None, None),
         remote,
@@ -1274,12 +1280,167 @@ fn network(server: &str, repositories: &[&str]) -> AgentNetworkConfig {
     AgentNetworkConfig {
         server: server.into(),
         repositories: repositories.iter().map(|r| r.to_string()).collect(),
+        gateway_url: None,
         stream_url: None,
         stream_token_tool: None,
         pr_command: Vec::new(),
         workstation: None,
         workstation_association_file: None,
     }
+}
+
+const GATEWAY: &str = "https://gateway.example/mcp";
+
+fn configured_network() -> AgentNetworkConfig {
+    AgentNetworkConfig {
+        gateway_url: Some(GATEWAY.into()),
+        ..network("source", &["example/*"])
+    }
+}
+
+#[test]
+fn the_gateway_requires_an_eligible_checkout_and_confirmed_project_absence() {
+    let parent = git_checkout("git@github.com:other/app.git", Some(json!({})));
+    let checkout = git_checkout("git@github.com:example/app.git", None);
+    let checkout_path = parent.path().join("nested-checkout");
+    std::fs::rename(checkout.path(), &checkout_path).unwrap();
+    let cwd = checkout_path.join("src/nested");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let network = configured_network();
+    let networks = std::slice::from_ref(&network);
+    assert!(resolve(networks, parent.path()).is_none());
+    let bare = tempfile::tempdir().unwrap();
+    assert!(resolve(networks, bare.path()).is_none());
+    let (_, server, repo) = resolve(networks, &cwd).unwrap();
+    assert_eq!(repo, "example/app");
+    assert_eq!(server, RemoteServer::new("source", GATEWAY));
+
+    let project = json!({"mcpServers": {"source": {"url": GATEWAY,
+        "oauth": {"account": "project", "clientId": "project-client"}}}});
+    std::fs::write(checkout_path.join(".mcp.json"), project.to_string()).unwrap();
+    let (_, server, _) = resolve(networks, &cwd).unwrap();
+    assert_eq!(server.account.as_deref(), Some("project"));
+    assert_eq!(server.client_id.as_deref(), Some("project-client"));
+    assert_ne!(
+        server.store_key(),
+        RemoteServer::new("source", GATEWAY).store_key()
+    );
+
+    std::fs::write(cwd.join(".mcp.json"), "{}").unwrap();
+    assert!(
+        resolve(networks, &cwd).is_none(),
+        "the closer file takes precedence"
+    );
+}
+
+#[test]
+fn an_existing_project_configuration_cannot_trigger_the_gateway_fallback() {
+    let checkout = git_checkout("https://github.com/example/app", None);
+    let path = checkout.path().join(".mcp.json");
+    let networks = [configured_network()];
+    for text in [
+        "{",
+        "{}",
+        r#"{"mcpServers":{"other":{"url":"https://gateway.example/mcp"}}}"#,
+        r#"{"mcpServers":{"source":{"url":"https://gateway.example/other"}}}"#,
+        r#"{"mcpServers":{"source":{"url":"https://gateway.example/mcp?tools=x"}}}"#,
+        r#"{"mcpServers":{"source":{"url":"${AGENT_NETWORK_TEST_UNSET_URL}"}}}"#,
+        r#"{"mcpServers":{"source":{"url":"https://gateway.example/mcp","headers":{"Authorization":"static"}}}}"#,
+        r#"{"mcpServers":{"source":{"url":"https://gateway.example/mcp","headersHelper":"example"}}}"#,
+        r#"{"mcpServers":{"source":{"url":"https://gateway.example/mcp","type":"sse"}}}"#,
+        r#"{"mcpServers":{"source":{"url":"https://gateway.example/mcp","type":"unknown"}}}"#,
+        r#"{"mcpServers":{"source":{"command":"example"}}}"#,
+    ] {
+        std::fs::write(&path, text).unwrap();
+        assert!(resolve(&networks, checkout.path()).is_none(), "{text}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(resolve(&networks, checkout.path()).is_none());
+    std::fs::remove_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing.json", &path).unwrap();
+        assert!(resolve(&networks, checkout.path()).is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::write(path, [0xff]).unwrap();
+    assert!(resolve(&networks, checkout.path()).is_none());
+}
+
+#[tokio::test]
+async fn the_gateway_uses_exact_helper_identity_and_stays_out_of_provider_mcp() {
+    let checkout = git_checkout("https://github.com/example/app", None);
+    let root = tempfile::tempdir().unwrap();
+    let (mut network, server, _) = resolve(&[configured_network()], checkout.path()).unwrap();
+    let requests = root.path().join("helper-requests.jsonl");
+    let helper = crate::config::McpCredentialCommand {
+        command: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                r#"
+            request=$(cat)
+            printf '%s\n' "$request" >> "$1"
+            case "$request" in
+                *'"name":"alias"'*) printf '{{"token":"alias-token"}}' ;;
+                *'"url":"{GATEWAY}"'*) printf '{{"token":"gateway-token"}}' ;;
+            esac
+        "#
+            ),
+            "credential-helper".into(),
+            requests.to_str().unwrap().into(),
+        ],
+        servers: vec!["alias".into(), "source".into()],
+        timeout_ms: 5_000,
+    };
+    let broker = Broker::new(root.path().to_path_buf(), Some(helper), None);
+    let _bound = broker.bind().await.unwrap();
+    let alias = RemoteServer::new("alias", format!("{GATEWAY}?tools=other"));
+    assert_eq!(server.store_key(), alias.store_key());
+    assert_eq!(
+        broker.bearer_for(&alias, false, None).await.unwrap(),
+        "alias-token"
+    );
+    assert_eq!(
+        broker.bearer_for(&server, true, None).await.unwrap(),
+        "gateway-token"
+    );
+    let other = RemoteServer::new("source", "https://gateway.example/other");
+    assert!(broker.bearer_for(&other, true, None).await.is_err());
+    assert!(
+        broker
+            .session_servers(checkout.path(), None, None)
+            .is_empty()
+    );
+
+    network.stream_url = Some("wss://other.example/mcp/agent-stream".into());
+    let source = Source::new(broker.clone(), server, &network);
+    assert!(matches!(
+        source.stream_credential(None).await,
+        Err(StreamError::Refused { token: None })
+    ));
+
+    let settings = checkout.path().join(".kory/router.yaml");
+    std::fs::create_dir(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        settings,
+        format!("mcp_accounts:\n  {GATEWAY}: {{account: alternate}}\n"),
+    )
+    .unwrap();
+    let (_, server, _) = resolve(&[network], checkout.path()).unwrap();
+    assert_eq!(server.account.as_deref(), Some("alternate"));
+    assert!(broker.bearer_for(&server, true, None).await.is_err());
+    let requests: Vec<Value> = std::fs::read_to_string(requests)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[1],
+        json!({"name":"source", "url":GATEWAY, "resource":GATEWAY})
+    );
 }
 
 #[test]

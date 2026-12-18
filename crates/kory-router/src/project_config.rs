@@ -161,7 +161,18 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {
     let Some(mut inherited) = base(path)? else {
         return Ok(Some(text));
     };
-    merge(&mut inherited, document(&text)?, "");
+    let overlay = document(&text)?;
+    if overlay["agent_networks"]
+        .as_array()
+        .is_some_and(|networks| {
+            networks
+                .iter()
+                .any(|network| !network["gateway_url"].is_null())
+        })
+    {
+        return Err("agent_networks: gateway_url belongs in trusted router configuration".into());
+    }
+    merge(&mut inherited, overlay, "");
     serde_yaml::to_string(&inherited)
         .map(Some)
         .map_err(|_| "Could not combine configuration".into())
@@ -357,6 +368,24 @@ mod tests {
         updated_base["agents"][0]["reserve_capacity"]["session"] = json!(15);
         merge(&mut updated_base, overlay, "");
         assert_eq!(updated_base["agents"][0]["reserve_capacity"]["session"], 15);
+    }
+
+    #[test]
+    fn project_settings_cannot_authorize_an_agent_network_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "agent_networks:\n- server: source\n  repositories: [example/*]\n  gateway_url: https://gateway.example/mcp\n";
+        let system = dir.path().join("trusted-router.yaml");
+        std::fs::write(&system, text).unwrap();
+        assert_eq!(read(&system).unwrap().as_deref(), Some(text));
+
+        let project = dir.path().join(".kory/router.yaml");
+        std::fs::create_dir(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, text).unwrap();
+        assert!(
+            read(&project)
+                .unwrap_err()
+                .contains("trusted router configuration")
+        );
     }
 
     #[test]

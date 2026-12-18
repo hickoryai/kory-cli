@@ -1940,7 +1940,7 @@ pub struct DecisionEvidenceConfig {
 
 /// One Kory Source instance's agent network. A session joins the first
 /// network whose `repositories` match its checkout's `origin` and whose
-/// `server` its project `.mcp.json` names.
+/// `server` is available from the project or a configured gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentNetworkConfig {
@@ -1949,6 +1949,10 @@ pub struct AgentNetworkConfig {
     /// `owner/name` globs (`*` wildcard, case-insensitive) of participating
     /// repositories.
     pub repositories: Vec<String>,
+    /// The exact HTTPS endpoint for router-owned agent-network calls when
+    /// the checkout has no `.mcp.json`. A project server must match it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_url: Option<String>,
     /// The receive stream (`ws://` or `wss://`). Default: the server URL with
     /// `/agent-stream` appended to its `/mcp` path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1971,6 +1975,21 @@ pub struct AgentNetworkConfig {
     /// missing, unreadable or expired, sessions register unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstation_association_file: Option<PathBuf>,
+}
+
+fn valid_agent_network_gateway(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, rest)| {
+        scheme.eq_ignore_ascii_case("https")
+            && rest
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
+    }) && !url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        && reqwest::Url::parse(url).is_ok_and(|url| {
+            url.host().is_some() && url.query().is_none() && url.fragment().is_none()
+        })
 }
 
 fn default_mcp_credential_timeout_ms() -> u64 {
@@ -3018,6 +3037,13 @@ impl Config {
                     network.server
                 )));
             }
+            if let Some(url) = &network.gateway_url
+                && !valid_agent_network_gateway(url)
+            {
+                return Err(ConfigError(
+                    "agent_networks: gateway_url must be an absolute HTTPS URL with a host and without credentials, query or fragment".into(),
+                ));
+            }
             if let Some(url) = &network.stream_url
                 && !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ws" | "wss"))
             {
@@ -3643,6 +3669,7 @@ routers:
         .unwrap();
         assert_eq!(cfg.agent_networks[0].server, "source");
         assert_eq!(cfg.agent_networks[0].repositories, ["example/*"]);
+        assert!(cfg.agent_networks[0].gateway_url.is_none());
         assert!(cfg.agent_networks[0].workstation_association_file.is_none());
         let cfg = Config::from_yaml(&with(
             "  - server: source\n    repositories: [example/*]\n    \
@@ -3661,6 +3688,33 @@ routers:
             "  - server: source\n    repositories: [example/*]\n    unknown: 1\n",
         ] {
             assert!(Config::from_yaml(&with(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn agent_network_gateway_requires_an_absolute_https_endpoint() {
+        let with = |url: &str| {
+            format!(
+                "agent_networks:\n  - server: source\n    repositories: [example/*]\n    gateway_url: '{url}'\n{}",
+                minimal_yaml()
+            )
+        };
+        let url = "https://gateway.example:8443/api/mcp";
+        let config = Config::from_yaml(&with(url)).unwrap();
+        assert_eq!(config.agent_networks[0].gateway_url.as_deref(), Some(url));
+        for url in [
+            "http://gateway.example/mcp",
+            "/mcp",
+            "https:gateway.example/mcp",
+            "https:///mcp",
+            "https://",
+            "https://@gateway.example/mcp",
+            "https://user:pass@gateway.example/mcp",
+            "https://gateway.example/mcp?",
+            "https://gateway.example/mcp#fragment",
+            "https://gateway.example\\mcp",
+        ] {
+            assert!(Config::from_yaml(&with(url)).is_err(), "{url}");
         }
     }
 

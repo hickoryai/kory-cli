@@ -21,6 +21,7 @@ activities:
   - Test Z.AI Coding Plan streamed tool calls and interruption recovery
   - Validate ACP thinking-effort discovery, forwarding, and provider switching
   - Validate native ACP steering and non-cancelling queued follow-ups
+  - Validate agent-network registration and credential isolation without project MCP configuration
   - Validate coordinator isolation from incidental skill routing
   - Validate GDK observability hook lifecycle events and payload opt-in
   - Validate capped and uncapped auto-compaction thresholds and Desktop editing
@@ -33,7 +34,7 @@ parameters:
     input_type: string
     requirement: optional
     default: "all"
-    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, compaction, headless-check, nightly-parity, advanced"
+    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, nightly-parity, advanced"
 
   - key: test_depth
     input_type: string
@@ -94,6 +95,18 @@ instructions: |
   Report the actual exit status and test count. Do not run other phases,
   delegate work, or modify production systems. A headless recipe cannot emulate
   interactive typing; report that UI check as NOT RUN.
+
+  When test_phases is agent-network, run only
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --lib agent_network -- --test-threads=4`
+  and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol an_idle_session_receives_a_message_from_another_workstation`
+  from the checkout after sourcing bin/activate-hermit and setting OPENSSL_ROOT_DIR
+  on macOS. Run the tests with a temporary XDG_STATE_HOME and a clean
+  environment that retains HOME, PATH, TMPDIR, GOOSE_DISABLE_KEYRING, and
+  the native build-tool settings Cargo needs. Verify eligible checkout
+  resolution with and without project MCP, the exact credential helper request,
+  no provider MCP gateway, one persisted registration address, idle delivery,
+  and a second delivery after forced reconnect. Report exit statuses and test
+  counts. Use the local fixtures only. Do not delegate or run other phases.
 
   When test_phases is nightly-parity, run only
   `python3 -m unittest discover -s workflow_recipes/kory_source_nightly/tests -v`
@@ -194,6 +207,10 @@ prompt: |
   Execute the Goose Self-Testing Integration Suite in {{ workspace_dir }}.
   Test phases: {{ test_phases }}, Depth: {{ test_depth }}, Parallel: {{ parallel_tests }}
 
+  {% if test_phases == "agent-network" %}
+  Run the two agent-network test commands in the instructions. Report their
+  exit statuses and test counts, then finish.
+  {% else %}
   {% if test_phases == "acp-steering" %}
   Run only the two ACP steering and skill-routing test commands specified in the
   instructions. Report their actual exit statuses and test counts, then finish.
@@ -694,3 +711,4 @@ prompt: |
   Be thorough but efficient based on the test_depth parameter.
 
   This is true first-person integration testing. Execute with precision and document with clarity.
+  {% endif %}
