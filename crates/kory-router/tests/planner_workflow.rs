@@ -10645,6 +10645,91 @@ fn set_status(shared: &Arc<Shared>, status: RunStatus) {
 }
 
 #[tokio::test]
+async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the_host() {
+    use kory_router::planner_guard::{AuditSnapshot, Observation, ObservationState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests");
+    let hold = tmp.path().join("hold");
+    let f = fixture(|cfg| {
+        audit_host(
+            cfg,
+            format!(
+                "cat >> '{0}'; echo >> '{0}'; while test -f '{1}'; do sleep 0.01; done; echo '{{}}'",
+                log.display(),
+                hold.display()
+            ),
+        );
+    });
+    authorize(&f.shared);
+    let wake = "audit:release:due";
+    let ack = || Operation::AcknowledgeWake {
+        key: "ack-release".into(),
+        wake_id: wake.into(),
+    };
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.wakes
+            .insert(wake.into(), planner_workflow::Wake::default());
+        Ok(())
+    })
+    .unwrap();
+
+    for change in ["observation", "blocker", "unavailable", "heartbeat"] {
+        std::fs::write(&hold, "").unwrap();
+        let before = host_calls(&log).len();
+        let operation = planner_workflow::operate(&f.shared, SID, None, ack());
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => panic!("audit did not wait for concurrent update: {result:?}"),
+            _ = async {
+                while std::fs::read_to_string(&log).unwrap_or_default().lines().count() <= before {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        planner_workflow::mutate(&f.shared, SID, |run| {
+            match change {
+                "observation" => {
+                    run.observations.insert(
+                        "ci:production".into(),
+                        Observation {
+                            revision: "a".repeat(40),
+                            reference: "production".into(),
+                            state: ObservationState::Pending,
+                            evidence: "build 20736".into(),
+                        },
+                    );
+                }
+                "blocker" | "unavailable" => {
+                    let mut answer = json!({"at_ms": 1234, "ok": change == "blocker"});
+                    if change == "blocker" {
+                        answer["defects"] =
+                            json!([{"code":"RECONCILE_DUE", "blocks_acknowledgement":true}]);
+                    }
+                    run.capacity.audit =
+                        Some(serde_json::from_value::<AuditSnapshot>(answer).unwrap());
+                }
+                "heartbeat" => run.owner_heartbeat_at = 9876,
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(&hold).unwrap();
+        let result = operation.await;
+        let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+        let accepted = change == "heartbeat";
+        assert_eq!(result.is_ok(), accepted, "{change}: {result:?}");
+        assert_eq!(run.wakes[wake].acknowledged, accepted);
+        assert_eq!(run.receipts.contains_key("ack-release"), accepted);
+        assert_eq!(host_calls(&log).len(), before + 1);
+        if accepted {
+            assert_eq!(run.owner_heartbeat_at, 9876);
+        }
+    }
+}
+
+#[tokio::test]
 async fn actionable_audit_cannot_be_acknowledged_until_fresh_evidence_clears_it() {
     let tmp = tempfile::tempdir().unwrap();
     let reply = tmp.path().join("reply");

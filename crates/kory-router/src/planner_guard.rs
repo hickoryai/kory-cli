@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use crate::config::PlannerWorkspaceConfig;
+use crate::config::{PlannerAuditConfig, PlannerWorkspaceConfig};
 use crate::planner_capacity::{self, HOLD_MS};
 use crate::planner_workflow::{self, PlannerRun, RunStatus, Wake, WorkStatus};
 use crate::session::Shared;
@@ -92,7 +92,7 @@ pub struct Defect {
 }
 
 /// The audit host's last answer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditSnapshot {
     pub at_ms: i64,
     pub ok: bool,
@@ -467,25 +467,45 @@ async fn audit(
     completing: bool,
     hold_check: Option<Value>,
 ) -> Option<Result<AuditReply, String>> {
-    let cfg = shared.cfg.routers.planner.audit.clone()?;
+    let cfg = shared.cfg.routers.planner.audit.as_ref()?;
     let cwd = match session_cwd(shared, sid) {
         Ok(cwd) => cwd,
         Err(error) => return Some(Err(error)),
     };
-    let (_, max, free) = planner_capacity::slots(shared, run);
-    let mut input = json!({"event":"audit","cwd":cwd,"session_id":sid,"free":free,"max":max,
-        "run_status":run.status,"completing":completing,"works":works_json(run),
-        "holds":active_holds(run, now_ms),"releases":run.releases,"observations":run.observations});
+    let mut input = audit_input(shared, sid, &cwd, run, now_ms, completing);
     if let Some(check) = hold_check {
         input["hold_check"] = check;
     }
+    Some(ask_audit(cfg, sid, &cwd, &input).await)
+}
+
+fn audit_input(
+    shared: &Shared,
+    sid: &str,
+    cwd: &Path,
+    run: &PlannerRun,
+    now_ms: i64,
+    completing: bool,
+) -> Value {
+    let (_, max, free) = planner_capacity::slots(shared, run);
+    json!({"event":"audit","cwd":cwd,"session_id":sid,"free":free,"max":max,
+        "run_status":run.status,"completing":completing,"works":works_json(run),
+        "holds":active_holds(run, now_ms),"releases":run.releases,"observations":run.observations})
+}
+
+async fn ask_audit(
+    cfg: &PlannerAuditConfig,
+    sid: &str,
+    cwd: &Path,
+    input: &Value,
+) -> Result<AuditReply, String> {
     let answer = match run_host(
         "audit host",
         &cfg.command,
         &cfg.args,
         cfg.timeout_ms,
-        &cwd,
-        &input,
+        cwd,
+        input,
     )
     .await
     {
@@ -501,7 +521,7 @@ async fn audit(
     if let Err(error) = &answer {
         tracing::error!(session = sid, %error, "planner audit host unavailable; an unknown audit is not a clean one");
     }
-    Some(answer)
+    answer
 }
 
 /// The capacity tick's audit: at most every `interval_secs`, and again after
@@ -1192,40 +1212,78 @@ pub fn gate_tick(shared: &Shared, sid: &str, run: &PlannerRun, now: i64) {
     }
 }
 
-/// Audit/gate acknowledgement is resolution, not a way to dismiss an actionable
-/// repository duty. Always ask afresh: the old snapshot may predate the merge.
+/// Only the optimistic saves of one operation can share a successful host answer.
+/// Re-running the host on each heartbeat conflict can exhaust the entire MCP deadline.
+pub(crate) struct CheckedWake {
+    input: Value,
+    owner: Option<planner_workflow::RunOwner>,
+    reason: String,
+    audit: Option<AuditSnapshot>,
+}
+
 pub async fn acknowledgement_check(
     shared: &Shared,
     sid: &str,
     run: &PlannerRun,
     wake_id: &str,
 ) -> Result<(), String> {
-    if run.status != RunStatus::Running
-        || !(wake_id.starts_with("audit:") || wake_id.starts_with("gate:"))
+    check_wake_for_save(shared, sid, run, wake_id, &mut None).await
+}
+
+pub(crate) async fn check_wake_for_save(
+    shared: &Shared,
+    sid: &str,
+    run: &PlannerRun,
+    wake_id: &str,
+    checked: &mut Option<CheckedWake>,
+) -> Result<(), String> {
+    if !(wake_id.starts_with("audit:") || wake_id.starts_with("gate:"))
+        || (run.status != RunStatus::Running && checked.is_none())
     {
         return Ok(());
     }
-    match audit(
+    let Some(cfg) = shared.cfg.routers.planner.audit.as_ref() else {
+        return Ok(());
+    };
+    let wake = run.wakes.get(wake_id).ok_or("unknown wake receipt")?;
+    let cwd = session_cwd(shared, sid)?;
+    let input = audit_input(
         shared,
         sid,
+        &cwd,
         run,
         chrono::Utc::now().timestamp_millis(),
         false,
-        None,
-    )
-    .await
-    {
-        None => Ok(()),
-        Some(Err(error)) => Err(format!(
+    );
+    let latest = run.capacity.audit.as_ref();
+    if let Some(prior) = checked {
+        if prior.input != input
+            || prior.owner != run.owner
+            || (!wake.acknowledged && prior.reason != wake.reason)
+            || (latest != prior.audit.as_ref()
+                && latest.is_none_or(|audit| !audit.ok || audit.actionable()))
+        {
+            return Err("wake acknowledgement evidence changed during the audit; retry with the same idempotency key".into());
+        }
+        return Ok(());
+    }
+    match ask_audit(cfg, sid, &cwd, &input).await {
+        Err(error) => Err(format!(
             "wake acknowledgement refused: audit evidence is unavailable ({error}); retain the duty and retry"
         )),
-        Some(Ok(reply)) => {
+        Ok(reply) => {
             let unresolved: Vec<_> = reply
                 .defects
                 .iter()
                 .filter(|defect| defect.blocks_acknowledgement)
                 .collect();
             if unresolved.is_empty() {
+                *checked = Some(CheckedWake {
+                    input,
+                    owner: run.owner,
+                    reason: wake.reason.clone(),
+                    audit: latest.cloned(),
+                });
                 return Ok(());
             }
             Err(format!(

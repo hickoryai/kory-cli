@@ -2054,8 +2054,9 @@ pub async fn operate(
     actor: Option<&WorkerIdentity>,
     operation: Operation,
 ) -> Result<String, String> {
+    let mut checked_wake = None;
     for _ in 0..16 {
-        match operate_once(shared, sid, actor, operation.clone()).await {
+        match operate_once(shared, sid, actor, operation.clone(), &mut checked_wake).await {
             Err(e) if concurrent(&e) => continue,
             result => return result,
         }
@@ -2068,6 +2069,7 @@ async fn operate_once(
     sid: &str,
     actor: Option<&WorkerIdentity>,
     operation: Operation,
+    checked_wake: &mut Option<crate::planner_guard::CheckedWake>,
 ) -> Result<String, String> {
     let mut run = ensure(shared, sid)?;
     if let Operation::AuditFindings {
@@ -3113,7 +3115,8 @@ async fn operate_once(
             acknowledge_input(&mut run, sid, &input_id, owner)?;
         }
         Operation::AcknowledgeWake { wake_id, .. } => {
-            crate::planner_guard::acknowledgement_check(shared, sid, &run, &wake_id).await?;
+            crate::planner_guard::check_wake_for_save(shared, sid, &run, &wake_id, checked_wake)
+                .await?;
             if let Some(id) = wake_id.strip_prefix("input:") {
                 let owner = run
                     .inputs
