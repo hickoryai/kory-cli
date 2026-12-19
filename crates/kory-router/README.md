@@ -717,7 +717,9 @@ on `session/prompt`. Other sessions and unrelated prompt IDs bypass receipt
 storage. `accepted` means the router durably admitted the kickoff before
 dispatch. Downstream execution and completion have their own outcomes.
 `proven_unsent` means the router durably rejected a malformed routing directive
-before dispatch. An interrupted admission, mismatched or reused ID, or
+before dispatch. A refused non-work prompt leaves the designated kickoff
+eligible, and replaying an admitted ID preserves its `accepted` receipt.
+An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
 on hold when evidence is uncertain. These lookups provide no permission to
 retry or submit another prompt.

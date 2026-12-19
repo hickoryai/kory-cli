@@ -7574,9 +7574,22 @@ async fn dispatch_receipt_tracks_only_the_designated_first_input() {
         )
         .block_task()
         .await?;
+        assert!(
+            prompt_with_input_id(&cx, &sid, "first", "/goal")
+                .await
+                .is_err()
+        );
+        assert_eq!(receipt(&sid, "first"), "unknown");
+        assert!(agent_text(&observed, &sid).is_empty());
         prompt_with_input_id(&cx, &sid, "first", "hello").await?;
         assert_eq!(receipt(&sid, "first"), "accepted");
         assert_eq!(receipt(&sid, "wrong"), "unknown");
+        assert!(
+            prompt_with_input_id(&cx, &sid, "first", "replay an admitted kickoff")
+                .await
+                .is_err()
+        );
+        assert_eq!(receipt(&sid, "first"), "accepted");
         *saved.lock().unwrap() = sid;
 
         let rejected = new_dispatch_session(&cx, "bad").await?;
@@ -7666,6 +7679,27 @@ async fn dispatch_receipt_store_failure_leaves_ordinary_sessions_available() {
         ordinary_result?;
         assert!(agent_text(&observed, &tracked).is_empty());
         conn.execute_batch("ROLLBACK").unwrap();
+
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (tracked, ordinary_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(new_dispatch_session(&cx, "waiting-start"), async {
+                    let fresh = new_session(&cx).await?.session_id.0.to_string();
+                    prompt_text(&cx, &fresh, "ordinary prompt while a tracked start waits").await
+                })
+            })
+            .await
+            .expect("ordinary requests must complete while the receipt store is locked");
+        ordinary_result?;
+        let tracked = tracked?;
+        assert!(shared.state.lock().unwrap().get(&tracked).is_some());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            prompt_with_input_id(&cx, &tracked, "waiting-start", "no receipt was created")
+                .await
+                .is_err()
+        );
+        assert!(agent_text(&observed, &tracked).is_empty());
         drop(conn);
 
         std::fs::write(&path, "invalid SQLite").unwrap();

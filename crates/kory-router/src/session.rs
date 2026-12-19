@@ -12645,14 +12645,32 @@ async fn handle_dispatch_input(
     responder: Responder<PromptResponse>,
     input_id: String,
 ) -> Result<(), AcpError> {
+    if is_title_generation(&req.prompt)
+        || is_compact_prompt(&req.prompt)
+        || crate::goals::prompt_text(&req.prompt)
+            .and_then(|text| crate::goals::command(&text))
+            .is_some()
+        || crate::accounts::intercepts(&shared, &router_sid, &req.prompt)
+    {
+        return responder.respond_with_error(
+            AcpError::invalid_request().data("first ticket prompt requires a work prompt"),
+        );
+    }
+    let eligibility = check_dispatch_session(&shared, &router_sid);
+    let eligible = eligibility.is_ok();
     let shard =
         crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&router_sid);
     let sid = router_sid.clone();
     let begin_shard = shard.clone();
     let begin_input = input_id.clone();
-    match run_receipt_io(move || crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input))
-        .await
-    {
+    let begun = run_receipt_io(move || {
+        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible)
+    })
+    .await;
+    if let Err(error) = eligibility {
+        return responder.respond_with_error(error);
+    }
+    match begun {
         Ok(true) => {}
         Ok(false) => {
             return responder.respond_with_error(
@@ -12663,58 +12681,36 @@ async fn handle_dispatch_input(
         }
         Err(error) => return responder.respond_with_error(error),
     }
-    if shared.with_session(&router_sid, |s| {
-        s.pin.is_none() && s.prompt_activity == 1 && !s.parent_handoff.cutting_over
-    }) != Some(true)
-        || is_title_generation(&req.prompt)
-        || is_compact_prompt(&req.prompt)
-        || crate::goals::prompt_text(&req.prompt)
-            .and_then(|text| crate::goals::command(&text))
-            .is_some()
-        || crate::accounts::intercepts(&shared, &router_sid, &req.prompt)
-    {
-        return responder.respond_with_error(
-            AcpError::invalid_request()
-                .data("first ticket prompt requires an unused session and a work prompt"),
-        );
-    }
-    let prior_inputs =
-        shared
-            .state
-            .lock()
-            .unwrap()
-            .try_log_for(&router_sid, 1, &["user_prompt", "user_steer"]);
-    if !matches!(prior_inputs, Ok(Some(ref entries)) if entries.is_empty()) {
-        return responder.respond_with_error(
-            AcpError::invalid_request()
-                .data("cannot verify that the ticket prompt is the session's first input"),
-        );
-    }
     let mut malformed_directive = false;
-    let prepared = prepare_parent_prompt_inner(
-        shared.clone(),
-        router_sid.clone(),
-        req,
-        false,
-        &mut malformed_directive,
-    );
-    if prepared.is_ok() || malformed_directive {
-        let sid = router_sid.clone();
-        let admitted = prepared.is_ok();
-        match run_receipt_io(move || {
+    // An ordinary input may have arrived while the receipt worker was waiting.
+    let prepared = check_dispatch_session(&shared, &router_sid).and_then(|()| {
+        prepare_parent_prompt_inner(
+            shared.clone(),
+            router_sid.clone(),
+            req,
+            false,
+            &mut malformed_directive,
+        )
+    });
+    let sid = router_sid.clone();
+    let admitted = prepared.is_ok();
+    match run_receipt_io(move || {
+        if admitted || malformed_directive {
             crate::dispatch_receipt::finish(&shard, &sid, &input_id, admitted)
-        })
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return responder.respond_with_error(
-                    AcpError::invalid_request()
-                        .data("first ticket prompt receipt no longer belongs to this request"),
-                );
-            }
-            Err(error) => return responder.respond_with_error(error),
+        } else {
+            crate::dispatch_receipt::reset(&shard, &sid, &input_id)
         }
+    })
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return responder.respond_with_error(
+                AcpError::invalid_request()
+                    .data("first ticket prompt receipt no longer belongs to this request"),
+            );
+        }
+        Err(error) => return responder.respond_with_error(error),
     }
     let (req, explicit_routing, planner_needs_switch) = match prepared {
         Ok(prepared) => prepared,
@@ -12729,6 +12725,27 @@ async fn handle_dispatch_input(
         planner_needs_switch,
     )
     .await
+}
+
+fn check_dispatch_session(shared: &Shared, sid: &str) -> Result<(), AcpError> {
+    if shared.with_session(sid, |s| {
+        s.pin.is_none() && s.prompt_activity == 1 && !s.parent_handoff.cutting_over
+    }) != Some(true)
+    {
+        return Err(
+            AcpError::invalid_request().data("first ticket prompt requires an unused session")
+        );
+    }
+    match shared
+        .state
+        .lock()
+        .unwrap()
+        .try_log_for(sid, 1, &["user_prompt", "user_steer"])
+    {
+        Ok(Some(entries)) if entries.is_empty() => Ok(()),
+        _ => Err(AcpError::invalid_request()
+            .data("cannot verify that the ticket prompt is the session's first input")),
+    }
 }
 
 async fn enrich_and_dispatch_prompt(

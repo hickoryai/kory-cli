@@ -41,22 +41,28 @@ pub(crate) fn track(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result
     Ok(())
 }
 
-pub(crate) fn begin(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+pub(crate) fn begin(
+    shard: &Path,
+    sid: &str,
+    input_id: &str,
+    eligible: bool,
+) -> rusqlite::Result<bool> {
     let mut conn = open(
         shard,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
         DEFERRABLE_BUSY_WAIT,
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let first = tx.execute(
-        "UPDATE first_prompts SET status = 'pending'
+    let first = eligible
+        && tx.execute(
+            "UPDATE first_prompts SET status = 'pending'
          WHERE session_id = ?1 AND input_id = ?2 AND status = 'fresh'",
-        params![sid, input_id],
-    )? == 1;
+            params![sid, input_id],
+        )? == 1;
     if !first {
         tx.execute(
             "UPDATE first_prompts SET status = 'conflict'
-             WHERE session_id = ?1 AND input_id = ?2 AND status <> 'conflict'",
+             WHERE session_id = ?1 AND input_id = ?2 AND status = 'proven_unsent'",
             params![sid, input_id],
         )?;
     }
@@ -75,6 +81,14 @@ pub(crate) fn finish(
     } else {
         "proven_unsent"
     };
+    update_pending(shard, sid, input_id, status)
+}
+
+pub(crate) fn reset(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+    update_pending(shard, sid, input_id, "fresh")
+}
+
+fn update_pending(shard: &Path, sid: &str, input_id: &str, status: &str) -> rusqlite::Result<bool> {
     let conn = open(
         shard,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
