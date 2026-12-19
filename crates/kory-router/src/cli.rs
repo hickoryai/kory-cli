@@ -1294,11 +1294,8 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                     crate::agent_network::query_registration(&cfg, session, network),
                 )),
                 StateQueryV1::InputReceipt { session, input_id } => {
-                    let status = crate::state::StateStore::first_prompt_receipt(
-                        &cfg.state_file,
-                        session,
-                        input_id,
-                    );
+                    let status =
+                        crate::dispatch_receipt::status(&cfg.state_file, session, input_id);
                     Some(("input_receipt", serde_json::json!({"status": status})))
                 }
                 _ => None,

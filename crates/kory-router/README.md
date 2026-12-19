@@ -710,15 +710,17 @@ assignment before proceeding. An unverified session, a restarted link awaiting
 verification, or stale evidence yields `unknown`. The lookup makes no Source
 request and conveys no authorization.
 
-`input-receipt` checks the first ordinary ACP `session/prompt` against the
-client's `_meta.router_acp.input_id`. `accepted` means the router validated and
-durably admitted the prompt before dispatch. Downstream execution and completion
-have their own outcomes. `proven_unsent` means the router durably rejected a
-malformed routing directive before dispatch. `unknown` includes an interrupted
-admission, older sessions without receipt tracking, a first prompt without an
-ID, mismatched or reused IDs, and unreadable evidence. Keep the original
-assignment and session on hold when evidence is uncertain. These lookups
-provide no permission to retry or submit another prompt.
+`input-receipt` checks a workstation ticket session's first ACP work prompt.
+At `session/new`, the relay sets `_meta.router_acp.dispatch_input_id` to its
+stable kickoff input ID. It sends the same ID in `_meta.router_acp.input_id`
+on `session/prompt`. Other sessions and unrelated prompt IDs bypass receipt
+storage. `accepted` means the router durably admitted the kickoff before
+dispatch. Downstream execution and completion have their own outcomes.
+`proven_unsent` means the router durably rejected a malformed routing directive
+before dispatch. An interrupted admission, mismatched or reused ID, or
+unreadable evidence yields `unknown`. Keep the original assignment and session
+on hold when evidence is uncertain. These lookups provide no permission to
+retry or submit another prompt.
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live

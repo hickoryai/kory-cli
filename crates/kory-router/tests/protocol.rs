@@ -7493,8 +7493,46 @@ async fn directive_exclude_removes_a_lineage() {
     .await;
 }
 
+async fn new_dispatch_session(
+    cx: &ConnectionTo<AgentPeer>,
+    input_id: &str,
+) -> Result<String, AcpError> {
+    let meta: agent_client_protocol::schema::v1::Meta = serde_json::from_value(serde_json::json!({
+        "router_acp": {"dispatch_input_id": input_id}
+    }))
+    .unwrap();
+    Ok(cx
+        .send_request(NewSessionRequest::new(std::env::temp_dir()).meta(meta))
+        .block_task()
+        .await?
+        .session_id
+        .0
+        .to_string())
+}
+
+async fn prompt_with_input_id(
+    cx: &ConnectionTo<AgentPeer>,
+    sid: &str,
+    id: &str,
+    text: &str,
+) -> Result<PromptResponse, AcpError> {
+    let meta: agent_client_protocol::schema::v1::Meta =
+        serde_json::from_value(serde_json::json!({"router_acp": {"input_id": id}})).unwrap();
+    cx.send_request(
+        PromptRequest::new(sid.to_string(), vec![ContentBlock::from(text.to_string())]).meta(meta),
+    )
+    .block_task()
+    .await
+}
+
+fn dispatch_receipt_path(shared: &Shared, sid: &str) -> PathBuf {
+    let mut path = shared.state.lock().unwrap().file_for(sid).into_os_string();
+    path.push(".first-prompts");
+    path.into()
+}
+
 #[tokio::test]
-async fn first_prompt_receipt_tracks_only_the_first_ordinary_acp_input() {
+async fn dispatch_receipt_tracks_only_the_designated_first_input() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state.db");
     let config = dir.path().join("router.yaml");
@@ -7521,49 +7559,52 @@ async fn first_prompt_receipt_tracks_only_the_first_ordinary_acp_input() {
     let saved = accepted.clone();
     run_test_shared(yaml, async |cx, observed, shared| {
         init(&cx).await?;
-        let send = async |sid: &str, id: &str, text: &str| {
-            let meta: agent_client_protocol::schema::v1::Meta =
-                serde_json::from_value(serde_json::json!({"router_acp":{"input_id":id}})).unwrap();
-            cx.send_request(
-                PromptRequest::new(sid.to_string(), vec![ContentBlock::from(text.to_string())])
-                    .meta(meta),
-            )
-            .block_task()
-            .await
-        };
-
-        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let sid = new_dispatch_session(&cx, "first").await?;
         assert_eq!(receipt(&sid, "first"), "unknown");
-        send(&sid, "first", "hello").await?;
+        cx.send_request(agent_client_protocol::schema::v1::CloseSessionRequest::new(
+            sid.clone(),
+        ))
+        .block_task()
+        .await?;
+        cx.send_request(
+            agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                sid.clone(),
+                std::env::temp_dir(),
+            ),
+        )
+        .block_task()
+        .await?;
+        prompt_with_input_id(&cx, &sid, "first", "hello").await?;
         assert_eq!(receipt(&sid, "first"), "accepted");
         assert_eq!(receipt(&sid, "wrong"), "unknown");
         *saved.lock().unwrap() = sid;
 
-        let rejected = new_session(&cx).await?.session_id.0.to_string();
+        let rejected = new_dispatch_session(&cx, "bad").await?;
         assert!(
-            send(&rejected, "bad", "[router: modell=mock/m1] hi")
+            prompt_with_input_id(&cx, &rejected, "bad", "[router: modell=mock/m1] hi")
                 .await
                 .is_err()
         );
         assert_eq!(receipt(&rejected, "bad"), "proven_unsent");
         assert!(agent_text(&observed, &rejected).is_empty());
-        send(&rejected, "bad", "a second request reused the ID").await?;
+        assert!(
+            prompt_with_input_id(&cx, &rejected, "bad", "a second request reused the ID")
+                .await
+                .is_err()
+        );
         assert_eq!(receipt(&rejected, "bad"), "unknown");
 
-        let anonymous = new_session(&cx).await?.session_id.0.to_string();
+        let anonymous = new_dispatch_session(&cx, "later").await?;
         prompt_text(&cx, &anonymous, "anonymous first prompt").await?;
-        send(&anonymous, "later", "second prompt").await?;
+        assert!(
+            prompt_with_input_id(&cx, &anonymous, "later", "second prompt")
+                .await
+                .is_err()
+        );
         assert_eq!(receipt(&anonymous, "later"), "unknown");
 
-        let failed = new_session(&cx).await?.session_id.0.to_string();
-        let mut db = shared
-            .state
-            .lock()
-            .unwrap()
-            .file_for(&failed)
-            .into_os_string();
-        db.push(".first-prompts");
-        let conn = rusqlite::Connection::open(db).unwrap();
+        let failed = new_dispatch_session(&cx, "write-fails").await?;
+        let conn = rusqlite::Connection::open(dispatch_receipt_path(&shared, &failed)).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER fail_acceptance BEFORE UPDATE ON first_prompts
              WHEN NEW.input_id = 'write-fails' AND NEW.status = 'accepted'
@@ -7571,7 +7612,7 @@ async fn first_prompt_receipt_tracks_only_the_first_ordinary_acp_input() {
         )
         .unwrap();
         assert!(
-            send(&failed, "write-fails", "never dispatched")
+            prompt_with_input_id(&cx, &failed, "write-fails", "never dispatched")
                 .await
                 .is_err()
         );
@@ -7581,6 +7622,78 @@ async fn first_prompt_receipt_tracks_only_the_first_ordinary_acp_input() {
     })
     .await;
     assert_eq!(receipt(&accepted.lock().unwrap(), "first"), "accepted");
+}
+
+#[tokio::test]
+async fn dispatch_receipt_store_failure_leaves_ordinary_sessions_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        agent_yaml("mock", &[("m1", 1)], &[])
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let ordinary = new_session(&cx).await?.session_id.0.to_string();
+        let path = dispatch_receipt_path(&shared, &ordinary);
+        prompt_with_input_id(&cx, &ordinary, "ordinary", "an ordinary input ID").await?;
+        assert!(!path.exists());
+
+        let tracked = new_dispatch_session(&cx, "kickoff").await?;
+        assert_eq!(dispatch_receipt_path(&shared, &tracked), path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (unavailable, ordinary_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    prompt_with_input_id(&cx, &tracked, "kickoff", "must stay on hold"),
+                    async {
+                        let fresh = new_session(&cx).await?.session_id.0.to_string();
+                        prompt_with_input_id(
+                            &cx,
+                            &fresh,
+                            "kickoff",
+                            "unrelated session in the same shard",
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+            .expect("receipt lock must not stall the ACP connection");
+        assert!(unavailable.is_err());
+        ordinary_result?;
+        assert!(agent_text(&observed, &tracked).is_empty());
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+
+        std::fs::write(&path, "invalid SQLite").unwrap();
+        let tracked = new_dispatch_session(&cx, "corrupt").await?;
+        assert!(shared.state.lock().unwrap().get(&tracked).is_some());
+        assert!(
+            prompt_with_input_id(&cx, &tracked, "corrupt", "must also stay on hold")
+                .await
+                .is_err()
+        );
+        assert!(agent_text(&observed, &tracked).is_empty());
+        let fresh = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(
+            &cx,
+            &fresh,
+            "ordinary first prompt alongside broken evidence",
+        )
+        .await?;
+        prompt_with_input_id(
+            &cx,
+            &ordinary,
+            "next",
+            "ordinary followup alongside broken evidence",
+        )
+        .await?;
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]

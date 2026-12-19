@@ -644,89 +644,6 @@ impl StateStore {
         .unwrap_or_else(|| Err(missing_shard(router_session_id)))
     }
 
-    pub(crate) fn track_first_prompt(&self, sid: &str) -> rusqlite::Result<()> {
-        let conn = first_prompt_db(
-            &self.file_for(sid),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS first_prompts (
-                session_id TEXT PRIMARY KEY,
-                input_id   TEXT,
-                status     TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT INTO first_prompts (session_id, status) VALUES (?1, 'fresh')",
-            [sid],
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn begin_first_prompt(
-        &self,
-        sid: &str,
-        input_id: Option<&str>,
-    ) -> rusqlite::Result<bool> {
-        let path = self.file_for(sid);
-        if !first_prompt_db_path(&path)
-            .try_exists()
-            .map_err(|_| rusqlite::Error::InvalidPath(path.clone()))?
-        {
-            // Sessions created before first-prompt tracking have no evidence.
-            return Ok(false);
-        }
-        let conn = first_prompt_db(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let first = tx.execute(
-            "UPDATE first_prompts SET input_id = ?2, status = 'pending'
-             WHERE session_id = ?1 AND status = 'fresh'",
-            params![sid, input_id],
-        )? == 1;
-        if !first && input_id.is_some() {
-            tx.execute(
-                "UPDATE first_prompts SET status = 'conflict'
-                 WHERE session_id = ?1 AND input_id = ?2 AND status <> 'conflict'",
-                params![sid, input_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(first)
-    }
-
-    pub(crate) fn finish_first_prompt(&self, sid: &str, accepted: bool) -> rusqlite::Result<()> {
-        let status = if accepted {
-            "accepted"
-        } else {
-            "proven_unsent"
-        };
-        let conn = first_prompt_db(&self.file_for(sid), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.execute(
-            "UPDATE first_prompts SET status = ?2 WHERE session_id = ?1 AND status = 'pending'",
-            params![sid, status],
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn first_prompt_receipt(path: &Path, sid: &str, input_id: &str) -> &'static str {
-        let status = first_prompt_db(
-            &StateLayout::new(path).session_path(sid),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT status FROM first_prompts WHERE session_id = ?1 AND input_id = ?2",
-                params![sid, input_id],
-                |row| row.get::<_, String>(0),
-            )
-        });
-        match status.as_deref() {
-            Ok("accepted") => "accepted",
-            Ok("proven_unsent") => "proven_unsent",
-            _ => "unknown",
-        }
-    }
-
     pub fn set_title(&self, router_session_id: &str, title: &str) {
         self.write_to(router_session_id, |file| {
             file.set_title(router_session_id, title)
@@ -741,15 +658,10 @@ impl StateStore {
         self.planner_runs
             .borrow_mut()
             .retain(|(id, _)| id != router_session_id);
-        let session = self
-            .with_file(router_session_id, |file| file.remove(router_session_id))
+        self.with_file(router_session_id, |file| file.remove(router_session_id))
             .ok()
             .flatten()
-            .flatten();
-        if session.is_some() {
-            remove_first_prompt(&self.file_for(router_session_id), router_session_id);
-        }
-        session
+            .flatten()
     }
 
     /// Planner runs stay with their parent session. Workspace claims and wake
@@ -1448,29 +1360,6 @@ pub struct DelegationReport {
     pub delegate_cost_usd: f64,
     pub total_cost_usd: f64,
     pub sessions: Vec<DelegationSessionReport>,
-}
-
-// The receipt database uses rollback journaling. A read-only SQLite WAL
-// connection can create WAL/SHM files even when the database is idle.
-fn first_prompt_db_path(path: &Path) -> PathBuf {
-    let mut path = path.as_os_str().to_owned();
-    path.push(".first-prompts");
-    path.into()
-}
-
-fn first_prompt_db(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(first_prompt_db_path(path), flags)?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    Ok(conn)
-}
-
-pub(crate) fn remove_first_prompt(path: &Path, sid: &str) {
-    if first_prompt_db_path(path).exists()
-        && let Err(error) = first_prompt_db(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .and_then(|conn| conn.execute("DELETE FROM first_prompts WHERE session_id = ?1", [sid]))
-    {
-        tracing::warn!(%error, session = sid, "cannot remove first prompt receipt");
-    }
 }
 
 fn file_len(path: &Path) -> u64 {
