@@ -10,7 +10,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const HEADROOM: u64 = 8 * GIB;
@@ -402,7 +402,15 @@ trait WatchIo {
     fn footprint(&mut self, process: &Process, role: &'static str) -> io::Result<u64>;
     fn control_closed(&mut self) -> io::Result<bool>;
     fn ready(&mut self) -> io::Result<()>;
-    fn pause(&mut self);
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+    fn after_sample(&mut self) {
+        self.pause(INTERVAL);
+    }
     fn stop(&mut self, tree: &mut Tree, excluded: i32);
 }
 
@@ -440,9 +448,6 @@ impl WatchIo for NativeWatch {
         io::stdout().write_all(b"R")?;
         io::stdout().flush()
     }
-    fn pause(&mut self) {
-        std::thread::sleep(INTERVAL);
-    }
     fn stop(&mut self, tree: &mut Tree, excluded: i32) {
         tree.stop(excluded);
     }
@@ -468,7 +473,7 @@ fn watch_with(
     let mut entire = Tree::new(root);
     let mut owned = Tree::new(owner);
     host.ready()?;
-    let mut denied_sample = false;
+    let mut retry_deadline = None;
     loop {
         let sample = (|| -> io::Result<_> {
             // An unavailable tracked identity must not erase ownership or look like exit.
@@ -541,10 +546,11 @@ fn watch_with(
             }
             Ok(None)
         })();
+        let now = host.now();
         match sample {
             Ok(None) => {
-                denied_sample = false;
-                host.pause();
+                retry_deadline = None;
+                host.after_sample();
             }
             Ok(Some((all, _))) => {
                 if all {
@@ -555,16 +561,26 @@ fn watch_with(
                 }
                 return Ok(());
             }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !denied_sample => {
-                // A setuid exec can briefly deny both identity and footprint reads.
-                // Retain ownership and require a complete new sample at the next
-                // ordinary interval. Never substitute old counters or infer exit.
-                denied_sample = true;
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && retry_deadline.is_none_or(|deadline| now < deadline) =>
+            {
+                // A periodic setuid helper can overlap consecutive ordinary ticks.
+                // Try a complete off-cycle sample, charging its cost to the original
+                // interval. Only complete telemetry resets the deadline, never a
+                // different denied PID or a short BSD record.
+                let next = match retry_deadline {
+                    Some(deadline) => deadline,
+                    None => {
+                        retry_deadline = Some(now + INTERVAL);
+                        now + INTERVAL / 4
+                    }
+                };
                 let _ = writeln!(
                     io::stderr(),
                     "AGENT_RESOURCES_RECHECK: resource telemetry denied: {error}"
                 );
-                host.pause();
+                host.pause(next.saturating_duration_since(host.now()));
             }
             Err(error) => {
                 let _ = writeln!(
@@ -1351,7 +1367,7 @@ mod tests {
         fn ready(&mut self) -> io::Result<()> {
             Ok(())
         }
-        fn pause(&mut self) {
+        fn after_sample(&mut self) {
             assert!(!self.owner_killed, "watchdog missed the exited owner");
             self.owner.kill().unwrap();
             self.owner.wait().unwrap();
@@ -1480,6 +1496,8 @@ mod tests {
     }
 
     struct Fixture {
+        clock: Instant,
+        complete_samples: usize,
         readings: std::collections::VecDeque<io::Result<Resources>>,
         unavailable: Option<Unavailable>,
         rounds: usize,
@@ -1488,17 +1506,19 @@ mod tests {
         stopped: Vec<(Vec<i32>, i32)>,
         parent_exited: bool,
         per_pid_error: Option<(i32, io::ErrorKind)>,
-        recover_after_denial: bool,
+        denied_rounds: usize,
         close_after_round: usize,
     }
 
     impl Fixture {
         fn is_unavailable(&self, phase: Unavailable) -> bool {
-            self.unavailable == Some(phase) && (!self.recover_after_denial || self.rounds == 1)
+            self.unavailable == Some(phase) && self.rounds <= self.denied_rounds
         }
 
         fn new() -> Self {
             Self {
+                clock: Instant::now(),
+                complete_samples: 0,
                 readings: [Ok(healthy()), Ok(healthy())].into(),
                 unavailable: None,
                 rounds: 0,
@@ -1507,7 +1527,7 @@ mod tests {
                 stopped: vec![],
                 parent_exited: false,
                 per_pid_error: None,
-                recover_after_denial: false,
+                denied_rounds: usize::MAX,
                 close_after_round: 2,
             }
         }
@@ -1554,7 +1574,11 @@ mod tests {
             // Omit the failed PID from enumeration too, to exercise tracked rereads.
             let failed = self
                 .per_pid_error
-                .filter(|_| self.rounds >= 2 && (!self.recover_after_denial || self.rounds == 2));
+                .filter(|_| self.rounds >= 2 && self.rounds - 1 <= self.denied_rounds);
+            if failed.is_some() && self.rounds == 3 {
+                // Work spent rescanning must come out of the existing retry budget.
+                self.clock += Duration::from_millis(15);
+            }
             let pids = rows.keys().copied().filter(|pid| {
                 !required.iter().any(|(required, _)| required == pid)
                     || failed.is_none_or(|(bad, _)| bad != *pid)
@@ -1592,8 +1616,18 @@ mod tests {
             Ok(())
         }
 
-        fn pause(&mut self) {
+        fn now(&self) -> Instant {
+            self.clock
+        }
+
+        fn pause(&mut self, duration: Duration) {
+            self.clock += duration;
             self.pauses += 1;
+        }
+
+        fn after_sample(&mut self) {
+            self.complete_samples += 1;
+            self.pause(INTERVAL);
         }
 
         fn stop(&mut self, tree: &mut Tree, excluded: i32) {
@@ -1644,8 +1678,9 @@ mod tests {
         ] {
             let mut host = Fixture::new();
             host.unavailable = Some(unavailable);
-            host.close_after_round = 3;
-            host.readings.push_back(Ok(healthy()));
+            host.close_after_round = 4;
+            host.readings.extend([Ok(healthy()), Ok(healthy())]);
+            let started = host.clock;
             assert!(host.run().is_err());
             assert!(host.ready);
             let owned = if matches!(unavailable, Unavailable::Processes) {
@@ -1654,7 +1689,8 @@ mod tests {
                 vec![10, 11]
             };
             assert_eq!(host.stopped, [(owned, 99)]);
-            assert_eq!(host.pauses, 1);
+            assert_eq!(host.complete_samples, 0);
+            assert_eq!(host.clock - started, INTERVAL);
         }
     }
 
@@ -1674,7 +1710,7 @@ mod tests {
             // denied data as zero, or reusing healthy counters, would miss it.
             let mut host = Fixture::new();
             host.unavailable = Some(unavailable);
-            host.recover_after_denial = true;
+            host.denied_rounds = 1;
             host.close_after_round = 3;
             let mut pressure = healthy();
             pressure.pressure = 2;
@@ -1692,12 +1728,12 @@ mod tests {
         // cleaned up normally when the controller closes its control channel.
         let mut host = Fixture::new();
         host.per_pid_error = Some((11, io::ErrorKind::PermissionDenied));
-        host.recover_after_denial = true;
-        host.close_after_round = 4;
+        host.denied_rounds = 2;
+        host.close_after_round = 5;
         host.readings.push_back(Ok(healthy()));
         host.run().unwrap();
         assert_eq!(host.stopped, [(vec![11], 10)]);
-        assert_eq!(host.pauses, 3);
+        assert_eq!(host.complete_samples, 2);
     }
 
     #[test]
@@ -1725,7 +1761,8 @@ mod tests {
         for (pid, role) in [(1, "launcher"), (10, "owner-root"), (11, "tracked")] {
             let mut host = Fixture::new();
             host.per_pid_error = Some((pid, io::ErrorKind::PermissionDenied));
-            host.close_after_round = 3;
+            host.close_after_round = 4;
+            let started = host.clock;
             let error = host.run().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             let receipt = error.to_string();
@@ -1734,7 +1771,7 @@ mod tests {
             assert!(receipt.contains(&format!("operation={}", native::IDENTITY_OPERATION)));
             assert!(receipt.contains(&format!("role={role}")));
             assert!(receipt.contains(&format!("errno=Some({})", libc::EPERM)));
-            assert_eq!(host.pauses, 2);
+            assert_eq!(host.clock - started, INTERVAL * 2);
             assert_eq!(host.stopped, [(vec![10, 11], 99)]);
         }
     }
