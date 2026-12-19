@@ -1231,6 +1231,12 @@ struct WakeTarget {
     workspace: Option<(std::path::PathBuf, String)>,
 }
 
+fn unavailable_wake_audit(error: &str) -> String {
+    format!(
+        "wake acknowledgement refused: audit evidence is unavailable ({error}); retain the duty and retry"
+    )
+}
+
 async fn audit_heads(
     cwd: &Path,
     targets: &BTreeMap<String, WakeTarget>,
@@ -1240,8 +1246,15 @@ async fn audit_heads(
         .values()
         .filter_map(|target| target.workspace.as_ref().map(|(path, _)| path.as_path()));
     for path in std::iter::once(cwd).chain(workspaces) {
-        if !heads.contains_key(path) && path.join(".git").try_exists().map_err(|e| e.to_string())? {
-            let head = planner_workflow::git(path, &["rev-parse", "--verify", "HEAD"]).await?;
+        if !heads.contains_key(path)
+            && path
+                .join(".git")
+                .try_exists()
+                .map_err(|_| unavailable_wake_audit("cannot inspect worktree"))?
+        {
+            let head = planner_workflow::git(path, &["rev-parse", "--verify", "HEAD"])
+                .await
+                .map_err(|_| unavailable_wake_audit("cannot resolve worktree HEAD"))?;
             heads.insert(path.to_owned(), head);
         }
     }
@@ -1301,6 +1314,7 @@ pub(crate) async fn check_wake_for_save(
             )
         })
         .collect();
+    let changed = "wake acknowledgement evidence changed during the audit; retry with the same idempotency key";
     if let Some(prior) = checked {
         if prior.input != input
             || prior.owner != run.owner
@@ -1310,15 +1324,13 @@ pub(crate) async fn check_wake_for_save(
                 && latest.is_none_or(|audit| !audit.ok || audit.actionable()))
             || prior.heads != audit_heads(&cwd, &targets).await?
         {
-            return Err("wake acknowledgement evidence changed during the audit; retry with the same idempotency key".into());
+            return Err(changed.into());
         }
         return Ok(());
     }
-    let heads = audit_heads(&cwd, &targets).await?;
+    let before = audit_heads(&cwd, &targets).await?;
     match ask_audit(cfg, sid, &cwd, &input).await {
-        Err(error) => Err(format!(
-            "wake acknowledgement refused: audit evidence is unavailable ({error}); retain the duty and retry"
-        )),
+        Err(error) => Err(unavailable_wake_audit(&error)),
         Ok(reply) => {
             let unresolved: Vec<_> = reply
                 .defects
@@ -1326,6 +1338,11 @@ pub(crate) async fn check_wake_for_save(
                 .filter(|defect| defect.blocks_acknowledgement)
                 .collect();
             if unresolved.is_empty() {
+                // A Git commit alone does not conflict with the planner save.
+                let heads = audit_heads(&cwd, &targets).await?;
+                if before != heads {
+                    return Err(changed.into());
+                }
                 *checked = Some(CheckedWake {
                     input,
                     targets,

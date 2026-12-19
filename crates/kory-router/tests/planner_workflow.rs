@@ -10678,6 +10678,19 @@ async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the
     })
     .unwrap();
 
+    let original = git(&f.repo, &["symbolic-ref", "HEAD"]);
+    git(&f.repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    let refused = planner_workflow::operate(&f.shared, SID, None, ack()).await;
+    git(&f.repo, &["symbolic-ref", "HEAD", &original]);
+    assert!(refused.is_err());
+    assert!(
+        !planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .wakes[wake]
+            .acknowledged
+    );
+
     for change in [
         "observation",
         "blocker",
@@ -10711,45 +10724,45 @@ async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the
                 path,
                 &["commit", "--allow-empty", "-qm", "concurrent change"],
             );
-        }
-        planner_workflow::mutate(&f.shared, SID, |run| {
-            let work = run.works.get_mut("repair").unwrap();
-            match change {
-                "handoff" => {
-                    work.handoff = Some(kory_router::delegate_hook::Handoff {
-                        kind: "waiting".into(),
-                        message: "awaiting CI".into(),
-                    })
-                }
-                "attempt" => work.attempt.as_mut().unwrap().id = "replacement".into(),
-                "reason" => run.wakes.get_mut(wake).unwrap().reason = "new duty".into(),
-                "observation" => {
-                    run.observations.insert(
-                        "ci:production".into(),
-                        Observation {
-                            revision: "a".repeat(40),
-                            reference: "production".into(),
-                            state: ObservationState::Pending,
-                            evidence: "build 20736".into(),
-                        },
-                    );
-                }
-                "blocker" | "unavailable" => {
-                    let mut answer = json!({"at_ms": 1234, "ok": change == "blocker"});
-                    if change == "blocker" {
-                        answer["defects"] =
-                            json!([{"code":"RECONCILE_DUE", "blocks_acknowledgement":true}]);
+        } else {
+            planner_workflow::mutate(&f.shared, SID, |run| {
+                let work = run.works.get_mut("repair").unwrap();
+                match change {
+                    "handoff" => {
+                        work.handoff = Some(kory_router::delegate_hook::Handoff {
+                            kind: "waiting".into(),
+                            message: "awaiting CI".into(),
+                        })
                     }
-                    run.capacity.audit =
-                        Some(serde_json::from_value::<AuditSnapshot>(answer).unwrap());
+                    "attempt" => work.attempt.as_mut().unwrap().id = "replacement".into(),
+                    "reason" => run.wakes.get_mut(wake).unwrap().reason = "new duty".into(),
+                    "observation" => {
+                        run.observations.insert(
+                            "ci:production".into(),
+                            Observation {
+                                revision: "a".repeat(40),
+                                reference: "production".into(),
+                                state: ObservationState::Pending,
+                                evidence: "build 20736".into(),
+                            },
+                        );
+                    }
+                    "blocker" | "unavailable" => {
+                        let mut answer = json!({"at_ms": 1234, "ok": change == "blocker"});
+                        if change == "blocker" {
+                            answer["defects"] =
+                                json!([{"code":"RECONCILE_DUE", "blocks_acknowledgement":true}]);
+                        }
+                        run.capacity.audit =
+                            Some(serde_json::from_value::<AuditSnapshot>(answer).unwrap());
+                    }
+                    "heartbeat" => run.owner_heartbeat_at = 9876,
+                    _ => unreachable!(),
                 }
-                "parent-head" | "worker-head" => run.owner_heartbeat_at += 1,
-                "heartbeat" => run.owner_heartbeat_at = 9876,
-                _ => unreachable!(),
-            }
-            Ok(())
-        })
-        .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
         std::fs::remove_file(&hold).unwrap();
         let result = operation.await;
         let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
