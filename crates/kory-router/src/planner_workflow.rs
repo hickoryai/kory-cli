@@ -3233,7 +3233,7 @@ async fn operate_once(
 /// call and held a worktree's index.lock.
 pub(crate) const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
 
-async fn git(path: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn git(path: &Path, args: &[&str]) -> Result<String, String> {
     let output = tokio::process::Command::new("git")
         .args(NO_FSMONITOR)
         .arg("-C")

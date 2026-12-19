@@ -10661,7 +10661,11 @@ async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the
             ),
         );
     });
-    authorize(&f.shared);
+    admit(&f.shared, work("repair"));
+    let (worker, workspace, _, _) = planner_workflow::begin_work(&f.shared, SID, "repair")
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(&f.shared, SID, &worker, None, "waiting".into(), true).unwrap();
     let wake = "audit:release:due";
     let ack = || Operation::AcknowledgeWake {
         key: "ack-release".into(),
@@ -10674,7 +10678,17 @@ async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the
     })
     .unwrap();
 
-    for change in ["observation", "blocker", "unavailable", "heartbeat"] {
+    for change in [
+        "observation",
+        "blocker",
+        "unavailable",
+        "handoff",
+        "attempt",
+        "reason",
+        "parent-head",
+        "worker-head",
+        "heartbeat",
+    ] {
         std::fs::write(&hold, "").unwrap();
         let before = host_calls(&log).len();
         let operation = planner_workflow::operate(&f.shared, SID, None, ack());
@@ -10687,8 +10701,28 @@ async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the
                 }
             } => {}
         }
+        if matches!(change, "parent-head" | "worker-head") {
+            let path = if change == "parent-head" {
+                &f.repo
+            } else {
+                &workspace.path
+            };
+            git(
+                path,
+                &["commit", "--allow-empty", "-qm", "concurrent change"],
+            );
+        }
         planner_workflow::mutate(&f.shared, SID, |run| {
+            let work = run.works.get_mut("repair").unwrap();
             match change {
+                "handoff" => {
+                    work.handoff = Some(kory_router::delegate_hook::Handoff {
+                        kind: "waiting".into(),
+                        message: "awaiting CI".into(),
+                    })
+                }
+                "attempt" => work.attempt.as_mut().unwrap().id = "replacement".into(),
+                "reason" => run.wakes.get_mut(wake).unwrap().reason = "new duty".into(),
                 "observation" => {
                     run.observations.insert(
                         "ci:production".into(),
@@ -10709,6 +10743,7 @@ async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the
                     run.capacity.audit =
                         Some(serde_json::from_value::<AuditSnapshot>(answer).unwrap());
                 }
+                "parent-head" | "worker-head" => run.owner_heartbeat_at += 1,
                 "heartbeat" => run.owner_heartbeat_at = 9876,
                 _ => unreachable!(),
             }

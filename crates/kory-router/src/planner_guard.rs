@@ -1216,9 +1216,36 @@ pub fn gate_tick(shared: &Shared, sid: &str, run: &PlannerRun, now: i64) {
 /// Re-running the host on each heartbeat conflict can exhaust the entire MCP deadline.
 pub(crate) struct CheckedWake {
     input: Value,
+    targets: BTreeMap<String, WakeTarget>,
+    heads: BTreeMap<std::path::PathBuf, String>,
     owner: Option<planner_workflow::RunOwner>,
     reason: String,
     audit: Option<AuditSnapshot>,
+}
+
+// The repository host can read these directly, outside the projected audit request.
+#[derive(PartialEq, Eq)]
+struct WakeTarget {
+    attempt: Option<String>,
+    handoff: Option<crate::delegate_hook::Handoff>,
+    workspace: Option<(std::path::PathBuf, String)>,
+}
+
+async fn audit_heads(
+    cwd: &Path,
+    targets: &BTreeMap<String, WakeTarget>,
+) -> Result<BTreeMap<std::path::PathBuf, String>, String> {
+    let mut heads = BTreeMap::new();
+    let workspaces = targets
+        .values()
+        .filter_map(|target| target.workspace.as_ref().map(|(path, _)| path.as_path()));
+    for path in std::iter::once(cwd).chain(workspaces) {
+        if !heads.contains_key(path) && path.join(".git").try_exists().map_err(|e| e.to_string())? {
+            let head = planner_workflow::git(path, &["rev-parse", "--verify", "HEAD"]).await?;
+            heads.insert(path.to_owned(), head);
+        }
+    }
+    Ok(heads)
 }
 
 pub async fn acknowledgement_check(
@@ -1256,17 +1283,38 @@ pub(crate) async fn check_wake_for_save(
         false,
     );
     let latest = run.capacity.audit.as_ref();
+    let targets = run
+        .works
+        .iter()
+        .filter(|(_, work)| work.status != WorkStatus::Retired)
+        .map(|(id, work)| {
+            (
+                id.clone(),
+                WakeTarget {
+                    attempt: work.attempt.as_ref().map(|a| a.id.clone()),
+                    handoff: work.handoff.clone(),
+                    workspace: work
+                        .workspace
+                        .as_ref()
+                        .map(|w| (w.path.clone(), w.lease.clone())),
+                },
+            )
+        })
+        .collect();
     if let Some(prior) = checked {
         if prior.input != input
             || prior.owner != run.owner
-            || (!wake.acknowledged && prior.reason != wake.reason)
+            || prior.reason != wake.reason
+            || prior.targets != targets
             || (latest != prior.audit.as_ref()
                 && latest.is_none_or(|audit| !audit.ok || audit.actionable()))
+            || prior.heads != audit_heads(&cwd, &targets).await?
         {
             return Err("wake acknowledgement evidence changed during the audit; retry with the same idempotency key".into());
         }
         return Ok(());
     }
+    let heads = audit_heads(&cwd, &targets).await?;
     match ask_audit(cfg, sid, &cwd, &input).await {
         Err(error) => Err(format!(
             "wake acknowledgement refused: audit evidence is unavailable ({error}); retain the duty and retry"
@@ -1280,6 +1328,8 @@ pub(crate) async fn check_wake_for_save(
             if unresolved.is_empty() {
                 *checked = Some(CheckedWake {
                     input,
+                    targets,
+                    heads,
                     owner: run.owner,
                     reason: wake.reason.clone(),
                     audit: latest.cloned(),
