@@ -428,10 +428,16 @@ pub fn prune_expired(
                     }
                 }
             }
-            pruned += conn.execute(
+            let deleted = conn.execute(
                 "DELETE FROM sessions WHERE router_session_id = ?1 AND updated_at < ?2",
                 params![id, cutoff],
             )?;
+            pruned += deleted;
+            if deleted > 0
+                && let Some(path) = conn.path()
+            {
+                crate::state::remove_first_prompt(Path::new(path), id);
+            }
         }
     }
     if pruned > 0 {

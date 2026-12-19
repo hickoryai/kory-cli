@@ -699,7 +699,26 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 transcript -
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-works --session rtr-… --min-revision 42 --work work-a work-b
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-operations --session rtr-… --min-revision 42
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-census --session rtr-… --offset 0
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 registration --session rtr-… --network source
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 input-receipt --session rtr-… --input-id launch-…
 ```
+
+`registration` takes the configured `agent_networks[].server` name. A
+`verified` result contains `source_session_id` and `workstation_id` from a
+fresh Source response for the live lease. Compare both identities with the
+assignment before proceeding. An unverified session, a restarted link awaiting
+verification, or stale evidence yields `unknown`. The lookup makes no Source
+request and conveys no authorization.
+
+`input-receipt` checks the first ordinary ACP `session/prompt` against the
+client's `_meta.router_acp.input_id`. `accepted` means the router validated and
+durably admitted the prompt before dispatch. Downstream execution and completion
+have their own outcomes. `proven_unsent` means the router durably rejected a
+malformed routing directive before dispatch. `unknown` includes an interrupted
+admission, older sessions without receipt tracking, a first prompt without an
+ID, mismatched or reused IDs, and unreadable evidence. Keep the original
+assignment and session on hold when evidence is uncertain. These lookups
+provide no permission to retry or submit another prompt.
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live

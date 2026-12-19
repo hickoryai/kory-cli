@@ -11989,6 +11989,11 @@ fn on_session_new(
                 return Err(AcpError::internal_error()
                     .data(format!("cannot save continued conversation: {e}")));
             }
+            if let Err(error) = state.track_first_prompt(&router_sid) {
+                state.remove(&router_sid);
+                return Err(AcpError::internal_error()
+                    .data(format!("cannot track the first router prompt: {error}")));
+            }
             drop(state);
             {
                 let mut sessions = shared.sessions.lock().unwrap();
@@ -12319,6 +12324,34 @@ fn on_prompt(
         return cx
             .spawn(async move { handle_compact_command(shared, router_sid, responder).await });
     }
+    let first_prompt = if let Some(pinned) =
+        shared.with_session(&router_sid, |session| session.pin.is_some())
+        && (pinned || !is_title_generation(&req.prompt))
+    {
+        let input_id = req
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("router_acp"))
+            .and_then(|router| router.get("input_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        match shared
+            .state
+            .lock()
+            .unwrap()
+            .begin_first_prompt(&router_sid, input_id)
+        {
+            Ok(first) => first,
+            Err(error) => {
+                return responder.respond_with_error(
+                    AcpError::internal_error()
+                        .data(format!("cannot track the first router prompt: {error}")),
+                );
+            }
+        }
+    } else {
+        false
+    };
     if shared
         .with_session(&router_sid, |s| s.parent_handoff.cutting_over)
         .unwrap_or(false)
@@ -12415,7 +12448,7 @@ fn on_prompt(
                 if let Some(note) = note {
                     req.prompt.push(note);
                 }
-                return continue_prompt(shared, router_sid, req, responder, task_cx);
+                return continue_prompt(shared, router_sid, req, responder, task_cx, first_prompt);
             }
             // Declined guidance and controls whose cancellation did not settle
             // retain their original content and priority in the parent queue.
@@ -12430,7 +12463,7 @@ fn on_prompt(
     {
         return queue_parent_prompt(&shared, &router_sid, req, responder);
     }
-    continue_prompt(shared, router_sid, req, responder, cx)
+    continue_prompt(shared, router_sid, req, responder, cx, first_prompt)
 }
 
 /// A model control must reach the router even while a router-owned planner
@@ -12522,6 +12555,7 @@ fn continue_prompt(
     req: PromptRequest,
     responder: Responder<PromptResponse>,
     cx: ConnectionTo<ClientPeer>,
+    first_prompt: bool,
 ) -> Result<(), AcpError> {
     // A client turn starts the goal's continuation count over, and its words are the
     // guidance a stalled goal was waiting for.
@@ -12572,11 +12606,19 @@ fn continue_prompt(
         ));
     }
 
-    let (req, explicit_routing, planner_needs_switch) =
-        match prepare_parent_prompt(shared.clone(), router_sid.clone(), req) {
-            Ok(prepared) => prepared,
-            Err(error) => return responder.respond_with_error(error),
-        };
+    let (req, explicit_routing, planner_needs_switch) = match prepare_parent_prompt_inner(
+        shared.clone(),
+        router_sid.clone(),
+        req,
+        false,
+        first_prompt,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => return responder.respond_with_error(error),
+    };
+    if first_prompt && let Err(error) = finish_first_prompt(&shared, &router_sid, true) {
+        return responder.respond_with_error(error);
+    }
 
     // The rest of prompt handling runs in a spawned task: ticket-context
     // enrichment shells out (async), and classification must see the ENRICHED
@@ -12656,12 +12698,15 @@ fn queue_planner_phase_switch(shared: &Arc<Shared>, router_sid: &str) {
     }
 }
 
-pub(crate) fn prepare_parent_prompt(
-    shared: Arc<Shared>,
-    router_sid: String,
-    req: PromptRequest,
-) -> Result<(PromptRequest, bool, bool), AcpError> {
-    prepare_parent_prompt_inner(shared, router_sid, req, false)
+fn finish_first_prompt(shared: &Shared, sid: &str, accepted: bool) -> Result<(), AcpError> {
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .finish_first_prompt(sid, accepted)
+        .map_err(|error| {
+            AcpError::internal_error().data(format!("cannot save first prompt receipt: {error}"))
+        })
 }
 
 pub(crate) fn prepare_queued_parent_prompt(
@@ -12670,7 +12715,7 @@ pub(crate) fn prepare_queued_parent_prompt(
     req: PromptRequest,
 ) -> Result<PromptRequest, AcpError> {
     let (req, _, needs_switch) =
-        prepare_parent_prompt_inner(shared.clone(), router_sid.clone(), req, true)?;
+        prepare_parent_prompt_inner(shared.clone(), router_sid.clone(), req, true, false)?;
     if needs_switch {
         queue_planner_phase_switch(&shared, &router_sid);
     }
@@ -12682,6 +12727,7 @@ fn prepare_parent_prompt_inner(
     router_sid: String,
     mut req: PromptRequest,
     queued: bool,
+    first_prompt: bool,
 ) -> Result<(PromptRequest, bool, bool), AcpError> {
     let already_pinned = shared
         .with_session(&router_sid, |s| s.pin.is_some())
@@ -13097,6 +13143,9 @@ fn prepare_parent_prompt_inner(
             }
         }
         Err(msg) => {
+            if first_prompt {
+                finish_first_prompt(&shared, &router_sid, false)?;
+            }
             return Err(
                 AcpError::invalid_params().data(format!("invalid routing directive: {msg}"))
             );

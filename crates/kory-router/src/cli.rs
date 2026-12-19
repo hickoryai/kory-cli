@@ -384,6 +384,20 @@ pub enum StateQueryCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum StateQueryV1 {
+    /// Fresh Source registration proof for a router session on the selected network.
+    Registration {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        network: String,
+    },
+    /// Durable router admission of the first ordinary ACP prompt.
+    InputReceipt {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        input_id: String,
+    },
     /// Compact work inventory, without loading or interrupting the planner owner.
     PlannerCensus {
         #[arg(long)]
@@ -504,6 +518,18 @@ fn resolve_config(explicit: Option<&Path>) -> anyhow::Result<(PathBuf, bool)> {
         || std::env::var_os(crate::project_config::LEGACY_CONFIG_ENV).is_some();
     let path = crate::project_config::select(explicit, &cwd).map_err(anyhow::Error::msg)?;
     Ok((path, explicit.is_some() || has_env))
+}
+
+fn print_state_query(command: &str, data: serde_json::Value) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "version": crate::state::STATE_QUERY_VERSION,
+            "command": command,
+            "data": data,
+        }))?
+    );
+    Ok(())
 }
 
 fn load_selected_config(explicit: Option<&Path>) -> anyhow::Result<(PathBuf, Config)> {
@@ -1262,6 +1288,25 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
         RouterSubcommand::StateQuery { config, query } => {
             let (_, cfg) = load_selected_config(config.as_deref())?;
             let StateQueryCommand::V1 { query } = query;
+            let proof = match &query {
+                StateQueryV1::Registration { session, network } => Some((
+                    "registration",
+                    crate::agent_network::query_registration(&cfg, session, network),
+                )),
+                StateQueryV1::InputReceipt { session, input_id } => {
+                    let status = crate::state::StateStore::first_prompt_receipt(
+                        &cfg.state_file,
+                        session,
+                        input_id,
+                    );
+                    Some(("input_receipt", serde_json::json!({"status": status})))
+                }
+                _ => None,
+            };
+            if let Some((command, data)) = proof {
+                print_state_query(command, data)?;
+                return Ok(());
+            }
             if matches!(query, StateQueryV1::Health)
                 && crate::state::StateStore::state_absent(&cfg.state_file)
             {
@@ -1277,6 +1322,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             }
             let store = crate::state::StateStore::open_readonly(&cfg.state_file, cfg.retention())?;
             let (command, data) = match query {
+                StateQueryV1::Registration { .. } | StateQueryV1::InputReceipt { .. } => {
+                    unreachable!()
+                }
                 StateQueryV1::PlannerCensus { session, offset } => {
                     let (revision, document) = store
                         .planner_run(&session)
@@ -1389,14 +1437,7 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                     serde_json::json!({"session_id": session, "entries": store.transcript(&session, limit)?}),
                 ),
             };
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "version": crate::state::STATE_QUERY_VERSION,
-                    "command": command,
-                    "data": data,
-                }))?
-            );
+            print_state_query(command, data)?;
             Ok(())
         }
         RouterSubcommand::StateBench {

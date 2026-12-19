@@ -7494,6 +7494,96 @@ async fn directive_exclude_removes_a_lineage() {
 }
 
 #[tokio::test]
+async fn first_prompt_receipt_tracks_only_the_first_ordinary_acp_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let config = dir.path().join("router.yaml");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        agent_yaml("mock", &[("m1", 1)], &[])
+    );
+    std::fs::write(&config, &yaml).unwrap();
+    let receipt = |sid: &str, id: &str| {
+        let output = std::process::Command::new(router_exe())
+            .args(["state-query", "--config"])
+            .arg(&config)
+            .args(["v1", "input-receipt", "--session", sid, "--input-id", id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["version"], 1);
+        assert_eq!(envelope["command"], "input_receipt");
+        envelope["data"]["status"].as_str().unwrap().to_owned()
+    };
+    let accepted = Arc::new(Mutex::new(String::new()));
+    let saved = accepted.clone();
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let send = async |sid: &str, id: &str, text: &str| {
+            let meta: agent_client_protocol::schema::v1::Meta =
+                serde_json::from_value(serde_json::json!({"router_acp":{"input_id":id}})).unwrap();
+            cx.send_request(
+                PromptRequest::new(sid.to_string(), vec![ContentBlock::from(text.to_string())])
+                    .meta(meta),
+            )
+            .block_task()
+            .await
+        };
+
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        assert_eq!(receipt(&sid, "first"), "unknown");
+        send(&sid, "first", "hello").await?;
+        assert_eq!(receipt(&sid, "first"), "accepted");
+        assert_eq!(receipt(&sid, "wrong"), "unknown");
+        *saved.lock().unwrap() = sid;
+
+        let rejected = new_session(&cx).await?.session_id.0.to_string();
+        assert!(
+            send(&rejected, "bad", "[router: modell=mock/m1] hi")
+                .await
+                .is_err()
+        );
+        assert_eq!(receipt(&rejected, "bad"), "proven_unsent");
+        assert!(agent_text(&observed, &rejected).is_empty());
+        send(&rejected, "bad", "a second request reused the ID").await?;
+        assert_eq!(receipt(&rejected, "bad"), "unknown");
+
+        let anonymous = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &anonymous, "anonymous first prompt").await?;
+        send(&anonymous, "later", "second prompt").await?;
+        assert_eq!(receipt(&anonymous, "later"), "unknown");
+
+        let failed = new_session(&cx).await?.session_id.0.to_string();
+        let mut db = shared
+            .state
+            .lock()
+            .unwrap()
+            .file_for(&failed)
+            .into_os_string();
+        db.push(".first-prompts");
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_acceptance BEFORE UPDATE ON first_prompts
+             WHEN NEW.input_id = 'write-fails' AND NEW.status = 'accepted'
+             BEGIN SELECT RAISE(ABORT, 'receipt write refused'); END;",
+        )
+        .unwrap();
+        assert!(
+            send(&failed, "write-fails", "never dispatched")
+                .await
+                .is_err()
+        );
+        assert!(agent_text(&observed, &failed).is_empty());
+        assert_eq!(receipt(&failed, "write-fails"), "unknown");
+        Ok(())
+    })
+    .await;
+    assert_eq!(receipt(&accepted.lock().unwrap(), "first"), "accepted");
+}
+
+#[tokio::test]
 async fn invalid_directive_fails_loudly_and_post_pin_is_ignored() {
     let state = temp_state_file("directive-bad");
     let yaml = format!(
