@@ -127,6 +127,13 @@ impl StateLayout {
             .join(format!("{SHARD_PREFIX}{tag}{SHARD_SUFFIX}"))
     }
 
+    pub(crate) fn session_path(&self, sid: &str) -> PathBuf {
+        match home_of(sid) {
+            SessionHome::Legacy => self.legacy_path.clone(),
+            SessionHome::Shard(tag) => self.shard_path(&tag),
+        }
+    }
+
     /// Stable file whose nonblocking exclusive lock elects the one process
     /// that runs maintenance. Never unlinked.
     pub fn maintenance_lock_path(&self) -> PathBuf {

@@ -405,33 +405,47 @@ pub fn prune_expired(
     }
     let mut pruned = 0;
     'batches: while !out_of_time(deadline) {
-        let ids: Vec<String> = conn
+        let ids: Vec<(String, bool)> = conn
             .prepare(
-                "SELECT router_session_id FROM sessions
+                "SELECT router_session_id,
+                        CASE WHEN json_valid(session_config)
+                             THEN json_extract(session_config, '$.dispatch_input_id') IS NOT NULL
+                             ELSE 0 END
+                 FROM sessions
                  WHERE updated_at IS NOT NULL AND updated_at < ?1 LIMIT ?2",
             )?
-            .query_map(params![cutoff, SESSIONS_PER_BATCH], |row| row.get(0))?
+            .query_map(params![cutoff, SESSIONS_PER_BATCH], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         if ids.is_empty() {
             break;
         }
-        for id in &ids {
+        for (id, tracked) in ids {
             for (sql, limit) in CHILD_DELETES {
                 loop {
                     if out_of_time(deadline) {
                         break 'batches;
                     }
-                    let deleted = conn.execute(sql, params![id, cutoff, limit])?;
+                    let deleted = conn.execute(sql, params![&id, cutoff, limit])?;
                     pause(deadline);
                     if deleted < limit as usize {
                         break;
                     }
                 }
             }
-            pruned += conn.execute(
+            let deleted = conn.execute(
                 "DELETE FROM sessions WHERE router_session_id = ?1 AND updated_at < ?2",
-                params![id, cutoff],
+                params![&id, cutoff],
             )?;
+            pruned += deleted;
+            if deleted > 0
+                && tracked
+                && !out_of_time(deadline)
+                && let Some(path) = conn.path()
+            {
+                crate::dispatch_receipt::remove(Path::new(path), &id);
+            }
         }
     }
     if pruned > 0 {
@@ -749,6 +763,28 @@ mod tests {
                 .unwrap()
             })
             .sum()
+    }
+
+    #[test]
+    fn a_locked_dispatch_receipt_does_not_delay_session_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        seed(&path, "tracked", 0, 1);
+        seed(&path, "ordinary", 0, 1);
+        let conn = open(&path);
+        conn.execute(
+            "UPDATE sessions SET session_config = ?1 WHERE router_session_id = 'tracked'",
+            [json!({"dispatch_input_id": "first"}).to_string()],
+        )
+        .unwrap();
+        crate::dispatch_receipt::track(&path, "tracked", "first").unwrap();
+        let locked = open(&path.with_extension("db.first-prompts"));
+        locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let deadline = Instant::now() + TICK_BUDGET;
+        assert_eq!(prune_expired(&conn, 2, Some(deadline)).unwrap(), 2);
+        assert!(Instant::now() < deadline);
+        locked.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]

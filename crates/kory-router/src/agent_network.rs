@@ -319,6 +319,9 @@ fn hostname() -> String {
 static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, (String, String)>>> =
     std::sync::LazyLock::new(Mutex::default);
 
+mod registration;
+pub(crate) use registration::query as query_registration;
+
 /// The address each router session holds on one network, beside the state
 /// file. Keyed by the server's sign-in key, so two networks never share one.
 pub struct AddressBook {
@@ -858,6 +861,8 @@ pub struct Link<I> {
     inbox: I,
     timing: Timing,
     verification: Mutex<Verification>,
+    registration: Mutex<Option<registration::Registration>>,
+    registration_cwd: Option<PathBuf>,
 }
 
 impl<I: Inbox> Link<I> {
@@ -869,6 +874,8 @@ impl<I: Inbox> Link<I> {
             inbox,
             timing: Timing::default(),
             verification: Mutex::default(),
+            registration: Mutex::default(),
+            registration_cwd: None,
         }
     }
 
@@ -894,6 +901,9 @@ impl<I: Inbox> Link<I> {
     /// starts the lease afresh; a renewal that omits a field keeps it.
     fn verified(&self, answer: &Value, sent: &Attestation, registration: bool) {
         let mut verification = self.verification.lock().unwrap();
+        if registration {
+            verification.verified = false;
+        }
         if let Some(workstation) = answer.get("workstation_id").and_then(Value::as_str) {
             verification.verified = !workstation.is_empty();
         }
@@ -938,6 +948,19 @@ impl<I: Inbox> Link<I> {
     }
 
     async fn register(&self, meta: &Metadata) -> Result<Lease, SourceError> {
+        let mut registration = match registration::Registration::begin(
+            &self.book,
+            &self.sid,
+            &self.source.server.name,
+            self.registration_cwd.as_deref(),
+        ) {
+            Ok(registration) => Some(registration),
+            Err(error) => {
+                tracing::warn!(%error, "cannot track agent registration proof");
+                None
+            }
+        };
+        let checked_at = registration::checked_at();
         let attestation = self.inbox.attestation();
         let mut args = Self::metadata_args(meta);
         attestation.add_to(&mut args);
@@ -960,7 +983,6 @@ impl<I: Inbox> Link<I> {
             }
             other => other?,
         };
-        self.verified(&answer, &attestation, true);
         let field = |k: &str| {
             answer
                 .get(k)
@@ -976,6 +998,11 @@ impl<I: Inbox> Link<I> {
             (Some(session_id), Some(lease)) => {
                 let lease = Lease { session_id, lease };
                 self.book.publish(&self.sid, &lease);
+                self.verified(&answer, &attestation, true);
+                if let Some(registration) = registration.as_mut() {
+                    registration.observe(&lease, &answer, checked_at, true);
+                }
+                *self.registration.lock().unwrap() = registration;
                 Ok(lease)
             }
             _ => Err(SourceError::InvalidPayload(
@@ -996,7 +1023,15 @@ impl<I: Inbox> Link<I> {
         }
         args.insert("session_id".into(), json!(lease.session_id));
         args.insert("lease".into(), json!(lease.lease));
-        let answer = self.source.call("renew_agent_session", args.into()).await?;
+        let checked_at = registration::checked_at();
+        let result = self.source.call("renew_agent_session", args.into()).await;
+        if let Some(registration) = self.registration.lock().unwrap().as_mut() {
+            match &result {
+                Ok(answer) => registration.observe(lease, answer, checked_at, false),
+                Err(_) => registration.invalidate(),
+            }
+        }
+        let answer = result?;
         self.verified(
             &answer,
             attestation.unwrap_or(&Attestation::default()),
@@ -1192,23 +1227,24 @@ impl<I: Inbox> Link<I> {
                             }
                         }
                     }
-                    if stream.is_none() {
-                        let now = Instant::now();
-                        if now >= renew_due {
-                            renew_due = now + t.renew_every;
-                            match self.renew(lease, meta, None).await {
-                                Err(SourceError::Replaced) => return Exit::Obsolete,
-                                Err(SourceError::Ended) => return Exit::Ended,
-                                _ => {}
-                            }
+                    let now = Instant::now();
+                    // Stream heartbeats keep the lease alive. A renewal also
+                    // confirms the lease's current workstation association.
+                    let verified = self.verification.lock().unwrap().verified;
+                    if (stream.is_none() || verified) && now >= renew_due {
+                        renew_due = now + t.renew_every;
+                        match self.renew(lease, meta, None).await {
+                            Err(SourceError::Replaced) => return Exit::Obsolete,
+                            Err(SourceError::Ended) => return Exit::Ended,
+                            _ => {}
                         }
-                        if now >= poll_due {
-                            poll_due = now + t.poll_every;
-                            match self.poll(lease).await {
-                                Err(SourceError::Replaced) => return Exit::Obsolete,
-                                Err(SourceError::Ended) => return Exit::Ended,
-                                _ => {}
-                            }
+                    }
+                    if stream.is_none() && now >= poll_due {
+                        poll_due = now + t.poll_every;
+                        match self.poll(lease).await {
+                            Err(SourceError::Replaced) => return Exit::Obsolete,
+                            Err(SourceError::Ended) => return Exit::Ended,
+                            _ => {}
                         }
                     }
                 }
@@ -1258,6 +1294,7 @@ impl<I: Inbox> Link<I> {
                 }
             };
             let exit = self.connected(&lease, &mut meta, &mut stop).await;
+            self.registration.lock().unwrap().take();
             self.book.retire(&self.sid, &lease);
             match exit {
                 Exit::Stop => {
@@ -1509,6 +1546,7 @@ fn start(
     sid: &str,
     (network, server, repo): (AgentNetworkConfig, RemoteServer, String),
     parent_joins: bool,
+    cwd: PathBuf,
 ) -> Joined {
     let source = Arc::new(Source::new(shared.mcp_broker.clone(), server, &network));
     let state_file = shared.state.lock().unwrap().path().to_path_buf();
@@ -1526,7 +1564,8 @@ fn start(
         association_file: network.workstation_association_file.clone(),
     };
     let (stop, stopped) = watch::channel(false);
-    let link = Link::new(source, book, sid.to_string(), inbox);
+    let mut link = Link::new(source, book, sid.to_string(), inbox);
+    link.registration_cwd = Some(cwd);
     Joined::Running {
         stop,
         task: tokio::spawn(link.run(stopped)),
@@ -1579,13 +1618,13 @@ async fn reconcile(shared: &Arc<Shared>) {
             let parent_joins = parent_cwd
                 .and_then(|cwd| resolve(&networks, &cwd))
                 .is_some_and(|(_, server, _)| server.store_key() == own.1.store_key());
-            Some((own, parent_joins))
+            Some((own, parent_joins, cwd))
         })
         .await
         .ok()
         .flatten();
-        if let Some((resolved, parent_joins)) = resolved {
-            let link = start(shared, &sid, resolved, parent_joins);
+        if let Some((resolved, parent_joins, cwd)) = resolved {
+            let link = start(shared, &sid, resolved, parent_joins, cwd);
             let mut joined = shared.agent_network.joined.lock().unwrap();
             match joined.get_mut(&sid) {
                 Some(slot) => *slot = link,

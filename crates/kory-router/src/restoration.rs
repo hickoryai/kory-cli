@@ -30,6 +30,8 @@ pub struct SessionConfig {
     external_worker: bool,
     #[serde(default)]
     config_pin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_input_id: Option<String>,
     preclass_done: bool,
     preclass_profile: Option<crate::classifier::TaskProfile>,
     required_mcp_capabilities: Vec<String>,
@@ -70,6 +72,7 @@ impl SessionConfig {
             coordinator: s.coordinator,
             external_worker: s.external_worker,
             config_pin: s.config_pin,
+            dispatch_input_id: s.dispatch_input_id.clone(),
             preclass_done: s.preclass_done,
             preclass_profile: s.preclass_profile.clone(),
             required_mcp_capabilities: s.required_mcp_capabilities.clone(),
@@ -86,6 +89,7 @@ impl SessionConfig {
     }
 
     pub fn apply(self, s: &mut RouterSession) {
+        s.dispatch_input_id = self.dispatch_input_id;
         s.required_prompt_caps = self.required_prompt_caps;
         s.strategy = self.strategy;
         s.candidate_override = self.candidate.and_then(|c| CandidateId::parse(&c));
@@ -334,6 +338,7 @@ pub fn restore_continued_config(
     persisted: &crate::state::PersistedSession,
 ) -> Result<(), AcpError> {
     restore_config(s, persisted)?;
+    s.dispatch_input_id = None;
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();
     if !s.pin_user_pick {
         s.candidate_override = None;

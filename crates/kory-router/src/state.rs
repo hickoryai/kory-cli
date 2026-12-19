@@ -1145,10 +1145,7 @@ impl StateStore {
 
     /// Where `router_session_id`'s rows live: the legacy file or its shard.
     pub fn file_for(&self, router_session_id: &str) -> PathBuf {
-        match home_of(router_session_id) {
-            SessionHome::Legacy => self.layout.legacy_path.clone(),
-            SessionHome::Shard(tag) => self.layout.shard_path(&tag),
-        }
+        self.layout.session_path(router_session_id)
     }
 
     pub fn log_for(&self, router_session_id: &str, limit: usize) -> Vec<LogEntry> {
