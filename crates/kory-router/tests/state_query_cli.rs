@@ -52,6 +52,52 @@ fn assert_envelope(value: &Value, command: &str) {
 }
 
 #[test]
+fn dispatch_proof_queries_leave_absent_legacy_and_unreadable_state_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let config = dir.path().join("router.yaml");
+    write_config(&config, &state);
+    let snapshot = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let check = || {
+        let before = snapshot();
+        let lookup = query(
+            &config,
+            &[
+                "registration",
+                "--session",
+                "rtr-old",
+                "--network",
+                "source",
+            ],
+        );
+        assert_envelope(&lookup, "registration");
+        assert_eq!(lookup["data"], json!({"status": "unknown"}));
+        let receipt = query(
+            &config,
+            &["input-receipt", "--session", "rtr-old", "--input-id", "id"],
+        );
+        assert_envelope(&receipt, "input_receipt");
+        assert_eq!(receipt["data"], json!({"status": "unknown"}));
+        assert_eq!(snapshot(), before);
+    };
+    check();
+    StateStore::load(&state, Retention::default()).upsert(
+        "rtr-old".into(),
+        session(None, "primary", "before receipt tracking", DAY_START),
+    );
+    check();
+    let corrupt = dir.path().join("state.db.first-prompts");
+    std::fs::write(&corrupt, b"unreadable evidence").unwrap();
+    check();
+    assert_eq!(std::fs::read(corrupt).unwrap(), b"unreadable evidence");
+}
+
+#[test]
 fn default_state_keeps_legacy_history_when_kory_also_has_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

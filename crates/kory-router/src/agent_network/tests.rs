@@ -219,7 +219,8 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
                 },
             );
             let mut payload = json!({"session_id": address, "lease": lease, "epoch": epoch,
-                "expires_at": 0, "renew_within_seconds": 30, "session_ttl_seconds": 90});
+                "expires_at": registration::checked_at() + 90.0,
+                "renew_within_seconds": 30, "session_ttl_seconds": 90});
             payload
                 .as_object_mut()
                 .unwrap()
@@ -239,6 +240,9 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
                 }
                 let mut reply = accepted(&session.workstation.clone(), args);
                 reply["ok"] = json!(true);
+                reply["session_id"] = json!(address);
+                reply["epoch"] = json!(session.epoch);
+                reply["expires_at"] = json!(registration::checked_at() + 90.0);
                 tool_ok(reply)
             }
             Err(e) => e,
@@ -1974,6 +1978,11 @@ async fn an_unverified_session_sends_a_newer_token_on_one_renewal() {
     .await;
     let address = session.book(&source).get(&session.sid).unwrap();
     assert_eq!(fake.session(&address).unwrap().workstation, "");
+    assert!(!registration::has_proof(
+        &session.book(&source),
+        &session.sid,
+        "source"
+    ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         fake.calls("renew_agent_session")
@@ -1985,6 +1994,10 @@ async fn an_unverified_session_sends_a_newer_token_on_one_renewal() {
     *attestation.lock().unwrap() = attested("t-good", Some("lr-1"));
     until("catch-up renewal", || {
         fake.session(&address).unwrap().workstation == "w-1"
+    })
+    .await;
+    until("persisted verified registration", || {
+        registration::has_proof(&session.book(&source), &session.sid, "source")
     })
     .await;
     *attestation.lock().unwrap() = attested("t-good-2", Some("lr-1"));
@@ -2000,6 +2013,11 @@ async fn an_unverified_session_sends_a_newer_token_on_one_renewal() {
     assert_eq!(catch_up[0]["session_id"], address);
     stop.send(true).unwrap();
     task.await.unwrap();
+    assert!(!registration::has_proof(
+        &session.book(&source),
+        &session.sid,
+        "source"
+    ));
 }
 
 #[tokio::test]

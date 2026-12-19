@@ -205,9 +205,10 @@ pub fn on_session_delete(
     _cx: ConnectionTo<ClientPeer>,
 ) -> Result<(), AcpError> {
     let sid = sid_str(&req.session_id);
-    if let Err(err) = lookup_persisted(&shared, &sid) {
-        return responder.respond_with_error(err);
-    }
+    let persisted = match lookup_persisted(&shared, &sid) {
+        Ok(persisted) => persisted,
+        Err(err) => return responder.respond_with_error(err),
+    };
     let run = match crate::planner_workflow::load(&shared, &sid) {
         Ok(run) => run,
         Err(err) => return responder.respond_with_error(AcpError::internal_error().data(err)),
@@ -238,6 +239,16 @@ pub fn on_session_delete(
         }
     } else {
         shared.state.lock().unwrap().remove(&sid);
+    }
+    if persisted
+        .session_config
+        .as_ref()
+        .is_some_and(|config| config["dispatch_input_id"].is_string())
+    {
+        let sid = sid.clone();
+        let shard =
+            crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&sid);
+        tokio::task::spawn_blocking(move || crate::dispatch_receipt::remove(&shard, &sid));
     }
     close(&shared, &sid);
     responder.respond(DeleteSessionResponse::new())
