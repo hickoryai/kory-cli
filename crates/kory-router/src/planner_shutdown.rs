@@ -79,6 +79,7 @@ const POLL: Duration = Duration::from_millis(500);
 /// One active drain, in process.
 #[derive(Default)]
 pub struct Drain {
+    id: uuid::Uuid,
     /// Workers cancelled after their drain bound.
     pub cancelled: HashSet<String>,
 }
@@ -96,7 +97,10 @@ pub fn request(shared: &Arc<Shared>, params: &Value) -> Result<Value, String> {
         if rt.drain.is_some() {
             return false;
         }
-        rt.drain = Some(Drain::default());
+        rt.drain = Some(Drain {
+            id: uuid::Uuid::new_v4(),
+            ..Default::default()
+        });
         true
     });
     if start {
@@ -144,9 +148,27 @@ fn notify(
         .values()
         .filter(|s| matches!(s.as_str(), "stopped" | "cancelled"))
         .count();
-    let params = json!({"sessionId":sid,"phase":phase,"message":message,"saved":saved,
+    let mut params = json!({"sessionId":sid,"phase":phase,"saved":saved,
         "workersTotal":workers.len(),"workersStopped":stopped,
         "workers":workers.iter().map(|(id, status)| json!({"workId":id,"status":status})).collect::<Vec<_>>()});
+    // Commit before notifying the client, which can exit on drained. Keep host
+    // summaries and stderr out of the durable receipt.
+    let drain_id = with_runtime(shared, sid, |rt| {
+        rt.drain.as_ref().map(|d| d.id.to_string())
+    });
+    let mut detail = params.clone();
+    detail["drainId"] = json!(drain_id);
+    let entry = crate::state::LogEntry {
+        kind: "shutdown_progress".into(),
+        role: "router".into(),
+        summary: phase.into(),
+        detail: Some(detail),
+        ..Default::default()
+    };
+    if let Err(error) = shared.state.lock().unwrap().log_checked(sid, &entry) {
+        tracing::warn!(session = sid, phase, %error, "could not record shutdown progress");
+    }
+    params["message"] = json!(message);
     tracing::warn!(session = sid, phase, message, "planner shutdown");
     with_runtime(shared, sid, |rt| rt.progress.push(params.clone()));
     if let Some(upstream) = shared.upstream()
@@ -290,7 +312,6 @@ pub async fn run_drain(shared: &Arc<Shared>, sid: &str) {
         run.status = end;
         Ok(())
     });
-    with_runtime(shared, sid, |rt| rt.drain = None);
     match paused {
         Ok(_) => notify(
             shared,
@@ -312,6 +333,7 @@ pub async fn run_drain(shared: &Arc<Shared>, sid: &str) {
             &workers,
         ),
     }
+    with_runtime(shared, sid, |rt| rt.drain = None);
 }
 
 async fn save_state(

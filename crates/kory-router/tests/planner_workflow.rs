@@ -12884,7 +12884,10 @@ async fn the_first_allocation_takes_over_an_active_native_run_and_reports_it() {
 /// Wait until the run reaches `status`.
 async fn run_reaches(shared: &Arc<Shared>, status: RunStatus) {
     for _ in 0..400 {
-        if planner_workflow::load(shared, SID).unwrap().unwrap().status == status {
+        if planner_workflow::load(shared, SID).unwrap().unwrap().status == status
+            && (status != RunStatus::Paused
+                || !kory_router::planner_shutdown::draining(shared, SID))
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -12955,6 +12958,24 @@ async fn shutdown_with_only_ended_attempts_never_restarts_them() {
     );
     let updates = kory_router::planner_shutdown::progress(shared, SID);
     assert!(updates.iter().all(|p| p["workersTotal"] == 0));
+    let first = shutdown_receipts(&fixture);
+    kory_router::planner_shutdown::request(shared, &json!({"sessionId":SID})).unwrap();
+    run_reaches(shared, RunStatus::Paused).await;
+    let both = shutdown_receipts(&fixture);
+    assert_ne!(
+        first.last().unwrap()["drainId"],
+        both.last().unwrap()["drainId"]
+    );
+}
+
+fn shutdown_receipts(fixture: &Fixture) -> Vec<Value> {
+    StateStore::open_readonly(&fixture.state_path, Retention::default())
+        .unwrap()
+        .selected_logs(SID, 100, Some("shutdown_progress"))
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.detail.unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -13062,20 +13083,6 @@ async fn shutdown_saves_the_resume_state_stops_every_worker_and_pauses_the_run()
 
     run_reaches(shared, RunStatus::Paused).await;
     let progress = planner_shutdown::progress(shared, SID);
-    for update in &progress {
-        for key in [
-            "sessionId",
-            "phase",
-            "message",
-            "saved",
-            "workersTotal",
-            "workersStopped",
-            "workers",
-        ] {
-            assert!(update.get(key).is_some(), "{key} missing from {update}");
-        }
-        assert_eq!(update["sessionId"], SID);
-    }
     let phases = progress
         .iter()
         .map(|p| p["phase"].as_str().unwrap())
@@ -13084,6 +13091,25 @@ async fn shutdown_saves_the_resume_state_stops_every_worker_and_pauses_the_run()
     assert!(save_index > 0, "children stop before saving: {phases:?}");
     assert_eq!(phases[save_index + 1], "saved");
     assert_eq!(*phases.last().unwrap(), "drained", "{phases:?}");
+    let receipts = shutdown_receipts(&fixture);
+    assert_eq!(receipts.len(), progress.len());
+    let drain_id = receipts[0]["drainId"].as_str().unwrap();
+    for (receipt, update) in receipts.iter().zip(&progress) {
+        assert_eq!(receipt["drainId"], drain_id);
+        assert_eq!(update["sessionId"], SID);
+        assert!(update["message"].is_string());
+        for key in [
+            "sessionId",
+            "phase",
+            "saved",
+            "workersTotal",
+            "workersStopped",
+            "workers",
+        ] {
+            assert!(update.get(key).is_some(), "{key} missing from {update}");
+            assert_eq!(receipt[key], update[key]);
+        }
+    }
     assert_eq!(
         progress[save_index + 1]["saved"],
         json!([
@@ -13154,6 +13180,11 @@ async fn a_failed_resume_save_is_reported_and_the_drain_still_finishes() {
     let failed = progress.iter().find(|p| p["phase"] == "failed").unwrap();
     assert!(failed["message"].as_str().unwrap().contains("disk full"));
     assert_eq!(progress.last().unwrap()["phase"], "drained");
+    let receipts = shutdown_receipts(&fixture);
+    assert!(receipts.iter().any(|r| r["phase"] == "failed"));
+    assert!(!receipts.iter().any(|r| r["phase"] == "saved"));
+    assert_eq!(receipts.last().unwrap()["phase"], "drained");
+    assert!(!json!(receipts).to_string().contains("disk full"));
 }
 
 #[tokio::test]

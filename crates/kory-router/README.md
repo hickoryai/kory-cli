@@ -906,6 +906,13 @@ is cancelled with its already recorded state preserved. Shutdown never asks for 
 pushes, builds or audits. The default child grace is 20 seconds; the parent's final update
 is bounded at 30 seconds and is cancelled if it overruns.
 
+Read shutdown progress after disconnect with
+`kory router state-query v1 logs --session <planner-id> --kind shutdown_progress`.
+Each row's `detail` holds the notification's phase, session, saved paths and worker
+state plus a `drainId` shared by that shutdown. Free-form messages stay out of the
+journal. Check for `saved` followed by `drained` under the same ID. A failed save
+can still end in `drained`.
+
 ### Automatic parent-context handoffs
 
 `routers.planner.handoff` is a native router feature shared by Claude and Codex
