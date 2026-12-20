@@ -12968,7 +12968,7 @@ async fn shutdown_with_only_ended_attempts_never_restarts_them() {
     );
 }
 
-fn shutdown_receipts(fixture: &Fixture) -> Vec<Value> {
+fn shutdown_receipts(fixture: &Fixture) -> Vec<serde_json::Value> {
     StateStore::open_readonly(&fixture.state_path, Retention::default())
         .unwrap()
         .selected_logs(SID, 100, Some("shutdown_progress"))
