@@ -74,6 +74,7 @@ pub(crate) async fn prompt(
     conn: &ConnectionTo<Agent>,
     request: PromptRequest,
     cancellation: Option<RequestCancellation>,
+    kickoff: Option<crate::session::DispatchKickoff>,
 ) -> Result<PromptResponse, Error> {
     let id = Arc::new(());
     let registered = {
@@ -99,6 +100,18 @@ pub(crate) async fn prompt(
         sent = sent.forward_cancellation_from(cancellation);
     }
     let mut result = sent.block_task().await;
+    // Only a reply to this request confirms delivery. Enqueue and session
+    // notifications cannot establish that the adapter handled this prompt.
+    if let Some(kickoff) = kickoff
+        && result.as_ref().is_ok_and(|reply| {
+            matches!(
+                reply.stop_reason,
+                StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests
+            )
+        })
+    {
+        kickoff.confirm_delivery(shared, sid).await?;
+    }
     if !registered {
         return result;
     }

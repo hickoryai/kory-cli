@@ -15,6 +15,7 @@
 //!   model (verification must catch this)
 //! - `MOCK_EXIT_AFTER_INIT=1`: process exits shortly after initialize
 //! - `MOCK_EXIT_ON_PROMPT=1`: process exits on receiving a prompt
+//! - `MOCK_DROP_PROMPT_TRANSPORT=1`: disconnect before delivering a prompt to ACP
 //! - `MOCK_EXIT_AFTER_TOOLS=1`: exits after tool directives, without message text
 //! - `MOCK_EXIT_AFTER_OUTPUT=1`: exits after tools and a partial message
 //! - `MOCK_CAPS_IMAGE=1`: advertise the image prompt capability
@@ -66,6 +67,8 @@
 //! - `FOLDED_RESULT` — send a cost-bearing `usage_update` stamped with an
 //!   autonomous `_claude/origin`, then never answer until cancelled (the
 //!   claude-agent-acp lost turn end)
+//! - `FOLDED_RESULT_NO_REPLY` — emit the same result and leave the prompt
+//!   unanswered even after cancellation
 //! - `EXIT_NOW:<model>` — crash on this prompt if it reached `<model>` (a
 //!   respawned process is healthy; a failover replay to another model is not
 //!   killed)
@@ -99,6 +102,7 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest, AuthenticateResponse,
@@ -726,7 +730,7 @@ async fn run_prompt(
             // A wedged adapter: alive, silent, never answers, ignores cancel.
             mock.log(json!({"event": "hang", "sessionId": session_id}));
             std::future::pending::<()>().await;
-        } else if line == "FOLDED_RESULT" {
+        } else if matches!(line, "FOLDED_RESULT" | "FOLDED_RESULT_NO_REPLY") {
             // claude-agent-acp's lost turn end: the last cycle's result frame
             // carries an autonomous (task-notification) origin, and the
             // session/prompt is never answered until a cancel settles it.
@@ -740,6 +744,9 @@ async fn run_prompt(
             )?;
             let _ = cx.send_notification(frame);
             mock.log(json!({"event": "folded_result", "sessionId": session_id}));
+            if line == "FOLDED_RESULT_NO_REPLY" {
+                std::future::pending::<()>().await;
+            }
             loop {
                 if mock
                     .state
@@ -1435,6 +1442,32 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
     let mock = Mock::from_env();
+    let stdin: Box<dyn AsyncRead + Unpin + Send> =
+        if std::env::var_os("MOCK_DROP_PROMPT_TRANSPORT").is_some() {
+            let (reader, mut writer) = tokio::io::duplex(8192);
+            let mock = mock.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(tokio::io::stdin()).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if serde_json::from_str::<Value>(&line)
+                        .is_ok_and(|message| message["method"] == "session/prompt")
+                    {
+                        mock.log(json!({"event": "prompt_transport_dropped"}));
+                        return;
+                    }
+                    if writer
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            Box::new(reader)
+        } else {
+            Box::new(tokio::io::stdin())
+        };
 
     let m_init = mock.clone();
     let m_auth = mock.clone();
@@ -1904,7 +1937,7 @@ async fn main() {
             },
             on_receive_dispatch!(),
         )
-        .connect_to(kory_router::transport::stdio_lines())
+        .connect_to(kory_router::transport::lines_transport(tokio::io::stdout(), stdin))
         .await;
 
     if let Err(err) = result {

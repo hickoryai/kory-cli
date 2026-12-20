@@ -96,6 +96,9 @@ impl PromptActivity {
     pub(crate) fn try_idle(shared: &Arc<Shared>, sid: &str) -> Result<Self, &'static str> {
         shared
             .with_session(sid, |s| {
+                if s.dispatch_reserved() {
+                    return Err("dispatch-kickoff-reserved");
+                }
                 if s.parent_handoff.cutting_over {
                     return Err("context-handoff");
                 }
@@ -188,6 +191,9 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                 .cloned()
                 .collect::<Vec<_>>();
             for sid in ids {
+                if shared.dispatch_reserved(&sid) {
+                    continue;
+                }
                 // `send-input` to this session's delegates (planner workers
                 // included): they are not router sessions, so the router
                 // that has their parent loaded delivers to them.

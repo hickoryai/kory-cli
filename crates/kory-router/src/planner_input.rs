@@ -265,6 +265,7 @@ pub fn send_from(
     {
         return Err("session checkout does not match --cwd".into());
     }
+    crate::dispatch_receipt::check_queued_input(store, &session, sid, id)?;
     let mut router = json!({"agent_origin": true, "input_id": id});
     if let Some(sender) = &sender {
         router["sender"] = json!(sender);
