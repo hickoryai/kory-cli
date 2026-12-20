@@ -67,6 +67,8 @@
 //! - `FOLDED_RESULT` — send a cost-bearing `usage_update` stamped with an
 //!   autonomous `_claude/origin`, then never answer until cancelled (the
 //!   claude-agent-acp lost turn end)
+//! - `FOLDED_RESULT_NO_REPLY` — emit the same result and leave the prompt
+//!   unanswered even after cancellation
 //! - `EXIT_NOW:<model>` — crash on this prompt if it reached `<model>` (a
 //!   respawned process is healthy; a failover replay to another model is not
 //!   killed)
@@ -728,7 +730,7 @@ async fn run_prompt(
             // A wedged adapter: alive, silent, never answers, ignores cancel.
             mock.log(json!({"event": "hang", "sessionId": session_id}));
             std::future::pending::<()>().await;
-        } else if line == "FOLDED_RESULT" {
+        } else if matches!(line, "FOLDED_RESULT" | "FOLDED_RESULT_NO_REPLY") {
             // claude-agent-acp's lost turn end: the last cycle's result frame
             // carries an autonomous (task-notification) origin, and the
             // session/prompt is never answered until a cancel settles it.
@@ -742,6 +744,9 @@ async fn run_prompt(
             )?;
             let _ = cx.send_notification(frame);
             mock.log(json!({"event": "folded_result", "sessionId": session_id}));
+            if line == "FOLDED_RESULT_NO_REPLY" {
+                std::future::pending::<()>().await;
+            }
             loop {
                 if mock
                     .state

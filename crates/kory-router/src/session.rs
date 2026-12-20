@@ -7270,6 +7270,11 @@ async fn wait_for_managed_backgrounds(
     router_sid: &str,
     cancellation: Option<RequestCancellation>,
 ) -> Result<Option<BackgroundWait>, AcpError> {
+    // A synthesized turn end can leave the kickoff unconfirmed. Keep the
+    // terminals available without consuming their wakes in that turn.
+    if shared.dispatch_reserved(router_sid) {
+        return Ok(None);
+    }
     let terminal_ids = shared
         .managed_backgrounds
         .lock()
@@ -7719,8 +7724,10 @@ async fn run_primary_turn_with_kickoff(
             turn.await
         };
         // An active goal the reply did not affirm sends the agent back to work inside this
-        // same client turn (crate::goals). A cancelled or failed turn is never continued.
+        // same client turn (crate::goals). A synthesized result can end the kickoff
+        // turn before the adapter has confirmed delivery.
         let ended_normally = matches!(&result, Ok(resp) if resp.stop_reason == StopReason::EndTurn)
+            && !shared.dispatch_reserved(&router_sid)
             && !cancellation
                 .as_ref()
                 .is_some_and(RequestCancellation::is_cancelled)

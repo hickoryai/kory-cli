@@ -7852,6 +7852,70 @@ async fn dispatch_receipt_stays_unconfirmed_when_transport_drops_the_admitted_ki
 }
 
 #[tokio::test]
+async fn a_folded_dispatch_kickoff_leaves_background_and_goal_continuations_on_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let config = dir.path().join("router.yaml");
+    let log = dir.path().join("mock.jsonl");
+    let yaml = format!(
+        "state_file: {}\nrouters: {{ planner: {{ stuck_turn_secs: 2 }} }}\n\
+         delegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        agent_yaml("mock", &[("m1", 1)], &[("MOCK_LOG", log.to_str().unwrap())]),
+    );
+    std::fs::write(&config, &yaml).unwrap();
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init_with_terminals(&cx).await?;
+        let input_id = "assigned";
+        let sid = new_dispatch_session(&cx, input_id).await?;
+        let terminal_id = "managed-terminal-1".to_string();
+        shared
+            .managed_backgrounds
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), vec![terminal_id.clone()]);
+        // The test client reports immediate exit for this terminal when asked.
+        let goal = kory_router::goals::Goal {
+            kickoff: false,
+            ..kory_router::goals::Goal::new("finish the work")
+        };
+        shared.with_session(&sid, |s| s.goal = Some(goal.clone()));
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(12),
+            prompt_with_input_id(
+                &cx,
+                &sid,
+                input_id,
+                "TEXT:partial result\nFOLDED_RESULT_NO_REPLY",
+            ),
+        )
+        .await
+        .expect("the folded kickoff should settle")?;
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        assert!(agent_text(&observed, &sid).contains("partial result"));
+        assert!(read_log(&log).iter().any(|e| e["event"] == "folded_result"));
+        assert_eq!(
+            prompts_logged(&log),
+            1,
+            "only the kickoff reached the adapter"
+        );
+        assert_eq!(dispatch_input_status(&config, &sid, input_id), "unknown");
+        assert_eq!(
+            shared.managed_backgrounds.lock().unwrap().get(&sid),
+            Some(&vec![terminal_id]),
+        );
+        assert_eq!(
+            shared.with_session(&sid, |s| s.goal.clone()),
+            Some(Some(goal))
+        );
+        assert!(prompt_text(&cx, &sid, "competing input").await.is_err());
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn dispatch_receipt_rejects_malformed_reservation_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let yaml = format!(

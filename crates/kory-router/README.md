@@ -717,7 +717,8 @@ on `session/prompt`. The ID must contain 1–128 ASCII letters, digits, or
 `-_.:`. The reservation follows the original session across load, resume,
 and router restart. Until the router durably confirms kickoff delivery, it
 refuses other prompts, steering, and direct queued input to that session.
-Previously queued input and automatic wakes wait. Agents messages remain
+Previously queued input, automatic wakes, and managed background and goal
+continuations wait. Agents messages remain
 pending for redelivery, and Stop and session policy controls remain available.
 Sessions created without a dispatch ID use ordinary input handling.
 
@@ -726,7 +727,8 @@ from its adapter with stop reason `end_turn`, `max_tokens`, or
 `max_turn_requests`. A worker may use this receipt to confirm start for the
 queried session and input ID. Downstream provider success and ticket completion
 have their own outcomes. The receipt remains `unknown` while the adapter is
-working without a final response, after an error, refusal or cancellation,
+working without a final response, after a synthesized turn end without a
+qualifying reply, after an error, refusal or cancellation,
 and for older receipts that recorded enqueue alone. In these cases the worker
 keeps the original session reserved and the start unconfirmed.
 `proven_unsent` means the router durably rejected a malformed routing directive
