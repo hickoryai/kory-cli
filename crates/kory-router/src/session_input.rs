@@ -175,7 +175,11 @@ pub fn delegate_parent(sid: &str) -> Option<&str> {
 
 /// `--cwd` must name the session's checkout. A delegate also accepts its
 /// parent's, which is the checkout its sender (the parent) knows.
-fn check_cwd(store: &StateStore, sid: &str, cwd: &Path) -> Result<(), String> {
+fn check_cwd(
+    store: &StateStore,
+    sid: &str,
+    cwd: &Path,
+) -> Result<crate::state::PersistedSession, String> {
     let session = store.get(sid).ok_or("router session missing")?;
     let wanted = cwd.canonicalize().map_err(|e| e.to_string())?;
     let parent_cwd = delegate_parent(sid)
@@ -185,7 +189,7 @@ fn check_cwd(store: &StateStore, sid: &str, cwd: &Path) -> Result<(), String> {
     if !matches(&session.cwd) && !parent_cwd.as_deref().is_some_and(matches) {
         return Err("session checkout does not match --cwd".into());
     }
-    Ok(())
+    Ok(session)
 }
 
 pub fn status(store: &StateStore, sid: &str, id: &str) -> Result<SessionInputStatus, String> {
@@ -241,7 +245,8 @@ pub fn send_from(
     if message.trim().is_empty() || message.len() > 64 * 1024 {
         return Err("message must contain 1–65536 bytes of text".into());
     }
-    check_cwd(store, sid, cwd)?;
+    let session = check_cwd(store, sid, cwd)?;
+    crate::dispatch_receipt::check_queued_input(store, &session, sid, id)?;
     if let Some(existing) = load(store, sid, id)? {
         if existing.text != message {
             return Err("input identity already names a different original message".into());
@@ -390,6 +395,9 @@ fn steer_due(input: &SessionInput, candidate: Option<&str>, now: i64) -> bool {
 /// oldest pending input when the session is idle, or wake its parked model.
 /// Only `--interrupt` may steer an active adapter or cancel its running turn.
 pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
+    if shared.dispatch_reserved(sid) {
+        return;
+    }
     let now = chrono::Utc::now().timestamp();
     let pending = {
         let state = shared.state.lock().unwrap();

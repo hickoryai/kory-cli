@@ -125,7 +125,7 @@ pub(crate) fn wake_background(
     prompt: &[ContentBlock],
     wake: Option<(&str, bool)>,
 ) -> bool {
-    if shared.interactive_pin(sid).is_some() {
+    if shared.dispatch_reserved(sid) || shared.interactive_pin(sid).is_some() {
         return false;
     }
     shared
@@ -149,7 +149,7 @@ async fn steer_with_background_policy(
     prompt: &[ContentBlock],
     preserve_backgrounds: bool,
 ) -> bool {
-    if shared.interactive_pin(sid).is_some() {
+    if shared.dispatch_reserved(sid) || shared.interactive_pin(sid).is_some() {
         return false;
     }
     // A managed wait has no active downstream prompt to steer. Use the same
@@ -235,6 +235,9 @@ fn parent_turn_in_flight(shared: &Shared, sid: &str) -> bool {
 /// and wait for it to end so the input is delivered as the next turn. `false` when it did not
 /// end in time (the input then stays queued and is retried).
 pub async fn cancel_for_interrupt(shared: &Shared, sid: &str) -> bool {
+    if shared.dispatch_reserved(sid) {
+        return false;
+    }
     with_runtime(shared, sid, |rt| rt.preempted = true);
     let pin = shared
         .with_session(sid, |s| {

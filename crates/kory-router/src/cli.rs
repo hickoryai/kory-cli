@@ -391,7 +391,7 @@ pub enum StateQueryV1 {
         #[arg(long)]
         network: String,
     },
-    /// Durable router admission of the first ordinary ACP prompt.
+    /// Durable delivery evidence for the assigned first ACP work prompt.
     InputReceipt {
         #[arg(long)]
         session: String,
