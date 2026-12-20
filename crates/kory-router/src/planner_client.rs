@@ -503,6 +503,9 @@ pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, St
         stop_child(shared, sid, child);
         return Ok(json!({"stopped":true}));
     }
+    if shared.dispatch_reserved(sid) {
+        return Err(crate::dispatch_receipt::RESERVED.into());
+    }
     if action != "prompt" {
         return Err("unsupported planner child action".into());
     }

@@ -74,6 +74,7 @@ pub(crate) async fn prompt(
     conn: &ConnectionTo<Agent>,
     request: PromptRequest,
     cancellation: Option<RequestCancellation>,
+    kickoff: Option<crate::session::DispatchKickoff>,
 ) -> Result<PromptResponse, Error> {
     let id = Arc::new(());
     let registered = {
@@ -95,6 +96,11 @@ pub(crate) async fn prompt(
         id,
     });
     let mut sent = conn.send_request(request);
+    if let Some(kickoff) = kickoff
+        && !conn.is_incoming_closed()
+    {
+        kickoff.release(shared, sid).await?;
+    }
     if let Some(cancellation) = cancellation {
         sent = sent.forward_cancellation_from(cancellation);
     }

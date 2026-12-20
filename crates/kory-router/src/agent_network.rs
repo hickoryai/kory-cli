@@ -786,7 +786,13 @@ pub fn queue_message(store: &StateStore, sid: &str, message: &Value) -> Result<(
         )
         .map(drop)
     };
-    queued.map_err(Refusal::Rejected)
+    queued.map_err(|error| {
+        if error == crate::dispatch_receipt::RESERVED {
+            Refusal::Later(error)
+        } else {
+            Refusal::Rejected(error)
+        }
+    })
 }
 
 // ----------------------------------------------------------------------

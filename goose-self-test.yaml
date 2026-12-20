@@ -22,7 +22,7 @@ activities:
   - Validate ACP thinking-effort discovery, forwarding, and provider switching
   - Validate native ACP steering and non-cancelling queued follow-ups
   - Validate agent-network registration and credential isolation without project MCP configuration
-  - Validate workstation dispatch registration proofs and first-prompt receipts
+  - Validate workstation dispatch registration proofs and kickoff reservations
   - Validate coordinator isolation from incidental skill routing
   - Validate GDK observability hook lifecycle events and payload opt-in
   - Validate capped and uncapped auto-compaction thresholds and Desktop editing
@@ -109,7 +109,7 @@ instructions: |
   resolution with and without project MCP, the exact credential helper request,
   no provider MCP gateway, one persisted registration address, idle delivery,
   a second delivery after forced reconnect, the verified workstation binding,
-  durable admission and rejection, isolation from ordinary ACP sessions, and read-only behavior. Report exit statuses and test
+  durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, and read-only behavior. Report exit statuses and test
   counts. Run all four commands sequentially in one shell invocation, printing each
   command's exit status before starting the next. Use the local fixtures only.
   Do not delegate or run other phases.

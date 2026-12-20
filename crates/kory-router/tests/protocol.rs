@@ -7608,24 +7608,57 @@ async fn dispatch_receipt_tracks_only_the_designated_first_input() {
         assert_eq!(receipt(&rejected, "bad"), "unknown");
 
         let anonymous = new_dispatch_session(&cx, "later").await?;
-        prompt_text(&cx, &anonymous, "anonymous first prompt").await?;
         assert!(
-            prompt_with_input_id(&cx, &anonymous, "later", "second prompt")
+            prompt_text(&cx, &anonymous, "anonymous first prompt")
+                .await
+                .is_err()
+        );
+        assert!(
+            prompt_with_input_id(&cx, &anonymous, "wrong", "wrong ID")
                 .await
                 .is_err()
         );
         assert_eq!(receipt(&anonymous, "later"), "unknown");
+        assert!(agent_text(&observed, &anonymous).is_empty());
+        let (one, two, unrelated) = tokio::join!(
+            prompt_with_input_id(&cx, &anonymous, "later", "assigned kickoff"),
+            prompt_with_input_id(&cx, &anonymous, "later", "assigned kickoff"),
+            prompt_with_input_id(&cx, &anonymous, "wrong", "unrelated race"),
+        );
+        assert_ne!(one.is_ok(), two.is_ok());
+        // After durable submission a competing request can proceed. Either
+        // way, the assigned kickoff must precede it at the adapter.
+        let _ = unrelated;
+        prompt_text(&cx, &anonymous, "normal follow-up").await?;
+        let output = agent_text(&observed, &anonymous);
+        assert_eq!(
+            output.matches("echo:m1:assigned kickoff").count(),
+            1,
+            "{output}"
+        );
+        assert!(
+            output.find("assigned kickoff").unwrap() < output.find("normal follow-up").unwrap()
+        );
+        if let Some(position) = output.find("unrelated race") {
+            assert!(output.find("assigned kickoff").unwrap() < position);
+        }
+        assert_eq!(receipt(&anonymous, "later"), "accepted");
 
         let failed = new_dispatch_session(&cx, "write-fails").await?;
         let conn = rusqlite::Connection::open(dispatch_receipt_path(&shared, &failed)).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER fail_acceptance BEFORE UPDATE ON first_prompts
-             WHEN NEW.input_id = 'write-fails' AND NEW.status = 'accepted'
+             WHEN NEW.input_id = 'write-fails' AND NEW.status = 'admitted'
              BEGIN SELECT RAISE(ABORT, 'receipt write refused'); END;",
         )
         .unwrap();
         assert!(
             prompt_with_input_id(&cx, &failed, "write-fails", "never dispatched")
+                .await
+                .is_err()
+        );
+        assert!(
+            prompt_text(&cx, &failed, "competing after failed write")
                 .await
                 .is_err()
         );
@@ -7635,6 +7668,129 @@ async fn dispatch_receipt_tracks_only_the_designated_first_input() {
     })
     .await;
     assert_eq!(receipt(&accepted.lock().unwrap(), "first"), "accepted");
+}
+
+#[tokio::test]
+async fn dispatch_receipt_reservation_survives_router_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("mock.jsonl");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        dir.path().join("state.db").display(),
+        agent_yaml("mock", &[("m1", 1)], &[("MOCK_LOG", log.to_str().unwrap())]),
+    );
+    let mut sessions = Vec::new();
+    run_test_shared(yaml.clone(), async |cx, _, shared| {
+        init(&cx).await?;
+        for phase in ["fresh", "pending", "admitted", "accepted"] {
+            let sid = new_dispatch_session(&cx, phase).await?;
+            match phase {
+                "accepted" => {
+                    prompt_with_input_id(&cx, &sid, phase, "initial kickoff").await?;
+                }
+                "pending" | "admitted" => {
+                    let conn =
+                        rusqlite::Connection::open(dispatch_receipt_path(&shared, &sid)).unwrap();
+                    conn.execute(
+                        "UPDATE first_prompts SET status = ?1 WHERE session_id = ?2",
+                        [phase, &sid],
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            sessions.push((phase, sid));
+        }
+        Ok(())
+    })
+    .await;
+
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        for (phase, sid) in sessions {
+            cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+                sid.clone(), std::env::temp_dir(),
+            )).block_task().await?;
+            if phase == "accepted" {
+                assert!(prompt_with_input_id(&cx, &sid, phase, "replay after restart").await.is_err());
+                prompt_text(&cx, &sid, "follow-up after restart").await?;
+                continue;
+            }
+            assert!(prompt_text(&cx, &sid, "competing after restart").await.is_err());
+            {
+                let store = shared.state.lock().unwrap();
+                let cwd = std::env::temp_dir();
+                for interrupt in [false, true] {
+                    assert!(kory_router::session_input::send_from(
+                        &store, &sid, &cwd, "queued", "queued after restart", None, interrupt,
+                    ).is_err());
+                    assert!(kory_router::planner_input::send_from(
+                        &store, &sid, &cwd, "queued", "planner input after restart", None, interrupt,
+                    ).unwrap_err().contains("assigned ticket kickoff"));
+                }
+                assert!(matches!(
+                    kory_router::agent_network::queue_message(&store, &sid, &serde_json::json!({
+                        "id": "remote", "body": "agent input after restart", "mode": "interrupt",
+                    })),
+                    Err(kory_router::agent_network::Refusal::Later(_))
+                ));
+                assert!(kory_router::session_input::list(&store, &sid).unwrap().is_empty());
+            }
+            let steering = agent_client_protocol::UntypedMessage::new(
+                "_session/steering",
+                serde_json::json!({
+                    "sessionId": sid, "prompt": [{"type":"text", "text":"steer before kickoff"}],
+                }),
+            ).unwrap();
+            assert_eq!(cx.send_request(steering).block_task().await?["outcome"], "declined");
+            cx.send_notification(agent_client_protocol::schema::v1::CancelNotification::new(sid.clone()))?;
+            let kickoff = prompt_with_input_id(&cx, &sid, phase, "kickoff after restart").await;
+            if phase == "fresh" {
+                assert_eq!(kickoff?.stop_reason, StopReason::EndTurn);
+                wait_for_mock_prompt(&log, "kickoff after restart").await;
+                assert!(kory_router::session_input::send(
+                    &shared.state.lock().unwrap(), &sid, &std::env::temp_dir(), "queued", "normal queued follow-up",
+                ).is_ok());
+            } else {
+                assert!(kickoff.is_err());
+                assert!(agent_text(&observed, &sid).is_empty());
+            }
+        }
+        Ok(())
+    }).await;
+}
+
+#[tokio::test]
+async fn dispatch_receipt_rejects_malformed_reservation_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        dir.path().join("state.db").display(),
+        agent_yaml("mock", &[("m1", 1)], &[]),
+    );
+    run_test(yaml, async |cx, _| {
+        init(&cx).await?;
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(42),
+            serde_json::json!(" "),
+            serde_json::json!("wrong id"),
+        ] {
+            let meta: agent_client_protocol::schema::v1::Meta =
+                serde_json::from_value(serde_json::json!({
+                    "router_acp": {"dispatch_input_id": invalid},
+                }))
+                .unwrap();
+            assert!(
+                cx.send_request(NewSessionRequest::new(std::env::temp_dir()).meta(meta))
+                    .block_task()
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -7696,6 +7852,11 @@ async fn dispatch_receipt_store_failure_leaves_ordinary_sessions_available() {
         conn.execute_batch("ROLLBACK").unwrap();
         assert!(
             prompt_with_input_id(&cx, &tracked, "waiting-start", "no receipt was created")
+                .await
+                .is_err()
+        );
+        assert!(
+            prompt_text(&cx, &tracked, "anonymous after missing receipt")
                 .await
                 .is_err()
         );

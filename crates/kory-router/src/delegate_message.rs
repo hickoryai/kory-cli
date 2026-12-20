@@ -43,6 +43,9 @@ struct Target {
 }
 
 fn target(shared: &Shared, parent: &str, child: &str) -> Option<Target> {
+    if shared.dispatch_reserved(parent) {
+        return None;
+    }
     let live = shared
         .live_delegates
         .lock()

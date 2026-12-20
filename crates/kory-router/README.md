@@ -713,9 +713,18 @@ request and conveys no authorization.
 `input-receipt` checks a workstation ticket session's first ACP work prompt.
 At `session/new`, the relay sets `_meta.router_acp.dispatch_input_id` to its
 stable kickoff input ID. It sends the same ID in `_meta.router_acp.input_id`
-on `session/prompt`. Other sessions and unrelated prompt IDs bypass receipt
-storage. `accepted` means the router durably admitted the kickoff before
-dispatch. Downstream execution and completion have their own outcomes.
+on `session/prompt`. The ID must contain 1–128 ASCII letters, digits, or
+`-_.:`. The reservation follows the original session across load, resume,
+and router restart. Until the router admits and submits the kickoff, it
+refuses other prompts, steering, and direct queued input to that session.
+Previously queued input and automatic wakes wait. Agents messages remain
+pending for redelivery, and Stop and session policy controls remain available.
+Sessions created without a dispatch ID use ordinary input handling.
+
+`accepted` means the router durably admitted the kickoff before dispatch.
+Downstream execution and completion have their own outcomes. If the router
+cannot confirm submission to its adapter, it keeps the session reserved
+even when admission was recorded.
 `proven_unsent` means the router durably rejected a malformed routing directive
 before dispatch. A refused non-work prompt leaves the designated kickoff
 eligible, and replaying an admitted ID preserves its `accepted` receipt.

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use crate::state::DEFERRABLE_BUSY_WAIT;
+use crate::state::{DEFERRABLE_BUSY_WAIT, PersistedSession, StateStore};
 use crate::state_layout::StateLayout;
 
 fn receipt_path(shard: &Path) -> PathBuf {
@@ -77,18 +77,24 @@ pub(crate) fn finish(
     accepted: bool,
 ) -> rusqlite::Result<bool> {
     let status = if accepted {
-        "accepted"
+        "admitted"
     } else {
         "proven_unsent"
     };
-    update_pending(shard, sid, input_id, status)
+    transition(shard, sid, input_id, "pending", status)
 }
 
-pub(crate) fn reset(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
-    update_pending(shard, sid, input_id, "fresh")
+pub(crate) fn release(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+    transition(shard, sid, input_id, "admitted", "accepted")
 }
 
-fn update_pending(shard: &Path, sid: &str, input_id: &str, status: &str) -> rusqlite::Result<bool> {
+fn transition(
+    shard: &Path,
+    sid: &str,
+    input_id: &str,
+    from: &str,
+    to: &str,
+) -> rusqlite::Result<bool> {
     let conn = open(
         shard,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -96,27 +102,69 @@ fn update_pending(shard: &Path, sid: &str, input_id: &str, status: &str) -> rusq
     )?;
     Ok(conn.execute(
         "UPDATE first_prompts SET status = ?3
-         WHERE session_id = ?1 AND input_id = ?2 AND status = 'pending'",
-        params![sid, input_id, status],
+         WHERE session_id = ?1 AND input_id = ?2 AND status = ?4",
+        params![sid, input_id, to, from],
     )? == 1)
+}
+
+pub(crate) const RESERVED: &str = "session is waiting for its assigned ticket kickoff";
+pub(crate) const REPLAY: &str = "input ID is reserved for the assigned ticket kickoff";
+
+pub(crate) fn input_id_valid(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+pub(crate) fn check_queued_input(
+    store: &StateStore,
+    session: &PersistedSession,
+    sid: &str,
+    id: &str,
+) -> Result<(), &'static str> {
+    let Some(reservation) = session.session_config.as_ref().and_then(|config| {
+        config
+            .get("dispatch_input_id")
+            .filter(|value| !value.is_null())
+    }) else {
+        return Ok(());
+    };
+    let Some(kickoff) = reservation.as_str() else {
+        return Err(RESERVED);
+    };
+    if id == kickoff {
+        return Err(REPLAY);
+    }
+    if !released(&store.file_for(sid), sid, kickoff) {
+        return Err(RESERVED);
+    }
+    Ok(())
+}
+
+fn read_status(
+    shard: &Path,
+    sid: &str,
+    input_id: &str,
+    wait: Duration,
+) -> rusqlite::Result<String> {
+    open(shard, OpenFlags::SQLITE_OPEN_READ_ONLY, wait)?.query_row(
+        "SELECT status FROM first_prompts WHERE session_id = ?1 AND input_id = ?2",
+        params![sid, input_id],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn released(shard: &Path, sid: &str, input_id: &str) -> bool {
+    read_status(shard, sid, input_id, Duration::ZERO).is_ok_and(|status| status == "accepted")
 }
 
 pub(crate) fn status(path: &Path, sid: &str, input_id: &str) -> &'static str {
     let shard = StateLayout::new(path).session_path(sid);
-    let status = open(
-        &shard,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-        DEFERRABLE_BUSY_WAIT,
-    )
-    .and_then(|conn| {
-        conn.query_row(
-            "SELECT status FROM first_prompts WHERE session_id = ?1 AND input_id = ?2",
-            params![sid, input_id],
-            |row| row.get::<_, String>(0),
-        )
-    });
+    let status = read_status(&shard, sid, input_id, DEFERRABLE_BUSY_WAIT);
     match status.as_deref() {
-        Ok("accepted") => "accepted",
+        Ok("accepted" | "admitted") => "accepted",
         Ok("proven_unsent") => "proven_unsent",
         _ => "unknown",
     }

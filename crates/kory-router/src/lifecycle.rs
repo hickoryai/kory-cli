@@ -33,6 +33,10 @@ fn restore(
     let persisted = lookup_persisted(shared, sid)?;
     let mut session = RouterSession::rehydrated(&shared.cfg, &persisted, mcp_servers.clone());
     crate::restoration::restore_config(&mut session, &persisted)?;
+    if let Some(input_id) = &session.dispatch_input_id {
+        let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
+        session.dispatch_input_sent = crate::dispatch_receipt::released(&shard, sid, input_id);
+    }
     crate::restoration::migrate_seats(shared, &mut session);
     if let Some(run) = crate::planner_workflow::load(shared, sid)
         .map_err(|e| AcpError::internal_error().data(e))?
@@ -63,6 +67,9 @@ fn restore(
             live.mcp_servers = mcp_servers;
             live.coordinator |= session.coordinator;
             live.external_worker |= session.external_worker;
+            if live.prompt_activity == 0 && live.dispatch_input_id == session.dispatch_input_id {
+                live.dispatch_input_sent |= session.dispatch_input_sent;
+            }
         } else {
             sessions.insert(sid.to_string(), session);
         }
