@@ -863,7 +863,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             let (_, cfg) = load_selected_config(config.as_deref())?;
             let scores =
                 crate::candidate::ScoreTable::configured(&cfg).map_err(anyhow::Error::msg)?;
-            let cfg = crate::model_discovery::cached_view(cfg, scores);
+            let mut cfg = crate::model_discovery::cached_view(cfg, scores);
+            // Deleted accounts remain in the validated config as Add Account templates.
+            cfg.agents.retain(|agent| !agent.account_disabled);
             println!("configuration OK: {} agent(s)", cfg.agents.len());
             println!("{}", crate::model_catalog::status_line(&cfg));
             for id in cfg.declared_candidates() {

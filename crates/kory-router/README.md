@@ -392,6 +392,8 @@ Clients with ACP form support show menus and Claude's code entry as forms. Other
 
 The provider's ACP adapter must be configured. The router validates and atomically saves membership in the selected configuration. It makes a new login available in the current router too. Deleting from a standalone configuration removes membership and the router-owned credential; deleting from a project overlay retains the shared credential. A deleted adapter template remains available for **Add Account**. Other router processes load configuration changes when they restart.
 
+`check-config` validates the full configuration and excludes disabled account templates from its agent count and candidate list. It still lists models for registered accounts with a full reserve or an expired login.
+
 A host that generates this configuration never opens the file. It uses router commands, which print JSON:
 
 - `router-acp config-show --config <path>` returns `{revision, config}`.
