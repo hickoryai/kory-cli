@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7531,6 +7531,20 @@ fn dispatch_receipt_path(shared: &Shared, sid: &str) -> PathBuf {
     path.into()
 }
 
+fn dispatch_input_status(config: &Path, sid: &str, id: &str) -> String {
+    let output = std::process::Command::new(router_exe())
+        .args(["state-query", "--config"])
+        .arg(config)
+        .args(["v1", "input-receipt", "--session", sid, "--input-id", id])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["version"], 1);
+    assert_eq!(envelope["command"], "input_receipt");
+    envelope["data"]["status"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn dispatch_receipt_tracks_only_the_designated_first_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -7542,19 +7556,7 @@ async fn dispatch_receipt_tracks_only_the_designated_first_input() {
         agent_yaml("mock", &[("m1", 1)], &[])
     );
     std::fs::write(&config, &yaml).unwrap();
-    let receipt = |sid: &str, id: &str| {
-        let output = std::process::Command::new(router_exe())
-            .args(["state-query", "--config"])
-            .arg(&config)
-            .args(["v1", "input-receipt", "--session", sid, "--input-id", id])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(envelope["version"], 1);
-        assert_eq!(envelope["command"], "input_receipt");
-        envelope["data"]["status"].as_str().unwrap().to_owned()
-    };
+    let receipt = |sid: &str, id: &str| dispatch_input_status(&config, sid, id);
     let accepted = Arc::new(Mutex::new(String::new()));
     let saved = accepted.clone();
     run_test_shared(yaml, async |cx, observed, shared| {
@@ -7626,7 +7628,7 @@ async fn dispatch_receipt_tracks_only_the_designated_first_input() {
             prompt_with_input_id(&cx, &anonymous, "wrong", "unrelated race"),
         );
         assert_ne!(one.is_ok(), two.is_ok());
-        // After durable submission a competing request can proceed. Either
+        // After confirmed delivery a competing request can proceed. Either
         // way, the assigned kickoff must precede it at the adapter.
         let _ = unrelated;
         prompt_text(&cx, &anonymous, "normal follow-up").await?;
@@ -7682,13 +7684,19 @@ async fn dispatch_receipt_reservation_survives_router_restart() {
     let mut sessions = Vec::new();
     run_test_shared(yaml.clone(), async |cx, _, shared| {
         init(&cx).await?;
-        for phase in ["fresh", "pending", "admitted", "accepted"] {
-            let sid = new_dispatch_session(&cx, phase).await?;
+        for (input_id, phase) in [
+            ("fresh", "fresh"),
+            ("pending", "pending"),
+            ("admitted", "admitted"),
+            ("legacy-enqueue", "accepted"),
+            ("confirmed", "delivered"),
+        ] {
+            let sid = new_dispatch_session(&cx, input_id).await?;
             match phase {
-                "accepted" => {
-                    prompt_with_input_id(&cx, &sid, phase, "initial kickoff").await?;
+                "delivered" => {
+                    prompt_with_input_id(&cx, &sid, input_id, "initial kickoff").await?;
                 }
-                "pending" | "admitted" => {
+                "pending" | "admitted" | "accepted" => {
                     let conn =
                         rusqlite::Connection::open(dispatch_receipt_path(&shared, &sid)).unwrap();
                     conn.execute(
@@ -7699,7 +7707,7 @@ async fn dispatch_receipt_reservation_survives_router_restart() {
                 }
                 _ => {}
             }
-            sessions.push((phase, sid));
+            sessions.push((input_id, sid));
         }
         Ok(())
     })
@@ -7711,7 +7719,7 @@ async fn dispatch_receipt_reservation_survives_router_restart() {
             cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
                 sid.clone(), std::env::temp_dir(),
             )).block_task().await?;
-            if phase == "accepted" {
+            if phase == "confirmed" {
                 assert!(prompt_with_input_id(&cx, &sid, phase, "replay after restart").await.is_err());
                 prompt_text(&cx, &sid, "follow-up after restart").await?;
                 continue;
@@ -7758,6 +7766,89 @@ async fn dispatch_receipt_reservation_survives_router_restart() {
         }
         Ok(())
     }).await;
+}
+
+#[tokio::test]
+async fn dispatch_receipt_stays_unconfirmed_when_transport_drops_the_admitted_kickoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let config = dir.path().join("router.yaml");
+    let log = dir.path().join("mock.jsonl");
+    let yaml = |drop_prompt| {
+        let mut env = vec![("MOCK_LOG", log.to_str().unwrap())];
+        if drop_prompt {
+            env.push(("MOCK_DROP_PROMPT_TRANSPORT", "1"));
+        }
+        format!(
+            "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+            state.display(),
+            agent_yaml("mock", &[("m1", 1)], &env),
+        )
+    };
+    std::fs::write(&config, yaml(false)).unwrap();
+    let input_id = "assigned";
+    let mut original = String::new();
+    run_test_shared(yaml(true), async |cx, _, shared| {
+        init(&cx).await?;
+        original = new_dispatch_session(&cx, input_id).await?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            prompt_with_input_id(&cx, &original, input_id, "kickoff at the broken transport"),
+        )
+        .await
+        .expect("the adapter disconnected");
+        assert!(response.is_err(), "{response:?}");
+        let conn = rusqlite::Connection::open(dispatch_receipt_path(&shared, &original)).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT status FROM first_prompts WHERE session_id = ?1",
+                [&original],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "admitted");
+        assert_eq!(
+            dispatch_input_status(&config, &original, input_id),
+            "unknown"
+        );
+        Ok(())
+    })
+    .await;
+
+    run_test(yaml(false), async |cx, _| {
+        init(&cx).await?;
+        cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+            original.clone(),
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
+        assert!(
+            prompt_text(&cx, &original, "ordinary input after reload")
+                .await
+                .is_err()
+        );
+        assert!(
+            prompt_with_input_id(&cx, &original, input_id, "kickoff replay after reload")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            dispatch_input_status(&config, &original, input_id),
+            "unknown"
+        );
+        Ok(())
+    })
+    .await;
+    let events = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        events
+            .matches("\"event\":\"prompt_transport_dropped\"")
+            .count(),
+        1,
+        "{events}"
+    );
+    assert!(!events.contains("\"event\":\"prompt\""), "{events}");
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Durable admission of the first ticket-dispatch input named by the ACP host.
+//! Durable admission and delivery of the first ticket-dispatch input named by the ACP host.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -84,8 +84,8 @@ pub(crate) fn finish(
     transition(shard, sid, input_id, "pending", status)
 }
 
-pub(crate) fn release(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
-    transition(shard, sid, input_id, "admitted", "accepted")
+pub(crate) fn confirm_delivery(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+    transition(shard, sid, input_id, "admitted", "delivered")
 }
 
 fn transition(
@@ -157,14 +157,15 @@ fn read_status(
 }
 
 pub(crate) fn released(shard: &Path, sid: &str, input_id: &str) -> bool {
-    read_status(shard, sid, input_id, Duration::ZERO).is_ok_and(|status| status == "accepted")
+    read_status(shard, sid, input_id, Duration::ZERO).is_ok_and(|status| status == "delivered")
 }
 
 pub(crate) fn status(path: &Path, sid: &str, input_id: &str) -> &'static str {
     let shard = StateLayout::new(path).session_path(sid);
     let status = read_status(&shard, sid, input_id, DEFERRABLE_BUSY_WAIT);
     match status.as_deref() {
-        Ok("accepted" | "admitted") => "accepted",
+        // Older builds wrote `accepted` on local enqueue alone.
+        Ok("delivered") => "accepted",
         Ok("proven_unsent") => "proven_unsent",
         _ => "unknown",
     }

@@ -12878,10 +12878,10 @@ impl DispatchKickoff {
         Ok(())
     }
 
-    pub(crate) async fn release(self, shared: &Shared, sid: &str) -> Result<(), AcpError> {
+    pub(crate) async fn confirm_delivery(self, shared: &Shared, sid: &str) -> Result<(), AcpError> {
         let stored_sid = sid.to_owned();
         if !run_receipt_io(move || {
-            crate::dispatch_receipt::release(&self.shard, &stored_sid, &self.input_id)
+            crate::dispatch_receipt::confirm_delivery(&self.shard, &stored_sid, &self.input_id)
         })
         .await?
         {

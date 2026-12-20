@@ -96,15 +96,22 @@ pub(crate) async fn prompt(
         id,
     });
     let mut sent = conn.send_request(request);
-    if let Some(kickoff) = kickoff
-        && !conn.is_incoming_closed()
-    {
-        kickoff.release(shared, sid).await?;
-    }
     if let Some(cancellation) = cancellation {
         sent = sent.forward_cancellation_from(cancellation);
     }
     let mut result = sent.block_task().await;
+    // Only a reply to this request confirms delivery. Enqueue and session
+    // notifications cannot establish that the adapter handled this prompt.
+    if let Some(kickoff) = kickoff
+        && result.as_ref().is_ok_and(|reply| {
+            matches!(
+                reply.stop_reason,
+                StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests
+            )
+        })
+    {
+        kickoff.confirm_delivery(shared, sid).await?;
+    }
     if !registered {
         return result;
     }
