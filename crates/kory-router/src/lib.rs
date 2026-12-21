@@ -71,5 +71,6 @@ pub mod transport;
 pub mod usage;
 pub mod usage_cache;
 pub mod usage_view;
+mod version_follow;
 pub mod window_capacity;
 pub mod xai_questions;

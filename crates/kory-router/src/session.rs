@@ -49,6 +49,7 @@ use crate::state::{PersistedSession, StateStore};
 use crate::strategies::{
     CandidateView, OverrideSource, RankedCandidate, RouteContext, make_strategy,
 };
+use crate::version_follow::{self, Chooser};
 
 /// Status of one `(agent, model)` candidate.
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +227,9 @@ pub struct RouterSession {
     /// Who set `candidate_override` (user or a skill route). Not persisted:
     /// the pin happens on the turn that sets it.
     pub candidate_override_source: Option<OverrideSource>,
+    /// Superseded models a human picked here while a newer version existed. Every other choice
+    /// follows its family to the current version (`version_follow`).
+    pub older_picks: std::collections::BTreeSet<String>,
     /// Explicit user effort (`auto` clears it); it takes precedence over a
     /// classifier recommendation and is retained across failover.
     pub effort_request: Option<EffortLevel>,
@@ -519,6 +523,7 @@ impl RouterSession {
             required_prompt_caps: RequiredCaps::default(),
             strategy: cfg.router,
             candidate_override: None,
+            older_picks: Default::default(),
             candidate_override_source: None,
             effort_request: if explicit_effort {
                 requested_effort
@@ -639,6 +644,7 @@ impl RouterSession {
             required_prompt_caps: RequiredCaps::default(),
             strategy: cfg.router,
             candidate_override: None,
+            older_picks: Default::default(),
             candidate_override_source: None,
             effort_request: None,
             resolved_effort: None,
@@ -754,6 +760,8 @@ pub struct Shared {
     pub(crate) model_catalog: Mutex<Option<crate::model_catalog::Active>>,
     /// Models a provider binary offered that the catalog does not list yet.
     pub discovered: Mutex<Vec<crate::model_discovery::DiscoveredRow>>,
+    /// The model ids each account's last successful listing named.
+    pub(crate) offered: Mutex<HashMap<String, Vec<String>>>,
     /// Serializes discovery reconciliation (discoveries, cache, score table, runtime config,
     /// targets, candidates) with runtime config reloads. Taken before any other `Shared` lock.
     pub discovery_lock: Mutex<()>,
@@ -992,6 +1000,7 @@ impl Shared {
             discovery_catalog,
             model_catalog: Mutex::new(model_catalog),
             discovered: Mutex::new(discovered),
+            offered: Mutex::default(),
             discovery_lock: Mutex::new(()),
             provisional_noticed: Mutex::default(),
             rules,
@@ -1093,6 +1102,7 @@ impl Shared {
         {
             table = active.apply_scores(cfg, table);
         }
+        crate::model_discovery::mark_unoffered(cfg, &self.offered.lock().unwrap());
         crate::model_discovery::recompute_eligibility(cfg, &table);
         *self.scores.write().unwrap() = Arc::new(table.with_pinned_versions(cfg));
     }
@@ -1621,6 +1631,8 @@ impl Shared {
         {
             return reference.clone();
         }
+        let cfg = self.runtime_config();
+        // An account running a newer version of the model holds the older one too.
         self.eligible_views_revivable(&RequiredCaps::default(), TaskClass::CodingGeneral)
             .into_iter()
             .filter(|v| {
@@ -1628,10 +1640,12 @@ impl Shared {
                     .split('@')
                     .next()
                     .is_some_and(|base| crate::presets::same_agent_name(base, &reference.agent))
-                    && v.id.model == reference.model
+                    && (v.id.model == reference.model
+                        || cfg.current_version(&CandidateId::new(&v.id.agent, &reference.model))
+                            == v.id)
             })
             .min_by_key(|v| v.config_index)
-            .map(|v| v.id)
+            .map(|v| CandidateId::new(&v.id.agent, &reference.model))
             .unwrap_or_else(|| reference.clone())
     }
 
@@ -1647,7 +1661,7 @@ impl Shared {
         // family's current model.
         let reference = &CandidateId::new(
             &reference.agent,
-            &self.cfg.canonical_candidate(reference).model,
+            &self.runtime_config().canonical_candidate(reference).model,
         );
         let agents = self.agent_configs();
         if agents.iter().any(|agent| agent.name == reference.agent) {
@@ -5734,10 +5748,14 @@ fn plan_route(
     larger_context_than: Option<u64>,
     fresh_parent: bool,
 ) -> Result<RoutePlan, AcpError> {
-    let (strategy, override_, override_source, effort_request, planner_phase) = shared
+    let cfg = shared.runtime_config();
+    let (strategy, requested, override_, override_source, effort_request, planner_phase) = shared
         .with_session(router_sid, |s| {
+            let requested = s.candidate_override.clone();
+            crate::version_follow::follow_session(&cfg, s);
             (
                 s.strategy,
+                requested,
                 s.candidate_override.clone(),
                 s.candidate_override_source.clone(),
                 s.effort_request,
@@ -5752,8 +5770,24 @@ fn plan_route(
                 .as_ref()
                 .filter(|_| s.pin_user_pick && s.candidate_override.is_none())
                 .map(|p| p.candidate.clone())
+                .map(|pin| (crate::version_follow::follow(&cfg, s, &pin), pin))
         })
         .flatten();
+    // The seat failed, not only the version it ran: a pick that moved on it stays excluded.
+    let mut exclude = exclude.to_vec();
+    for (from, to) in [
+        requested.zip(override_.clone()),
+        resumed_pick.clone().map(|(to, from)| (from, to)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if exclude.contains(&from) && !exclude.contains(&to) {
+            exclude.push(to);
+        }
+    }
+    let exclude = exclude.as_slice();
+    let resumed_pick = resumed_pick.map(|(pick, _)| pick);
     let human_pick = override_
         .clone()
         .filter(|_| matches!(override_source, Some(OverrideSource::UserPick)))
@@ -6149,16 +6183,16 @@ fn plan_route(
     // agents may still be healthy, so the earlier empty-pool auth check cannot
     // catch this mixed-provider case.
     let allow_fallback = shared.cfg.routers.static_.allow_fallback && !config_pin;
+    let configured_static = shared
+        .cfg
+        .routers
+        .static_
+        .candidate
+        .as_deref()
+        .and_then(CandidateId::parse)
+        .map(|id| cfg.current_version(&id));
     if strategy_kind == StrategyKind::Static && !allow_fallback {
-        let static_candidate = override_.clone().or_else(|| {
-            shared
-                .cfg
-                .routers
-                .static_
-                .candidate
-                .as_deref()
-                .and_then(CandidateId::parse)
-        });
+        let static_candidate = override_.clone().or_else(|| configured_static.clone());
         if let Some(candidate) = static_candidate
             && let Some(reason) = shared.auth_rejection(&candidate.agent)
         {
@@ -6169,11 +6203,11 @@ fn plan_route(
         }
     }
     let strategy_impl: Box<dyn crate::strategies::RouterStrategy> =
-        if config_pin && strategy_kind == StrategyKind::Static {
+        if strategy_kind == StrategyKind::Static {
             Box::new(crate::strategies::StaticStrategy::new(
                 crate::config::StaticRouterConfig {
-                    allow_fallback: false,
-                    ..shared.cfg.routers.static_.clone()
+                    candidate: configured_static.map(|id| id.to_string()),
+                    allow_fallback,
                 },
             ))
         } else {
@@ -7711,11 +7745,14 @@ fn queue_usage_cordon_escape(shared: &Arc<Shared>, router_sid: &str) {
 /// fallback was caused by availability, so recovery must not depend on the
 /// cheap model struggling first.
 fn queue_usage_cordon_recovery(shared: &Arc<Shared>, router_sid: &str) {
+    let cfg = shared.runtime_config();
     let (class, target, current, has_pending, human_pick) = shared
         .with_session(router_sid, |s| {
             (
                 s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.usage_recovery_target.clone(),
+                s.usage_recovery_target
+                    .as_ref()
+                    .map(|target| crate::version_follow::follow(&cfg, s, target)),
                 s.pin.as_ref().map(|p| p.candidate.clone()),
                 s.pending_switch.is_some() || s.escalation_requested.is_some(),
                 s.pin_user_pick,
@@ -9565,15 +9602,27 @@ fn carry_human_pick(
     let agents = shared.agent_configs();
     let agent = |name: &str| agents.iter().find(|a| a.name == name);
     let group = agent(&pick.agent).and_then(crate::accounts::provider);
+    let cfg = shared.runtime_config();
+    let family = |id: &CandidateId| cfg.model_config(id).and_then(|m| m.family.clone());
+    // An account the current version has not reached serves the pick at its own current version,
+    // unless the caller or the human named this version exactly.
+    let pick_family = family(pick).filter(|_| {
+        !exact
+            && shared
+                .with_session(router_sid, |s| !s.older_picks.contains(&pick.model))
+                .unwrap_or(false)
+    });
     let seat = group.and_then(|group| {
         shared
             .eligible_views_filtered(required, class, None, false, &excluded, |view| {
-                view.id.model == pick.model
+                (view.id.model == pick.model
+                    || (pick_family.is_some() && family(&view.id) == pick_family))
                     && agent(&view.id.agent).and_then(crate::accounts::provider) == Some(group)
             })
             .into_iter()
             .min_by_key(|view| {
                 (
+                    view.id.model != pick.model,
                     agent(&view.id.agent)
                         .and_then(|a| a.account_priority)
                         .unwrap_or(u32::MAX),
@@ -9912,7 +9961,7 @@ pub(crate) fn resolve_candidate_ref(
     excluded: &[String],
 ) -> Option<CandidateId> {
     let named: Vec<CandidateId> = shared
-        .cfg
+        .runtime_config()
         .resolve_reference(reference)
         .into_iter()
         .map(|id| shared.restored_seat(&id))
@@ -10382,9 +10431,12 @@ fn toolless_parent_target(shared: &Arc<Shared>, router_sid: &str) -> Option<Cand
 /// again (not cordoned, quarantined or excluded) and no switch is already
 /// pending. None while the session still sits on it or it remains unavailable.
 fn failback_target(shared: &Arc<Shared>, router_sid: &str) -> Option<CandidateId> {
+    let cfg = shared.runtime_config();
     let (origin, current, class, excluded, pending) = shared.with_session(router_sid, |s| {
         (
-            s.failover_from.clone(),
+            s.failover_from
+                .as_ref()
+                .map(|origin| crate::version_follow::follow(&cfg, s, origin)),
             s.pin.as_ref().map(|p| p.candidate.clone()),
             s.task_class.unwrap_or(TaskClass::CodingGeneral),
             s.excluded.clone(),
@@ -12340,10 +12392,10 @@ fn on_session_new(
                     AcpError::invalid_params().data(format!("unknown router session id `{source}`"))
                 })?;
                 crate::restoration::restore_continued_config(&mut session, &saved)?;
-                crate::restoration::migrate_seats(&shared, &mut session);
+                session.external_worker |= meta_marks_worker(req.meta.as_ref());
+                crate::version_follow::migrate_restored(&shared, &mut session, &saved);
                 session.coordinator |= meta_marks_coordinator(req.meta.as_ref());
                 session.host_coordinator |= meta_marks_coordinator(req.meta.as_ref());
-                session.external_worker |= meta_marks_worker(req.meta.as_ref());
                 inherited_context = Some(crate::restoration::snapshot(&shared, source)?);
                 session.pending_history = crate::restoration::lookup_context(&shared, &router_sid);
             }
@@ -12589,10 +12641,12 @@ async fn on_set_config_option(
                                 if value == "auto" {
                                     session.candidate_override = None;
                                     session.candidate_override_source = None;
+                                    session.older_picks.clear();
                                     session.config_pin = false;
                                     Action::RouterUpdated
                                 } else {
-                                    match shared.cfg.resolve_reference(&value).into_iter().next() {
+                                    match client_setting(&shared.runtime_config(), session, &value)
+                                    {
                                         Some(id) => {
                                             session.candidate_override = Some(id);
                                             session.candidate_override_source =
@@ -12626,7 +12680,7 @@ async fn on_set_config_option(
                     if value.eq_ignore_ascii_case("default") || value.eq_ignore_ascii_case("auto") {
                         Action::RouterUpdated
                     } else {
-                        match shared.cfg.resolve_reference(&value).into_iter().next() {
+                        match client_setting(&shared.runtime_config(), session, &value) {
                             Some(id) => {
                                 session.candidate_override = Some(id);
                                 session.candidate_override_source = Some(OverrideSource::UserPick);
@@ -12879,6 +12933,35 @@ fn prompt_requests_model_switch(
         return true;
     }
     resolve_session_model_ref(shared, router_sid, &reference).is_some()
+}
+
+/// The candidate a client's model option names. An option carries no word of who set it.
+fn client_setting(cfg: &Config, s: &mut RouterSession, value: &str) -> Option<CandidateId> {
+    let id = cfg.resolve_reference(value).into_iter().next()?;
+    let chooser = if s.external_worker {
+        Chooser::Agent
+    } else {
+        Chooser::Unrecorded
+    };
+    Some(version_follow::request(cfg, s, id, chooser))
+}
+
+/// Who named the model in a prompt's `candidate=`, `switch=` or `model:`.
+fn prompt_chooser(
+    s: &RouterSession,
+    req: &PromptRequest,
+    directives: Option<&PromptDirectives>,
+) -> Chooser {
+    let unpinned = s.pin.is_none() && !s.pinning;
+    if !crate::planner_workflow::human_prompt(req) || (s.external_worker && unpinned) {
+        // A worker's first model comes from the agent that started it.
+        Chooser::Agent
+    } else if s.coordinator && directives.is_some_and(|d| d.phase.is_some() && d.switch.is_none()) {
+        // Hosts restate a coordinator's running model with its phase on every fresh leg.
+        Chooser::Unrecorded
+    } else {
+        Chooser::Human
+    }
 }
 
 fn resolve_prompt_model_shorthand(
@@ -13479,6 +13562,13 @@ fn prepare_parent_prompt_inner(
                 } else if let Some(target) =
                     resolve_session_model_ref(&shared, &router_sid, &ref_str)
                 {
+                    let cfg = shared.runtime_config();
+                    let target = shared
+                        .with_session(&router_sid, |s| {
+                            let chooser = prompt_chooser(s, &req, None);
+                            version_follow::request(&cfg, s, target.clone(), chooser)
+                        })
+                        .unwrap_or(target);
                     let pinned = shared
                         .with_session(&router_sid, |s| s.pin.is_some() || s.pinning)
                         .unwrap_or(false);
@@ -13514,8 +13604,9 @@ fn prepare_parent_prompt_inner(
             }
         }
         Ok(Some((mut directives, mut stripped))) => {
+            let runtime = shared.runtime_config();
             // Shorthand (`claude/haiku`, `haiku`) names the family's pinned or newest model.
-            let canonical = |id: CandidateId| shared.cfg.canonical_candidate(&id);
+            let canonical = |id: CandidateId| runtime.canonical_candidate(&id);
             directives.candidate = directives.candidate.map(canonical);
             directives.switch = directives.switch.map(canonical);
             // `candidate=claude/opus` names that agent's account seats.
@@ -13532,6 +13623,19 @@ fn prepare_parent_prompt_inner(
                 directives.switch = Some(target);
                 stripped = remainder;
             }
+            shared.with_session(&router_sid, |s| {
+                let chooser = prompt_chooser(s, &req, Some(&directives));
+                let unpinned = s.pin.is_none() && !s.pinning;
+                directives.switch = directives
+                    .switch
+                    .take()
+                    .map(|id| version_follow::request(&runtime, s, id, chooser));
+                directives.candidate = directives.candidate.take().map(|id| match unpinned {
+                    true => version_follow::request(&runtime, s, id, chooser),
+                    // Ignored on a pinned session, so it chooses nothing.
+                    false => id,
+                });
+            });
             explicit_routing = true;
             req = PromptRequest::new(req.session_id.clone(), stripped).meta(req.meta.clone());
             // Fail a bad skill route before other directive writes. The commit
@@ -14164,6 +14268,9 @@ impl NamedSkillPreference {
                     candidates.push(reference.clone());
                 }
                 candidates
+                    .iter()
+                    .map(|id| config.current_version(id))
+                    .collect()
             })
             .collect();
 
