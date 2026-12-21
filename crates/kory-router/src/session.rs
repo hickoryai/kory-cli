@@ -434,6 +434,9 @@ pub struct RouterSession {
     pub host_coordinator: bool,
     /// A delegated worker the host launched as a primary ACP session.
     pub external_worker: bool,
+    /// The turn being routed or run was not sent by a person
+    /// (`planner_workflow::human_prompt`). Set per turn, never persisted.
+    pub automated_turn: bool,
     /// The current pin came from an explicit human pick (`router.candidate`,
     /// `[router: candidate=…]` / `switch=…`, `model:` shorthand). Persisted as
     /// `routing.user_pick` so it survives session/load. A coordinator on a
@@ -613,6 +616,7 @@ impl RouterSession {
                 .unwrap_or(false),
             host_coordinator: false,
             external_worker: false,
+            automated_turn: false,
             pin_user_pick: persisted
                 .routing
                 .as_ref()
@@ -706,6 +710,7 @@ impl RouterSession {
             coordinator: meta_marks_coordinator(req.meta.as_ref()),
             host_coordinator: meta_marks_coordinator(req.meta.as_ref()),
             external_worker: meta_marks_worker(req.meta.as_ref()),
+            automated_turn: false,
             pin_user_pick: false,
             config_pin: false,
         }
@@ -1434,13 +1439,50 @@ impl Shared {
             .any(|agent| agent.name == target.agent && agent.interactive_only)
     }
 
-    /// True when `router_sid` is a coordinator and `target` is outside the
-    /// planner's `planning_candidates`. Callers skip this check only for an
-    /// explicit user pick.
+    /// The session's role or its current turn is automated, so providers
+    /// marked `interactive_only` may not serve it.
+    fn automated(&self, router_sid: &str) -> bool {
+        self.with_session(router_sid, |s| {
+            s.coordinator || s.external_worker || s.automated_turn
+        })
+        .unwrap_or(false)
+    }
+
+    /// `interactive_only` keeps `target` from serving this session's turn.
+    pub(crate) fn interactive_blocks(&self, router_sid: &str, target: &CandidateId) -> bool {
+        self.automated(router_sid) && self.interactive_only(target)
+    }
+
+    /// Patterns no selection for this session may match: its own exclusions,
+    /// plus every `interactive_only` agent while it is automated.
+    pub(crate) fn selection_exclusions(&self, router_sid: &str) -> Vec<String> {
+        let mut excluded = self
+            .with_session(router_sid, |s| s.excluded.clone())
+            .unwrap_or_default();
+        if self.automated(router_sid) {
+            excluded.extend(self.interactive_only_patterns());
+        }
+        excluded
+    }
+
+    fn interactive_only_patterns(&self) -> Vec<String> {
+        self.agent_configs()
+            .into_iter()
+            .filter(|agent| agent.interactive_only)
+            .map(|agent| format!("{}/*", agent.name))
+            .collect()
+    }
+
+    /// True when `target` may not serve this automated session, or
+    /// `router_sid` is a coordinator and `target` is outside the planner's
+    /// `planning_candidates`. Callers skip this check only for an explicit
+    /// user pick.
     pub fn coordinator_blocks(&self, router_sid: &str, target: &CandidateId) -> bool {
-        self.with_session(router_sid, |s| s.coordinator)
-            .unwrap_or(false)
-            && (self.interactive_only(target) || !self.in_planning_pool(target))
+        self.interactive_blocks(router_sid, target)
+            || (self
+                .with_session(router_sid, |s| s.coordinator)
+                .unwrap_or(false)
+                && !self.in_planning_pool(target))
     }
 
     /// `target` (or the alias it was version-pinned from) matches a
@@ -1720,20 +1762,13 @@ impl Shared {
     /// tied process-id spread can land on a later healthy sibling.
     fn eligible_views_for_spread(
         &self,
+        required: &RequiredCaps,
         class: TaskClass,
         excluded: &[String],
         matches: impl Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
         self.eligible_views_core(
-            &RequiredCaps::default(),
-            class,
-            None,
-            false,
-            excluded,
-            None,
-            false,
-            None,
-            matches,
+            required, class, None, false, excluded, None, false, None, matches,
         )
     }
 
@@ -2896,15 +2931,15 @@ fn ranked_escalation_target(
     router_sid: &str,
     path: EscalationPath,
 ) -> Option<CandidateId> {
-    let (class, current, current_q, excluded) = shared.with_session(router_sid, |s| {
+    let (class, current, current_q) = shared.with_session(router_sid, |s| {
         (
             s.task_class.unwrap_or(TaskClass::CodingGeneral),
             s.pin.as_ref().map(|p| p.candidate.clone()),
             s.pinned_quality,
-            s.excluded.clone(),
         )
     })?;
     let current = current?;
+    let excluded = shared.selection_exclusions(router_sid);
     let mut pool = shared.eligible_views(&RequiredCaps::default(), class);
     pool.retain(|v| v.id != current && !view_excluded(v, &excluded));
     // Same margin-then-fallback as `upgrade_target`: prefer a real (+0.05
@@ -5516,6 +5551,10 @@ async fn pin_session(
         .unwrap_or_default();
     required.include(RequiredCaps::from_prompt(prompt));
     let excluded: Vec<CandidateId> = exclude.into_iter().cloned().collect();
+    let ineligible_pick = shared
+        .with_session(router_sid, |s| s.candidate_override.clone())
+        .flatten()
+        .filter(|pick| shared.interactive_blocks(router_sid, pick));
     let RoutePlan {
         mut ranked,
         strategy_kind,
@@ -5540,6 +5579,16 @@ async fn pin_session(
         });
     })?;
 
+    if let Some(pick) = ineligible_pick {
+        notify_user(
+            shared,
+            router_sid,
+            format!(
+                "kory · {pick}: interactive_only excludes this provider from automated turns; \
+                 routing to an eligible model"
+            ),
+        );
+    }
     note_pinned_versions(shared, router_sid, &mut ranked);
     pin_ranked(
         shared,
@@ -5709,6 +5758,12 @@ fn plan_route(
         .clone()
         .filter(|_| matches!(override_source, Some(OverrideSource::UserPick)))
         .or(resumed_pick);
+    let coordinator = fresh_parent
+        || shared
+            .with_session(router_sid, |s| s.coordinator)
+            .unwrap_or(false);
+    let automated = coordinator || shared.automated(router_sid);
+    let blocked = |id: &CandidateId| automated && shared.interactive_only(id);
     let (override_, override_source) = if fresh_parent {
         (
             human_pick.clone(),
@@ -5721,6 +5776,44 @@ fn plan_route(
         .with_session(router_sid, |s| s.config_pin)
         .unwrap_or(false);
     let config_pinned = override_.clone().filter(|_| config_pin);
+    // Naming an `interactive_only` model for a coordinator or worker is
+    // refused. One the session already ran on, or that only this turn's
+    // origin rules out, gives way to an eligible candidate instead.
+    let new_pick_for_role = shared
+        .with_session(router_sid, |s| {
+            (s.coordinator || s.external_worker) && s.pin.is_none() && !s.pin_user_pick
+        })
+        .unwrap_or(false);
+    if (fresh_parent || new_pick_for_role)
+        && matches!(override_source, Some(OverrideSource::UserPick))
+        && let Some(candidate) = override_.as_ref().filter(|id| blocked(id))
+    {
+        return Err(interactive_route_error(
+            candidate,
+            "coordinator or worker routing",
+        ));
+    }
+    // Replacing a pin the policy rules out must not leave the pool of the
+    // skill that elevated it.
+    let replaced_skill_route = shared
+        .with_session(router_sid, |s| {
+            s.pin
+                .as_ref()
+                .map(|p| p.candidate.clone())
+                .or_else(|| s.candidate_override.clone())
+                .zip(s.elevation_skill.clone())
+        })
+        .flatten()
+        .filter(|(current, _)| blocked(current))
+        .and_then(|(_, pattern)| {
+            shared
+                .cfg
+                .skill_routing
+                .iter()
+                .find(|route| route.pattern == pattern)
+        });
+    let human_pick = human_pick.filter(|id| !blocked(id));
+    let override_ = override_.filter(|id| !blocked(id));
     // A failover must not keep re-selecting the failed candidate even when
     // it was explicitly pinned via router.candidate.
     let override_ = override_.filter(|o| !exclude.contains(o));
@@ -5777,8 +5870,11 @@ fn plan_route(
     if let Some(pin) = &config_pinned
         && override_.is_none()
     {
-        let why = seat_unavailable(shared, pin)
-            .unwrap_or_else(|| "it failed on this account".to_string());
+        let why = if blocked(pin) {
+            "interactive_only excludes this provider from automated turns".to_string()
+        } else {
+            seat_unavailable(shared, pin).unwrap_or_else(|| "it failed on this account".to_string())
+        };
         return Err(AcpError::invalid_params().data(format!(
             "router.candidate `{pin}` cannot run ({why}) and no other account serves {}; \
              pick another model or set router.candidate to auto",
@@ -5790,28 +5886,9 @@ fn plan_route(
     // to normalize to its nearest provider-supported level.
     // A coordinator keeps a non-human override (a skill route) only when it
     // names a planning candidate.
-    let coordinator = shared
-        .with_session(router_sid, |s| s.coordinator)
-        .unwrap_or(false);
-    let coordinator = coordinator || fresh_parent;
-    let automated = coordinator
-        || shared
-            .with_session(router_sid, |s| s.external_worker)
-            .unwrap_or(false);
     let user_pick = matches!(override_source, Some(OverrideSource::UserPick));
-    if automated
-        && user_pick
-        && let Some(candidate) = override_.as_ref().filter(|id| shared.interactive_only(id))
-    {
-        return Err(interactive_route_error(
-            candidate,
-            "coordinator or worker routing",
-        ));
-    }
-    let override_ = override_.filter(|cand| {
-        (!automated || !shared.interactive_only(cand))
-            && (!coordinator || user_pick || shared.in_planning_pool(cand))
-    });
+    let override_ =
+        override_.filter(|cand| !coordinator || user_pick || shared.in_planning_pool(cand));
     let auto_effort = override_.is_none().then_some(effort_request).flatten();
     // Dropping the override (failover exclude, cordon redirect) drops its
     // provenance with it.
@@ -5820,9 +5897,11 @@ fn plan_route(
     // Failover therefore never lands on an implementation-only model; an
     // empty pool fails the turn below rather than widening.
     let picked = override_.clone().filter(|_| user_pick);
-    let coordinator_admits = |id: &CandidateId| {
-        (!automated || !shared.interactive_only(id))
+    let admits = |id: &CandidateId| {
+        !blocked(id)
             && (!coordinator || shared.in_planning_pool(id) || picked.as_ref() == Some(id))
+            && replaced_skill_route
+                .is_none_or(|route| route.candidates.iter().any(|p| candidate_matches(p, id)))
     };
     let planner_difficulty = shared
         .with_session(router_sid, |s| s.planner_difficulty)
@@ -5877,7 +5956,7 @@ fn plan_route(
         true,
         Some(&mut eligibility),
         |view| {
-            coordinator_admits(&view.id)
+            admits(&view.id)
                 && auto_effort.is_none_or(|effort| {
                     let scores = shared.scores_for(router_sid, &view.id);
                     // `effort_mapping` only renames a level; `effort_levels` says which exist.
@@ -5910,11 +5989,17 @@ fn plan_route(
         // A capability or effort nothing offers is refused, never awaited.
         if auto_effort.is_none() {
             let reason = crate::pause::unroutable_reason(shared, |id| {
-                coordinator_admits(id) && !is_excluded(id, &excluded_patterns)
+                admits(id) && !is_excluded(id, &excluded_patterns)
             });
             shared.pause.set_unroutable(router_sid, reason);
         }
-        return Err(if coordinator {
+        return Err(if let Some(route) = replaced_skill_route {
+            AcpError::internal_error().data(format!(
+                "skill `{}` has no eligible model among {}",
+                route.pattern,
+                route.candidates.join(", ")
+            ))
+        } else if coordinator {
             AcpError::internal_error().data(format!(
                 "coordinator session: no planning candidate is routeable; refusing to fall back \
                  to an implementation model — {}",
@@ -5995,6 +6080,20 @@ fn plan_route(
             .with_session(router_sid, |s| s.named_skill_preference.clone())
             .flatten()
     {
+        return Ok(RoutePlan {
+            ranked: preference.rank(&shared.runtime_config(), &pool),
+            strategy_kind: strategy,
+            picked,
+            cordon_redirect,
+            cordons,
+        });
+    }
+    if let Some(route) = replaced_skill_route.filter(|_| override_.is_none()) {
+        let preference = NamedSkillPreference {
+            route: route.clone(),
+            prefer: Vec::new(),
+            exclude: Vec::new(),
+        };
         return Ok(RoutePlan {
             ranked: preference.rank(&shared.runtime_config(), &pool),
             strategy_kind: strategy,
@@ -7547,16 +7646,15 @@ async fn stop_managed_background(
 /// wakes, whose human prompts queue behind those wakes, kept spending a
 /// cordoned seat for nine hours.
 fn queue_usage_cordon_escape(shared: &Arc<Shared>, router_sid: &str) {
-    let (class, excluded, current, has_pending) = shared
+    let (class, current, has_pending) = shared
         .with_session(router_sid, |s| {
             (
                 s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.excluded.clone(),
                 s.pin.as_ref().map(|p| p.candidate.clone()),
                 s.pending_switch.is_some() || s.escalation_requested.is_some(),
             )
         })
-        .unwrap_or((TaskClass::CodingGeneral, Vec::new(), None, true));
+        .unwrap_or((TaskClass::CodingGeneral, None, true));
     let Some(cur) = current.filter(|_| !has_pending) else {
         return;
     };
@@ -7570,6 +7668,7 @@ fn queue_usage_cordon_escape(shared: &Arc<Shared>, router_sid: &str) {
     // Escaping a dead seat is not a quality upgrade: the same model on the
     // next account seat comes first, then the non-peer rule. Skill-elevated
     // pins stay inside that skill's `candidates`.
+    let excluded = shared.selection_exclusions(router_sid);
     let Some(target) = cordon_escape_target(shared, router_sid, &cur, class, &excluded) else {
         return;
     };
@@ -7630,6 +7729,9 @@ fn queue_usage_cordon_recovery(shared: &Arc<Shared>, router_sid: &str) {
     };
     if current.as_ref() == Some(&target) || human_pick {
         shared.with_session(router_sid, |s| s.usage_recovery_target = None);
+        return;
+    }
+    if shared.interactive_blocks(router_sid, &target) {
         return;
     }
     // Revivable, not serving: the displaced adapter is usually idle-stopped by
@@ -7760,7 +7862,148 @@ async fn run_primary_turn_with_kickoff(
         let _ = persist_runtime_context(&shared, &router_sid);
     }
     publish_session_activity(&shared, &router_sid, false);
+    shared.with_session(&router_sid, |s| s.automated_turn = false);
     result
+}
+
+/// Move the session off a pin that `interactive_only` keeps from serving this
+/// turn, before anything is dispatched. The replacement comes from the
+/// session's own router and reads the saved conversation; the old provider is
+/// not asked for a summary. `false` when the client cancelled.
+async fn replace_ineligible_pin(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    prompt: &[ContentBlock],
+    current: &CandidateId,
+    cancellation: Option<&RequestCancellation>,
+) -> Result<bool, AcpError> {
+    let profile = session_profile(shared, router_sid)
+        .ok_or_else(|| AcpError::invalid_params().data("unknown session"))?;
+    let required = turn_caps(shared, router_sid, RequiredCaps::from_prompt(prompt));
+    let max_attempts = shared.cfg.failover.max_attempts.max(1) as usize;
+    let mut rejected = vec![current.clone()];
+    let mut last_error = None;
+    let mut guard = None;
+    let outcome = loop {
+        if turn_stopped(shared, router_sid, cancellation) {
+            break Ok(false);
+        }
+        let target = plan_route(
+            shared, router_sid, &profile, required, &rejected, None, false,
+        )
+        .and_then(|plan| {
+            plan.ranked
+                .into_iter()
+                .map(|ranked| ranked.candidate)
+                .find(|candidate| !rejected.contains(candidate))
+                .ok_or_else(|| AcpError::internal_error().data("no routeable candidates available"))
+        });
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => {
+                match hold_unroutable(shared, router_sid, cancellation, &mut guard).await {
+                    Some(true) => {
+                        rejected.truncate(1);
+                        continue;
+                    }
+                    Some(false) => break Ok(false),
+                    None => break Err(last_error.unwrap_or(error)),
+                }
+            }
+        };
+        let reason = format!("interactive_only excludes {current} from automated turns");
+        match switch_pin(
+            shared,
+            router_sid,
+            &target,
+            &reason,
+            HandoffStyle::Full,
+            false,
+        )
+        .await
+        {
+            Ok(lines) => {
+                queue_notice(shared, router_sid, lines);
+                break Ok(!turn_stopped(shared, router_sid, cancellation));
+            }
+            Err(error) => {
+                if crate::pause::confirm_offline_after(shared, &error).await {
+                    if !hold_offline(shared, router_sid, cancellation).await {
+                        break Ok(false);
+                    }
+                    continue;
+                }
+                notify_user(
+                    shared,
+                    router_sid,
+                    format!("kory · switch to {target} failed — {error}"),
+                );
+                rejected.push(target);
+                if rejected.len() > max_attempts {
+                    break Err(error);
+                }
+                last_error = Some(error);
+            }
+        }
+    };
+    end_hold(shared, router_sid, &mut guard);
+    outcome.map_err(|error| {
+        let detail = error
+            .data
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or(&error.message)
+            .to_string();
+        AcpError::new(error.code.into(), error.message.clone()).data(format!(
+            "{current}: interactive_only excludes this provider from automated turns, and no \
+             eligible replacement could start — {detail}. The pending input was not sent; \
+             continue once another model is available"
+        ))
+    })
+}
+
+/// The session left a pick `interactive_only` rules out, so later routing and
+/// saved state must not read it as the person's choice of the replacement.
+fn forget_ineligible_pick(shared: &Arc<Shared>, router_sid: &str) {
+    let pick = shared
+        .with_session(router_sid, |s| s.candidate_override.clone())
+        .flatten();
+    if pick.is_some_and(|pick| shared.interactive_blocks(router_sid, &pick)) {
+        shared.with_session(router_sid, |s| {
+            s.candidate_override = None;
+            s.candidate_override_source = None;
+        });
+    }
+}
+
+/// The task profile later routing decisions of a classified session reuse.
+fn session_profile(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+) -> Option<crate::classifier::TaskProfile> {
+    let (preclass, class, complexity, cwd) = shared.with_session(router_sid, |s| {
+        (
+            s.preclass_profile.clone(),
+            s.task_class.unwrap_or(TaskClass::CodingGeneral),
+            s.task_complexity,
+            s.cwd.clone(),
+        )
+    })?;
+    Some(preclass.unwrap_or_else(|| crate::classifier::TaskProfile {
+        class,
+        complexity,
+        languages: cwd_language_fingerprint(&shared.rules, &cwd),
+        effort: None,
+    }))
+}
+
+/// What this session's prompts need so far, plus what the current one adds.
+fn turn_caps(shared: &Arc<Shared>, router_sid: &str, added: RequiredCaps) -> RequiredCaps {
+    let mut required = shared
+        .with_session(router_sid, |s| s.required_prompt_caps)
+        .unwrap_or_default();
+    required.include(added);
+    required
 }
 
 async fn run_primary_turn_inner(
@@ -7784,6 +8027,9 @@ async fn run_primary_turn_inner(
         crate::restoration::checkpoint(&shared, &router_sid)?;
     }
 
+    let mut automated_turn = !crate::planner_workflow::human_prompt(&req);
+    shared.with_session(&router_sid, |s| s.automated_turn = automated_turn);
+
     // Router-owned turns enter without dispatch_prompt. They still honor the
     // same live account and repository skill policy as ordinary client turns.
     if shared
@@ -7794,18 +8040,10 @@ async fn run_primary_turn_inner(
         revive_dead_targets(&shared).await;
         req = crate::tickets::enrich_prompt(&shared, &router_sid, req).await;
         if let Some(route) = detect_prompt_skill_route(&shared, &router_sid, &req) {
-            apply_skill_route(&shared, &router_sid, route);
+            apply_skill_route(&shared, &router_sid, route, added_caps)?;
         }
     }
 
-    if !crate::planner_workflow::human_prompt(&req)
-        && let Some(candidate) = shared.interactive_pin(&router_sid)
-        && !shared
-            .with_session(&router_sid, |s| s.coordinator)
-            .unwrap_or(false)
-    {
-        return Err(interactive_route_error(&candidate, "automated turns"));
-    }
     queue_coordinator_return(&shared, &router_sid);
     queue_usage_cordon_escape(&shared, &router_sid);
     queue_usage_cordon_recovery(&shared, &router_sid);
@@ -7819,7 +8057,10 @@ async fn run_primary_turn_inner(
     if let Some(sw) = shared
         .with_session(&router_sid, |s| s.pending_switch.take())
         .flatten()
-        .filter(|sw| !refuse_coordinator_switch(&shared, &router_sid, sw))
+        .filter(|sw| {
+            !refuse_interactive_switch(&shared, &router_sid, sw)
+                && !refuse_coordinator_switch(&shared, &router_sid, sw)
+        })
     {
         let from = shared
             .with_session(&router_sid, |s| s.pin.as_ref().map(|p| p.candidate.clone()))
@@ -7922,17 +8163,32 @@ async fn run_primary_turn_inner(
             return Err(AcpError::internal_error()
                 .data("session has no live downstream (its process may have died)"));
         };
-        let automated = shared
-            .with_session(&router_sid, |s| s.coordinator || s.external_worker)
-            .unwrap_or(false);
-        if shared.interactive_only(&candidate)
-            && (automated || !crate::planner_workflow::human_prompt(&req))
-        {
-            let error = interactive_route_error(&candidate, "automated turns");
-            notify_user(&shared, &router_sid, format!("kory · {error}"));
-            flush_pending_disclosure(&shared, &router_sid);
-            return Err(error);
+        // A concurrent prompt may have changed the flag; this turn's origin
+        // decides what may serve it.
+        shared.with_session(&router_sid, |s| s.automated_turn = automated_turn);
+        if shared.interactive_blocks(&router_sid, &candidate) {
+            match replace_ineligible_pin(
+                &shared,
+                &router_sid,
+                &req.prompt,
+                &candidate,
+                cancellation.as_ref(),
+            )
+            .await
+            {
+                Ok(true) => {
+                    attempt -= 1;
+                    continue;
+                }
+                Ok(false) => return Ok(PromptResponse::new(StopReason::Cancelled)),
+                Err(error) => {
+                    notify_user(&shared, &router_sid, format!("kory · {error}"));
+                    flush_pending_disclosure(&shared, &router_sid);
+                    return Err(error);
+                }
+            }
         }
+        forget_ineligible_pick(&shared, &router_sid);
         let conn = shared
             .route_for(&process_key, &down_sid)
             .and_then(|_| shared.target_conn(&process_key));
@@ -8487,6 +8743,7 @@ async fn run_primary_turn_inner(
                     // earlier, already-recovered turns must not exhaust it.
                     Ok(Some(BackgroundWait::Completed(completion, _))) => {
                         background_completion = Some(vec![ContentBlock::from(completion)]);
+                        automated_turn = true;
                         continuing = false;
                         attempt = 0;
                         continue;
@@ -9302,9 +9559,7 @@ fn carry_human_pick(
     exclude: &[CandidateId],
     exact: bool,
 ) -> Option<CandidateId> {
-    let mut excluded = shared
-        .with_session(router_sid, |s| s.excluded.clone())
-        .unwrap_or_default();
+    let mut excluded = shared.selection_exclusions(router_sid);
     excluded.extend(exclude.iter().map(ToString::to_string));
     excluded.push(pick.to_string());
     let agents = shared.agent_configs();
@@ -9389,14 +9644,11 @@ fn seat_unavailable(shared: &Arc<Shared>, candidate: &CandidateId) -> Option<Str
 fn adopt_capacity_substitute(shared: &Arc<Shared>, router_sid: &str, failed: &CandidateId) {
     // A `router.candidate` pin names its model exactly; it never moves to a
     // nearby one.
-    let Some((class, excluded, coordinator)) = shared
+    let Some((class, coordinator)) = shared
         .with_session(router_sid, |s| {
             (human_pick(s, failed) && !s.config_pin).then(|| {
-                let mut excluded = s.excluded.clone();
-                excluded.push(failed.to_string());
                 (
                     s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                    excluded,
                     s.coordinator,
                 )
             })
@@ -9405,6 +9657,8 @@ fn adopt_capacity_substitute(shared: &Arc<Shared>, router_sid: &str, failed: &Ca
     else {
         return;
     };
+    let mut excluded = shared.selection_exclusions(router_sid);
+    excluded.push(failed.to_string());
     let target = shared.scores_for(router_sid, failed).quality(class);
     let substitute = shared
         .eligible_views_filtered(
@@ -9413,10 +9667,7 @@ fn adopt_capacity_substitute(shared: &Arc<Shared>, router_sid: &str, failed: &Ca
             None,
             false,
             &excluded,
-            |view| {
-                !coordinator
-                    || (!shared.interactive_only(&view.id) && shared.in_planning_pool(&view.id))
-            },
+            |view| !coordinator || shared.in_planning_pool(&view.id),
         )
         .into_iter()
         .min_by(|a, b| {
@@ -9468,21 +9719,15 @@ fn view_excluded(view: &CandidateView, patterns: &[String]) -> bool {
 pub(crate) fn first_eligible_candidate(
     shared: &Arc<Shared>,
     patterns: &[String],
+    required: &RequiredCaps,
     class: TaskClass,
     excluded: &[String],
     interactive: bool,
 ) -> Option<CandidateId> {
-    let views = shared.eligible_views_filtered(
-        &RequiredCaps::default(),
-        class,
-        None,
-        false,
-        excluded,
-        |view| {
-            (interactive || !shared.interactive_only(&view.id))
-                && patterns.iter().any(|pattern| view_matches(pattern, view))
-        },
-    );
+    let views = shared.eligible_views_filtered(required, class, None, false, excluded, |view| {
+        (interactive || !shared.interactive_only(&view.id))
+            && patterns.iter().any(|pattern| view_matches(pattern, view))
+    });
     views
         .iter()
         .filter_map(|v| {
@@ -9521,10 +9766,11 @@ pub(crate) fn first_eligible_candidate(
 fn first_matching_pattern_candidate(
     shared: &Arc<Shared>,
     patterns: &[String],
+    required: &RequiredCaps,
     class: TaskClass,
     excluded: &[String],
 ) -> Option<CandidateId> {
-    let views = shared.eligible_views_for_spread(class, excluded, |view| {
+    let views = shared.eligible_views_for_spread(required, class, excluded, |view| {
         patterns.iter().any(|pattern| view_matches(pattern, view))
     });
     first_matching_pattern_from_views(patterns, &views, process_spread_salt())
@@ -9580,15 +9826,16 @@ fn first_matching_pattern_from_views<'a>(
 fn select_route_target(
     shared: &Arc<Shared>,
     route: &SkillRoute,
+    required: &RequiredCaps,
     class: TaskClass,
     excluded: &[String],
 ) -> Option<CandidateId> {
     match route.selection {
         RouteSelection::BestQuality => {
-            first_eligible_candidate(shared, &route.candidates, class, excluded, true)
+            first_eligible_candidate(shared, &route.candidates, required, class, excluded, true)
         }
         RouteSelection::FirstMatch => {
-            first_matching_pattern_candidate(shared, &route.candidates, class, excluded)
+            first_matching_pattern_candidate(shared, &route.candidates, required, class, excluded)
         }
     }
 }
@@ -9627,22 +9874,15 @@ fn cordon_escape_target(
     let mut excluded = excluded.to_vec();
     excluded.push(current.to_string());
     if let Some(route) = route {
-        return select_route_target(shared, route, class, &excluded);
+        let required = turn_caps(shared, router_sid, RequiredCaps::default());
+        return select_route_target(shared, route, &required, class, &excluded);
     }
-    let (preclass, complexity, cwd) = shared.with_session(router_sid, |s| {
-        (s.preclass_profile.clone(), s.task_complexity, s.cwd.clone())
-    })?;
-    let profile = preclass.unwrap_or_else(|| crate::classifier::TaskProfile {
-        class,
-        complexity,
-        languages: cwd_language_fingerprint(&shared.rules, &cwd),
-        effort: None,
-    });
+    let profile = session_profile(shared, router_sid)?;
     match plan_route(
         shared,
         router_sid,
         &profile,
-        RequiredCaps::default(),
+        turn_caps(shared, router_sid, RequiredCaps::default()),
         std::slice::from_ref(current),
         None,
         false,
@@ -10167,17 +10407,16 @@ fn upgrade_target(shared: &Arc<Shared>, router_sid: &str) -> Option<CandidateId>
 }
 
 fn ranked_upgrade_target(shared: &Arc<Shared>, router_sid: &str) -> Option<CandidateId> {
-    let (class, current, current_q, excluded, elevation_skill) =
-        shared.with_session(router_sid, |s| {
-            (
-                s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.pin.as_ref().map(|p| p.candidate.clone()),
-                s.pinned_quality,
-                s.excluded.clone(),
-                s.elevation_skill.clone(),
-            )
-        })?;
+    let (class, current, current_q, elevation_skill) = shared.with_session(router_sid, |s| {
+        (
+            s.task_class.unwrap_or(TaskClass::CodingGeneral),
+            s.pin.as_ref().map(|p| p.candidate.clone()),
+            s.pinned_quality,
+            s.elevation_skill.clone(),
+        )
+    })?;
     let current = current?;
+    let excluded = shared.selection_exclusions(router_sid);
     let mut pool = shared.eligible_views(&RequiredCaps::default(), class);
     pool.retain(|v| v.id != current && !view_excluded(v, &excluded));
     // A skill pin's switch-target contract is `candidates`, not the global
@@ -10225,13 +10464,12 @@ fn demotion_target(shared: &Arc<Shared>, router_sid: &str) -> Option<CandidateId
 }
 
 fn ranked_demotion_target(shared: &Arc<Shared>, router_sid: &str) -> Option<CandidateId> {
-    let (class, complexity, current, excluded, struggle, strategy, elevation_skill) = shared
-        .with_session(router_sid, |s| {
+    let (class, complexity, current, struggle, strategy, elevation_skill) =
+        shared.with_session(router_sid, |s| {
             (
                 s.task_class.unwrap_or(TaskClass::CodingGeneral),
                 s.task_complexity,
                 s.pin.as_ref().map(|p| p.candidate.clone()),
-                s.excluded.clone(),
                 s.struggle,
                 s.strategy,
                 s.elevation_skill.clone(),
@@ -10239,6 +10477,7 @@ fn ranked_demotion_target(shared: &Arc<Shared>, router_sid: &str) -> Option<Cand
         })?;
     let current = current?;
     let current_cost = shared.candidate_runtime(&current).map(|c| c.cost_rank)?;
+    let excluded = shared.selection_exclusions(router_sid);
     let mut pool = shared.eligible_views(&RequiredCaps::default(), class);
     pool.retain(|v| v.id != current && !view_excluded(v, &excluded) && v.cost_rank < current_cost);
     if let Some(pattern) = elevation_skill.as_deref()
@@ -10662,14 +10901,13 @@ fn static_unrouteable_message(
 /// Queue the switch that returns a coordinator's automatic off-pool pin to
 /// `planning_candidates`. A human pick stays where it is.
 fn queue_coordinator_return(shared: &Arc<Shared>, router_sid: &str) {
-    let Some((pin, user_pick, class, mut excluded)) = shared
+    let Some((pin, user_pick, class)) = shared
         .with_session(router_sid, |s| {
             s.coordinator.then(|| {
                 (
                     s.pin.as_ref().map(|p| p.candidate.clone()),
                     s.pin_user_pick,
                     s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                    s.excluded.clone(),
                 )
             })
         })
@@ -10677,13 +10915,7 @@ fn queue_coordinator_return(shared: &Arc<Shared>, router_sid: &str) {
     else {
         return;
     };
-    excluded.extend(
-        shared
-            .agent_configs()
-            .into_iter()
-            .filter(|agent| agent.interactive_only)
-            .map(|agent| format!("{}/{}", agent.name, "*")),
-    );
+    let excluded = shared.selection_exclusions(router_sid);
     if let Some(pin) = pin
         && (shared.interactive_only(&pin) || (!user_pick && !shared.in_planning_pool(&pin)))
         && shared
@@ -10732,6 +10964,28 @@ fn enter_planner_parent(shared: &Arc<Shared>, router_sid: &str, coordinator: &mu
     );
 }
 
+/// A queued switch to an `interactive_only` model does not steer an automated
+/// turn. A pick that names one for a coordinator or worker is left to fail in
+/// `handoff_pin`: that request can never be honored.
+fn refuse_interactive_switch(shared: &Arc<Shared>, router_sid: &str, sw: &SwitchRequest) -> bool {
+    let automated_role = shared
+        .with_session(router_sid, |s| s.coordinator || s.external_worker)
+        .unwrap_or(false);
+    if (sw.user_pick && automated_role) || !shared.interactive_blocks(router_sid, &sw.target) {
+        return false;
+    }
+    notify_user(
+        shared,
+        router_sid,
+        format!(
+            "kory · refused switch to {} ({}) — interactive_only excludes this provider from \
+             automated turns",
+            sw.target, sw.reason
+        ),
+    );
+    true
+}
+
 /// A coordinator only leaves `planning_candidates` on a human pick. Anything
 /// else (planner upgrade, skill route, escalation, demotion) is
 /// refused and disclosed; the session stays on its current model.
@@ -10749,6 +11003,15 @@ fn refuse_coordinator_switch(shared: &Arc<Shared>, router_sid: &str, sw: &Switch
         ),
     );
     true
+}
+
+/// Names the policy when it narrowed this session's candidates.
+fn automation_note(shared: &Shared, router_sid: &str) -> &'static str {
+    if shared.automated(router_sid) && !shared.interactive_only_patterns().is_empty() {
+        "; interactive_only excludes its providers from automated turns"
+    } else {
+        ""
+    }
 }
 
 fn interactive_route_error(candidate: &CandidateId, use_case: &str) -> AcpError {
@@ -10823,14 +11086,8 @@ async fn handoff_pin(
     user_pick: bool,
     allow_same_target: bool,
 ) -> Result<Vec<String>, AcpError> {
-    let automated = shared
-        .with_session(router_sid, |s| s.coordinator || s.external_worker)
-        .unwrap_or(false);
-    if automated && shared.interactive_only(target) {
-        return Err(interactive_route_error(
-            target,
-            "coordinator or worker routing",
-        ));
+    if shared.interactive_blocks(router_sid, target) {
+        return Err(interactive_route_error(target, "automated turns"));
     }
     // Read the pin directly (not `pinned_route`, which requires a *live*
     // downstream): an outage may have killed the old process, and we still
@@ -10893,7 +11150,7 @@ async fn handoff_pin(
         .flatten()
         .unwrap_or(TaskClass::CodingGeneral);
     // Usage/reserve cordons also exclude summary requests: use saved history.
-    let live_conn = (!automated || !shared.interactive_only(&old_candidate))
+    let live_conn = (!shared.interactive_blocks(router_sid, &old_candidate))
         .then(|| shared.candidate_view_serving(&old_candidate, class))
         .flatten()
         .and_then(|_| shared.route_for(&old_process_key, &old_down_sid))
@@ -11206,6 +11463,7 @@ fn emit_context_reset_update(shared: &Arc<Shared>, router_sid: &str) {
 async fn handle_compact_command(
     shared: Arc<Shared>,
     router_sid: String,
+    human: bool,
     responder: Responder<PromptResponse>,
 ) -> Result<(), AcpError> {
     if crate::planner_preempt::router_turn_in_flight(&shared, &router_sid) {
@@ -11250,6 +11508,18 @@ async fn handle_compact_command(
         );
         return responder.respond(PromptResponse::new(StopReason::EndTurn));
     };
+
+    if !human && shared.interactive_only(&target) {
+        crate::accounts::emit(
+            &shared,
+            &router_sid,
+            &format!(
+                "Could not compact: {target}: interactive_only excludes this provider from \
+                 automated turns"
+            ),
+        );
+        return responder.respond(PromptResponse::new(StopReason::EndTurn));
+    }
 
     match handoff_pin(
         &shared,
@@ -11308,6 +11578,9 @@ async fn handle_meta_prompt(
 ) -> Result<(), AcpError> {
     // Cheapest routeable candidate (title generation is trivial).
     let mut pool = shared.eligible_views(&RequiredCaps::default(), TaskClass::Writing);
+    if !crate::planner_workflow::human_prompt(&req) {
+        pool.retain(|view| !shared.interactive_only(&view.id));
+    }
     pool.sort_by(|a, b| {
         a.cost_rank
             .cmp(&b.cost_rank)
@@ -12460,8 +12733,10 @@ fn on_prompt(
         shared.account_menus.lock().unwrap().remove(&router_sid);
         shared.mcp_menus.lock().unwrap().remove(&router_sid);
         crate::model_menu::cancel(&shared, &router_sid);
-        return cx
-            .spawn(async move { handle_compact_command(shared, router_sid, responder).await });
+        let human = crate::planner_workflow::human_prompt(&req);
+        return cx.spawn(async move {
+            handle_compact_command(shared, router_sid, human, responder).await
+        });
     }
     if shared
         .with_session(&router_sid, |s| s.parent_handoff.cutting_over)
@@ -12694,8 +12969,10 @@ fn continue_prompt(
         shared.account_menus.lock().unwrap().remove(&router_sid);
         shared.mcp_menus.lock().unwrap().remove(&router_sid);
         crate::model_menu::cancel(&shared, &router_sid);
-        return cx
-            .spawn(async move { handle_compact_command(shared, router_sid, responder).await });
+        let human = crate::planner_workflow::human_prompt(&req);
+        return cx.spawn(async move {
+            handle_compact_command(shared, router_sid, human, responder).await
+        });
     }
 
     // goose auto-generates a session title by sending a "Generate a short
@@ -12962,11 +13239,16 @@ async fn enrich_and_dispatch_prompt(
 fn queue_planner_phase_switch(shared: &Arc<Shared>, router_sid: &str) {
     // A phase changes the workflow, not model authority: a human-picked pin
     // holds until the human picks again or availability forces a failover.
-    if let Some(Some(pin)) = shared.with_session(router_sid, |s| {
-        s.pin_user_pick
-            .then(|| s.pin.as_ref().map(|p| p.candidate.to_string()))
-            .flatten()
-    }) {
+    if let Some(pin) = shared
+        .with_session(router_sid, |s| {
+            s.pin
+                .as_ref()
+                .filter(|_| s.pin_user_pick)
+                .map(|p| p.candidate.clone())
+        })
+        .flatten()
+        .filter(|pin| !shared.interactive_blocks(router_sid, pin))
+    {
         notify_user(
             shared,
             router_sid,
@@ -12974,14 +13256,11 @@ fn queue_planner_phase_switch(shared: &Arc<Shared>, router_sid: &str) {
         );
         return;
     }
-    let (class, excluded) = shared
-        .with_session(router_sid, |s| {
-            (
-                s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.excluded.clone(),
-            )
-        })
-        .unwrap_or((TaskClass::CodingGeneral, Vec::new()));
+    let class = shared
+        .with_session(router_sid, |s| s.task_class)
+        .flatten()
+        .unwrap_or(TaskClass::CodingGeneral);
+    let excluded = shared.selection_exclusions(router_sid);
     if let Some(target) = select_planner_target(
         shared,
         shared
@@ -13062,6 +13341,8 @@ fn prepare_parent_prompt_inner(
     if shared.with_session(&router_sid, |_| ()).is_none() {
         return Err(AcpError::invalid_params().data("unknown session id"));
     }
+    let automated_turn = !crate::planner_workflow::human_prompt(&req);
+    shared.with_session(&router_sid, |s| s.automated_turn = automated_turn);
     let prompt_text = prompt_display_text(&req.prompt);
     shared
         .state
@@ -13164,17 +13445,17 @@ fn prepare_parent_prompt_inner(
                     );
                     // Mid-session, still in planning: switch if the current
                     // pin is outside the requested pool.
-                    let (pinned, phase, class, excluded, current) = shared
+                    let excluded = shared.selection_exclusions(&router_sid);
+                    let (pinned, phase, class, current) = shared
                         .with_session(&router_sid, |s| {
                             (
                                 s.pin.is_some() || s.pinning,
                                 s.planner_phase,
                                 s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                                s.excluded.clone(),
                                 s.pin.as_ref().map(|p| p.candidate.clone()),
                             )
                         })
-                        .unwrap_or((false, None, TaskClass::CodingGeneral, Vec::new(), None));
+                        .unwrap_or((false, None, TaskClass::CodingGeneral, None));
                     if pinned
                         && phase != Some(crate::config::PlannerPhase::Implementation)
                         && let Some(target) = select_planner_target(
@@ -13273,8 +13554,13 @@ fn prepare_parent_prompt_inner(
             };
             let named_skill = match directives.skill.as_deref() {
                 Some(pattern) if skill_preference.is_none() => Some(
-                    resolve_named_skill_route(&shared, &router_sid, pattern)
-                        .map_err(route_error)?,
+                    resolve_named_skill_route(
+                        &shared,
+                        &router_sid,
+                        pattern,
+                        RequiredCaps::from_prompt(&req.prompt),
+                    )
+                    .map_err(route_error)?,
                 ),
                 _ => None,
             };
@@ -13745,7 +14031,10 @@ async fn dispatch_prompt(
     }
 
     if let Some(route) = detected_skill {
-        apply_skill_route(&shared, &router_sid, route);
+        let added = RequiredCaps::from_prompt(&req.prompt);
+        if let Err(error) = apply_skill_route(&shared, &router_sid, route, added) {
+            return responder.respond_with_error(error);
+        }
     }
 
     // The proactive switch off a usage-cordoned pin runs in
@@ -13953,19 +14242,21 @@ fn resolve_named_skill_route(
     shared: &Arc<Shared>,
     router_sid: &str,
     pattern: &str,
+    added: RequiredCaps,
 ) -> Result<NamedSkillPin, String> {
     let route = lookup_skill_route(&shared.cfg.skill_routing, pattern)?;
     let configured = route.pattern.clone();
-    let (class, excluded) = shared
-        .with_session(router_sid, |s| {
-            (
-                s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.excluded.clone(),
-            )
-        })
-        .unwrap_or((TaskClass::CodingGeneral, Vec::new()));
-    let Some(target) = select_route_target(shared, route, class, &excluded) else {
-        return Err(format!("skill route `{configured}` has no available model"));
+    let class = shared
+        .with_session(router_sid, |s| s.task_class)
+        .flatten()
+        .unwrap_or(TaskClass::CodingGeneral);
+    let excluded = shared.selection_exclusions(router_sid);
+    let required = turn_caps(shared, router_sid, added);
+    let Some(target) = select_route_target(shared, route, &required, class, &excluded) else {
+        return Err(format!(
+            "skill route `{configured}` has no available model{}",
+            automation_note(shared, router_sid)
+        ));
     };
     let handoff = if route.terse_handoff {
         HandoffStyle::Terse
@@ -14040,17 +14331,26 @@ fn commit_named_skill_route(shared: &Arc<Shared>, router_sid: &str, pin: NamedSk
     );
 }
 
-fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute) {
+/// Steer this turn to `route`'s pool. Fails only when the current model may not
+/// serve the turn and the pool has no eligible replacement.
+fn apply_skill_route(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    route: &SkillRoute,
+    added: RequiredCaps,
+) -> Result<(), AcpError> {
     // A skill mentioned in this prompt cannot replace the human's pending switch.
     if shared
         .with_session(router_sid, |s| {
             s.pending_switch
                 .as_ref()
-                .is_some_and(|switch| switch.user_pick)
+                .filter(|switch| switch.user_pick)
+                .map(|switch| switch.target.clone())
         })
-        .unwrap_or(false)
+        .flatten()
+        .is_some_and(|target| !shared.interactive_blocks(router_sid, &target))
     {
-        return;
+        return Ok(());
     }
     // Skill routing: certain skills (e.g. ship-pr) demand a capable model class.
     // If the prompt invokes a skill, steer routing to its preferred candidates —
@@ -14066,15 +14366,21 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
     // target `candidates`. Collapsing the two (the pre-`also_acceptable`
     // behaviour) force-switches an already-better pin onto a lesser model for
     // no reason other than its absence from the target pool.
-    let (class, excluded, current) = shared
+    let excluded = shared.selection_exclusions(router_sid);
+    let required = turn_caps(shared, router_sid, added);
+    let (class, current, saved) = shared
         .with_session(router_sid, |s| {
             (
                 s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.excluded.clone(),
                 s.pin.as_ref().map(|p| p.candidate.clone()),
+                s.candidate_override.clone(),
             )
         })
-        .unwrap_or((TaskClass::CodingGeneral, Vec::new(), None));
+        .unwrap_or((TaskClass::CodingGeneral, None, None));
+    let ineligible = current
+        .clone()
+        .or(saved)
+        .filter(|id| shared.interactive_blocks(router_sid, id));
     let already_ok = current.as_ref().is_some_and(|c| {
         route
             .candidates
@@ -14086,7 +14392,7 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
             // pick it?" — an explicitly pinned legacy version satisfies
             // an approved skill pool and must not be switched away from.
             && shared
-                .candidate_view(c, &RequiredCaps::default(), class)
+                .candidate_view(c, &required, class)
                 .is_some()
     });
     if already_ok {
@@ -14110,7 +14416,7 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
             s.pending_switch = None;
         });
     } else {
-        match select_route_target(shared, route, class, &excluded) {
+        match select_route_target(shared, route, &required, class, &excluded) {
             Some(target) => {
                 let pattern = route.pattern.clone();
                 let handoff = if route.terse_handoff {
@@ -14150,11 +14456,15 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
                     // switches via the `current.is_some()` arm above; a
                     // plain unpinned `/ship-pr` with no UserPick still
                     // steers (this skip is UserPick-only).
-                    let keep_user_pick = shared
-                        .with_session(router_sid, |s| {
-                            matches!(s.candidate_override_source, Some(OverrideSource::UserPick))
-                        })
-                        .unwrap_or(false);
+                    let keep_user_pick = ineligible.is_none()
+                        && shared
+                            .with_session(router_sid, |s| {
+                                matches!(
+                                    s.candidate_override_source,
+                                    Some(OverrideSource::UserPick)
+                                )
+                            })
+                            .unwrap_or(false);
                     if keep_user_pick {
                         tracing::info!(
                             session = router_sid,
@@ -14179,6 +14489,15 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
                     }
                 }
             }
+            None if let Some(current) = ineligible => {
+                return Err(AcpError::internal_error().data(format!(
+                    "{current}: interactive_only excludes this provider from automated turns, \
+                     and skill `{}` has no eligible model among {}. The pending input was \
+                     not sent; continue once one is available",
+                    route.pattern,
+                    route.candidates.join(", ")
+                )));
+            }
             None => notify_user(
                 shared,
                 router_sid,
@@ -14190,6 +14509,7 @@ fn apply_skill_route(shared: &Arc<Shared>, router_sid: &str, route: &SkillRoute)
             ),
         }
     }
+    Ok(())
 }
 
 fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpError> {
@@ -15220,12 +15540,20 @@ agents:
         // (first-match) has nobody eligible. The call fails closed.
         let dir = tempfile::tempdir().unwrap();
         let shared = skill_route_shared(dir.path());
-        let err = resolve_named_skill_route(&shared, "missing-session", "review-gate").unwrap_err();
+        let err = resolve_named_skill_route(
+            &shared,
+            "missing-session",
+            "review-gate",
+            RequiredCaps::default(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("skill route `review-gate` has no available model"),
             "{err}"
         );
-        let unknown = resolve_named_skill_route(&shared, "missing-session", "nope").unwrap_err();
+        let unknown =
+            resolve_named_skill_route(&shared, "missing-session", "nope", RequiredCaps::default())
+                .unwrap_err();
         assert!(unknown.contains("unknown skill route `nope`"), "{unknown}");
     }
 

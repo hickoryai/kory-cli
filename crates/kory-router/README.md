@@ -1634,7 +1634,14 @@ that evidence alone. It is the one source of truth for model definitions.
 Gemini defaults to `interactive_only: true`. User-directed ACP sessions can use it and
 delegate to eligible providers. The router excludes it from delegate workers, pre-classification,
 and planner coordinators. The same rule applies when a host marks an ACP session as a worker
-using `_meta.router_acp.session_role: "worker"`. For deployments with credentials and terms
+using `_meta.router_acp.session_role: "worker"`, and to any turn whose `_meta.router_acp`
+says a person did not send it (`agent_origin: true`, or an `origin` other than `human` or
+`user`). Such a turn on a session pinned to Gemini moves the session, under the same router
+id, to an eligible model from its phase and skill pools before anything is sent. The new
+model reads the saved conversation; Gemini is not asked for a summary. The session stays on
+the new model until someone picks another. If no eligible model can start, the turn fails
+with the reason and can be retried. A `router.candidate` pin is exact, so it fails instead of
+moving. For deployments with credentials and terms
 that permit external orchestration, set `providers.gemini.interactive_only: false` in the
 router config. Existing `providers.antigravity` settings still load. If both
 provider keys appear, Gemini settings take precedence and the old key fills
