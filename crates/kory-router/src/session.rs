@@ -14489,24 +14489,26 @@ fn apply_skill_route(
                     }
                 }
             }
-            None if let Some(current) = ineligible => {
-                return Err(AcpError::internal_error().data(format!(
-                    "{current}: interactive_only excludes this provider from automated turns, \
+            None => {
+                if let Some(current) = ineligible {
+                    return Err(AcpError::internal_error().data(format!(
+                        "{current}: interactive_only excludes this provider from automated turns, \
                      and skill `{}` has no eligible model among {}. The pending input was \
                      not sent; continue once one is available",
-                    route.pattern,
-                    route.candidates.join(", ")
-                )));
-            }
-            None => notify_user(
-                shared,
-                router_sid,
-                format!(
-                    "kory · skill `{}` prefers {:?} but none are available; \
+                        route.pattern,
+                        route.candidates.join(", ")
+                    )));
+                }
+                notify_user(
+                    shared,
+                    router_sid,
+                    format!(
+                        "kory · skill `{}` prefers {:?} but none are available; \
                      keeping current routing",
-                    route.pattern, route.candidates
-                ),
-            ),
+                        route.pattern, route.candidates
+                    ),
+                );
+            }
         }
     }
     Ok(())
