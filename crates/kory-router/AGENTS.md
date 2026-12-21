@@ -215,9 +215,10 @@ SDK traps below, which were all discovered the hard way.
   replacement in the elevating skill's pool. A blocked pin is never an early
   error: queued switches apply first, then `replace_ineligible_pin` moves the
   session through `switch_pin` without asking the old provider for a summary.
-  The one exception is a pin set through the `router.candidate` session option
-  (`config_pin`): it is exact, so the turn fails with the `interactive_only`
-  reason and the session stays on that pin.
+  A pin set through the `router.candidate` session option (`config_pin`) moves
+  the same way (`dec_3866d2e3be86`); it stays exact for every other cause.
+  `config_pin` survives the move so prompts stay data, but the replacement is
+  not the person's pick and is not exact.
   **LESSON (HAI-16233):** the turn was refused on its current pin before the
   queued skill switch ran, and skill targets were chosen as if every turn were
   interactive, so an automated `/ship-pr` died on a Gemini session. Tests:

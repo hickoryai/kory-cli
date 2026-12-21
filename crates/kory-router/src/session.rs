@@ -5809,7 +5809,6 @@ fn plan_route(
     let config_pin = shared
         .with_session(router_sid, |s| s.config_pin)
         .unwrap_or(false);
-    let config_pinned = override_.clone().filter(|_| config_pin);
     // Naming an `interactive_only` model for a coordinator or worker is
     // refused. One the session already ran on, or that only this turn's
     // origin rules out, gives way to an eligible candidate instead.
@@ -5848,6 +5847,10 @@ fn plan_route(
         });
     let human_pick = human_pick.filter(|id| !blocked(id));
     let override_ = override_.filter(|id| !blocked(id));
+    // `config_pin` outlives a pick the policy replaced, because it also keeps
+    // prompts as data. Only the person's own pick is exact.
+    let exact_pick = config_pin && human_pick.is_some();
+    let config_pinned = override_.clone().filter(|_| exact_pick);
     // A failover must not keep re-selecting the failed candidate even when
     // it was explicitly pinned via router.candidate.
     let override_ = override_.filter(|o| !exclude.contains(o));
@@ -5904,11 +5907,8 @@ fn plan_route(
     if let Some(pin) = &config_pinned
         && override_.is_none()
     {
-        let why = if blocked(pin) {
-            "interactive_only excludes this provider from automated turns".to_string()
-        } else {
-            seat_unavailable(shared, pin).unwrap_or_else(|| "it failed on this account".to_string())
-        };
+        let why = seat_unavailable(shared, pin)
+            .unwrap_or_else(|| "it failed on this account".to_string());
         return Err(AcpError::invalid_params().data(format!(
             "router.candidate `{pin}` cannot run ({why}) and no other account serves {}; \
              pick another model or set router.candidate to auto",
@@ -6182,7 +6182,7 @@ fn plan_route(
     // it into "candidate not routeable" (which becomes Invalid params). Other
     // agents may still be healthy, so the earlier empty-pool auth check cannot
     // catch this mixed-provider case.
-    let allow_fallback = shared.cfg.routers.static_.allow_fallback && !config_pin;
+    let allow_fallback = shared.cfg.routers.static_.allow_fallback && !exact_pick;
     let configured_static = shared
         .cfg
         .routers

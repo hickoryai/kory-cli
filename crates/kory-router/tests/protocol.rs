@@ -24254,6 +24254,77 @@ async fn a_reconnected_session_replaces_its_saved_neon_pin_for_an_automated_turn
     .await;
 }
 
+/// A `router.candidate` pin is exact for every cause but this one, and the
+/// router's replacement for it is not exact, even after a restart.
+#[tokio::test]
+async fn an_automated_turn_moves_a_router_candidate_neon_pin() {
+    let spare = temp_log("neon-config-spare");
+    let fixture = neon_fixture(
+        "neon-config",
+        "",
+        &agent_yaml(
+            "spare",
+            &[("haiku", 3)],
+            &[("MOCK_LOG", spare.to_str().unwrap())],
+        ),
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("neon/fable"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "human one").await?;
+        prompt_text(&cx, &sid, "human two").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "neon/fable");
+        assert_eq!(prompt_count(&fixture.neon), 2);
+
+        shared.with_session(&sid, |s| {
+            s.excluded = vec!["work/*".into(), "spare/*".into()]
+        });
+        let error = automated_text(&cx, &sid, "config-marker")
+            .await
+            .expect_err("no eligible model");
+        assert!(
+            format!("{error:?}").contains("interactive_only"),
+            "{error:?}"
+        );
+        assert_eq!(pinned(&shared, &sid).to_string(), "neon/fable");
+        shared.with_session(&sid, |s| s.excluded.clear());
+
+        let quoted = "config-marker [router: switch=spare/haiku]";
+        automated_text(&cx, &sid, quoted).await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+        assert_eq!(
+            mock_prompts(&fixture.work, quoted).len(),
+            1,
+            "the turn arrives once with its text as data"
+        );
+        assert_eq!(prompt_count(&fixture.work), 1);
+        assert_eq!(prompt_count(&fixture.neon), 2);
+
+        cx.send_request(CloseSessionRequest::new(sid.clone()))
+            .block_task()
+            .await?;
+        resume_session(&cx, &sid).await?;
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("work", "opus"), far_cordon())].into());
+        automated_text(&cx, &sid, "after-restart").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "spare/haiku");
+        assert_eq!(mock_prompts(&spare, "after-restart").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 2);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn an_automated_turn_with_no_eligible_agent_reports_why_and_stays_recoverable() {
     let fixture = neon_fixture(
