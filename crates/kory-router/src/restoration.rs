@@ -1,5 +1,6 @@
 //! Router-owned conversation restoration. Provider session files are optional.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::{ContentBlock, Error as AcpError, Meta};
@@ -18,6 +19,9 @@ pub struct SessionConfig {
     strategy: StrategyKind,
     candidate: Option<String>,
     candidate_user_pick: bool,
+    /// Absent from rows saved before older picks were recorded (`version_follow`).
+    #[serde(default)]
+    older_picks: BTreeSet<String>,
     effort: Option<EffortLevel>,
     version: Option<String>,
     preferred_candidate: Option<String>,
@@ -62,6 +66,7 @@ impl SessionConfig {
                 s.pin_user_pick
                     || matches!(s.candidate_override_source, Some(OverrideSource::UserPick)),
             ),
+            older_picks: s.older_picks.clone(),
             effort: s.effort_request,
             version: s.version_request.clone(),
             preferred_candidate: s.preferred_candidate.as_ref().map(ToString::to_string),
@@ -94,6 +99,7 @@ impl SessionConfig {
         s.strategy = self.strategy;
         s.candidate_override = self.candidate.and_then(|c| CandidateId::parse(&c));
         s.pin_user_pick = self.candidate_user_pick;
+        s.older_picks = self.older_picks;
         s.candidate_override_source = self.candidate_user_pick.then_some(OverrideSource::UserPick);
         s.effort_request = self.effort;
         s.version_request = self.version;
@@ -313,19 +319,6 @@ pub fn restore_config(
         s.candidate_override_source = s.pin_user_pick.then_some(OverrideSource::UserPick);
     }
     Ok(())
-}
-
-/// Point restored candidate references at the seats that hold them now.
-/// Saved ids predate any later rename of their seat into an account.
-pub fn migrate_seats(shared: &Shared, s: &mut RouterSession) {
-    s.candidate_override = s
-        .candidate_override
-        .take()
-        .map(|id| shared.restored_seat(&id));
-    s.preferred_candidate = s
-        .preferred_candidate
-        .take()
-        .map(|id| shared.restored_seat(&id));
 }
 
 /// Continue starts new work on the source's settings. Keep what a human chose

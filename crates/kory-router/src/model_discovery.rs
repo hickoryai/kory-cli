@@ -18,7 +18,7 @@
 //! start routes them before its first probe. A catalog entry for the same id always wins and
 //! clears its cache entry. Provisional numbers never reach `data/providers/*.yaml`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -353,6 +353,65 @@ pub(crate) fn recompute_eligibility(cfg: &mut Config, catalog: &ScoreTable) {
     cfg.retire_superseded_versions_by(catalog);
 }
 
+/// Whether a listing names `model`, by its id or a dated form of it (`claude-haiku-4-5-20251001`).
+fn lists(offered: &[String], model: &ModelConfig) -> bool {
+    let id = model.api_model.as_deref().unwrap_or(&model.id);
+    offered.iter().any(|listed| {
+        let listed = listed.trim().to_ascii_lowercase();
+        listed
+            .strip_prefix(&id.to_ascii_lowercase())
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.strip_prefix('-').is_some_and(|date| {
+                        date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+    })
+}
+
+/// Mark the versions each account cannot run yet: those newer than the newest one of the family
+/// its last listing names. The catalog declares a release for every account at once, but providers
+/// roll it out account by account. A listing that names no version of a family says nothing of it.
+pub(crate) fn mark_unoffered(cfg: &mut Config, offered: &HashMap<String, Vec<String>>) {
+    for agent in &mut cfg.agents {
+        let listing = offered.get(&agent.name);
+        let mut newest: HashMap<String, Vec<u32>> = HashMap::new();
+        for model in &agent.models {
+            if let Some(listing) = listing
+                && let Some(family) = &model.family
+                && let Some(version) = model.version.as_deref().and_then(parse_model_version)
+                && lists(listing, model)
+            {
+                let known = newest.entry(family.clone()).or_default();
+                if version > *known {
+                    *known = version;
+                }
+            }
+        }
+        for model in &mut agent.models {
+            model.unoffered = model
+                .family
+                .as_ref()
+                .and_then(|family| newest.get(family))
+                .zip(model.version.as_deref().and_then(parse_model_version))
+                .is_some_and(|(newest, version)| version > *newest);
+        }
+    }
+}
+
+fn unoffered(cfg: &Config) -> Vec<CandidateId> {
+    cfg.agents
+        .iter()
+        .flat_map(|agent| {
+            agent
+                .models
+                .iter()
+                .filter(|m| m.unoffered)
+                .map(|m| CandidateId::new(&agent.name, &m.id))
+        })
+        .collect()
+}
+
 /// Add `discovered` models to `cfg`'s agents. True when any was added.
 fn add_to_config(cfg: &mut Config, discovered: &[DiscoveredRow]) -> bool {
     let mut added = false;
@@ -473,6 +532,11 @@ fn observe_if(
     let Some(provider) = agent_provider(agent) else {
         return;
     };
+    shared
+        .offered
+        .lock()
+        .unwrap()
+        .insert(agent_name.to_string(), offered.to_vec());
     let table = &shared.discovery_catalog;
     let family_shapes = shapes(table, provider);
     if family_shapes.is_empty() {
@@ -526,6 +590,11 @@ fn observe_if(
         })
         .collect();
     if added.is_empty() && removed.is_empty() {
+        let mut relisted = cfg.clone();
+        mark_unoffered(&mut relisted, &shared.offered.lock().unwrap());
+        if unoffered(&relisted) != unoffered(&cfg) {
+            install(shared, agent_name, &[], &[]);
+        }
         return;
     }
     {
@@ -927,11 +996,11 @@ mod tests {
         assert_eq!(fit(&codex, "o5-mini"), Fit::None);
 
         let claude = builtin_shapes("claude");
-        assert_eq!(fit(&claude, "claude-opus-5-6"), newer("opus", "5.6"));
+        assert_eq!(fit(&claude, "claude-opus-5-7"), newer("opus", "5.7"));
         assert_eq!(fit(&claude, "claude-opus-6"), newer("opus", "6"));
         assert_eq!(fit(&claude, "claude-sonnet-6-1"), newer("sonnet", "6.1"));
         assert_eq!(fit(&claude, "claude-opus-5-5-20261201"), Fit::Ignored);
-        assert_eq!(fit(&claude, "claude-opus-5-6-preview"), Fit::Ignored);
+        assert_eq!(fit(&claude, "claude-opus-5-7-preview"), Fit::Ignored);
         assert_eq!(fit(&claude, "claude-opus-4-6"), Fit::NotNewer);
 
         let grok = builtin_shapes("grok");
@@ -1097,6 +1166,45 @@ mod tests {
             assert!(astra.scores.quality(class) <= QUALITY_MAX);
         }
         assert_eq!(astra.provisional.unwrap().inherited_from, "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn an_account_without_the_catalogs_newest_release_runs_the_one_it_lists() {
+        let mut cfg = Config::from_yaml("agents:\n- name: claude@a\n- name: claude@b\n").unwrap();
+        let offered = HashMap::from([(
+            "claude@b".to_string(),
+            [
+                "claude-sonnet-5-5",
+                "claude-haiku-4-5-20251001",
+                "claude-haiku-5-5",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        )]);
+        mark_unoffered(&mut cfg, &offered);
+        recompute_eligibility(&mut cfg, &ScoreTable::builtin());
+        let current =
+            |agent: &str, model: &str| cfg.current_version(&CandidateId::new(agent, model)).model;
+        assert_eq!(
+            current("claude@a", "claude-sonnet-5-5"),
+            "claude-sonnet-5-6"
+        );
+        assert_eq!(current("claude@a", "claude-opus-5-5"), "claude-opus-5-6");
+        assert_eq!(
+            current("claude@b", "claude-sonnet-5-5"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            current("claude@b", "claude-sonnet-5-6"),
+            "claude-sonnet-5-5"
+        );
+        assert!(!cfg.auto_eligible(&CandidateId::new("claude@b", "claude-sonnet-5-6")));
+        assert_eq!(
+            current("claude@b", "claude-opus-5-5"),
+            "claude-opus-5-6",
+            "a listing that names no Opus says nothing of Opus"
+        );
+        assert_eq!(current("claude@b", "claude-haiku-4-5"), "claude-haiku-5-5");
     }
 
     #[test]

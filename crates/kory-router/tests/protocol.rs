@@ -24094,3 +24094,368 @@ async fn planner_input_naming_an_unknown_receipt_still_fails() {
     })
     .await;
 }
+
+/// Two codex accounts that declare GPT-6.1 and 6.2 Sol, with the models each binary offers.
+fn sol_accounts_yaml(state: &std::path::Path, one: &str, two: &str) -> String {
+    let account = |name: &str, offered: &str| {
+        let models: Vec<&str> = offered.split(',').collect();
+        agent_yaml_models(
+            name,
+            &models,
+            &[("OPENAI_API_KEY", "test")],
+            "      - { id: gpt-6.1-sol, family: sol, version: 6.1, display_name: GPT-6.1 Sol, cost_rank: 5 }\n\
+             \x20     - { id: gpt-6.2-sol, family: sol, version: 6.2, display_name: GPT-6.2 Sol, cost_rank: 5 }\n",
+        )
+    };
+    format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\nagents:\n{}{}",
+        state.display(),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/providers/codex.yaml")
+            .display(),
+        account("codex@one", one),
+        account("codex@two", two),
+    )
+}
+
+const SOL_OLD: &str = "gpt-6.1-sol,gpt-6.2-sol";
+const SOL_NEW: &str = "gpt-6.1-sol,gpt-6.2-sol,gpt-6.3-sol";
+
+fn worker_meta() -> agent_client_protocol::schema::v1::Meta {
+    serde_json::from_value(serde_json::json!({"router_acp": {"session_role": "worker"}})).unwrap()
+}
+
+async fn worker_session(cx: &ConnectionTo<AgentPeer>) -> Result<String, AcpError> {
+    Ok(cx
+        .send_request(NewSessionRequest::new(std::env::temp_dir()).meta(worker_meta()))
+        .block_task()
+        .await?
+        .session_id
+        .0
+        .to_string())
+}
+
+async fn agent_prompt(
+    cx: &ConnectionTo<AgentPeer>,
+    sid: &str,
+    text: &str,
+) -> Result<PromptResponse, AcpError> {
+    let meta: agent_client_protocol::schema::v1::Meta =
+        serde_json::from_value(serde_json::json!({"router_acp": {"agent_origin": true}})).unwrap();
+    cx.send_request(
+        PromptRequest::new(sid.to_string(), vec![ContentBlock::from(text.to_string())]).meta(meta),
+    )
+    .block_task()
+    .await
+}
+
+async fn resume_session(cx: &ConnectionTo<AgentPeer>, sid: &str) -> Result<(), AcpError> {
+    cx.send_request(
+        agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+            sid.to_string(),
+            std::env::temp_dir(),
+        ),
+    )
+    .block_task()
+    .await
+    .map(|_| ())
+}
+
+fn pinned_id(shared: &Shared, sid: &str) -> String {
+    shared
+        .with_session(sid, |s| s.pin.as_ref().map(|p| p.candidate.to_string()))
+        .flatten()
+        .unwrap_or_default()
+}
+
+async fn offered(shared: &Shared, id: &str) {
+    let id = CandidateId::parse(id).unwrap();
+    for _ in 0..200 {
+        let routeable =
+            shared.candidates.lock().unwrap().iter().any(|c| {
+                c.id == id && c.status == kory_router::session::CandidateStatus::Routeable
+            });
+        if routeable {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{id} never became routeable");
+}
+
+/// 2026-12-21: discovery added Sonnet 5.6, and every saved worker pinned to 5.5 failed on resume
+/// with "static candidate is not routeable". The pin follows its family on its own account.
+#[tokio::test]
+async fn a_saved_agent_pin_follows_a_newly_released_version_on_its_account() {
+    for second_offers in [SOL_NEW, SOL_OLD] {
+        let state = temp_state_file("agent-pin-follows");
+        let saved = Arc::new(std::sync::Mutex::new(String::new()));
+        let sid = saved.clone();
+        run_test_shared(
+            sol_accounts_yaml(&state, SOL_OLD, SOL_OLD),
+            async |cx, _, shared| {
+                init(&cx).await?;
+                offered(&shared, "codex@two/gpt-6.2-sol").await;
+                let worker = worker_session(&cx).await?;
+                agent_prompt(
+                    &cx,
+                    &worker,
+                    "[router: candidate=codex@two/gpt-6.2-sol] one",
+                )
+                .await?;
+                assert_eq!(pinned_id(&shared, &worker), "codex@two/gpt-6.2-sol");
+                let mut row = shared.state.lock().unwrap().get(&worker).unwrap();
+                let config = row.session_config.as_mut().expect("checkpoint");
+                config["candidate_user_pick"] = serde_json::json!(false);
+                config.as_object_mut().unwrap().remove("older_picks");
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .upsert_checked(worker.clone(), row)
+                    .unwrap();
+                *sid.lock().unwrap() = worker;
+                Ok(())
+            },
+        )
+        .await;
+        let sid = saved.lock().unwrap().clone();
+        run_test_shared(
+            sol_accounts_yaml(&state, SOL_NEW, second_offers),
+            async |cx, observed, shared| {
+                init(&cx).await?;
+                offered(&shared, "codex@one/gpt-6.3-sol").await;
+                offered(&shared, "codex@two/gpt-6.2-sol").await;
+                if second_offers == SOL_NEW {
+                    offered(&shared, "codex@two/gpt-6.3-sol").await;
+                }
+                resume_session(&cx, &sid).await?;
+                agent_prompt(&cx, &sid, "two").await?;
+                let text = agent_text(&observed, &sid);
+                if second_offers == SOL_NEW {
+                    assert_eq!(pinned_id(&shared, &sid), "codex@two/gpt-6.3-sol", "{text}");
+                    assert!(
+                        text.contains("codex@two/gpt-6.2-sol → codex@two/gpt-6.3-sol"),
+                        "the move is disclosed: {text}"
+                    );
+                } else {
+                    assert_eq!(
+                        pinned_id(&shared, &sid),
+                        "codex@two/gpt-6.2-sol",
+                        "an account without the new version keeps the old one: {text}"
+                    );
+                }
+                Ok(())
+            },
+        )
+        .await;
+    }
+}
+
+/// A version discovered while a session is open moves the model it already requested, and an
+/// agent's request for the predecessor. A human who names the older version keeps it.
+#[tokio::test]
+async fn a_version_discovered_live_moves_requests_but_not_a_deliberate_older_pick() {
+    let state = temp_state_file("live-version-follow");
+    run_test_shared(
+        sol_accounts_yaml(&state, SOL_NEW, SOL_NEW),
+        async |cx, observed, shared| {
+            init(&cx).await?;
+            offered(&shared, "codex@one/gpt-6.3-sol").await;
+            offered(&shared, "codex@two/gpt-6.3-sol").await;
+            let list = |ids: &str| {
+                let ids: Vec<String> = ids.split(',').map(str::to_string).collect();
+                kory_router::model_discovery::observe(&shared, "codex@one", &ids);
+            };
+            list(SOL_OLD);
+
+            let early = new_session(&cx).await?.session_id.0.to_string();
+            cx.send_request(SetSessionConfigOptionRequest::new(
+                early.clone(),
+                "model".to_string(),
+                SessionConfigOptionValue::value_id("codex@one/gpt-6.2-sol"),
+            ))
+            .block_task()
+            .await?;
+            list(SOL_NEW);
+            prompt_text(&cx, &early, "hello").await?;
+            assert_eq!(pinned_id(&shared, &early), "codex@one/gpt-6.3-sol");
+
+            let worker = worker_session(&cx).await?;
+            prompt_text(&cx, &worker, "[router: candidate=codex@one/gpt-6.1-sol] go").await?;
+            assert_eq!(pinned_id(&shared, &worker), "codex@one/gpt-6.3-sol");
+
+            let human = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &human, "[router: candidate=codex@one/gpt-6.2-sol] hi").await?;
+            assert_eq!(pinned_id(&shared, &human), "codex@one/gpt-6.2-sol");
+            let row = shared.state.lock().unwrap().get(&human).unwrap();
+            assert_eq!(
+                row.session_config.unwrap()["older_picks"],
+                serde_json::json!(["gpt-6.2-sol"])
+            );
+            shared.sessions.lock().unwrap().remove(&human);
+            resume_session(&cx, &human).await?;
+            prompt_text(&cx, &human, "again").await?;
+            assert_eq!(
+                pinned_id(&shared, &human),
+                "codex@one/gpt-6.2-sol",
+                "{}",
+                agent_text(&observed, &human)
+            );
+            Ok(())
+        },
+    )
+    .await;
+}
+
+/// A human pick saved before picks were recorded follows only from the version right before the
+/// current one. An older one was already a choice against a newer version.
+#[tokio::test]
+async fn an_unrecorded_human_pick_moves_only_from_the_previous_version() {
+    let state = temp_state_file("unrecorded-pick");
+    run_test_shared(
+        sol_accounts_yaml(&state, SOL_NEW, SOL_NEW),
+        async |cx, observed, shared| {
+            init(&cx).await?;
+            offered(&shared, "codex@one/gpt-6.3-sol").await;
+            for (saved, resumed) in [
+                ("codex@one/gpt-6.2-sol", "codex@one/gpt-6.3-sol"),
+                ("codex@one/gpt-6.1-sol", "codex@one/gpt-6.1-sol"),
+            ] {
+                let sid = new_session(&cx).await?.session_id.0.to_string();
+                prompt_text(&cx, &sid, &format!("[router: candidate={saved}] hi")).await?;
+                assert_eq!(pinned_id(&shared, &sid), saved);
+                let mut row = shared.state.lock().unwrap().get(&sid).unwrap();
+                let config = row.session_config.as_mut().unwrap();
+                config.as_object_mut().unwrap().remove("older_picks");
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .upsert_checked(sid.clone(), row)
+                    .unwrap();
+                shared.sessions.lock().unwrap().remove(&sid);
+                resume_session(&cx, &sid).await?;
+                prompt_text(&cx, &sid, "again").await?;
+                assert_eq!(
+                    pinned_id(&shared, &sid),
+                    resumed,
+                    "{}",
+                    agent_text(&observed, &sid)
+                );
+            }
+            Ok(())
+        },
+    )
+    .await;
+}
+
+/// A human pick whose account runs out moves to the sibling account, at that account's own
+/// current version when the release has not reached it.
+#[tokio::test]
+async fn a_followed_pick_leaves_a_spent_account_for_the_siblings_version() {
+    for (second_offers, landed) in [
+        (SOL_NEW, "codex@two/gpt-6.3-sol"),
+        (SOL_OLD, "codex@two/gpt-6.2-sol"),
+    ] {
+        let state = temp_state_file("followed-pick-carry");
+        run_test_shared(
+            sol_accounts_yaml(&state, SOL_NEW, second_offers),
+            async |cx, observed, shared| {
+                init(&cx).await?;
+                offered(&shared, "codex@one/gpt-6.3-sol").await;
+                offered(&shared, "codex@two/gpt-6.2-sol").await;
+                if second_offers == SOL_NEW {
+                    offered(&shared, landed).await;
+                }
+                let list = |ids: &str| {
+                    let ids: Vec<String> = ids.split(',').map(str::to_string).collect();
+                    kory_router::model_discovery::observe(&shared, "codex@one", &ids);
+                };
+                list(SOL_OLD);
+                let sid = new_session(&cx).await?.session_id.0.to_string();
+                prompt_text(&cx, &sid, "[router: candidate=codex@one/gpt-6.2-sol] hi").await?;
+                assert_eq!(pinned_id(&shared, &sid), "codex@one/gpt-6.2-sol");
+                list(SOL_NEW);
+                shared.headroom.lock().unwrap().set_usage_cordons(
+                    ["gpt-6.2-sol", "gpt-6.3-sol"]
+                        .map(|m| (CandidateId::new("codex@one", m), epic_cordon("weekly cap")))
+                        .into_iter()
+                        .collect(),
+                );
+                prompt_text(&cx, &sid, "again").await?;
+                assert_eq!(
+                    pinned_id(&shared, &sid),
+                    landed,
+                    "{}",
+                    agent_text(&observed, &sid)
+                );
+                Ok(())
+            },
+        )
+        .await;
+    }
+}
+
+/// Routing left to the router again, or a switch to the current version, drops the older pick.
+#[tokio::test]
+async fn an_older_pick_ends_when_the_human_leaves_it() {
+    let state = temp_state_file("older-pick-ends");
+    run_test_shared(
+        sol_accounts_yaml(&state, SOL_NEW, SOL_NEW),
+        async |cx, _, shared| {
+            init(&cx).await?;
+            offered(&shared, "codex@one/gpt-6.3-sol").await;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let picks = || {
+                shared
+                    .with_session(&sid, |s| s.older_picks.iter().cloned().collect::<Vec<_>>())
+                    .unwrap()
+            };
+            for leave in ["/model auto", "/model codex@one/gpt-6.3-sol"] {
+                prompt_text(&cx, &sid, "/model codex@one/gpt-6.2-sol").await?;
+                assert_eq!(picks(), ["gpt-6.2-sol"]);
+                prompt_text(&cx, &sid, leave).await?;
+                assert!(picks().is_empty(), "{leave} leaves the older pick");
+            }
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_delegate_hint_that_follows_its_family_is_disclosed() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for (hint, moved) in [("gpt-6.2-sol", true), ("gpt-6.3-sol", false)] {
+        let state = temp_state_file("delegate-hint-follows");
+        let yaml = sol_accounts_yaml(&state, SOL_NEW, SOL_NEW).replace(
+            "delegation: { enabled: false }",
+            "delegation: { enabled: true, candidate_hints: exact }",
+        );
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            offered(&shared, "codex@one/gpt-6.3-sol").await;
+            offered(&shared, "codex@two/gpt-6.3-sol").await;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                &format!("big work\nDELEGATE_HINT:codex@two/{hint}\nDELEGATE:tweak the css"),
+            )
+            .await?;
+            let text = agent_text(&observed, &sid);
+            assert!(
+                text.contains("[delegated to codex@two/gpt-6.3-sol]"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("codex@two/gpt-6.2-sol → codex@two/gpt-6.3-sol"),
+                moved,
+                "{text}"
+            );
+            Ok(())
+        })
+        .await;
+    }
+}
