@@ -13877,22 +13877,27 @@ async fn auto_ineligible_candidate_is_advertised_and_explicitly_pinnable_but_nev
         // Advertised in the picker (explicit selection is its only route in),
         // flagged so a client can present it as manual-only.
         let session = new_session(&cx).await?;
-        let options = serde_json::to_value(&session.config_options)
-            .unwrap()
-            .to_string();
-        let legacy_at = options
-            .find("a/m-1")
-            .unwrap_or_else(|| panic!("a/m-1 must be advertised: {options}"));
-        assert!(
-            options[legacy_at..options.len().min(legacy_at + 400)]
-                .contains("\"auto_eligible\":false"),
-            "a/m-1 must carry auto_eligible:false — {options}"
-        );
-        let m1_at = options.find("a/m-2").expect("a/m-2 advertised");
-        assert!(
-            !options[m1_at..legacy_at.max(m1_at)].contains("auto_eligible"),
-            "an auto-eligible candidate omits the key entirely: {options}"
-        );
+        let options = session.config_options.as_ref().unwrap();
+        let candidate = options
+            .iter()
+            .find(|o| o.id.0.as_ref() == "router.candidate")
+            .unwrap();
+        let SessionConfigKind::Select(select) = &candidate.kind else {
+            panic!("router.candidate must be a select");
+        };
+        let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
+            panic!("router.candidate options must be grouped by account");
+        };
+        for (value, eligible) in [("a/m-1", false), ("a/m-2", true)] {
+            let choice = groups
+                .iter()
+                .flat_map(|g| &g.options)
+                .find(|option| option.value.0.as_ref() == value)
+                .expect("candidate advertised");
+            let meta = &choice.meta.as_ref().unwrap()["router_acp"];
+            assert_eq!(meta["family"], "m");
+            assert_eq!(meta["auto_eligible"], eligible);
+        }
 
         // Pure-quality auto would pick `m-1` (quality 3.0 vs 1.0); it must
         // not even be a candidate.
@@ -23777,6 +23782,392 @@ async fn a_probe_offering_a_new_family_version_makes_it_routeable_at_once() {
     .await;
 }
 
+fn claude_catalog_before_sonnet_56() -> tempfile::NamedTempFile {
+    let catalog = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        catalog.path(),
+        r#"
+provider: claude
+models:
+  sonnet:
+    - { id: claude-sonnet-5-5, version: 5.5, display_name: Claude Sonnet 5.5, cost_rank: 2, default_quality: 1.3 }
+  opus:
+    - { id: claude-opus-5-5, version: 5.5, display_name: Claude Opus 5.5, cost_rank: 4, default_quality: 3.2 }
+"#,
+    )
+    .unwrap();
+    catalog
+}
+
+#[tokio::test]
+async fn router_candidate_model_name_agrees_with_options_and_turn_after_discovery() {
+    let state = temp_state_file("router-candidate-model-name");
+    let catalog = claude_catalog_before_sonnet_56();
+    let credential = claude_credential_fixture(None);
+    let agent = "claude@work";
+    let name = "claude@work/sonnet";
+    let old = "claude@work/claude-sonnet-5-5";
+    let new = "claude@work/claude-sonnet-5-6";
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndisclosure: meta\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        catalog.path().display(),
+        agent_yaml_models(
+            agent,
+            &["claude-sonnet-5-5", "claude-sonnet-5-6"],
+            &[("CLAUDE_CONFIG_DIR", credential.path().to_str().unwrap())],
+            "      - { id: claude-sonnet-5-5, family: sonnet, version: 5.5, cost_rank: 2 }\n",
+        ),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let before = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            before.clone(),
+            "router.candidate",
+            SessionConfigOptionValue::value_id(name),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &before, "before discovery").await?;
+        assert_eq!(
+            routing_meta_for(&observed, &before).unwrap()["candidate"],
+            old
+        );
+        let checkpoint = shared.state.lock().unwrap().get(&before).unwrap();
+        let config = checkpoint.session_config.unwrap();
+        assert_eq!(config["config_model"], name);
+        assert!(config["candidate"].is_null());
+        cx.send_request(CloseSessionRequest::new(before.clone()))
+            .block_task()
+            .await?;
+        observed
+            .lock()
+            .unwrap()
+            .updates
+            .retain(|update| update.session_id.0.as_ref() != before);
+
+        kory_router::model_discovery::observe(&shared, agent, &["claude-sonnet-5-6".into()]);
+        let resumed = cx
+            .send_request(
+                agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                    before.clone(),
+                    std::env::temp_dir(),
+                ),
+            )
+            .block_task()
+            .await?;
+        let mut cases = vec![(before, new, resumed.config_options.unwrap())];
+        for (requested, expected) in [(name, new), (old, old)] {
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let set = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "router.candidate",
+                    SessionConfigOptionValue::value_id(requested),
+                ))
+                .block_task()
+                .await?;
+            cases.push((sid, expected, set.config_options));
+        }
+        for (sid, expected, options) in cases {
+            let candidate = options
+                .iter()
+                .find(|o| o.id.0.as_ref() == "router.candidate")
+                .unwrap();
+            let SessionConfigKind::Select(select) = &candidate.kind else {
+                panic!("router.candidate must be a select");
+            };
+            assert_eq!(select.current_value.0.as_ref(), expected);
+            let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
+                panic!("router.candidate options must be grouped by account");
+            };
+            for (value, eligible) in [(old, false), (new, true)] {
+                let mut choices = groups
+                    .iter()
+                    .flat_map(|g| &g.options)
+                    .filter(|option| option.value.0.as_ref() == value);
+                let meta = &choices
+                    .next()
+                    .expect("candidate listed")
+                    .meta
+                    .as_ref()
+                    .unwrap()["router_acp"];
+                assert!(choices.next().is_none(), "duplicate option for {value}");
+                assert_eq!(meta["family"], "sonnet");
+                assert_eq!(meta["auto_eligible"], eligible);
+            }
+            prompt_text(&cx, &sid, "after discovery").await?;
+            assert_eq!(
+                routing_meta_for(&observed, &sid).unwrap()["candidate"],
+                expected
+            );
+            assert_eq!(pinned_id(&shared, &sid), expected);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resumed_automatic_selection_keeps_model_name_after_claude_discovery() {
+    let state = temp_state_file("resumed-claude-discovery");
+    let catalog = claude_catalog_before_sonnet_56();
+    let credential = claude_credential_fixture(None);
+    let old_model = "claude-sonnet-5-5";
+    let new_model = "claude-sonnet-5-6";
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\nrouter: auto\ndelegation: {{ enabled: false }}\n\
+         routers: {{ auto: {{ cost_quality_tradeoff: 0, allowed_candidates: ['claude/claude-sonnet-*', 'claude/claude-opus-5-6', 'other/*'] }} }}\nagents:\n{}{}",
+        state.display(),
+        catalog.path().display(),
+        agent_yaml_models(
+            "claude",
+            &[old_model, new_model, "claude-opus-5-5", "claude-opus-5-6"],
+            &[("CLAUDE_CONFIG_DIR", credential.path().to_str().unwrap())],
+            "      - { id: claude-sonnet-5-5, family: sonnet, version: 5.5, cost_rank: 2 }\n\
+             \x20     - { id: claude-opus-5-5, family: opus, version: 5.5, cost_rank: 4 }\n",
+        ),
+        agent_yaml("other", &[("backup", 9)], &[]),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let old = CandidateId::new("claude", old_model);
+        let new = CandidateId::new("claude", new_model);
+        let competing = CandidateId::new("claude", "claude-opus-5-6");
+        let pick = format!("[router: candidate={old}]\n");
+        let mut saved = Vec::new();
+        for prefix in ["", &pick, ""] {
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, &format!("{prefix}start")).await?;
+            assert_eq!(pinned(&shared, &sid), old);
+            let row = shared.state.lock().unwrap().get(&sid).unwrap();
+            assert_eq!(row.model, old_model);
+            let config = row.session_config.unwrap();
+            if prefix.is_empty() {
+                assert_eq!(config["automatic_model"], "claude/sonnet");
+                assert!(config["candidate"].is_null());
+            } else {
+                assert_eq!(config["candidate"], old.to_string());
+                assert!(config["automatic_model"].is_null());
+            }
+            cx.send_request(CloseSessionRequest::new(sid.clone()))
+                .block_task()
+                .await?;
+            saved.push(sid);
+        }
+        kory_router::model_discovery::observe(
+            &shared,
+            "claude",
+            &[new_model.into(), "claude-opus-5-6".into()],
+        );
+        assert!(
+            shared
+                .runtime_config()
+                .model_config(&competing)
+                .unwrap()
+                .auto_eligible
+        );
+        for (prefix, expected) in [("", &competing), (&pick, &old)] {
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, &format!("{prefix}fresh after discovery")).await?;
+            assert_eq!(&pinned(&shared, &sid), expected);
+        }
+        for (sid, prefix, expected) in [
+            (&saved[0], "", &new),
+            (&saved[1], "", &old),
+            (&saved[2], &pick, &old),
+        ] {
+            cx.send_request(
+                agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                    sid.clone(),
+                    std::env::temp_dir(),
+                ),
+            )
+            .block_task()
+            .await?;
+            prompt_text(&cx, sid, &format!("{prefix}resume after discovery")).await?;
+            assert_eq!(&pinned(&shared, sid), expected);
+            assert!(agent_text(&observed, sid).contains(&format!("echo:{}:", expected.model)));
+            let row = shared.state.lock().unwrap().get(sid).unwrap();
+            assert_eq!(row.model, expected.model);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resumed_automatic_selection_uses_current_accounts_after_cache_reload() {
+    let state = temp_state_file("resumed-claude-discovery-cache");
+    let catalog = claude_catalog_before_sonnet_56();
+    let previous_credential = claude_credential_fixture(None);
+    let work_credential = claude_credential_fixture(None);
+    let backup_credential = claude_credential_fixture(None);
+    let old_model = "claude-sonnet-5-5";
+    let new_model = "claude-sonnet-5-6";
+    let model_lines =
+        "      - { id: claude-sonnet-5-5, family: sonnet, version: 5.5, cost_rank: 2 }\n";
+    let previous = agent_yaml_models(
+        "claude@previous",
+        &[old_model],
+        &[(
+            "CLAUDE_CONFIG_DIR",
+            previous_credential.path().to_str().unwrap(),
+        )],
+        model_lines,
+    )
+    .replace(
+        "    model_selection:",
+        "    account_priority: 1\n    model_selection:",
+    );
+    let work = agent_yaml_models(
+        "claude@work",
+        &[old_model, new_model],
+        &[(
+            "CLAUDE_CONFIG_DIR",
+            work_credential.path().to_str().unwrap(),
+        )],
+        model_lines,
+    )
+    .replace(
+        "    model_selection:",
+        "    account_priority: 2\n    model_selection:",
+    );
+    let backup = agent_yaml_models(
+        "claude@backup",
+        &[old_model],
+        &[
+            (
+                "CLAUDE_CONFIG_DIR",
+                backup_credential.path().to_str().unwrap(),
+            ),
+            ("MOCK_CAPS_IMAGE", "1"),
+        ],
+        model_lines,
+    )
+    .replace(
+        "    model_selection:",
+        "    account_priority: 3\n    model_selection:",
+    );
+    let header = format!(
+        "state_file: {}\nscore_table: {}\nrouter: auto\ndelegation: {{ enabled: false }}\nagents:\n",
+        state.display(),
+        catalog.path().display(),
+    );
+    let mut saved = Vec::new();
+    run_test_shared(
+        format!("{header}{previous}{work}{backup}"),
+        async |cx, _, shared| {
+            init(&cx).await?;
+            for index in 0..4 {
+                let sid = new_session(&cx).await?.session_id.0.to_string();
+                prompt_text(&cx, &sid, "start").await?;
+                assert_eq!(
+                    pinned(&shared, &sid),
+                    CandidateId::new("claude@previous", old_model)
+                );
+                cx.send_request(CloseSessionRequest::new(sid.clone()))
+                    .block_task()
+                    .await?;
+                if index == 0 {
+                    let store = shared.state.lock().unwrap();
+                    let mut row = store.get(&sid).unwrap();
+                    let config = row
+                        .session_config
+                        .as_mut()
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap();
+                    config.remove("automatic_model");
+                    config.insert(
+                        "candidate".into(),
+                        "claude@previous/claude-sonnet-5-5".into(),
+                    );
+                    store.upsert_checked(sid.clone(), row).unwrap();
+                }
+                saved.push(sid);
+            }
+            kory_router::model_discovery::observe(&shared, "claude@work", &[new_model.into()]);
+            Ok(())
+        },
+    )
+    .await;
+
+    run_test_shared(
+        format!("{header}{work}{backup}"),
+        async |cx, observed, shared| {
+            init(&cx).await?;
+            let work = CandidateId::new("claude@work", new_model);
+            let backup = CandidateId::new("claude@backup", old_model);
+            assert!(shared.runtime_config().model_config(&work).is_some());
+            for (sid, with_image, expected) in [
+                (&saved[0], false, Some(&work)),
+                (&saved[1], true, Some(&backup)),
+                (&saved[2], false, Some(&backup)),
+                (&saved[3], true, None),
+            ] {
+                cx.send_request(
+                    agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                        sid.clone(),
+                        std::env::temp_dir(),
+                    ),
+                )
+                .block_task()
+                .await?;
+                if sid == &saved[2] {
+                    shared.headroom.lock().unwrap().set_hinted_availability(
+                        &work.agent,
+                        [(work.clone(), plan_availability(0.0, false))]
+                            .into_iter()
+                            .collect(),
+                        std::time::SystemTime::now() + Duration::from_secs(3600),
+                    );
+                }
+                if sid == &saved[3] {
+                    shared.headroom.lock().unwrap().set_hinted_availability(
+                        &work.agent,
+                        Default::default(),
+                        std::time::SystemTime::now(),
+                    );
+                }
+                let text = if expected.is_none() {
+                    format!("[router: exclude={backup}]\nresume after account change")
+                } else {
+                    "resume after account change".to_string()
+                };
+                let mut prompt = vec![ContentBlock::from(text)];
+                if with_image {
+                    prompt.push(ContentBlock::Image(ImageContent::new("aGk=", "image/png")));
+                }
+                let response = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    cx.send_request(PromptRequest::new(sid.clone(), prompt))
+                        .block_task(),
+                )
+                .await
+                .expect("routing should settle promptly");
+                if let Some(expected) = expected {
+                    response?;
+                    assert_eq!(&pinned(&shared, sid), expected);
+                    assert!(
+                        agent_text(&observed, sid).contains(&format!("echo:{}:", expected.model))
+                    );
+                } else {
+                    let error = response.expect_err("there is no eligible account");
+                    assert!(
+                        format!("{error:?}").contains("capabilities this prompt requires"),
+                        "{error:?}"
+                    );
+                    assert!(!agent_text(&observed, sid).contains("echo:"));
+                }
+            }
+            Ok(())
+        },
+    )
+    .await;
+}
+
 /// A discovered spawn-config model the provider stops offering is unregistered: its process
 /// target is gone, its score row is dropped, it cannot be pinned, and its predecessor is
 /// automatic again.
@@ -24326,6 +24717,42 @@ async fn an_automated_turn_moves_a_router_candidate_neon_pin() {
 }
 
 #[tokio::test]
+async fn an_automated_turn_replaces_a_configured_model_name_on_an_interactive_only_account() {
+    let fixture = neon_fixture("neon-config-family", "", "");
+    let yaml = fixture.yaml.replace(
+        r#"{ id: "fable", cost_rank: 1 }"#,
+        r#"{ id: "fable", family: fable, version: 1, cost_rank: 1 }"#,
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate",
+            SessionConfigOptionValue::value_id("neon/fable"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "human").await?;
+        let row = shared.state.lock().unwrap().get(&sid).unwrap();
+        assert_eq!(row.session_config.unwrap()["config_model"], "neon/fable");
+
+        automated_text(&cx, &sid, "automated").await?;
+        assert_eq!(pinned_id(&shared, &sid), "work/opus");
+        let row = shared.state.lock().unwrap().get(&sid).unwrap();
+        assert!(row.session_config.unwrap()["config_model"].is_null());
+        cx.send_request(CloseSessionRequest::new(sid.clone()))
+            .block_task()
+            .await?;
+        resume_session(&cx, &sid).await?;
+        prompt_text(&cx, &sid, "human after restart").await?;
+        assert_eq!(pinned_id(&shared, &sid), "work/opus");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_automated_turn_with_no_eligible_agent_reports_why_and_stays_recoverable() {
     let fixture = neon_fixture(
         "neon-none",
@@ -24865,11 +25292,14 @@ async fn an_older_pick_ends_when_the_human_leaves_it() {
                     .with_session(&sid, |s| s.older_picks.iter().cloned().collect::<Vec<_>>())
                     .unwrap()
             };
-            for leave in ["/model auto", "/model codex@one/gpt-6.3-sol"] {
+            for (leave, expected) in [
+                ("/model auto", &[][..]),
+                ("/model codex@one/gpt-6.3-sol", &["gpt-6.3-sol"][..]),
+            ] {
                 prompt_text(&cx, &sid, "/model codex@one/gpt-6.2-sol").await?;
                 assert_eq!(picks(), ["gpt-6.2-sol"]);
                 prompt_text(&cx, &sid, leave).await?;
-                assert!(picks().is_empty(), "{leave} leaves the older pick");
+                assert_eq!(picks(), expected, "{leave} leaves the older pick");
             }
             Ok(())
         },

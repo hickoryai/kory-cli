@@ -269,6 +269,7 @@ async fn dispatch(
                     sid,
                     candidate,
                     version_request,
+                    crate::version_follow::Chooser::Human,
                     "selected via /model",
                 );
             }
@@ -523,11 +524,18 @@ fn apply_direct_model(shared: &Arc<Shared>, sid: &str, raw_arg: &str) -> Result<
     }
 
     if let Some((candidate, version_request)) = resolve_model_query(shared, sid, arg) {
+        let chooser = if arg.split_whitespace().count() == 1 {
+            let model = arg.rsplit('/').next().unwrap_or(arg);
+            crate::version_follow::Chooser::Human.for_reference(model, &candidate)
+        } else {
+            crate::version_follow::Chooser::Human
+        };
         return apply_candidate_selection(
             shared,
             sid,
             candidate,
             version_request,
+            chooser,
             &format!("requested via `/model {arg}`"),
         );
     }
@@ -546,6 +554,8 @@ fn apply_automatic_model(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError
     shared.with_session(sid, |s| {
         s.candidate_override = None;
         s.candidate_override_source = None;
+        s.automatic_model = None;
+        s.config_model = None;
         s.older_picks.clear();
         s.pending_switch = None;
         s.pin_user_pick = false;
@@ -611,6 +621,7 @@ fn apply_candidate_selection(
     sid: &str,
     target: CandidateId,
     version_request: Option<String>,
+    chooser: crate::version_follow::Chooser,
     reason: &str,
 ) -> Result<(), AcpError> {
     let reason = reason.to_string();
@@ -618,12 +629,7 @@ fn apply_candidate_selection(
     let cfg = shared.runtime_config();
     let target = shared
         .with_session(sid, |s| {
-            crate::version_follow::request(
-                &cfg,
-                s,
-                target.clone(),
-                crate::version_follow::Chooser::Human,
-            )
+            crate::version_follow::request(&cfg, s, target.clone(), chooser)
         })
         .unwrap_or(target);
     shared.with_session(sid, |s| {

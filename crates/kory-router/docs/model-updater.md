@@ -201,8 +201,10 @@ offers it (`src/model_discovery.rs`, decision `dec_ea74fc44fd3e`):
   superseded version is refused as explicit-only, so a pin on it (a resumed
   worker, a skill or schedule, a client's model setting, `hints.candidate`,
   `routers.static.candidate`) moves to its account's current version of the
-  family, with a notice. An older version a human names while a newer one
-  exists stays, recorded in the session's `older_picks`. Switching to
+  family, with a notice. Automatic session checkpoints keep the provider and
+  model family. On resume that family is tried first with the current eligible
+  accounts and versions. A version a human explicitly names stays even after
+  a newer one becomes available. The session records it in `older_picks`. Switching to
   another version of the family, or `/model auto`, ends it. A human pick saved
   before that record existed moves only from the version right before the
   newest. `pinned_versions` still keeps any version.

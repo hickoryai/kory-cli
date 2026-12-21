@@ -2511,6 +2511,23 @@ impl Config {
         })
     }
 
+    pub(crate) fn resolve_family_reference(&self, reference: &CandidateId) -> Option<CandidateId> {
+        self.agents
+            .iter()
+            .filter(|agent| {
+                reference.agent.is_empty()
+                    || crate::presets::same_agent_name(&reference.agent, &agent.name)
+                    || crate::presets::canonical_provider(&reference.agent)
+                        == Self::agent_provider(agent)
+            })
+            .find_map(|agent| {
+                let model = self.family_choice(agent, &reference.model)?;
+                model
+                    .auto_eligible
+                    .then(|| CandidateId::new(&agent.name, &model.id))
+            })
+    }
+
     /// The version of `id`'s model its account runs automatically: `id` itself unless a newer
     /// version superseded it there, or the account does not offer it.
     pub fn current_version(&self, id: &CandidateId) -> CandidateId {
