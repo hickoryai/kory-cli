@@ -5135,15 +5135,22 @@ async fn auxiliary_quota_summary_uses_history_and_leaves_the_new_seat_available(
 }
 
 #[tokio::test]
-async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
+async fn delegate_routing_failures_continue_fresh_and_followup_work() {
     use kory_router::delegate_mcp::{
         DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
     };
-    for (waiting, followup) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (notice, waiting, followup) in [
+        (NATIVE_QUOTA_NOTICE, false, false),
+        (NATIVE_QUOTA_NOTICE, true, false),
+        (NATIVE_QUOTA_NOTICE, false, true),
+        (NATIVE_QUOTA_NOTICE, true, true),
+        ("Authentication required", false, false),
+        ("Authentication required", false, true),
+    ] {
         let state = temp_state_file("delegate-quota");
         let peer_log = temp_log("delegate-quota-peer");
         let mut fault = vec![
-            ("MOCK_FAIL_PROMPT_MSG", NATIVE_QUOTA_NOTICE),
+            ("MOCK_FAIL_PROMPT_MSG", notice),
             ("MOCK_FAIL_PROMPT_AFTER", if followup { "1" } else { "0" }),
             ("MOCK_FAIL_AS_TEXT", "1"),
         ];
@@ -5181,10 +5188,11 @@ async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
                     delegate_id: id.clone(), message: "continue this assignment".into(), ..Default::default()
                 }).await.unwrap();
                 (result, Some((id, sub)))
-            }).await.expect("delegate quota interruption must settle");
+            }).await.expect("delegate interruption must settle");
             assert!(result.contains("b/haiku"));
-            assert!(!result.contains("Individual quota reached"));
-            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            assert!(!result.contains(notice.trim()));
+            assert_eq!(shared.headroom.lock().unwrap().cordon_active("a").is_some(), notice == NATIVE_QUOTA_NOTICE);
+            assert!(shared.auth_rejection("a").is_none());
             assert_eq!(pinned(&shared, &sid), CandidateId::new("parent", "opus"));
             let (id, sub) = {
                 let live = shared.live_delegates.lock().unwrap();
@@ -5201,7 +5209,7 @@ async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
             let continuation = events.iter().find(|e| e["event"] == "prompt").unwrap()["text"].as_str().unwrap();
             assert!(continuation.contains("transcript --state"));
             if let Some((_, old_sub)) = &retained { assert!(continuation.contains(old_sub)); }
-            let quoted = format!("The warning was: {}", NATIVE_QUOTA_NOTICE.trim());
+            let quoted = format!("The warning was: {}", notice.trim());
             let healthy = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
                 delegate_id: id.clone(), message: format!("TEXT:{quoted}"), ..Default::default()
             }).await.unwrap();
@@ -5211,6 +5219,53 @@ async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
             Ok(())
         }).await;
     }
+}
+
+#[tokio::test]
+async fn delegate_auth_exhaustion_does_not_reopen_the_failed_pool() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+
+    let state = temp_state_file("delegate-auth-exhausted");
+    let log = temp_log("delegate-auth-exhausted");
+    let yaml = format!(
+        "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true}}\nfailover: {{pause: true, max_attempts: 3}}\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml(
+            "a",
+            &[("haiku", 1)],
+            &[
+                ("MOCK_LOG", &log.display().to_string()),
+                ("MOCK_FAIL_PROMPT_MSG", "Authentication required"),
+                ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                ("MOCK_FAIL_AS_TEXT", "1"),
+            ],
+        ),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+        let args = DelegateTaskArgs {
+            task: "attempt once".into(),
+            ..Default::default()
+        };
+        let error = run_delegate_task(&shared, &sid, args.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("Authentication required"), "{error}");
+        assert_eq!(
+            read_log(&log)
+                .iter()
+                .filter(|e| e["event"] == "prompt")
+                .count(),
+            1
+        );
+        let next = run_delegate_task(&shared, &sid, args).await.unwrap();
+        assert!(next.contains("a/haiku"));
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]

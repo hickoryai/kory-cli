@@ -251,6 +251,7 @@ pub struct DelegateTaskArgs {
 pub struct DelegateResume {
     history: Vec<String>,
     failed_candidates: Vec<CandidateId>,
+    auth_failure: Option<CandidateId>,
     delegate_id: Option<String>,
     worker_id: Option<String>,
     turns: u32,
@@ -1871,6 +1872,15 @@ async fn run_delegate_task_inner(
             pool.retain(|v| &v.id == hinted);
         }
     }
+    // An unconfirmed auth failure leaves the account routable. Waiting for
+    // capacity would immediately clear the exclusions and retry forever.
+    if pool.is_empty()
+        && let Some(candidate) = &args.resume.auth_failure
+    {
+        return Err(format!(
+            "Authentication required on {candidate}; no eligible delegate alternative"
+        ));
+    }
     if pool.is_empty() && exact && hinted.is_some() {
         return Err(format!(
             "hinted delegate candidate `{}` is below hints.min_quality",
@@ -3058,10 +3068,18 @@ fn delegate_failover(
     args: &DelegateTaskArgs,
     error: &AcpError,
 ) -> Option<DelegateTaskArgs> {
-    if parent_stops_delegate(shared, parent_sid, args.planner_identity.is_some()) {
+    if worker_stopped(shared, parent_sid, args.planner_identity.as_ref()) {
         return None;
     }
-    let reason = if error
+    let auth_required = crate::downstream::is_auth_required(error);
+    let reason = if auth_required {
+        if shared.cfg.delegation.candidate_hints == CandidateHintMode::Exact
+            && args.hints.candidate.is_some()
+        {
+            return None;
+        }
+        "authentication required".to_string()
+    } else if error
         .data
         .as_ref()
         .is_some_and(|d| d["router_delegate_unavailable"] == true)
@@ -3085,6 +3103,9 @@ fn delegate_failover(
     }
     let mut resumed = args.clone();
     resumed.resume.failed_candidates.push(candidate.clone());
+    if auth_required {
+        resumed.resume.auth_failure = Some(candidate.clone());
+    }
     crate::session::notify_user(
         shared,
         parent_sid,
@@ -3949,6 +3970,7 @@ async fn run_delegate_followup_inner(
         resume_args.planner_receipt_ids = args.planner_receipt_ids.clone();
         // Each follow-up owns a new bounded retry budget.
         resume_args.resume.failed_candidates.clear();
+        resume_args.resume.auth_failure = None;
         if let Some(mut resumed) =
             delegate_failover(shared, router_sid, &candidate, &resume_args, err)
         {

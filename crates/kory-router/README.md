@@ -1767,7 +1767,11 @@ and direct users to this single login flow.
 An adapter authentication error requests credential repair before the router
 marks an account auth-pending. A definitive refresh rejection for the current
 credential generation removes that account from routing. Unknown failures stay
-retryable. Successful login restores the account and hands existing sessions
+retryable. Fresh and kept-open delegate prompts can continue on another eligible
+candidate within the turn's failover budget. They retain the assignment and
+history lookup. An exact candidate hint still forbids substitution. If no
+alternative remains after an authentication error, the worker reports the
+failure for reconciliation. Successful login restores the account and hands existing sessions
 back to its replacement adapter. Other accounts continue concurrently.
 
 Do not launch a provider CLI against canonical credentials outside the router.
