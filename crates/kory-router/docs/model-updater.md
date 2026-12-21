@@ -202,7 +202,8 @@ offers it (`src/model_discovery.rs`, decision `dec_ea74fc44fd3e`):
   worker, a skill or schedule, a client's model setting, `hints.candidate`,
   `routers.static.candidate`) moves to its account's current version of the
   family, with a notice. An older version a human names while a newer one
-  exists stays, recorded in the session's `older_picks`. A human pick saved
+  exists stays, recorded in the session's `older_picks`. Switching to
+  another version of the family, or `/model auto`, ends it. A human pick saved
   before that record existed moves only from the version right before the
   newest. `pinned_versions` still keeps any version.
 - **Account by account.** The catalog declares a release for every account at

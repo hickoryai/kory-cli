@@ -546,6 +546,7 @@ fn apply_automatic_model(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError
     shared.with_session(sid, |s| {
         s.candidate_override = None;
         s.candidate_override_source = None;
+        s.older_picks.clear();
         s.pending_switch = None;
         s.pin_user_pick = false;
         s.version_request = None;

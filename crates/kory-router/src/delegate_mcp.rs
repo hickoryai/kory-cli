@@ -1797,16 +1797,15 @@ async fn run_delegate_task_inner(
     // hint naming the stable default id matches nothing in the pool and is
     // silently dropped.
     // `codex/gpt-6.1-sol` names that agent's account seats for the model.
-    let hinted = args
+    let named = args
         .hints
         .candidate
         .as_deref()
         .and_then(CandidateId::parse)
-        .map(|id| {
-            shared
-                .runtime_config()
-                .current_version(&shared.seat_for(&id))
-        });
+        .map(|id| shared.seat_for(&id));
+    let hinted = named
+        .as_ref()
+        .map(|id| shared.runtime_config().current_version(id));
     if let Some(id) = hinted.as_ref().filter(|id| shared.interactive_only(id)) {
         return Err(format!(
             "{id}: interactive_only excludes this provider from delegated work"
@@ -2289,6 +2288,16 @@ async fn run_delegate_task_inner(
                     class = profile.class.as_str(),
                     "delegated subtask routed"
                 );
+                if let Some(named) = &named
+                    && *named != candidate
+                    && hinted.as_ref() == Some(&candidate)
+                {
+                    crate::session::notify_user(
+                        shared,
+                        router_sid,
+                        crate::version_follow::moved(named, &candidate),
+                    );
+                }
                 // Tell the user which model got the subtask and why.
                 crate::session::notify_user(
                     shared,

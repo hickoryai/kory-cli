@@ -12368,6 +12368,7 @@ async fn on_set_config_option(
                                 if value == "auto" {
                                     session.candidate_override = None;
                                     session.candidate_override_source = None;
+                                    session.older_picks.clear();
                                     session.config_pin = false;
                                     Action::RouterUpdated
                                 } else {

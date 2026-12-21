@@ -2532,10 +2532,13 @@ impl Config {
     }
 
     pub fn is_older_version(&self, id: &CandidateId, than: &CandidateId) -> bool {
-        self.version_of(id) < self.version_of(than)
+        matches!(
+            (self.version_of(id), self.version_of(than)),
+            (Some(version), Some(than)) if version < than
+        )
     }
 
-    /// Whether `id` is the version right before the newest its agent declares of the family.
+    /// Whether `id` is the version right before the newest its account offers of the family.
     pub fn is_previous_version(&self, id: &CandidateId) -> bool {
         let Some(agent) = self.declared_agent(&id.agent) else {
             return false;
@@ -2546,7 +2549,7 @@ impl Config {
         let versions: std::collections::BTreeSet<Vec<u32>> = agent
             .models
             .iter()
-            .filter(|m| m.family.as_deref() == Some(family))
+            .filter(|m| m.family.as_deref() == Some(family) && !m.unoffered)
             .filter_map(|m| parse_model_version(m.version.as_deref()?))
             .collect();
         versions.iter().rev().nth(1) == self.version_of(id).as_ref()

@@ -24336,3 +24336,66 @@ async fn a_followed_pick_leaves_a_spent_account_for_the_siblings_version() {
         .await;
     }
 }
+
+/// Routing left to the router again, or a switch to the current version, drops the older pick.
+#[tokio::test]
+async fn an_older_pick_ends_when_the_human_leaves_it() {
+    let state = temp_state_file("older-pick-ends");
+    run_test_shared(
+        sol_accounts_yaml(&state, SOL_NEW, SOL_NEW),
+        async |cx, _, shared| {
+            init(&cx).await?;
+            offered(&shared, "codex@one/gpt-6.3-sol").await;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let picks = || {
+                shared
+                    .with_session(&sid, |s| s.older_picks.iter().cloned().collect::<Vec<_>>())
+                    .unwrap()
+            };
+            for leave in ["/model auto", "/model codex@one/gpt-6.3-sol"] {
+                prompt_text(&cx, &sid, "/model codex@one/gpt-6.2-sol").await?;
+                assert_eq!(picks(), ["gpt-6.2-sol"]);
+                prompt_text(&cx, &sid, leave).await?;
+                assert!(picks().is_empty(), "{leave} leaves the older pick");
+            }
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_delegate_hint_that_follows_its_family_is_disclosed() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for (hint, moved) in [("gpt-6.2-sol", true), ("gpt-6.3-sol", false)] {
+        let state = temp_state_file("delegate-hint-follows");
+        let yaml = sol_accounts_yaml(&state, SOL_NEW, SOL_NEW).replace(
+            "delegation: { enabled: false }",
+            "delegation: { enabled: true, candidate_hints: exact }",
+        );
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            offered(&shared, "codex@one/gpt-6.3-sol").await;
+            offered(&shared, "codex@two/gpt-6.3-sol").await;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                &format!("big work\nDELEGATE_HINT:codex@two/{hint}\nDELEGATE:tweak the css"),
+            )
+            .await?;
+            let text = agent_text(&observed, &sid);
+            assert!(
+                text.contains("[delegated to codex@two/gpt-6.3-sol]"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("codex@two/gpt-6.2-sol → codex@two/gpt-6.3-sol"),
+                moved,
+                "{text}"
+            );
+            Ok(())
+        })
+        .await;
+    }
+}
