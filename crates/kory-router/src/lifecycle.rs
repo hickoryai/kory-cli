@@ -37,7 +37,8 @@ fn restore(
         let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
         session.dispatch_input_sent = crate::dispatch_receipt::released(&shard, sid, input_id);
     }
-    crate::restoration::migrate_seats(shared, &mut session);
+    session.external_worker |= meta_marks_worker(meta);
+    crate::version_follow::migrate_restored(shared, &mut session, &persisted);
     if let Some(run) = crate::planner_workflow::load(shared, sid)
         .map_err(|e| AcpError::internal_error().data(e))?
     {
@@ -48,7 +49,6 @@ fn restore(
     session.cwd = cwd.clone();
     session.coordinator |= meta_marks_coordinator(meta);
     session.host_coordinator |= meta_marks_coordinator(meta);
-    session.external_worker |= meta_marks_worker(meta);
     // A fresh automatic parent ranks current candidates. A historical model
     // choice is not an explicit selection, including pre-role checkpoints.
     if session.coordinator && !session.pin_user_pick {

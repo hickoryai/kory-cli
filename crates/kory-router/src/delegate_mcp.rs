@@ -1802,7 +1802,11 @@ async fn run_delegate_task_inner(
         .candidate
         .as_deref()
         .and_then(CandidateId::parse)
-        .map(|id| shared.seat_for(&id));
+        .map(|id| {
+            shared
+                .runtime_config()
+                .current_version(&shared.seat_for(&id))
+        });
     if let Some(id) = hinted.as_ref().filter(|id| shared.interactive_only(id)) {
         return Err(format!(
             "{id}: interactive_only excludes this provider from delegated work"

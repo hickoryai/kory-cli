@@ -614,6 +614,17 @@ fn apply_candidate_selection(
 ) -> Result<(), AcpError> {
     let reason = reason.to_string();
     let version_for_label = version_request.clone();
+    let cfg = shared.runtime_config();
+    let target = shared
+        .with_session(sid, |s| {
+            crate::version_follow::request(
+                &cfg,
+                s,
+                target.clone(),
+                crate::version_follow::Chooser::Human,
+            )
+        })
+        .unwrap_or(target);
     shared.with_session(sid, |s| {
         s.version_request = version_request;
         s.usage_recovery_target = None;
