@@ -948,6 +948,11 @@ pub struct ModelConfig {
     /// `auto_eligible:` key is refused as an unknown field.
     #[serde(skip, default = "default_true")]
     pub auto_eligible: bool,
+    /// The account's last model listing offers this family only at older versions. Derived from
+    /// the listing (`model_discovery`), never configured; without a listing a model counts as
+    /// offered.
+    #[serde(skip)]
+    pub unoffered: bool,
     /// Set when the router borrows this model's quality (and, for a discovered model, its
     /// settings) from an older version of its family. Derived from the catalog and the
     /// discovery cache, never configured.
@@ -2486,7 +2491,7 @@ impl Config {
             agent
                 .models
                 .iter()
-                .filter(|m| m.family.as_deref() == Some(family))
+                .filter(|m| m.family.as_deref() == Some(family) && !m.unoffered)
         };
         let provider = Self::agent_provider(agent);
         let pinned = [
@@ -2504,6 +2509,50 @@ impl Config {
                 .max_by(|a, b| a.0.cmp(&b.0))
                 .map(|(_, m)| m)
         })
+    }
+
+    /// The version of `id`'s model its account runs automatically: `id` itself unless a newer
+    /// version superseded it there, or the account does not offer it.
+    pub fn current_version(&self, id: &CandidateId) -> CandidateId {
+        let Some(agent) = self.declared_agent(&id.agent) else {
+            return id.clone();
+        };
+        agent
+            .models
+            .iter()
+            .find(|m| m.id == id.model && !m.auto_eligible)
+            .and_then(|m| self.family_choice(agent, m.family.as_deref()?))
+            .filter(|choice| choice.auto_eligible)
+            .map(|choice| CandidateId::new(&id.agent, &choice.id))
+            .unwrap_or_else(|| id.clone())
+    }
+
+    fn version_of(&self, id: &CandidateId) -> Option<Vec<u32>> {
+        parse_model_version(self.model_config(id)?.version.as_deref()?)
+    }
+
+    pub fn is_older_version(&self, id: &CandidateId, than: &CandidateId) -> bool {
+        matches!(
+            (self.version_of(id), self.version_of(than)),
+            (Some(version), Some(than)) if version < than
+        )
+    }
+
+    /// Whether `id` is the version right before the newest its account offers of the family.
+    pub fn is_previous_version(&self, id: &CandidateId) -> bool {
+        let Some(agent) = self.declared_agent(&id.agent) else {
+            return false;
+        };
+        let Some(family) = self.model_config(id).and_then(|m| m.family.as_deref()) else {
+            return false;
+        };
+        let versions: std::collections::BTreeSet<Vec<u32>> = agent
+            .models
+            .iter()
+            .filter(|m| m.family.as_deref() == Some(family) && !m.unoffered)
+            .filter_map(|m| parse_model_version(m.version.as_deref()?))
+            .collect();
+        versions.iter().rev().nth(1) == self.version_of(id).as_ref()
     }
 
     /// The candidates a model reference names (operator, 2026-11-12: "the correct way for all

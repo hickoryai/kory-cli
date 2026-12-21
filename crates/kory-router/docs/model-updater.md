@@ -197,6 +197,19 @@ offers it (`src/model_discovery.rs`, decision `dec_ea74fc44fd3e`):
   at 3.5, no evidence, marked `provisional` with `inherited_from`. It is then
   the family's newest version, so its predecessor leaves the automatic pool
   unless `pinned_versions` keeps it.
+- **Saved and requested pins follow** (`src/version_follow.rs`, HAI-16240). A
+  superseded version is refused as explicit-only, so a pin on it (a resumed
+  worker, a skill or schedule, a client's model setting, `hints.candidate`,
+  `routers.static.candidate`) moves to its account's current version of the
+  family, with a notice. An older version a human names while a newer one
+  exists stays, recorded in the session's `older_picks`. Switching to
+  another version of the family, or `/model auto`, ends it. A human pick saved
+  before that record existed moves only from the version right before the
+  newest. `pinned_versions` still keeps any version.
+- **Account by account.** The catalog declares a release for every account at
+  once. An account whose last listing names the family only at older versions
+  keeps running the newest one it lists. The listing is held in memory; until
+  it is read, the account counts as having the release.
 - **At once.** Config-option agents (codex, claude, agy) route it as soon as
   the read lands. Spawn-config agents (grok, kimi) run one process per model:
   the new process is registered and starts on the next routing decision or
