@@ -221,13 +221,17 @@ models:
     # Released 2026-12-11 at 6.2 Astra's rates. Requests over 272k input
     # tokens bill $16/$60.
     pricing: { input_per_mtok: 8.0, output_per_mtok: 40.0, cache_read_per_mtok: 0.4 }
-    # No evidence yet: Vals' 2026-12-11 run reports Vibe Code v1.1.1 and
-    # Terminal-Bench 4.1, which are not declared benchmarks, and a lone
-    # Terminal-Bench-Science result is too thin to score on. Ranked
-    # provisionally on 6.2 Astra until its own results are recorded.
+    # Vals' own runs at max effort (read 2026-12-22). Vibe Code v1.1.1 (85.22)
+    # and Terminal-Bench 4.1 (71.72) are left out: neither is a declared
+    # benchmark, and 4.1 has the same tasks as 4.0 with updated verifiers.
+    evidence:
+      - { benchmark: Terminal-Bench-4.0, result: 68.69, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 81.43, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
     context_window: 1050000
     max_output_tokens: 128000
     effort_levels: [low, medium, high, xhigh, max]
+    default_quality: 3.32
+    quality: { UiTweak: 3.32, BugFix: 3.32, Feature: 3.32, Refactor: 3.32, Algorithms: 3.32, Architecture: 3.32, Research: 3.32, Writing: 3.32, Ops: 3.32, CodingGeneral: 3.32 }
   - version: 6.2
     id: gpt-6.2-astra
     display_name: GPT-6.2 Astra

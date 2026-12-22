@@ -1124,23 +1124,23 @@ mod tests {
         }
     }
 
-    /// GPT-6.3 Astra ships without evidence, so it ranks on 6.2 Astra plus the bump in every
+    /// Claude Opus 5.6 ships without evidence, so it ranks on Opus 5.5 plus the bump in every
     /// class rather than on a quality of its own.
     #[test]
-    fn gpt_6_3_astra_ranks_provisionally_on_6_2_astra() {
+    fn opus_5_6_ranks_provisionally_on_opus_5_5() {
         let table = ScoreTable::builtin();
         let row = |id: &str| {
             table
                 .rows()
                 .iter()
-                .find(|r| r.provider.as_deref() == Some("codex") && r.id == id)
+                .find(|r| r.provider.as_deref() == Some("claude") && r.id == id)
                 .unwrap()
         };
-        let (new, old) = (row("gpt-6.3-astra"), row("gpt-6.2-astra"));
+        let (new, old) = (row("claude-opus-5-6"), row("claude-opus-5-5"));
         assert!(new.evidence.is_empty());
         assert_eq!(
             new.provisional.as_ref().unwrap().inherited_from,
-            "gpt-6.2-astra"
+            "claude-opus-5-5"
         );
         for class in TaskClass::ALL {
             let expected = (old.scores.quality(class) + PROVISIONAL_BUMP).min(QUALITY_MAX);

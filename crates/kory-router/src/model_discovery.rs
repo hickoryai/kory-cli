@@ -1304,12 +1304,9 @@ mod tests {
             vec![live, other],
             "only the stale entry is cleared; the same agent's live one stays"
         );
-        let provisional = cfg
+        let astra = cfg
             .model_config(&CandidateId::new("codex", "gpt-6.3-astra"))
-            .unwrap()
-            .provisional
-            .clone()
             .unwrap();
-        assert!(!provisional.discovered, "the catalog row wins");
+        assert!(astra.provisional.is_none(), "the catalog row wins");
     }
 }
