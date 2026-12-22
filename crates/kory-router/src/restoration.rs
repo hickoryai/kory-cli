@@ -72,7 +72,13 @@ impl SessionConfig {
             candidate: None,
             candidate_user_pick: user_pick,
             automatic_model: s.automatic_model.as_ref().map(ToString::to_string),
-            config_model: s.config_model.as_ref().map(ToString::to_string),
+            config_model: s.config_model.as_ref().map(|name| {
+                if name.agent.is_empty() {
+                    name.model.clone()
+                } else {
+                    name.to_string()
+                }
+            }),
             older_picks: s.older_picks.clone(),
             effort: s.effort_request,
             version: s.version_request.clone(),
@@ -128,7 +134,9 @@ impl SessionConfig {
         s.automatic_model = self
             .automatic_model
             .and_then(|name| CandidateId::parse(&name));
-        s.config_model = self.config_model.and_then(|name| CandidateId::parse(&name));
+        s.config_model = self
+            .config_model
+            .map(|name| CandidateId::parse(&name).unwrap_or_else(|| CandidateId::new("", name)));
         s.pin_user_pick = self.candidate_user_pick;
         s.older_picks = self.older_picks;
         s.candidate_override_source = self.candidate_user_pick.then_some(OverrideSource::UserPick);

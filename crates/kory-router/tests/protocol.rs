@@ -5504,6 +5504,7 @@ async fn a_resumed_session_follows_its_seat_into_an_account() {
         let snapshot = persisted.session_config.as_mut().expect("checkpoint");
         snapshot["candidate"] = serde_json::json!("fancy/opus");
         snapshot["preferred_candidate"] = serde_json::json!("fancy/opus");
+        snapshot["candidate_user_pick"] = serde_json::json!(false);
         shared
             .state
             .lock()
@@ -23804,19 +23805,34 @@ async fn router_candidate_model_name_agrees_with_options_and_turn_after_discover
     let state = temp_state_file("router-candidate-model-name");
     let catalog = claude_catalog_before_sonnet_56();
     let credential = claude_credential_fixture(None);
+    let personal = claude_credential_fixture(None);
     let agent = "claude@work";
     let name = "claude@work/sonnet";
     let old = "claude@work/claude-sonnet-5-5";
     let new = "claude@work/claude-sonnet-5-6";
     let yaml = format!(
-        "state_file: {}\nscore_table: {}\ndisclosure: meta\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        "state_file: {}\nscore_table: {}\ndisclosure: meta\ndelegation: {{ enabled: false }}\nagents:\n{}{}",
         state.display(),
         catalog.path().display(),
+        agent_yaml_models(
+            "claude@personal",
+            &["claude-sonnet-5-5"],
+            &[("CLAUDE_CONFIG_DIR", personal.path().to_str().unwrap())],
+            "      - { id: claude-sonnet-5-5, family: sonnet, version: 5.5, cost_rank: 2 }\n",
+        )
+        .replace(
+            "    model_selection:",
+            "    account_priority: 2\n    model_selection:"
+        ),
         agent_yaml_models(
             agent,
             &["claude-sonnet-5-5", "claude-sonnet-5-6"],
             &[("CLAUDE_CONFIG_DIR", credential.path().to_str().unwrap())],
             "      - { id: claude-sonnet-5-5, family: sonnet, version: 5.5, cost_rank: 2 }\n",
+        )
+        .replace(
+            "    model_selection:",
+            "    account_priority: 1\n    model_selection:"
         ),
     );
     run_test_shared(yaml, async |cx, observed, shared| {
@@ -23858,7 +23874,16 @@ async fn router_candidate_model_name_agrees_with_options_and_turn_after_discover
             .block_task()
             .await?;
         let mut cases = vec![(before, new, resumed.config_options.unwrap())];
-        for (requested, expected) in [(name, new), (old, old)] {
+        for (requested, expected) in [
+            (name, new),
+            ("sonnet", new),
+            ("claude/sonnet", new),
+            (
+                "claude@personal/sonnet",
+                "claude@personal/claude-sonnet-5-5",
+            ),
+            (old, old),
+        ] {
             let sid = new_session(&cx).await?.session_id.0.to_string();
             let set = cx
                 .send_request(SetSessionConfigOptionRequest::new(
@@ -24165,6 +24190,76 @@ async fn resumed_automatic_selection_uses_current_accounts_after_cache_reload() 
             Ok(())
         },
     )
+    .await;
+}
+
+#[tokio::test]
+async fn resumed_automatic_selection_prefers_its_family_on_context_overflow() {
+    let state = temp_state_file("resumed-family-context");
+    let scores = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        scores.path(),
+        r#"
+models:
+  - { id: sonnet-small, context_window: 50000, default_quality: 1.2 }
+  - { id: sonnet-large, context_window: 1000000, default_quality: 1.3 }
+  - { id: opus, context_window: 1000000, default_quality: 3.2 }
+"#,
+    )
+    .unwrap();
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nrouters: {{ auto: {{ cost_quality_tradeoff: 0 }} }}\nagents:\n{}{}{}",
+        state.display(),
+        scores.path().display(),
+        agent_yaml_models(
+            "test@small",
+            &["sonnet-small"],
+            &[("MOCK_FAIL_PROMPT_MSG", "Prompt is too long")],
+            "      - { id: sonnet-small, family: sonnet, version: 1, cost_rank: 2 }\n",
+        )
+        .replace(
+            "    model_selection:",
+            "    account_priority: 1\n    model_selection:"
+        ),
+        agent_yaml_models(
+            "test@large",
+            &["sonnet-large"],
+            &[],
+            "      - { id: sonnet-large, family: sonnet, version: 2, cost_rank: 2 }\n",
+        )
+        .replace(
+            "    model_selection:",
+            "    account_priority: 2\n    model_selection:"
+        ),
+        agent_yaml("other", &[("opus", 4)], &[]),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        for (prefix, expected) in [
+            ("", "test@large/sonnet-large"),
+            ("[router: exclude=test@large/*]\n", "other/opus"),
+        ] {
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            cx.send_request(CloseSessionRequest::new(sid.clone()))
+                .block_task()
+                .await?;
+            {
+                let store = shared.state.lock().unwrap();
+                let mut row = store.get(&sid).unwrap();
+                row.session_config.as_mut().unwrap()["automatic_model"] = "test/sonnet".into();
+                store.upsert_checked(sid.clone(), row).unwrap();
+            }
+            resume_session(&cx, &sid).await?;
+            prompt_text(&cx, &sid, &format!("{prefix}continue")).await?;
+            let text = agent_text(&observed, &sid);
+            assert!(
+                text.contains("test@small/sonnet-small could not fit"),
+                "{text}"
+            );
+            assert_eq!(pinned_id(&shared, &sid), expected, "{text}");
+        }
+        Ok(())
+    })
     .await;
 }
 

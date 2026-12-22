@@ -88,7 +88,7 @@ fn keep_only(cfg: &Config, s: &mut RouterSession, id: &CandidateId) {
 
 /// `id` as this session runs it now: itself when a human kept that older version.
 pub(crate) fn follow(cfg: &Config, s: &RouterSession, id: &CandidateId) -> CandidateId {
-    if s.older_picks.contains(&id.model) || s.version_request.is_some() {
+    if s.older_picks.contains(&id.model) {
         id.clone()
     } else {
         cfg.current_version(id)
@@ -98,9 +98,9 @@ pub(crate) fn follow(cfg: &Config, s: &RouterSession, id: &CandidateId) -> Candi
 /// Move the session's standing choices to their current versions, for a version discovered after
 /// they were made.
 pub(crate) fn follow_session(cfg: &Config, s: &mut RouterSession) {
-    if let Some(reference) = &s.config_model {
-        s.candidate_override = cfg.resolve_family_reference(reference);
-    } else if let Some(pick) = s.candidate_override.clone() {
+    if s.version_request.is_none()
+        && let Some(pick) = s.candidate_override.clone()
+    {
         let current = follow(cfg, s, &pick);
         if current != pick {
             s.pending_disclosure.push(moved(&pick, &current));
@@ -143,6 +143,14 @@ pub(crate) fn migrate_restored(
     persisted: &PersistedSession,
 ) {
     let cfg = shared.runtime_config();
+    s.candidate_override = s
+        .candidate_override
+        .take()
+        .map(|id| shared.restored_seat(&id));
+    s.preferred_candidate = s
+        .preferred_candidate
+        .take()
+        .map(|id| shared.restored_seat(&id));
     // Older checkpoints used the exact running candidate for automatic continuity.
     // Old worker checkpoints could also hold a requested pin without provenance.
     if s.strategy != StrategyKind::Static
@@ -153,18 +161,10 @@ pub(crate) fn migrate_restored(
         && let Some(pick) = s.candidate_override.take()
     {
         s.automatic_model = model_name(shared, &cfg, &pick);
-        if s.automatic_model.is_none() && cfg.model_config(&pick).is_some_and(|m| m.auto_eligible) {
+        if s.automatic_model.is_none() {
             s.candidate_override = Some(pick);
         }
     }
-    s.candidate_override = s
-        .candidate_override
-        .take()
-        .map(|id| shared.restored_seat(&id));
-    s.preferred_candidate = s
-        .preferred_candidate
-        .take()
-        .map(|id| shared.restored_seat(&id));
     let recorded = persisted
         .session_config
         .as_ref()
@@ -236,6 +236,17 @@ mod tests {
             request(&cfg, &mut s, id("sol-2"), Chooser::Unrecorded),
             id("sol-2")
         );
+    }
+
+    #[test]
+    fn an_explicit_api_version_does_not_freeze_the_preferred_family() {
+        let (cfg, mut s) = setup("");
+        s.version_request = Some("sol-pinned-api-version".into());
+        s.candidate_override = Some(id("sol-2"));
+        s.preferred_candidate = Some(id("luna-1"));
+        follow_session(&cfg, &mut s);
+        assert_eq!(s.candidate_override, Some(id("sol-2")));
+        assert_eq!(s.preferred_candidate, Some(id("luna-2")));
     }
 
     #[test]
