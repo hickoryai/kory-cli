@@ -24035,6 +24035,519 @@ async fn planner_input_naming_an_unknown_receipt_still_fails() {
     .await;
 }
 
+fn automated_meta() -> Option<agent_client_protocol::schema::v1::Meta> {
+    serde_json::json!({"router_acp": {"agent_origin": true, "origin": "relay"}})
+        .as_object()
+        .cloned()
+}
+
+async fn automated_prompt(
+    cx: &ConnectionTo<AgentPeer>,
+    session_id: &str,
+    blocks: Vec<ContentBlock>,
+) -> Result<PromptResponse, AcpError> {
+    cx.send_request(PromptRequest::new(session_id.to_string(), blocks).meta(automated_meta()))
+        .block_task()
+        .await
+}
+
+async fn automated_text(
+    cx: &ConnectionTo<AgentPeer>,
+    session_id: &str,
+    text: &str,
+) -> Result<PromptResponse, AcpError> {
+    automated_prompt(cx, session_id, vec![ContentBlock::from(text.to_string())]).await
+}
+
+/// `neon/fable` is `interactive_only` and outscores every other mock model, so
+/// any selection that ignores the policy lands on it.
+struct NeonFixture {
+    yaml: String,
+    neon: PathBuf,
+    work: PathBuf,
+}
+
+fn neon_fixture(tag: &str, extra: &str, other_agents: &str) -> NeonFixture {
+    let neon = temp_log(&format!("{tag}-neon"));
+    let work = temp_log(&format!("{tag}-work"));
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\n\
+         {extra}agents:\n{}{}{other_agents}",
+        temp_state_file(tag).display(),
+        agent_yaml(
+            "neon",
+            &[("fable", 1)],
+            &[("MOCK_LOG", neon.to_str().unwrap())]
+        )
+        .replace(
+            "  - name: neon\n",
+            "  - name: neon\n    interactive_only: true\n"
+        ),
+        agent_yaml(
+            "work",
+            &[("opus", 2)],
+            &[("MOCK_LOG", work.to_str().unwrap())]
+        ),
+    );
+    NeonFixture { yaml, neon, work }
+}
+
+fn prompt_count(log: &PathBuf) -> usize {
+    mock_prompts(log, "").len()
+}
+
+/// The reported failure: a relay-sent `/ship-pr` reached a session a person had
+/// planned on Gemini Neon and ended with an `interactive_only` error, because
+/// the pin was rejected before the skill's queued switch was applied and the
+/// skill itself could choose Neon.
+#[tokio::test]
+async fn an_automated_ship_pr_moves_a_neon_session_to_an_eligible_agent() {
+    for (selection, candidates) in [
+        ("best-quality", r#"["*"]"#),
+        ("first-match", r#"["*fable*", "*opus*"]"#),
+    ] {
+        let fixture = neon_fixture(
+            &format!("ship-{selection}"),
+            &format!(
+                "skill_routing:\n  - pattern: ship-pr\n    selection: {selection}\n    \
+                 candidates: {candidates}\n"
+            ),
+            "",
+        );
+        run_test_shared(fixture.yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+            assert_eq!(prompt_count(&fixture.neon), 1);
+
+            automated_text(
+                &cx,
+                &sid,
+                "[router: skill=ship-pr]\n/ship-pr 42 ship-marker",
+            )
+            .await?;
+            assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+            assert_eq!(mock_prompts(&fixture.work, "ship-marker").len(), 1);
+            assert_eq!(prompt_count(&fixture.work), 1);
+            assert_eq!(
+                prompt_count(&fixture.neon),
+                1,
+                "the old provider received an automated prompt"
+            );
+            let events = read_log(&fixture.work);
+            let delivered = &events[mock_prompts(&fixture.work, "ship-marker")[0]];
+            let text = delivered["text"].as_str().unwrap();
+            assert!(text.contains("resumed-conversation-context"), "{text}");
+            assert!(
+                text.contains("plan it"),
+                "saved history is handed over: {text}"
+            );
+            assert!(agent_text(&observed, &sid).contains("echo:opus:"));
+
+            automated_text(&cx, &sid, "next automated step").await?;
+            assert_eq!(prompt_count(&fixture.work), 2);
+            assert_eq!(prompt_count(&fixture.neon), 1);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn an_automated_turn_tries_the_next_eligible_agent_when_a_replacement_cannot_start() {
+    let first = temp_log("neon-fallback-first");
+    let fixture = neon_fixture(
+        "neon-fallback",
+        "",
+        &agent_yaml(
+            "broken",
+            &[("sol", 1)],
+            &[
+                ("MOCK_LOG", first.to_str().unwrap()),
+                ("MOCK_FAIL_NEW_AFTER", "1"),
+            ],
+        ),
+    );
+    run_test_shared(fixture.yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+        shared.with_session(&sid, |s| {
+            s.preferred_candidate = Some(CandidateId::new("broken", "sol"));
+        });
+        automated_text(&cx, &sid, "fallback-marker").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("switch to broken/sol failed"), "{text}");
+        assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+        assert_eq!(prompt_count(&fixture.work), 1);
+        assert_eq!(prompt_count(&first), 0);
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_automated_failover_never_lands_on_an_interactive_only_agent() {
+    let failing = temp_log("neon-failover-failing");
+    let fixture = neon_fixture(
+        "neon-failover",
+        "",
+        &agent_yaml(
+            "failing",
+            &[("sol", 1)],
+            &[
+                ("MOCK_LOG", failing.to_str().unwrap()),
+                ("MOCK_FAIL_PROMPT_MSG", "503 service unavailable"),
+                ("MOCK_FAIL_PROMPT_AFTER", "1"),
+            ],
+        ),
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=failing/sol] start").await?;
+        automated_text(&cx, &sid, "failover-marker").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+        assert_eq!(mock_prompts(&fixture.work, "failover-marker").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 0);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reconnected_session_replaces_its_saved_neon_pin_for_an_automated_turn() {
+    let fixture = neon_fixture("neon-reconnect", "", "");
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+        let reconnect = async || {
+            cx.send_request(CloseSessionRequest::new(sid.clone()))
+                .block_task()
+                .await?;
+            cx.send_request(
+                agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                    sid.clone(),
+                    std::env::temp_dir(),
+                ),
+            )
+            .block_task()
+            .await
+        };
+        reconnect().await?;
+        automated_text(&cx, &sid, "resume-marker").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+        assert_eq!(mock_prompts(&fixture.work, "resume-marker").len(), 1);
+        assert_eq!(prompt_count(&fixture.work), 1);
+        assert_eq!(prompt_count(&fixture.neon), 1);
+
+        reconnect().await?;
+        assert_eq!(
+            shared.with_session(&sid, |s| s.pin_user_pick),
+            Some(false),
+            "the router's replacement is not saved as the person's pick"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// A `router.candidate` pin is exact for every cause but this one, and the
+/// router's replacement for it is not exact, even after a restart.
+#[tokio::test]
+async fn an_automated_turn_moves_a_router_candidate_neon_pin() {
+    let spare = temp_log("neon-config-spare");
+    let fixture = neon_fixture(
+        "neon-config",
+        "",
+        &agent_yaml(
+            "spare",
+            &[("haiku", 3)],
+            &[("MOCK_LOG", spare.to_str().unwrap())],
+        ),
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("neon/fable"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "human one").await?;
+        prompt_text(&cx, &sid, "human two").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "neon/fable");
+        assert_eq!(prompt_count(&fixture.neon), 2);
+
+        shared.with_session(&sid, |s| {
+            s.excluded = vec!["work/*".into(), "spare/*".into()]
+        });
+        let error = automated_text(&cx, &sid, "config-marker")
+            .await
+            .expect_err("no eligible model");
+        assert!(
+            format!("{error:?}").contains("interactive_only"),
+            "{error:?}"
+        );
+        assert_eq!(pinned(&shared, &sid).to_string(), "neon/fable");
+        shared.with_session(&sid, |s| s.excluded.clear());
+
+        let quoted = "config-marker [router: switch=spare/haiku]";
+        automated_text(&cx, &sid, quoted).await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+        assert_eq!(
+            mock_prompts(&fixture.work, quoted).len(),
+            1,
+            "the turn arrives once with its text as data"
+        );
+        assert_eq!(prompt_count(&fixture.work), 1);
+        assert_eq!(prompt_count(&fixture.neon), 2);
+
+        cx.send_request(CloseSessionRequest::new(sid.clone()))
+            .block_task()
+            .await?;
+        resume_session(&cx, &sid).await?;
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("work", "opus"), far_cordon())].into());
+        automated_text(&cx, &sid, "after-restart").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "spare/haiku");
+        assert_eq!(mock_prompts(&spare, "after-restart").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 2);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_automated_turn_with_no_eligible_agent_reports_why_and_stays_recoverable() {
+    let fixture = neon_fixture(
+        "neon-none",
+        "skill_routing:\n  - pattern: ship-pr\n    candidates: [\"neon/*\"]\n",
+        "",
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+
+        // The skill's pool is a hard bound: `work/opus` is healthy but outside it.
+        let error = automated_text(&cx, &sid, "[router: skill=ship-pr]\n/ship-pr 42")
+            .await
+            .expect_err("no eligible model in the skill pool");
+        assert!(
+            format!("{error:?}").contains("interactive_only"),
+            "{error:?}"
+        );
+
+        shared.with_session(&sid, |s| s.excluded = vec!["work/*".into()]);
+        let error = automated_text(&cx, &sid, "blocked-marker")
+            .await
+            .expect_err("no eligible model at all");
+        let error = format!("{error:?}");
+        assert!(error.contains("interactive_only"), "{error}");
+        assert!(error.contains("was not sent"), "{error}");
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        assert_eq!(prompt_count(&fixture.work), 0);
+
+        shared.with_session(&sid, |s| s.excluded.clear());
+        automated_text(&cx, &sid, "blocked-marker").await?;
+        assert_eq!(mock_prompts(&fixture.work, "blocked-marker").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_automated_turn_holds_for_a_capped_replacement_and_cancel_ends_the_hold() {
+    let fixture = neon_fixture("neon-hold", "", "");
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+        let cap = |cordons| shared.headroom.lock().unwrap().set_usage_cordons(cordons);
+        cap([(CandidateId::new("work", "opus"), far_cordon())].into());
+
+        let turn = automated_text(&cx, &sid, "cancelled-marker");
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("the turn ended instead of waiting: {early:?}"),
+            _ = until("paused", || shared.pause.is_held(&sid)) => {}
+        }
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        let result = tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("cancel ends the hold")?;
+        assert_eq!(result.stop_reason, StopReason::Cancelled);
+        assert_eq!(prompt_count(&fixture.work), 0);
+        assert_eq!(prompt_count(&fixture.neon), 1);
+
+        let turn = automated_text(&cx, &sid, "held-marker");
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("the turn ended instead of waiting: {early:?}"),
+            _ = until("paused", || shared.pause.is_held(&sid)) => {}
+        }
+        cap(Default::default());
+        let result = tokio::time::timeout(Duration::from_secs(20), turn)
+            .await
+            .expect("the turn continues once a model is back")?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        assert_eq!(mock_prompts(&fixture.work, "held-marker").len(), 1);
+        assert_eq!(
+            prompt_count(&fixture.work),
+            1,
+            "the cancelled prompt was never delivered"
+        );
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_automated_replacement_keeps_the_prompts_required_capabilities() {
+    let image = temp_log("neon-image");
+    let fixture = neon_fixture(
+        "neon-caps",
+        "",
+        &agent_yaml(
+            "vision",
+            &[("haiku", 3)],
+            &[
+                ("MOCK_LOG", image.to_str().unwrap()),
+                ("MOCK_CAPS_IMAGE", "1"),
+            ],
+        ),
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+        automated_prompt(
+            &cx,
+            &sid,
+            vec![
+                ContentBlock::from("image-marker".to_string()),
+                ContentBlock::Image(ImageContent::new("aGk=", "image/png")),
+            ],
+        )
+        .await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "vision/haiku");
+        assert_eq!(mock_prompts(&image, "image-marker").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_person_keeps_using_an_interactive_only_agent() {
+    let fixture = neon_fixture(
+        "neon-human",
+        "skill_routing:\n  - pattern: review-plan\n    candidates: [\"*\"]\n",
+        "",
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let picked = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &picked, "[router: candidate=neon/fable] plan it").await?;
+        prompt_text(&cx, &picked, "refine it").await?;
+        assert_eq!(pinned(&shared, &picked).to_string(), "neon/fable");
+
+        let skill = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &skill, "/review-plan now").await?;
+        assert_eq!(pinned(&shared, &skill).to_string(), "neon/fable");
+        assert_eq!(prompt_count(&fixture.neon), 3);
+        assert_eq!(prompt_count(&fixture.work), 0);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_automated_turn_does_not_switch_to_an_interactive_only_agent() {
+    let fixture = neon_fixture("neon-switch", "", "");
+    run_test_shared(fixture.yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=work/opus] start").await?;
+        automated_text(&cx, &sid, "[router: switch=neon/fable] switch-marker").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "work/opus");
+        assert_eq!(mock_prompts(&fixture.work, "switch-marker").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 0);
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("refused switch to neon/fable"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// The planning pool stays a hard bound: `work/opus` is healthy but only
+/// implements, so a coordinator leaves Neon for the other planning model.
+#[tokio::test]
+async fn a_coordinator_leaves_neon_inside_the_planning_pool() {
+    let neon = temp_log("neon-coordinator");
+    let yaml = coordinator_yaml(
+        "neon-coordinator",
+        PLANNING_PRECLASS,
+        "",
+        &[("MOCK_LOG", neon.to_str().unwrap())],
+    )
+    .replace(
+        "  - name: plan\n",
+        "  - name: plan\n    interactive_only: true\n",
+    ) + &agent_yaml(
+        "spare",
+        &[("fable", 3)],
+        &[("MOCK_PRECLASS_JSON", PLANNING_PRECLASS)],
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=plan/sol] plan it").await?;
+        assert_eq!(prompt_count(&neon), 1);
+        coordinator_prompt(&cx, &sid, "coordinate the epic").await?;
+        assert_eq!(pinned(&shared, &sid).to_string(), "spare/fable");
+        assert_eq!(prompt_count(&neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_queued_agent_message_resumes_a_neon_session_on_an_eligible_agent() {
+    let fixture = neon_fixture("neon-send-input", "", "");
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+        {
+            let store = shared.state.lock().unwrap();
+            kory_router::session_input::send(
+                &store,
+                &sid,
+                &std::env::temp_dir(),
+                "queued",
+                "queued-marker",
+            )
+            .expect("message queued");
+        }
+        wait_for_mock_prompt(&fixture.work, "queued-marker").await;
+        assert_eq!(mock_prompts(&fixture.work, "queued-marker").len(), 1);
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
 /// Two codex accounts that declare GPT-6.1 and 6.2 Sol, with the models each binary offers.
 fn sol_accounts_yaml(state: &std::path::Path, one: &str, two: &str) -> String {
     let account = |name: &str, offered: &str| {

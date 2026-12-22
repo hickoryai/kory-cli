@@ -1634,7 +1634,14 @@ that evidence alone. It is the one source of truth for model definitions.
 Gemini defaults to `interactive_only: true`. User-directed ACP sessions can use it and
 delegate to eligible providers. The router excludes it from delegate workers, pre-classification,
 and planner coordinators. The same rule applies when a host marks an ACP session as a worker
-using `_meta.router_acp.session_role: "worker"`. For deployments with credentials and terms
+using `_meta.router_acp.session_role: "worker"`, and to any turn whose `_meta.router_acp`
+says a person did not send it (`agent_origin: true`, or an `origin` other than `human` or
+`user`). Such a turn on a session pinned to Gemini moves the session, under the same router
+id, to an eligible model from its phase and skill pools before anything is sent. The new
+model reads the saved conversation; Gemini is not asked for a summary. The session stays on
+the new model until someone picks another. If no eligible model can start, the turn fails
+with the reason and can be retried. A model set through the `router.candidate` option moves
+the same way. For deployments with credentials and terms
 that permit external orchestration, set `providers.gemini.interactive_only: false` in the
 router config. Existing `providers.antigravity` settings still load. If both
 provider keys appear, Gemini settings take precedence and the old key fills
@@ -1846,7 +1853,7 @@ The agent is configured with `model_selection: config-option` but the adapter ex
 `router.strategy`/`router.candidate`/`prefer`/`exclude` only shape the *initial* routing decision, so they're ignored after the first prompt. A `candidate=` that names the model the session is already pinned to (same agent and model, any account seat) is a no-op and prints nothing. To change models mid-session use `[router: switch=agent/model]`, which summarizes the work and re-pins onto a fresh downstream — or open a new session.
 
 **A `[router: …]` tag or `/plan` reached the model as text.**
-A session whose model was set through the `router.candidate` option treats every prompt as data. Completion callers pin this way and send transcripts that quote tags, `model:` prefixes, skill names and slash commands; none of them re-routes the call, changes the planner phase, or opens a planner run. That pin never falls back to another model, even with `routers.static.allow_fallback: true`: a failed seat moves only to another account serving the same model, and with none left the turn fails with the pin's id. Pick the model with a `[router: candidate=…]` tag instead to keep prompt controls live.
+A session whose model was set through the `router.candidate` option treats every prompt as data. Completion callers pin this way and send transcripts that quote tags, `model:` prefixes, skill names and slash commands; none of them re-routes the call, changes the planner phase, or opens a planner run. That pin never falls back to another model, even with `routers.static.allow_fallback: true`, with one exception: a turn no person sent moves off an `interactive_only` provider to an eligible model, and its prompts stay data. Otherwise a failed seat moves only to another account serving the same model, and with none left the turn fails with the pin's id. Pick the model with a `[router: candidate=…]` tag instead to keep prompt controls live.
 
 **Candidate keeps being skipped.**
 It may be quarantined after repeated pre-prompt failures (see `headroom.quarantine_*`), or its agent's headroom hit 0 after a rate-limit error; both recover with time. Check the disclosure line/`_meta.router_acp` for the note explaining tier or fallback decisions.
