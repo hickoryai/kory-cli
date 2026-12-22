@@ -4555,7 +4555,8 @@ async fn background_planner_failure_is_observable_without_a_child_session() {
         &f.shared,
         SID,
         "work-1",
-        "implement".into(),
+        // The GA dispatch failed after claiming the attempt, inside the en dash at bytes 55..58.
+        format!("{}– verify development", "x".repeat(55)),
     )
     .await
     .unwrap();

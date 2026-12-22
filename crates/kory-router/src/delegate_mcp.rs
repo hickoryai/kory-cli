@@ -1263,6 +1263,17 @@ struct BackgroundJobBinding {
     resume_of: Option<String>,
 }
 
+fn delegate_summary(task: &str) -> String {
+    let mut summary = task.replace('\n', " ");
+    // A background job can already own a planner attempt at this point.
+    // Keep the byte budget without splitting a UTF-8 character.
+    if summary.len() > 60 {
+        summary.truncate(summary.floor_char_boundary(57));
+        summary.push_str("...");
+    }
+    summary
+}
+
 /// Register a background job, run `job` on its own tokio task, and return
 /// its `b-…` id immediately. The semaphores inside the job still bound how
 /// many jobs execute at once.
@@ -1282,11 +1293,7 @@ fn start_background_job(
     if shared.with_session(router_sid, |_| ()).is_none() {
         return Err("parent session no longer exists".to_string());
     }
-    let mut summary = summary.replace('\n', " ");
-    if summary.len() > 60 {
-        summary.truncate(57);
-        summary.push_str("...");
-    }
+    let summary = delegate_summary(summary);
     shared.background_delegates.lock().unwrap().insert(
         job_id.clone(),
         crate::session::BackgroundDelegate {
@@ -2117,11 +2124,7 @@ async fn run_delegate_task_inner(
                 }
                 let effective_effort = resolution.as_ref().and_then(|r| r.resolved);
                 let sub_sid = format!("{router_sid}::delegate-{}", opened.downstream_sid);
-                let mut task_summary = args.task.replace('\n', " ");
-                if task_summary.len() > 60 {
-                    task_summary.truncate(57);
-                    task_summary.push_str("...");
-                }
+                let task_summary = delegate_summary(&args.task);
                 // Record the sub-agent as its own state-DB row, linked to the
                 // parent, so the delegation tree is observable. It shares the
                 // parent's run_label for grouping. The row exists BEFORE the

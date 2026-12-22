@@ -4200,12 +4200,11 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
         let session = new_session(&cx).await?;
         let sid = session.session_id.0.to_string();
 
-        let resp = prompt_text(
-            &cx,
-            &sid,
-            "hard integration work\nDELEGATE:fix button color",
-        )
-        .await?;
+        // Only the session title is shortened, even when the cut falls inside a character.
+        let task = format!("{}🎹 fix button color", "x".repeat(56));
+        let echo = format!("echo:haiku:{task}");
+        let prompt = format!("hard integration work\nDELEGATE:{task}");
+        let resp = prompt_text(&cx, &sid, &prompt).await?;
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
         let text = agent_text(&observed, &sid);
         assert!(
@@ -4213,7 +4212,7 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
             "tool result names the lower-cost candidate: {text}"
         );
         assert!(
-            text.contains("echo:haiku:fix button color"),
+            text.contains(&echo),
             "sub-agent output captured into the tool result: {text}"
         );
         // The sub-agent transcript must not stream into the parent transcript
@@ -4251,7 +4250,7 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
         let entries = db.log_for(&delegate.0, 50);
         assert!(entries.iter().any(|e| {
             e.kind == "delegate_task"
-                && e.detail.as_ref().and_then(|d| d["task"].as_str()) == Some("fix button color")
+                && e.detail.as_ref().and_then(|d| d["task"].as_str()) == Some(task.as_str())
         }));
         assert!(entries.iter().any(|e| e.kind == "agent_progress"));
         assert!(entries.iter().any(|e| {
@@ -4259,7 +4258,7 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
                 && e.detail
                     .as_ref()
                     .and_then(|d| d["text"].as_str())
-                    .is_some_and(|text| text.contains("echo:haiku:fix button color"))
+                    .is_some_and(|text| text.contains(&echo))
         }));
         Ok(())
     })
