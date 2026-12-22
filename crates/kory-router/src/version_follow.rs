@@ -161,7 +161,7 @@ pub(crate) fn migrate_restored(
         && let Some(pick) = s.candidate_override.take()
     {
         s.automatic_model = model_name(shared, &cfg, &pick);
-        if s.automatic_model.is_none() {
+        if s.automatic_model.is_none() && cfg.model_config(&pick).is_some_and(|m| m.auto_eligible) {
             s.candidate_override = Some(pick);
         }
     }
