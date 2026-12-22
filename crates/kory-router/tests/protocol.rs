@@ -5134,6 +5134,8 @@ async fn auxiliary_quota_summary_uses_history_and_leaves_the_new_seat_available(
     }
 }
 
+const MANAGED_503: &str = "API Error: 503 Managed credential temporarily unavailable. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:58650).";
+
 #[tokio::test]
 async fn delegate_routing_failures_continue_fresh_and_followup_work() {
     use kory_router::delegate_mcp::{
@@ -5146,13 +5148,22 @@ async fn delegate_routing_failures_continue_fresh_and_followup_work() {
         (NATIVE_QUOTA_NOTICE, true, true),
         ("Authentication required", false, false),
         ("Authentication required", false, true),
+        (MANAGED_503, false, false),
+        (MANAGED_503, false, true),
     ] {
         let state = temp_state_file("delegate-quota");
         let peer_log = temp_log("delegate-quota-peer");
         let mut fault = vec![
             ("MOCK_FAIL_PROMPT_MSG", notice),
             ("MOCK_FAIL_PROMPT_AFTER", if followup { "1" } else { "0" }),
-            ("MOCK_FAIL_AS_TEXT", "1"),
+            (
+                if notice == MANAGED_503 {
+                    "MOCK_FAIL_AS_MESSAGE"
+                } else {
+                    "MOCK_FAIL_AS_TEXT"
+                },
+                "1",
+            ),
         ];
         if waiting {
             fault.push(("MOCK_FAIL_WAIT_CANCEL", "1"));
@@ -5218,6 +5229,62 @@ async fn delegate_routing_failures_continue_fresh_and_followup_work() {
             assert!(shared.headroom.lock().unwrap().cordon_active("b").is_none());
             Ok(())
         }).await;
+    }
+}
+
+#[tokio::test]
+async fn delegate_503_respects_account_scope_exact_hints_and_unrelated_errors() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+
+    for (notice, hints, peer) in [
+        (MANAGED_503, "prefer", false),
+        (MANAGED_503, "exact", true),
+        ("API Error: 503 upstream unavailable", "prefer", true),
+    ] {
+        let state = temp_state_file("delegate-503");
+        let yaml = format!(
+            "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true, candidate_hints: {hints}}}\nfailover: {{pause: true, max_attempts: 3}}\nagents:\n{}{}{}",
+            state.display(),
+            agent_yaml("parent", &[("opus", 4)], &[]),
+            agent_yaml(
+                "a",
+                &[("haiku", 1), ("sonnet", 2)],
+                &[
+                    ("MOCK_FAIL_PROMPT_MSG", notice),
+                    ("MOCK_FAIL_AS_MESSAGE", "1"),
+                    ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                ]
+            ),
+            if peer {
+                agent_yaml("b", &[("haiku", 1)], &[])
+            } else {
+                String::new()
+            },
+        );
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+            let args: DelegateTaskArgs = serde_json::from_value(serde_json::json!({
+                "task": "inspect", "hints": {"candidate": "a/haiku"}
+            }))
+            .unwrap();
+            // Only the first prompt fails. Reopening the pool, trying another
+            // model on a, or substituting b would incorrectly return success.
+            let error = run_delegate_task(&shared, &sid, args.clone())
+                .await
+                .unwrap_err();
+            let cause = if notice == MANAGED_503 {
+                "Managed credential temporarily unavailable"
+            } else {
+                "503 upstream unavailable"
+            };
+            assert!(error.contains(cause), "{error}");
+            let next = run_delegate_task(&shared, &sid, args).await.unwrap();
+            assert!(next.contains("a/haiku"));
+            Ok(())
+        })
+        .await;
     }
 }
 

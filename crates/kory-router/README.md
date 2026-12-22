@@ -1776,8 +1776,11 @@ marks an account auth-pending. A definitive refresh rejection for the current
 credential generation removes that account from routing. Unknown failures stay
 retryable. Fresh and kept-open delegate prompts can continue on another eligible
 candidate within the turn's failover budget. They retain the assignment and
-history lookup. An exact candidate hint still forbids substitution. If no
-alternative remains after an authentication error, the worker reports the
+history lookup. When the proxy exhausts its temporary credential retries and
+Claude returns a managed-credential 503, the delegate skips all models on that
+account for the rest of the turn. The next turn can use the account again.
+An exact candidate hint still forbids substitution. If no
+alternative remains after a credential error, the worker reports the
 failure for reconciliation. Successful login restores the account and hands existing sessions
 back to its replacement adapter. Other accounts continue concurrently.
 

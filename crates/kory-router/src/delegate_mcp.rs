@@ -251,6 +251,7 @@ pub struct DelegateTaskArgs {
 pub struct DelegateResume {
     history: Vec<String>,
     failed_candidates: Vec<CandidateId>,
+    temporary_accounts: Vec<String>,
     auth_failure: Option<CandidateId>,
     delegate_id: Option<String>,
     worker_id: Option<String>,
@@ -1868,15 +1869,25 @@ async fn run_delegate_task_inner(
     if let Some(min_quality) = args.hints.min_quality {
         pool.retain(|v| v.quality >= min_quality);
     }
-    pool.retain(|v| !args.resume.failed_candidates.contains(&v.id));
+    pool.retain(|v| {
+        !args.resume.failed_candidates.contains(&v.id)
+            && !args.resume.temporary_accounts.contains(&v.id.agent)
+    });
     if let Some(hinted) = &hinted {
         // Honor the hint only when it survives the cost scoping.
         if pool.iter().any(|v| &v.id == hinted) {
             pool.retain(|v| &v.id == hinted);
         }
     }
-    // An unconfirmed auth failure leaves the account routable. Waiting for
+    // Temporary and unconfirmed credential failures leave the account routable. Waiting for
     // capacity would immediately clear the exclusions and retry forever.
+    if pool.is_empty()
+        && let Some(account) = args.resume.temporary_accounts.last()
+    {
+        return Err(format!(
+            "Managed credential temporarily unavailable on {account}; no eligible delegate alternative"
+        ));
+    }
     if pool.is_empty()
         && let Some(candidate) = &args.resume.auth_failure
     {
@@ -3072,6 +3083,20 @@ async fn prompt_once(
     }
 }
 
+// Claude reports the proxy's exhausted credential retries in the ACP error
+// message. Never scan assistant output or arbitrary error details for a 503.
+fn temporary_credential_error(error: &AcpError) -> bool {
+    const REPORT: &str = "API Error: 503 Managed credential temporarily unavailable";
+    let message = error
+        .message
+        .strip_prefix("Internal error: ")
+        .unwrap_or(&error.message);
+    error.code == AcpError::internal_error().code
+        && message.strip_prefix(REPORT).is_some_and(|suffix| {
+            matches!(suffix, "" | ".") || suffix.starts_with(". This is a server-side issue")
+        })
+}
+
 /// Apply only routing failures, never client cancellation or task errors.
 /// The retry carries the same durable child/attempt and exact workspace.
 fn delegate_failover(
@@ -3085,13 +3110,18 @@ fn delegate_failover(
         return None;
     }
     let auth_required = crate::downstream::is_auth_required(error);
-    let reason = if auth_required {
+    let temporary = temporary_credential_error(error);
+    let reason = if auth_required || temporary {
         if shared.cfg.delegation.candidate_hints == CandidateHintMode::Exact
             && args.hints.candidate.is_some()
         {
             return None;
         }
-        "authentication required".to_string()
+        if temporary {
+            "managed credential temporarily unavailable".to_string()
+        } else {
+            "authentication required".to_string()
+        }
     } else if error
         .data
         .as_ref()
@@ -3116,7 +3146,12 @@ fn delegate_failover(
     }
     let mut resumed = args.clone();
     resumed.resume.failed_candidates.push(candidate.clone());
-    if auth_required {
+    if temporary {
+        resumed
+            .resume
+            .temporary_accounts
+            .push(candidate.agent.clone());
+    } else if auth_required {
         resumed.resume.auth_failure = Some(candidate.clone());
     }
     crate::session::notify_user(
@@ -3983,6 +4018,7 @@ async fn run_delegate_followup_inner(
         resume_args.planner_receipt_ids = args.planner_receipt_ids.clone();
         // Each follow-up owns a new bounded retry budget.
         resume_args.resume.failed_candidates.clear();
+        resume_args.resume.temporary_accounts.clear();
         resume_args.resume.auth_failure = None;
         if let Some(mut resumed) =
             delegate_failover(shared, router_sid, &candidate, &resume_args, err)
