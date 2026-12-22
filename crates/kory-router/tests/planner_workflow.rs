@@ -11959,6 +11959,100 @@ async fn terminal_correction_reuses_identity_and_preserves_frozen_release_proof(
     }
 }
 
+#[tokio::test]
+async fn archived_proof_wait_resumes_dirty_source_only_at_the_pushed_pin() {
+    let fixture = trusted_finish_fixture();
+    let shared = &fixture.shared;
+    let (identity, revision) = prepared_work(shared, Some(2)).await;
+    finish_prepared_work(shared, &identity, &revision)
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(shared, SID, &identity, None, "finished".into(), false)
+        .unwrap();
+    let saved = planner_workflow::load(shared, SID).unwrap().unwrap();
+    let original = &saved.works["work-1"];
+    let path = &original.workspace.as_ref().unwrap().path;
+    git(path, &["push", "origin", "HEAD"]);
+    git(path, &["commit", "--allow-empty", "-m", "guide evidence"]);
+    let pin = current_revision(path);
+    let reconcile = |key: &str, scope: &str, source: &str| {
+        planner_workflow::operate(
+            shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work: WorkSpec {
+                    scope: scope.into(),
+                    ..original.spec.clone()
+                },
+                source_revision: source.into(),
+                evidence: vec!["guide.md#remaining-assets".into()],
+            },
+        )
+    };
+    reconcile("correction", "verify rollout", &pin)
+        .await
+        .unwrap();
+    planner_workflow::operate(
+        shared,
+        SID,
+        None,
+        Operation::Disposition {
+            key: "watch-rollout".into(),
+            work_id: "work-1".into(),
+            status: WorkStatus::Watching,
+            reason: "waiting for production rollout".into(),
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::write(path.join("README.md"), "uncommitted work").unwrap();
+    let scope = "complete local assets after rollout";
+    assert!(reconcile("unpushed", scope, &pin).await.is_err());
+    git(path, &["push", "origin", "HEAD"]);
+    assert!(reconcile("old-source", scope, &revision).await.is_err());
+    planner_workflow::mutate(shared, SID, |run| {
+        run.releases.insert(
+            "round".into(),
+            kory_router::planner_release::Release {
+                candidate: revision.clone(),
+                works: BTreeMap::from([("work-1".into(), revision.clone())]),
+                checkpoints: vec![],
+                superseded_by: None,
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(reconcile("frozen", scope, &pin).await.is_err());
+    planner_workflow::mutate(shared, SID, |run| {
+        run.releases.get_mut("round").unwrap().superseded_by = Some("later-round".into());
+        Ok(())
+    })
+    .unwrap();
+    reconcile("resume", scope, &pin).await.unwrap();
+    let (resumed, workspace, _, _) = planner_workflow::begin_work(shared, SID, "work-1")
+        .await
+        .unwrap();
+    assert_ne!(resumed.attempt_id, identity.attempt_id);
+    assert_eq!(&workspace.path, path);
+    assert_eq!(
+        std::fs::read_to_string(path.join("README.md")).unwrap(),
+        "uncommitted work"
+    );
+    let run = planner_workflow::load(shared, SID).unwrap().unwrap();
+    let current = &run.works["work-1"];
+    assert_eq!(run.releases["round"].works["work-1"], revision);
+    assert_eq!(current.child_id, original.child_id);
+    assert_eq!(current.spec.scope, scope);
+    assert!(current.artifact.is_none() && current.finish.is_none() && current.review.is_none());
+    let history = &current.reconciliation.prior_completions;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].finish.as_ref().unwrap().revision, revision);
+    assert!(history[0].review.as_ref().unwrap().accepted);
+}
+
 async fn terminal_correction_preserves_proof(version: Option<u32>) {
     let fixture = trusted_finish_fixture();
     let (identity, revision) = prepared_work(&fixture.shared, version).await;

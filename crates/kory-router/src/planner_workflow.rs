@@ -2348,7 +2348,7 @@ async fn operate_once(
                     .finish
                     .as_ref()
                     .is_some_and(|finish| finished_revision(&existing, &finish.revision));
-            let proof_wait_reopen = verified_proof_wait
+            let watch_correction = existing.status == WorkStatus::Watching
                 && work.external_id == existing.spec.external_id
                 && work.plan_id == existing.spec.plan_id
                 && work.scope != existing.spec.scope
@@ -2356,12 +2356,16 @@ async fn operate_once(
                     .attempt
                     .as_ref()
                     .is_none_or(|attempt| attempt.ended)
+                && !evidence.is_empty()
+                && evidence.iter().all(|item| valid_evidence(item));
+            let proof_wait_reopen = watch_correction
+                && verified_proof_wait
                 && existing
                     .artifact
                     .as_ref()
-                    .is_some_and(|artifact| artifact.revision == source_revision)
-                && !evidence.is_empty()
-                && evidence.iter().all(|item| valid_evidence(item));
+                    .is_some_and(|artifact| artifact.revision == source_revision);
+            let archived_watch =
+                watch_correction && archived_watch_source(&existing, &work, &source_revision).await;
             // The trusted allocator's existing lease is the other authority on
             // a contract: an unfinished work may be restated under the version
             // that lease holds (Chordzy 2026-11-21: session-insert-deadlock and
@@ -2432,14 +2436,15 @@ async fn operate_once(
                 .filter(|(_, active, stage, _, _)| *active && *stage == Stage::ProductionPassed)
                 .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
                 .collect();
+            let reopen_watch = proof_wait_reopen || archived_watch;
             let historical_custody =
-                !terminal_correction && !proof_wait_reopen && !memberships.is_empty();
+                !terminal_correction && !reopen_watch && !memberships.is_empty();
             let frozen_release = memberships
                 .iter()
                 .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
             if !terminal_correction
                 && (frozen_release
-                    || (!proof_wait_reopen
+                    || (!reopen_watch
                         && matches!(
                             existing.status,
                             WorkStatus::Finished
@@ -2464,6 +2469,14 @@ async fn operate_once(
                 )
             }) && work.external_id == existing.spec.external_id;
             let mut resume_custody = None;
+            if archived_watch {
+                let path = &existing.workspace.as_ref().unwrap().path;
+                for (_, _, _, deployed, revision) in &memberships {
+                    if *deployed && !is_ancestor(path, revision, &source_revision).await {
+                        return Err("watch source must carry every deployed revision".into());
+                    }
+                }
+            }
             if historical_custody {
                 if (!same_assignment && !rescoping_requested)
                     || !existing.attempt.as_ref().is_some_and(|a| a.ended)
@@ -3279,6 +3292,63 @@ async fn verify_revision(path: &Path, revision: &str) -> Result<(), String> {
 
 async fn verify_resume_revision(path: &Path, revision: &str) -> Result<String, String> {
     verify_revision(path, revision).await?;
+    origin_revision(path, revision).await
+}
+
+// A terminal correction archives the finish and clears the current artifact.
+// Reopening that correction must never promote the old review to current proof.
+async fn archived_watch_source(existing: &Work, work: &WorkSpec, source: &str) -> bool {
+    let Some(workspace) = &existing.workspace else {
+        return false;
+    };
+    if existing.paused
+        || existing.reconciliation.required
+        || existing.reason.as_ref().is_none_or(|r| r.trim().is_empty())
+        || existing.artifact.is_some()
+        || existing.review.is_some()
+        || existing.finish.is_some()
+        || existing.integration.is_some()
+        || existing.reconciliation.source_revision.as_deref() != Some(source)
+        || work.external_id.is_none()
+        || (WorkSpec {
+            scope: existing.spec.scope.clone(),
+            ..work.clone()
+        }) != existing.spec
+    {
+        return false;
+    }
+    let Some(prior) = existing.reconciliation.prior_completions.last() else {
+        return false;
+    };
+    let Some(artifact) = &prior.artifact else {
+        return false;
+    };
+    let path = &workspace.path;
+    prior.status == WorkStatus::Finished
+        && prior.spec.work_id == work.work_id
+        && prior.spec.plan_id == work.plan_id
+        && prior.spec.external_id == work.external_id
+        && prior
+            .review
+            .as_ref()
+            .is_some_and(|r| r.accepted && r.revision == artifact.revision)
+        && prior
+            .finish
+            .as_ref()
+            .is_some_and(|f| f.revision == artifact.revision)
+        && artifact.unresolved.is_empty()
+        && prior.spec.required_checks.iter().all(|check| {
+            artifact
+                .checks
+                .get(check)
+                .is_some_and(|result| result == "pass")
+        })
+        && is_ancestor(path, &artifact.revision, source).await
+        && origin_revision(path, source).await.as_deref() == Ok(source)
+        && git(path, &["rev-parse", "HEAD"]).await.as_deref() == Ok(source)
+}
+
+async fn origin_revision(path: &Path, revision: &str) -> Result<String, String> {
     const UNVERIFIED: &str =
         "historical release custody requires HEAD to contain the actual origin branch tip";
     let branch = git(path, &["symbolic-ref", "--quiet", "HEAD"])
