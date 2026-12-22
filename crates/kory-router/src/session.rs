@@ -2064,7 +2064,7 @@ impl Shared {
                     s.preferred_candidate.clone(),
                 )
             })?;
-        let candidates = cfg.family_candidates(name);
+        let current_versions = cfg.current_family_candidates(name);
         let exclusions = self.selection_exclusions(sid);
         let pool = self.eligible_views_core(
             &required,
@@ -2076,7 +2076,7 @@ impl Shared {
             true,
             None,
             |view| {
-                candidates.contains(&view.id)
+                current_versions.contains(&view.id)
                     && (!coordinator || self.in_planning_pool(&view.id))
                     && effort.is_none_or(|level| {
                         self.scores_for(sid, &view.id)
@@ -2086,7 +2086,7 @@ impl Shared {
             },
         );
         if pool.is_empty() {
-            return candidates
+            return current_versions
                 .into_iter()
                 .filter_map(|id| {
                     let agent = cfg
@@ -5911,7 +5911,7 @@ fn plan_route(
     let blocked = |id: &CandidateId| automated && shared.interactive_only(id);
     let mut configured_family = config_model
         .as_ref()
-        .map(|name| cfg.family_candidates(name));
+        .map(|name| cfg.current_family_candidates(name));
     let (override_, override_source) = if fresh_parent {
         (
             human_pick.clone(),
@@ -8214,7 +8214,7 @@ fn forget_ineligible_pick(shared: &Arc<Shared>, router_sid: &str) {
         return;
     };
     let blocked_name = name.is_some_and(|name| {
-        let family = shared.runtime_config().family_candidates(&name);
+        let family = shared.runtime_config().current_family_candidates(&name);
         !family.is_empty()
             && family
                 .iter()
@@ -13168,7 +13168,7 @@ fn client_setting(cfg: &Config, s: &mut RouterSession, value: &str) -> Option<Ca
 fn router_candidate_setting(cfg: &Config, s: &mut RouterSession, value: &str) -> bool {
     let value = value.trim();
     let reference = CandidateId::parse(value).unwrap_or_else(|| CandidateId::new("", value));
-    if !cfg.family_candidates(&reference).is_empty() {
+    if !cfg.current_family_candidates(&reference).is_empty() {
         s.config_model = Some(reference);
         s.candidate_override = None;
         return true;

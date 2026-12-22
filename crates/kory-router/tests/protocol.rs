@@ -23937,37 +23937,39 @@ async fn router_candidate_model_name_agrees_with_options_and_turn_after_discover
                     .collect(),
             );
         }
-        let sid = new_session(&cx).await?.session_id.0.to_string();
-        let set = cx
-            .send_request(SetSessionConfigOptionRequest::new(
-                sid.clone(),
-                "router.candidate",
-                SessionConfigOptionValue::value_id(name),
-            ))
-            .block_task()
-            .await?;
-        let candidate = set
-            .config_options
-            .iter()
-            .find(|o| o.id.0.as_ref() == "router.candidate")
-            .unwrap();
-        let SessionConfigKind::Select(select) = &candidate.kind else {
-            panic!("router.candidate must be a select");
-        };
-        assert_eq!(select.current_value.0.as_ref(), new);
-        let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
-            panic!("router.candidate options must be grouped by account");
-        };
-        let unavailable = groups
-            .iter()
-            .flat_map(|group| &group.options)
-            .find(|option| option.value.0.as_ref() == new)
-            .unwrap();
-        assert_eq!(
-            unavailable.meta.as_ref().unwrap()["router_acp"]["available"],
-            false
-        );
-        assert!(prompt_text(&cx, &sid, "while cordoned").await.is_err());
+        for requested in [name, "claude/sonnet", "sonnet"] {
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let set = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "router.candidate",
+                    SessionConfigOptionValue::value_id(requested),
+                ))
+                .block_task()
+                .await?;
+            let candidate = set
+                .config_options
+                .iter()
+                .find(|o| o.id.0.as_ref() == "router.candidate")
+                .unwrap();
+            let SessionConfigKind::Select(select) = &candidate.kind else {
+                panic!("router.candidate must be a select");
+            };
+            assert_eq!(select.current_value.0.as_ref(), new);
+            let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
+                panic!("router.candidate options must be grouped by account");
+            };
+            let unavailable = groups
+                .iter()
+                .flat_map(|group| &group.options)
+                .find(|option| option.value.0.as_ref() == new)
+                .unwrap();
+            assert_eq!(
+                unavailable.meta.as_ref().unwrap()["router_acp"]["available"],
+                false
+            );
+            assert!(prompt_text(&cx, &sid, "while cordoned").await.is_err());
+        }
         Ok(())
     })
     .await;

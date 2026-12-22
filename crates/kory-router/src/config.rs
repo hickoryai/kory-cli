@@ -2511,7 +2511,8 @@ impl Config {
         })
     }
 
-    pub(crate) fn family_candidates(&self, reference: &CandidateId) -> Vec<CandidateId> {
+    /// The current auto-eligible version of the named family on each matching account.
+    pub(crate) fn current_family_candidates(&self, reference: &CandidateId) -> Vec<CandidateId> {
         self.agents
             .iter()
             .filter(|agent| {

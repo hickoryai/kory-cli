@@ -161,6 +161,8 @@ pub(crate) fn migrate_restored(
         && let Some(pick) = s.candidate_override.take()
     {
         s.automatic_model = model_name(shared, &cfg, &pick);
+        // A legacy override makes routing static. Allow a fresh automatic choice when
+        // the model has no family to follow and is missing or requires an explicit request.
         if s.automatic_model.is_none() && cfg.model_config(&pick).is_some_and(|m| m.auto_eligible) {
             s.candidate_override = Some(pick);
         }
