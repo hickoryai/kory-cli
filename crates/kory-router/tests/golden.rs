@@ -201,7 +201,7 @@ const GOLDEN: &[Golden] = &[
         class: TaskClass::Architecture,
         complexity: 1.00,
         winner: "claude/claude-fable-5-2",
-        utility: 0.91,
+        utility: 0.93,
     },
 ];
 

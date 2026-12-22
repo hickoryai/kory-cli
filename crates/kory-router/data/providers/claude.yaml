@@ -73,12 +73,12 @@ models:
     evidence:
       - { benchmark: Vibe-Code-Bench-v1.1, result: 90.44, source: "https://www.vals.ai/benchmarks/vibe-code" }
       - { benchmark: Terminal-Bench-4.0, result: 36.36, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
-      - { benchmark: Terminal-Bench-Science-0.1, result: 10.0, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 11.43, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
     context_window: 1000000
     max_output_tokens: 128000
     effort_levels: [low, medium, high, xhigh, max]
-    default_quality: 2.00
-    quality: { UiTweak: 2.00, BugFix: 2.00, Feature: 2.00, Refactor: 2.00, Algorithms: 2.00, Architecture: 2.00, Research: 1.61, Writing: 2.00, Ops: 2.00, CodingGeneral: 2.00 }
+    default_quality: 2.02
+    quality: { UiTweak: 2.02, BugFix: 2.02, Feature: 2.02, Refactor: 2.02, Algorithms: 2.02, Architecture: 2.02, Research: 1.65, Writing: 2.02, Ops: 2.02, CodingGeneral: 2.02 }
     # Haiku 4.5 predates adaptive thinking and the effort parameter (a request
     # carrying either is rejected outright), caps output at 64K and predates
     # mid-conversation system turns. The proxy forwards every byte but the
@@ -125,12 +125,12 @@ models:
       - { benchmark: Terminal-Bench-2.1, result: 83.15, source: "https://vals.ai/benchmarks/terminal-bench-2-1" }
       - { benchmark: Vibe-Code-Bench-v1.1, result: 92.39, source: "https://www.vals.ai/benchmarks/vibe-code" }
       - { benchmark: Terminal-Bench-4.0, result: 64.14, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
-      - { benchmark: Terminal-Bench-Science-0.1, result: 47.14, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 50.00, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
     context_window: 1000000
     max_output_tokens: 128000
     effort_levels: [low, medium, high, xhigh, max]
-    default_quality: 2.66
-    quality: { UiTweak: 2.66, BugFix: 2.66, Feature: 2.66, Refactor: 2.66, Algorithms: 2.66, Architecture: 2.41, Research: 2.66, Writing: 2.66, Ops: 2.41, CodingGeneral: 2.66 }
+    default_quality: 2.68
+    quality: { UiTweak: 2.68, BugFix: 2.68, Feature: 2.68, Refactor: 2.68, Algorithms: 2.68, Architecture: 2.41, Research: 2.68, Writing: 2.68, Ops: 2.41, CodingGeneral: 2.68 }
   - version: 5
     id: claude-sonnet-5
     display_name: Claude Sonnet 5
@@ -173,12 +173,12 @@ models:
       - { benchmark: Terminal-Bench-2.1, result: 87.64, source: "https://vals.ai/benchmarks/terminal-bench-2-1" }
       - { benchmark: Vibe-Code-Bench-v1.1, result: 90.29, source: "https://www.vals.ai/benchmarks/vibe-code" }
       - { benchmark: Terminal-Bench-4.0, result: 65.15, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
-      - { benchmark: Terminal-Bench-Science-0.1, result: 47.14, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 50.00, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
     context_window: 1000000
     max_output_tokens: 128000
     effort_levels: [low, medium, high, xhigh, max]
-    default_quality: 2.81
-    quality: { UiTweak: 2.81, BugFix: 2.81, Feature: 2.81, Refactor: 2.81, Algorithms: 2.81, Architecture: 2.81, Research: 2.81, Writing: 2.81, Ops: 2.81, CodingGeneral: 2.81 }
+    default_quality: 2.83
+    quality: { UiTweak: 2.83, BugFix: 2.83, Feature: 2.83, Refactor: 2.83, Algorithms: 2.83, Architecture: 2.83, Research: 2.83, Writing: 2.83, Ops: 2.83, CodingGeneral: 2.83 }
   - version: 5
     id: claude-opus-5
     display_name: Claude Opus 5
@@ -233,12 +233,12 @@ models:
     evidence:
       - { benchmark: Vibe-Code-Bench-v1.1, result: 93.77, source: "https://www.vals.ai/benchmarks/vibe-code" }
       - { benchmark: Terminal-Bench-4.0, result: 65.15, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
-      - { benchmark: Terminal-Bench-Science-0.1, result: 55.71, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 60.00, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
     context_window: 1000000
     max_output_tokens: 128000
     effort_levels: [low, medium, high, xhigh, max]
-    default_quality: 3.09
-    quality: { UiTweak: 3.09, BugFix: 3.09, Feature: 3.09, Refactor: 3.09, Algorithms: 3.09, Architecture: 3.09, Research: 3.09, Writing: 3.09, Ops: 3.09, CodingGeneral: 3.09 }
+    default_quality: 3.14
+    quality: { UiTweak: 3.14, BugFix: 3.14, Feature: 3.14, Refactor: 3.14, Algorithms: 3.14, Architecture: 3.14, Research: 3.14, Writing: 3.14, Ops: 3.14, CodingGeneral: 3.14 }
   - version: 5.1
     id: claude-fable-5-1
     display_name: Claude Fable 5.1
