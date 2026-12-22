@@ -26,7 +26,7 @@ use agent_client_protocol::schema::v1::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::candidate::{CandidateId, EffortLevel, TaskClass};
+use crate::candidate::{CandidateId, EffortLevel, RequiredCaps, TaskClass};
 use crate::classifier::{
     ClassifyInput, TaskProfile, automatic_effort_with_evidence, classify, cwd_language_fingerprint,
 };
@@ -795,6 +795,7 @@ pub async fn evaluate(
         let Some(candidate) = first_eligible_candidate(
             shared,
             &pcfg.evaluator,
+            &RequiredCaps::default(),
             class,
             &excluded,
             false,
@@ -809,7 +810,14 @@ pub async fn evaluate(
                     "pre-class: preferred evaluators unavailable; widening to any eligible model"
                 );
             }
-            first_eligible_candidate(shared, &any_model, class, &excluded, false)
+            first_eligible_candidate(
+                shared,
+                &any_model,
+                &RequiredCaps::default(),
+                class,
+                &excluded,
+                false,
+            )
         }) else {
             break;
         };

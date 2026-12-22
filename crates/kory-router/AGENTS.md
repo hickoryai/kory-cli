@@ -206,6 +206,23 @@ SDK traps below, which were all discovered the hard way.
   `pin_user_pick` (persisted as `routing.user_pick`) keeps a human's pick in
   place. A new routing path that can move a pin must go through the same
   check. Tests: `coordinator_*` and `epic_parent_*` in `tests/protocol.rs`.
+- **`interactive_only` is decided per turn, before selection.**
+  `RouterSession.automated_turn` (from `planner_workflow::human_prompt`, set in
+  `prepare_parent_prompt_inner` and on every `run_primary_turn_inner` attempt)
+  joins the coordinator and worker roles in `Shared::interactive_blocks`. Every
+  selection reads its exclusions from `Shared::selection_exclusions`, never
+  `s.excluded` alone; `plan_route` drops a blocked pin or override and keeps the
+  replacement in the elevating skill's pool. A blocked pin is never an early
+  error: queued switches apply first, then `replace_ineligible_pin` moves the
+  session through `switch_pin` without asking the old provider for a summary.
+  A pin set through the `router.candidate` session option (`config_pin`) moves
+  the same way (`dec_3866d2e3be86`); it stays exact for every other cause.
+  `config_pin` survives the move so prompts stay data, but the replacement is
+  not the person's pick and is not exact.
+  **LESSON (HAI-16233):** the turn was refused on its current pin before the
+  queued skill switch ran, and skill targets were chosen as if every turn were
+  interactive, so an automated `/ship-pr` died on a Gemini session. Tests:
+  `*neon*` and `an_automated_*` in `tests/protocol.rs`.
 - **Proactive usage cordons** (`cordon.*` + per-agent `usage_source`;
   `src/usage.rs`): a periodic poll (`spawn_usage_poller` in `serve_shared`,
   aborted on return) reads the provider usage API and marks exhausted candidates

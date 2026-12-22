@@ -565,18 +565,18 @@ fn apply_planner_difficulty(
     diff: PlannerDifficulty,
     label: &str,
 ) -> Result<(), AcpError> {
-    let (pinned, phase, class, excluded, current) = shared
+    let excluded = shared.selection_exclusions(sid);
+    let (pinned, phase, class, current) = shared
         .with_session(sid, |s| {
             s.planner_difficulty = Some(diff);
             (
                 s.pin.is_some() || s.pinning,
                 s.planner_phase,
                 s.task_class.unwrap_or(TaskClass::CodingGeneral),
-                s.excluded.clone(),
                 s.pin.as_ref().map(|p| p.candidate.clone()),
             )
         })
-        .unwrap_or((false, None, TaskClass::CodingGeneral, Vec::new(), None));
+        .unwrap_or((false, None, TaskClass::CodingGeneral, None));
     if pinned
         && phase != Some(PlannerPhase::Implementation)
         && let Some(target) =
