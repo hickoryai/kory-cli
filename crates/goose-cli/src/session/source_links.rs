@@ -9,6 +9,11 @@
 //! (`agent_networks` in the router configuration), over the sign-in the router already holds.
 //! The page address comes from the `url` Kory Source puts on its own search rows, so no
 //! address is compiled in. A checkout without that server is shown as before.
+//!
+//! `eng-42` and `/work/eng-42` are common elsewhere, so while Kory Source cannot be read they
+//! change only when something marks them as its own: a result it gave the agent in this session,
+//! its product name as the host, or "Kory Source item" written before the id. Such a mark only
+//! hides the id behind the neutral label; a title or a link still needs a confirmed record.
 
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
@@ -16,6 +21,7 @@ use std::ops::Range;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use goose::conversation::message::ToolResponse;
 use goose::utils::safe_truncate;
 use kory_router::agent_network::{remote_source, Source};
 use regex::Regex;
@@ -25,9 +31,12 @@ const ITEM: &str = "Kory Source item";
 /// Printed terminal text cannot be corrected later, so a reference waits this long for its title.
 const WAIT: Duration = Duration::from_secs(4);
 const IDS_PER_CALL: usize = 50;
+/// The Kory Source tools whose rows name its own records.
+const READS: [&str; 2] = ["get_live_decisions", "search_decisions"];
 
 const DECISION: &str = "(?:dec|reg)_[a-f0-9]{12}";
 const WORK: &str = r"[a-z][a-z0-9]*-\d+";
+const NOUN: &str = "(?:work|items?|tickets?|issues?|tasks?|records?|references?|ids?)";
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -40,6 +49,22 @@ static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
         r"^(?P<site>https?://[^\s<>?#]+)/(?:decisions/(?P<decision>{DECISION})|work/(?P<work>{WORK}))/?(?:[?#]\S*)?$"
     ))
     .expect("address pattern")
+});
+/// Work ids the text itself calls Kory Source's: "Kory Source item eng-42 and eng-43".
+static NAMED_WORK: LazyLock<Regex> = LazyLock::new(|| {
+    let open = r#"[ \t:`*"'(\[]*"#;
+    let next = r#"[`*"')\]]*(?:, *(?:and |or )?| (?:and|or|&) )[`*"'(\[]*"#;
+    Regex::new(&format!(
+        r"(?i:\bkory source(?: {NOUN})+){open}(?P<ids>{WORK}(?:{next}{WORK})*)"
+    ))
+    .expect("named work pattern")
+});
+/// The start of `NAMED_WORK` at the end of streamed text, whose id may still follow.
+static NAMED_WORK_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)\bkory(?: source(?: {NOUN})*)?[ \t:`*"'(\[]*(?:{WORK}[`*"')\]]*(?:, *| )(?:(?:and|or|&) )?[`*"'(\[]*)*$"#
+    ))
+    .expect("open named work pattern")
 });
 static DECISION_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("^{DECISION}$")).expect("decision pattern"));
@@ -102,9 +127,17 @@ struct State {
     failed: bool,
     /// The site could not be read, so the rest of the turn does without it.
     site_failed: bool,
+    /// Work ids and sites marked as Kory Source's without a read of our own. They never make
+    /// a title or a link.
+    marked_work: HashSet<String>,
+    marked_sites: HashSet<String>,
+    /// The agent's own reads of Kory Source still waiting for their results.
+    reads: HashSet<String>,
 }
 
 struct Links {
+    /// The name the project gives the Kory Source server, which its tool calls carry.
+    server: String,
     lookup: Box<dyn Lookup>,
     labeled: bool,
     underline: bool,
@@ -292,8 +325,15 @@ fn outside_fences(text: &str, mut line: impl FnMut(&str) -> Option<String>) -> S
 }
 
 impl Links {
-    fn new(lookup: Box<dyn Lookup>, labeled: bool, underline: bool, wait: Duration) -> Arc<Self> {
+    fn new(
+        server: &str,
+        lookup: Box<dyn Lookup>,
+        labeled: bool,
+        underline: bool,
+        wait: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            server: server.to_string(),
             lookup,
             labeled,
             underline,
@@ -327,6 +367,54 @@ impl Links {
             }
         }
         self.changed.notify_all();
+    }
+
+    /// The ids `content` refers to, keeping the work ids it calls Kory Source's.
+    fn read(&self, content: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        outside_fences(content, |line| {
+            let named = work_named_in(line);
+            if !named.is_empty() {
+                self.state.lock().unwrap().marked_work.extend(named);
+            }
+            ids.extend(references(line).into_iter().map(|(_, found)| found.id));
+            None
+        });
+        ids
+    }
+
+    fn call(&self, id: &str, title: &str) {
+        // Claude and Codex over ACP, goose, and Claude's own tool name.
+        let read = READS.iter().any(|tool| {
+            [": ", "__"].iter().any(|join| {
+                title.trim_start_matches("mcp__") == format!("{}{join}{tool}", self.server)
+            })
+        });
+        if read {
+            self.state.lock().unwrap().reads.insert(id.to_string());
+        }
+    }
+
+    fn result(&self, response: &ToolResponse) {
+        let mut state = self.state.lock().unwrap();
+        if !state.reads.remove(&response.id) {
+            return;
+        }
+        let Ok(result) = &response.tool_result else {
+            return;
+        };
+        for text in result.content.iter().filter_map(|block| block.as_text()) {
+            rows(&Value::String(text.text.clone()), &mut |row| {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+                let site = row_site(row);
+                let work =
+                    site.is_some() || row.get("kind").and_then(Value::as_str) == Some("work");
+                if work && WORK_ID.is_match(id) {
+                    state.marked_work.insert(id.to_string());
+                }
+                state.marked_sites.extend(site);
+            });
+        }
     }
 
     /// Looks up what `ids` still need and, when `wait`, gives the answers time to arrive.
@@ -388,9 +476,14 @@ impl Links {
                 Some(site) if site != written => return None,
                 Some(_) => {}
                 // Nothing vouches for the address, so neither it nor its label is shown as
-                // Kory Source's. A `/work/` address is common elsewhere, so with neither its
-                // site nor its item known it stays the ordinary link it may be.
-                None if item.is_none() && WORK_ID.is_match(&reference.id) => return None,
+                // Kory Source's. Other trackers use `/work/` and the same ids, so knowing the
+                // item does not make the address Kory Source's either.
+                None if WORK_ID.is_match(&reference.id)
+                    && !state.marked_sites.contains(written)
+                    && !names_kory_source(written) =>
+                {
+                    return None
+                }
                 None => return Some(unverified()),
             }
         }
@@ -401,17 +494,13 @@ impl Links {
                 site.map(|site| page(site, &item.id)),
                 self.labeled,
             )),
-            None if reference.is_candidate() => None,
+            None if reference.is_candidate() && !state.marked_work.contains(&reference.id) => None,
             None => Some(unverified()),
         }
     }
 
     fn replace(self: &Arc<Self>, text: &str, form: Form, wait: bool) -> String {
-        let mut ids = Vec::new();
-        outside_fences(text, |line| {
-            ids.extend(references(line).into_iter().map(|(_, found)| found.id));
-            None
-        });
+        let ids = self.read(text);
         if ids.is_empty() {
             return text.to_string();
         }
@@ -444,6 +533,50 @@ impl Links {
             pieces.push((text[at..].to_string(), None));
         }
         pieces
+    }
+}
+
+#[allow(clippy::string_slice)]
+fn work_named_in(line: &str) -> Vec<String> {
+    let mut named = Vec::new();
+    for captures in NAMED_WORK.captures_iter(line) {
+        let list = captures.name("ids").expect("ids").range();
+        for (range, reference) in references(line) {
+            if list.contains(&range.start) && reference.is_candidate() {
+                named.push(reference.id);
+            }
+        }
+    }
+    named
+}
+
+/// Whether an address carries Kory Source's product name, wherever it is deployed.
+fn names_kory_source(site: &str) -> bool {
+    url::Url::parse(site).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host.starts_with("kory-source."))
+    })
+}
+
+/// Every object in a tool result, through the JSON text each agent wraps it in.
+fn rows(value: &Value, row: &mut impl FnMut(&Value)) {
+    match value {
+        Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
+            if let Ok(inner) = serde_json::from_str::<Value>(text) {
+                rows(&inner, row);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| rows(item, row)),
+        Value::Object(fields) => {
+            row(value);
+            // A record's own text is not a result, whatever it contains.
+            let record = fields.contains_key("id");
+            fields
+                .values()
+                .filter(|field| !record || !field.is_string())
+                .for_each(|field| rows(field, row));
+        }
+        _ => {}
     }
 }
 
@@ -573,15 +706,23 @@ fn draw(text: &str, form: Form, wait: bool) -> String {
     }
 }
 
+/// Notes a tool call that reads Kory Source, so its result can mark what is Kory Source's.
+pub fn call(id: &str, title: &str) {
+    if let Some(links) = current() {
+        links.call(id, title);
+    }
+}
+
+pub fn result(response: &ToolResponse) {
+    if let Some(links) = current() {
+        links.result(response);
+    }
+}
+
 /// Looks up the references in `content` together, before it is drawn piece by piece.
 pub fn settle(content: &str) {
     if let Some(links) = current() {
-        let mut ids = Vec::new();
-        outside_fences(content, |line| {
-            ids.extend(references(line).into_iter().map(|(_, found)| found.id));
-            None
-        });
-        links.settle(ids, true);
+        links.settle(links.read(content), true);
     }
 }
 
@@ -591,6 +732,10 @@ pub fn pieces(text: &str) -> Vec<(String, Option<Shown>)> {
         Some(links) => links.pieces(text),
         None => vec![(text.to_string(), None)],
     }
+}
+
+pub fn is_work_id(text: &str) -> bool {
+    WORK_ID.is_match(text)
 }
 
 /// A Markdown link whose target, or whole label, is a Kory Source item.
@@ -626,11 +771,10 @@ fn unfinished_word(text: &str) -> usize {
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-' | '#' | ':'));
-    if open {
-        start
-    } else {
-        text.len()
-    }
+    let end = if open { start } else { text.len() };
+    NAMED_WORK_OPEN
+        .find(&text[..end])
+        .map_or(end, |named| named.start())
 }
 
 /// A new turn waits for titles again after an earlier one gave up on them.
@@ -717,6 +861,7 @@ fn connect() -> Option<Arc<Links>> {
     let (path, explicit) = resolve_router_config(goose::config::Config::global(), &cwd).ok()?;
     let config = load_router_config(&path, explicit).ok()?;
     let source = remote_source(&config, &cwd).ok()?;
+    let server = source.server_name().to_string();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("kory-source-links")
@@ -726,6 +871,7 @@ fn connect() -> Option<Arc<Links>> {
     // With color off the output layer removes every escape sequence, links included.
     let escapes = anstream::AutoStream::choice(&stdout) != anstream::ColorChoice::Never;
     Some(Links::new(
+        &server,
         Box::new(Remote {
             source: Arc::new(source),
             runtime,
@@ -855,14 +1001,14 @@ fn item(text: &Value, row: &Value) -> Option<Item> {
     (!RAW_ID.is_match(&title)).then_some(Item { id, title, author })
 }
 
-/// The site of Kory Source's own page address, taken only from a row whose address names it.
 fn site_of(payload: &Value) -> Option<String> {
-    let row = payload.get("items")?.as_array()?.first()?;
-    let site = row
-        .get("url")?
-        .as_str()?
-        .strip_suffix(row.get("id")?.as_str()?)?
-        .strip_suffix("/decisions/")?;
+    row_site(payload.get("items")?.as_array()?.first()?)
+}
+
+/// The site of Kory Source's own page address, taken only from a row whose address names it.
+fn row_site(row: &Value) -> Option<String> {
+    let id = row.get("id")?.as_str()?;
+    let site = row.get("url")?.as_str()?.strip_suffix(&page("", id))?;
     let parsed = url::Url::parse(site).ok()?;
     let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     let safe = site

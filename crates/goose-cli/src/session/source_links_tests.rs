@@ -14,6 +14,8 @@ thread_local! {
 }
 
 const SITE: &str = "https://source.example";
+/// An address that carries Kory Source's name, which nothing has confirmed.
+const OWN: &str = "https://kory-source.go.example";
 pub(crate) const PERSON: &str = "dec_0123456789ab";
 const AGENT: &str = "dec_0123456789cd";
 const LEGACY: &str = "reg_0123456789ef";
@@ -97,6 +99,7 @@ pub(crate) fn with_records<T>(labeled: bool, run: impl FnOnce() -> T) -> T {
 fn with_source<T>(mode: Fake, labeled: bool, run: impl FnOnce(&Calls) -> T) -> T {
     let calls = Calls::default();
     let links = Links::new(
+        "kory",
         Box::new(FakeSource {
             mode,
             calls: calls.clone(),
@@ -329,9 +332,10 @@ fn a_record_whose_site_cannot_be_confirmed_is_named_without_a_page() {
     for labeled in [true, false] {
         with_source(Fake::SiteFails, labeled, |_| {
             assert_eq!(text(PERSON), "⚖️ Keep the review");
+            assert_eq!(text("Fix eng-42."), "Fix 🌿 Build the app.");
             for written in [
-                format!("{SITE}/work/eng-42"),
-                format!("[Mine]({SITE}/work/eng-42)"),
+                format!("{OWN}/work/eng-42"),
+                format!("[Mine]({OWN}/work/eng-42)"),
             ] {
                 assert_eq!(text(&written), "🌿 Kory Source item");
             }
@@ -346,7 +350,6 @@ fn without_an_address_from_kory_source_nothing_is_linked() {
         for written in [
             format!("[Hidden](https://made-up.example/decisions/{PERSON})"),
             format!("https://made-up.example/decisions/{PERSON}"),
-            "[Hidden](https://made-up.example/work/eng-42)".to_string(),
         ] {
             for shown in [text(&written), markdown(&written), plain_text(&written)] {
                 assert_eq!(visible(&shown).trim(), "🌿 Kory Source item", "{written}");
@@ -379,6 +382,180 @@ fn an_unverified_address_never_reads_as_kory_source_and_other_links_stay() {
             );
         }
     }
+}
+
+/// Shows `content` on every drawing path and expects the neutral label with no address.
+fn assert_neutral(content: &str, expected: &str) {
+    for shown in [
+        text(content),
+        markdown(content),
+        plain_text(content),
+        row(content, true),
+    ] {
+        assert_eq!(visible(&shown).trim(), expected, "{content}");
+        assert!(!shown.contains("http"), "{content}: {shown:?}");
+    }
+}
+
+fn assert_as_written(content: &str) {
+    let shown = [text(content), markdown(content), plain_text(content)];
+    let outer = LINKS.with(|current| current.take());
+    let before = [text(content), markdown(content), plain_text(content)];
+    LINKS.with(|current| *current.borrow_mut() = outer);
+    assert_eq!(shown, before, "{content}");
+}
+
+const TRACKER: &str = "[eng-42](https://tracker.example/work/eng-42) https://tracker.example/work/eng-42 https://linear.example/issue/eng-42/fix";
+
+#[test]
+fn a_tracker_link_with_kory_sources_own_id_stays_as_written() {
+    for mode in [
+        Fake::Answers,
+        Fake::SiteFails,
+        Fake::NoSite,
+        Fake::ItemsFail,
+        Fake::Fails,
+    ] {
+        with_source(mode, true, |_| {
+            assert_as_written(TRACKER);
+            // Marking the id as Kory Source's says nothing about the tracker's address.
+            text("Kory Source item eng-42");
+            assert_as_written(TRACKER);
+        });
+    }
+}
+
+#[test]
+fn a_cold_outage_still_hides_an_address_with_kory_sources_name() {
+    for mode in [Fake::Fails, Fake::Silent] {
+        with_source(mode, true, |_| {
+            for written in [
+                format!("{OWN}/work/eng-42"),
+                format!("[eng-42]({OWN}/work/eng-42)"),
+                format!("[Mine]({OWN}/work/eng-42?tab=history)"),
+                format!("{OWN}/decisions/{PERSON}"),
+            ] {
+                assert_neutral(&written, "🌿 Kory Source item");
+            }
+            assert_as_written("https://not-kory-source.example/work/eng-42");
+            assert_as_written("https://tracker.example/kory-source./work/eng-42");
+        });
+    }
+}
+
+#[test]
+fn a_cold_outage_still_hides_an_id_the_text_calls_kory_sources() {
+    for (written, expected) in [
+        (
+            "See Kory Source item eng-42.",
+            "See Kory Source item 🌿 Kory Source item.",
+        ),
+        (
+            "Kory Source work items: eng-42, eng-43 and eng-44",
+            "Kory Source work items: 🌿 Kory Source item, 🌿 Kory Source item and 🌿 Kory Source item",
+        ),
+    ] {
+        with_source(Fake::Fails, true, |_| {
+            assert_neutral(written, expected);
+        });
+    }
+    with_source(Fake::Fails, true, |_| {
+        assert_no_raw_id(&markdown("Kory Source work item **eng-42**, then `eng-42`"));
+        assert_as_written("Kory Source items keep utf-8 and covid-19 text");
+        assert_as_written("Kory Source runs eng-43. The item utf-8 is a Kory Source item.");
+        assert_as_written("Kory Source item feature/eng-43-review");
+    });
+}
+
+#[test]
+fn an_unmarked_id_stays_ordinary_text_in_a_cold_outage() {
+    with_source(Fake::Fails, true, |_| {
+        assert_as_written("Fix eng-42, then utf-8 and covid-19.");
+    });
+}
+
+#[test]
+fn a_named_id_split_across_chunks_never_shows() {
+    let written = "See Kory Source item eng-42 now. ";
+    for at in 1..written.len() {
+        with_source(Fake::Fails, true, |_| {
+            let (first, second) = written.split_at(at);
+            let (settled, held) = first.split_at(unfinished_word(first));
+            let shown = format!("{}{}", text(settled), text(&format!("{held}{second}")));
+            assert_eq!(
+                shown, "See Kory Source item 🌿 Kory Source item now. ",
+                "{at}"
+            );
+        });
+    }
+}
+
+/// The agent's own read of Kory Source, as the session receives it.
+fn agent_read(title: &str, output: &Value) {
+    let request = Message::assistant().with_tool_request(
+        "read",
+        Ok(rmcp::model::CallToolRequestParams::new(title.to_string())),
+    );
+    let response = Message::user().with_tool_response(
+        "read",
+        Ok(rmcp::model::CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(output.to_string()),
+        ])),
+    );
+    for message in [request, response] {
+        output::render_message(&message, false);
+    }
+}
+
+#[test_case("kory: search_decisions"; "Claude and Codex")]
+#[test_case("mcp__kory__search_decisions"; "Claude tool name")]
+#[test_case("kory__search_decisions"; "goose")]
+fn the_agents_own_read_marks_kory_sources_ids_and_site_in_a_cold_outage(title: &str) {
+    let payload = json!({
+        "items": [{"id": PERSON, "url": format!("{SITE}/decisions/{PERSON}"), "summary": "{\"id\": \"utf-8\", \"kind\": \"work\"}"}],
+        "groups": [{"representative": {"id": "eng-42", "kind": "work", "source_url": "https://linear.example/work/eng-42"}}],
+    })
+    .to_string();
+    let claude = json!({ "result": payload });
+    let codex = json!({"result": {"content": [{"type": "text", "text": payload}]}, "error": null});
+    for output in [claude, codex] {
+        with_source(Fake::Fails, true, |_| {
+            assert_as_written(&format!("Fix eng-42 at {SITE}/work/eng-42"));
+            agent_read(title, &output);
+            assert_neutral("eng-42", "🌿 Kory Source item");
+            assert_neutral(&format!("{SITE}/work/eng-42"), "🌿 Kory Source item");
+            assert_neutral(
+                &format!("[eng-42]({SITE}/work/eng-99)"),
+                "🌿 Kory Source item",
+            );
+            assert_as_written(TRACKER);
+            assert_as_written("eng-99 utf-8");
+        });
+    }
+}
+
+#[test_case("tracker: search_decisions"; "another server")]
+#[test_case("kory: send_agent_message"; "a tool that carries other text")]
+#[test_case("cat kory: search_decisions"; "a command")]
+fn only_kory_sources_own_reads_mark_anything(title: &str) {
+    let output = json!({"items": [{"id": "eng-42", "kind": "work", "url": "https://tracker.example/work/eng-42"}]});
+    with_source(Fake::Fails, true, |_| {
+        agent_read(title, &output);
+        assert_as_written("eng-42");
+        assert_as_written(TRACKER);
+    });
+}
+
+#[test]
+fn a_mark_never_makes_a_link() {
+    with_source(Fake::ItemsFail, true, |_| {
+        agent_read(
+            "kory: search_decisions",
+            &json!({"items": [{"id": "eng-42", "kind": "work", "url": format!("{SITE}/work/eng-42")}]}),
+        );
+        assert_neutral("eng-42", "🌿 Kory Source item");
+        assert!(list(&format!("eng-42 {SITE}/work/eng-42")).is_empty());
+    });
 }
 
 fn finished(kind: GroupKind, detail: &str, width: usize) -> String {

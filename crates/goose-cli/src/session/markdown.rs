@@ -303,7 +303,9 @@ impl<'a> Renderer<'a> {
     /// Text with its Kory Source references drawn as titles.
     fn push_pieces(&mut self, text: &str) {
         for (raw, shown) in source_links::pieces(text) {
-            match shown {
+            // An ordinary link's label belongs to its own page, which may use the same work ids.
+            let of_link = !self.link_stack.is_empty() && source_links::is_work_id(&raw);
+            match shown.filter(|_| !of_link) {
                 Some(shown) => self.push_reference(&shown, &raw),
                 None => self.out.push_str(&raw),
             }

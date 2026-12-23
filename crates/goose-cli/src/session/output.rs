@@ -1437,6 +1437,7 @@ fn render_thinking_streaming(
 fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
     match &req.tool_call {
         Ok(call) => {
+            source_links::call(&req.id, &call.name);
             let acp_kind = req
                 .tool_meta
                 .as_ref()
@@ -1964,6 +1965,7 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
 }
 
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
+    source_links::result(resp);
     let status = match &resp.tool_result {
         Ok(result) if result.is_error == Some(true) => super::tool_calls::CallStatus::Failed,
         Ok(_) => super::tool_calls::CallStatus::Done,

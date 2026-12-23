@@ -533,6 +533,11 @@ impl Source {
         self.server.store_key()
     }
 
+    /// The name the project gives the server, which sessions see on its tools.
+    pub fn server_name(&self) -> &str {
+        &self.server.name
+    }
+
     pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, SourceError> {
         match self
             .broker

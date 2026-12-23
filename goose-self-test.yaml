@@ -573,7 +573,9 @@ prompt: |
   From a source checkout, run `GOOSE_DISABLE_KEYRING=1 cargo test -p goose-cli --lib source_links`.
   Verify references read as an icon and title on every surface, that a terminal without labeled
   links gets the whole address (below the row when it does not fit), that an address Kory Source
-  has not vouched for is never shown as its item, and that code, JSON and piped output keep the
+  has not vouched for is never shown as its item, that during a cold outage work ids and addresses
+  marked as Kory Source's read "Kory Source item" while tracker links and ordinary words stay as
+  written, and that code, JSON and piped output keep the
   original ids. These tests use a fake Kory Source; do not call the live one.
   Record the interactive click check as NOT RUN when no interactive terminal is available.
 
