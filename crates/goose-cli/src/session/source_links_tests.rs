@@ -513,7 +513,7 @@ fn agent_read(title: &str, output: &Value) {
 fn the_agents_own_read_marks_kory_sources_ids_and_site_in_a_cold_outage(title: &str) {
     let payload = json!({
         "items": [{"id": PERSON, "url": format!("{SITE}/decisions/{PERSON}"), "summary": "{\"id\": \"utf-8\", \"kind\": \"work\"}"}],
-        "groups": [{"representative": {"id": "eng-42", "kind": "work", "source_url": "https://linear.example/work/eng-42"}}],
+        "groups": [{"representative": {"id": "eng-42", "kind": "work", "source_url": "https://linear.example/work/eng-42", "agent": {"id": "opus-5"}}, "members": [{"id": "eng-42"}, {"id": "eng-43"}]}],
     })
     .to_string();
     let claude = json!({ "result": payload });
@@ -523,13 +523,14 @@ fn the_agents_own_read_marks_kory_sources_ids_and_site_in_a_cold_outage(title: &
             assert_as_written(&format!("Fix eng-42 at {SITE}/work/eng-42"));
             agent_read(title, &output);
             assert_neutral("eng-42", "🌿 Kory Source item");
+            assert_neutral("eng-43", "🌿 Kory Source item");
             assert_neutral(&format!("{SITE}/work/eng-42"), "🌿 Kory Source item");
             assert_neutral(
                 &format!("[eng-42]({SITE}/work/eng-99)"),
                 "🌿 Kory Source item",
             );
             assert_as_written(TRACKER);
-            assert_as_written("eng-99 utf-8");
+            assert_as_written("eng-99 utf-8 opus-5");
         });
     }
 }

@@ -405,13 +405,27 @@ impl Links {
         };
         for text in result.content.iter().filter_map(|block| block.as_text()) {
             rows(&Value::String(text.text.clone()), &mut |row| {
-                let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+                let is_work = |row: &Value| row.get("kind").and_then(Value::as_str) == Some("work");
                 let site = row_site(row);
-                let work =
-                    site.is_some() || row.get("kind").and_then(Value::as_str) == Some("work");
-                if work && WORK_ID.is_match(id) {
-                    state.marked_work.insert(id.to_string());
+                let mut records = Vec::new();
+                if site.is_some() || is_work(row) {
+                    records.push(row);
                 }
+                // Records with the same text share one representative, which alone has the kind.
+                if row.get("representative").is_some_and(is_work) {
+                    records.extend(
+                        row.get("members")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+                let ids = records
+                    .iter()
+                    .filter_map(|record| record.get("id")?.as_str());
+                state
+                    .marked_work
+                    .extend(ids.filter(|id| WORK_ID.is_match(id)).map(String::from));
                 state.marked_sites.extend(site);
             });
         }
