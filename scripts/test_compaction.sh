@@ -254,6 +254,8 @@ echo "test content" > "$TESTDIR/test.txt"
 echo "Test directory: $TESTDIR"
 echo ""
 
+ERROR_TEST_MODEL=$(python3 .github/scripts/resolve-model-family.py claude-haiku crates/kory-router/data/providers/claude.yaml) || exit 1
+
 # Use a random port to avoid conflicts
 PROXY_PORT=$((9000 + RANDOM % 1000))
 PROXY_DIR="$SCRIPT_DIR/scripts/provider-error-proxy"
@@ -318,8 +320,7 @@ else
     export ANTHROPIC_HOST="http://localhost:$PROXY_PORT"
     export GOOSE_PROVIDER_SKIP_BACKOFF=true
     export GOOSE_PROVIDER=anthropic
-    GOOSE_MODEL=$(python3 .github/scripts/resolve-model-family.py claude-haiku crates/kory-router/data/providers/claude.yaml)
-    export GOOSE_MODEL
+    export GOOSE_MODEL="$ERROR_TEST_MODEL"
 
     # Session naming runs as a background completion request spawned at the
     # start of the turn, so it races the turn completion for the proxy's single

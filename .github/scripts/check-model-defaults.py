@@ -123,7 +123,7 @@ def scan_python(text: str):
         elif isinstance(node, ast.Call):
             defaults += [k.value for k in node.keywords if k.arg == "default"]
             name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-            if name in ("get", "getenv"):
+            if name in ("get", "getenv", "setdefault"):
                 defaults += node.args[1:2]
     for default in defaults:
         for node in ast.walk(default):

@@ -33,6 +33,7 @@ REJECTED = [
     (DRIVER, 'parser.add_argument("--model", default="claude-opus-4-6")\n', 1),
     (DRIVER, 'def run(model="kimi-k2"):\n    pass\n', 1),
     (DRIVER, 'import os\nM = f(os.environ.get("M", "claude-opus-4-6"))\n', 2),
+    (DRIVER, 'import os\nos.environ.setdefault("M", "claude-opus-4-6")\n', 2),
     (SHELL, 'export GOOSE_MODEL="${GOOSE_MODEL:-claude-haiku-4-5}"\n', 1),
     (SHELL, 'TEST_MODEL=${GOOSE_MODEL:-"anthropic/claude-haiku-4-5"}\n', 1),
     (SHELL, ": ${GOOSE_MODEL:=claude-haiku-4-5}\n", 1),
