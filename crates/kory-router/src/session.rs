@@ -6132,6 +6132,17 @@ fn plan_route(
     {
         let why = seat_unavailable(shared, pin)
             .unwrap_or_else(|| "it failed on this account".to_string());
+        let exhausted = crate::seat_exhausted::error(
+            shared,
+            &format!(
+                "router.candidate `{pin}` cannot run and no other account serves {}",
+                pin.model
+            ),
+            |candidate| candidate.id.model == pin.model,
+        );
+        if let Some(error) = exhausted {
+            return Err(error);
+        }
         return Err(AcpError::invalid_params().data(format!(
             "router.candidate `{pin}` cannot run ({why}) and no other account serves {}; \
              pick another model or set router.candidate to auto",
@@ -6246,9 +6257,35 @@ fn plan_route(
     }
     shared.pause.set_unroutable(router_sid, None);
     if pool.is_empty() {
+        let exhausted = (!coordinator && replaced_skill_route.is_none())
+            .then(|| {
+                crate::seat_exhausted::error(
+                    shared,
+                    "no available candidate; usage limits or capacity reserves reached",
+                    |candidate| {
+                        let id = &candidate.id;
+                        (candidate.auto_eligible || picked.as_ref() == Some(id))
+                            && admits(id)
+                            && !is_excluded(id, &excluded_patterns)
+                            && configured_family
+                                .as_ref()
+                                .is_none_or(|family| family.contains(id))
+                            && auto_effort.is_none_or(|effort| {
+                                shared
+                                    .scores_for(router_sid, id)
+                                    .effort_levels
+                                    .contains(&effort)
+                            })
+                    },
+                )
+            })
+            .flatten();
         if configured_family.is_some()
             && let Some(name) = &config_model
         {
+            if let Some(error) = exhausted {
+                return Err(error);
+            }
             return Err(AcpError::invalid_params().data(format!(
                 "router.candidate model name `{}` has no eligible candidate",
                 if name.agent.is_empty() {
@@ -6277,6 +6314,8 @@ fn plan_route(
                  to an implementation model — {}",
                 planning_pool_exclusions(shared, &selection_exclusions).join("; ")
             ))
+        } else if let Some(error) = exhausted {
+            error
         } else if let Some(effort) = auto_effort {
             AcpError::invalid_params().data(format!(
                 "no routeable candidates support the explicitly requested effort `{}` while Model=Auto",
@@ -8306,6 +8345,9 @@ async fn replace_ineligible_pin(
     };
     end_hold(shared, router_sid, &mut guard);
     outcome.map_err(|error| {
+        if crate::seat_exhausted::is_typed(&error) {
+            return error;
+        }
         let detail = error
             .data
             .as_ref()
@@ -9255,14 +9297,16 @@ async fn run_primary_turn_inner(
                 // other agent is still able to serve the turn.
 
                 // A cordoned seat leaves the pool, so moving off it can neither
-                // repeat nor loop: with pausing on it spends no attempt. Any
-                // number of seats can reach their caps under one turn.
-                let capped = shared.cfg.failover.pause
-                    && (matches!(class, FailureClass::RateLimited { .. })
-                        || matches!(
-                            notice_reason,
-                            crate::notice::Reason::AccountLimit | crate::notice::Reason::Reserve
-                        ));
+                // repeat nor loop: it spends no attempt. Any number of seats can reach
+                // their caps under one turn. Without pausing only a confirmed
+                // cordon counts, because nothing else bounds the loop.
+                let capped = (matches!(class, FailureClass::RateLimited { .. })
+                    || matches!(
+                        notice_reason,
+                        crate::notice::Reason::AccountLimit | crate::notice::Reason::Reserve
+                    ))
+                    && (shared.cfg.failover.pause
+                        || cordon_end(&shared, &candidate, true).is_some());
                 if capped {
                     iteration = iteration.min(1);
                 }
@@ -9442,10 +9486,12 @@ async fn run_primary_turn_inner(
                         return Ok(PromptResponse::new(StopReason::Cancelled));
                     }
                     Err(pin_err) => {
+                        let why = crate::seat_exhausted::describe(&pin_err);
+                        tracing::info!(session = router_sid, %candidate, reason = why, "no fallback candidate available");
                         notify_user(
                             &shared,
                             &router_sid,
-                            format!("kory · no fallback candidate available — {pin_err}"),
+                            format!("kory · no fallback candidate available — {why}"),
                         );
                         // Keep the bounded wait, but retry routing when another
                         // seat recovers. Availability is only a wake hint: the
@@ -9463,6 +9509,7 @@ async fn run_primary_turn_inner(
                                 notice_reason,
                                 &candidate,
                                 until,
+                                &crate::seat_exhausted::describe(&retry_error),
                                 &mut seen_available,
                             )
                             .await
@@ -9498,7 +9545,10 @@ async fn run_primary_turn_inner(
                                     notify_user(
                                         &shared,
                                         &router_sid,
-                                        format!("kory · retry failed — {retry_err}"),
+                                        format!(
+                                            "kory · retry failed — {}",
+                                            crate::seat_exhausted::describe(&retry_err)
+                                        ),
                                     );
                                     flush_pending_disclosure(&shared, &router_sid);
                                     retry_error = retry_err;
@@ -9735,33 +9785,43 @@ fn announce_switch(
     );
 }
 
+/// When the last cordon with a known end that keeps `candidate` out expires.
+/// `reserves` counts soft cordons too.
+pub(crate) fn cordon_end(
+    shared: &Shared,
+    candidate: &CandidateId,
+    reserves: bool,
+) -> Option<std::time::SystemTime> {
+    let now = std::time::SystemTime::now();
+    let lineage = shared.runtime_config().lineage_of(&candidate.agent);
+    let mut headroom = shared.headroom.lock().unwrap();
+    [
+        headroom
+            .model_outage(&lineage, &candidate.model)
+            .map(|c| c.resets_at),
+        headroom
+            .usage_cordon(candidate)
+            .filter(|c| reserves || !c.soft)
+            .map(|c| c.resets_at),
+        headroom
+            .cordon_active(&candidate.agent)
+            .map(|(remaining, _)| now + remaining),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
 /// When `candidate` becomes routeable again, if a cordon with a known end is
 /// all that keeps it out and that end is within `failover.max_wait_secs`.
 fn retry_wait_until(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
 ) -> Option<std::time::SystemTime> {
-    let now = std::time::SystemTime::now();
-    let lineage = shared.runtime_config().lineage_of(&candidate.agent);
-    let until = {
-        let mut headroom = shared.headroom.lock().unwrap();
-        [
-            headroom
-                .model_outage(&lineage, &candidate.model)
-                .map(|c| c.resets_at),
-            headroom
-                .usage_cordon(candidate)
-                .filter(|c| !c.soft)
-                .map(|c| c.resets_at),
-            headroom
-                .cordon_active(&candidate.agent)
-                .map(|(remaining, _)| now + remaining),
-        ]
-        .into_iter()
-        .flatten()
-        .max()?
-    };
-    let wait = until.duration_since(now).unwrap_or_default();
+    let until = cordon_end(shared, candidate, false)?;
+    let wait = until
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
     (wait <= std::time::Duration::from_secs(shared.cfg.failover.max_wait_secs)).then_some(until)
 }
 
@@ -9776,6 +9836,7 @@ async fn wait_for_retry(
     reason: crate::notice::Reason,
     candidate: &CandidateId,
     until: std::time::SystemTime,
+    no_fallback: &str,
     seen_available: &mut HashSet<CandidateId>,
 ) -> bool {
     let cfg = shared.runtime_config();
@@ -9810,7 +9871,7 @@ async fn wait_for_retry(
         },
     );
     flush_pending_disclosure(shared, router_sid);
-    tracing::info!(session = router_sid, %candidate, wait_secs = wait.as_secs(), "no fallback; waiting for cordon to end");
+    tracing::info!(session = router_sid, %candidate, wait_secs = wait.as_secs(), reason = no_fallback, "no fallback; waiting for cordon to end");
     let deadline = tokio::time::Instant::now() + wait;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     let mut availability_changed = false;

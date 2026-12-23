@@ -324,7 +324,7 @@ pub async fn until_routable(
 
 /// Why `id` cannot serve now, when waiting can cure it. A disabled account, a
 /// dead adapter or a candidate that never matched is not something to wait for.
-fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
+pub(crate) fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
     if shared
         .agent_configs()
         .iter()
