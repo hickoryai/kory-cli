@@ -403,12 +403,13 @@ impl RecordingHookEnv {
     }
 }
 
+/// One write per record: hooks of parallel calls append to the same log.
 const RECORD_PRE_SCRIPT: &str =
-    "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/pre.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/pre.log\"\nexit 0\n";
+    "#!/bin/sh\nprintf '%s\\n' \"$(cat)\" >> \"$PLUGIN_ROOT/pre.log\"\nexit 0\n";
 const RECORD_RESULT_SCRIPT: &str =
     "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/result.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/result.log\"\nexit 0\n";
 const RECORD_POST_SCRIPT: &str =
-    "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/post.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/post.log\"\nexit 0\n";
+    "#!/bin/sh\nprintf '%s\\n' \"$(cat)\" >> \"$PLUGIN_ROOT/post.log\"\nexit 0\n";
 const RECORD_POST_FAILURE_SCRIPT: &str =
     "#!/bin/sh\ncat >> \"$PLUGIN_ROOT/postfail.log\"\nprintf '\\n' >> \"$PLUGIN_ROOT/postfail.log\"\nexit 0\n";
 const RECORD_EXTENDED_SCRIPT: &str =
