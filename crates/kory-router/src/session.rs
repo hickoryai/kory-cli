@@ -3373,6 +3373,7 @@ pub fn handle_downstream_dispatch(
                 // Downstream progress for the stuck-turn watchdog, before any
                 // early return (a summary capture is progress too).
                 crate::planner_watchdog::note_update(shared, &router_sid, msg.params());
+                crate::agent_network::note_update(shared, &router_sid, msg.params());
                 let msg = crate::accounts::merge_commands(msg)?;
                 let msg = if msg.method() == "session/update" && shared.is_codex_target(key) {
                     if let Some(notice) =
@@ -3738,11 +3739,9 @@ pub fn handle_downstream_dispatch(
             diagnostics,
         } => match message {
             Dispatch::Notification(msg) => {
-                crate::planner_watchdog::note_update(
-                    shared,
-                    &format!("{parent_router_sid}::delegate-{down_sid}"),
-                    msg.params(),
-                );
+                let sub_sid = format!("{parent_router_sid}::delegate-{down_sid}");
+                crate::planner_watchdog::note_update(shared, &sub_sid, msg.params());
+                crate::agent_network::note_update(shared, &sub_sid, msg.params());
                 // Sub-agent transcript streaming is not interleaved into the
                 // parent transcript; capture agent text for the tool result.
                 if msg.method() == "session/update" {
@@ -12692,7 +12691,7 @@ fn on_session_new(
         }
         {
             let mut sessions = shared.sessions.lock().unwrap();
-            crate::agent_network::note_launch_request(&shared, &router_sid, req.meta.as_ref());
+            crate::agent_network::note_host_meta(&shared, &router_sid, req.meta.as_ref());
             sessions.insert(router_sid.clone(), session);
         }
         let options = shared.router_config_options(&router_sid);

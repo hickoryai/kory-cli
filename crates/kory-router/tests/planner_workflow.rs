@@ -4339,11 +4339,14 @@ async fn closing_an_older_attempt_keeps_the_newer_attempts_worker_token() {
         router_sid: SID.into(),
         active: true,
         delegation_enabled: false,
+        messaging: false,
         worker: Some(WorkerBinding {
             worker_id: "child-1".into(),
             candidate: "test/model".into(),
             parent_downstream_sid: "down-parent".into(),
             planner: None,
+            host_directed: true,
+            sub_sid: None,
         }),
     };
     {

@@ -226,6 +226,12 @@ async fn personal_and_team_accounts_prompt_concurrently() {
 struct Observed {
     updates: Vec<SessionNotification>,
     permission_session_ids: Vec<String>,
+    /// Hold each permission answer until this file exists.
+    permission_gate: Option<PathBuf>,
+    /// Sessions whose permission requests are rejected.
+    permission_denied: std::collections::HashSet<String>,
+    /// Sessions whose permission requests end as cancelled.
+    permission_cancelled: std::collections::HashSet<String>,
     read_session_ids: Vec<String>,
     elicitation_session_ids: Vec<String>,
     xai_ask_session_ids: Vec<String>,
@@ -297,8 +303,23 @@ where
         std::sync::Arc<kory_router::session::Shared>,
     ) -> Result<(), AcpError>,
 {
+    run_test_config(cfg_yaml, |_| (), test_fn).await;
+}
+
+/// Like `run_test_shared`, with a last change to the parsed configuration:
+/// loopback fixtures cannot offer the HTTPS some settings require.
+async fn run_test_config<F>(cfg_yaml: String, adjust: impl FnOnce(&mut Config), test_fn: F)
+where
+    F: AsyncFnOnce(
+        ConnectionTo<AgentPeer>,
+        ObservedHandle,
+        std::sync::Arc<kory_router::session::Shared>,
+    ) -> Result<(), AcpError>,
+{
+    let mut cfg = Config::from_yaml(&cfg_yaml).expect("test config parses");
+    adjust(&mut cfg);
     run_test_client(
-        cfg_yaml,
+        cfg,
         Box::new(move |cx, observed, shared| Box::pin(test_fn(cx, observed, shared))),
     )
     .await;
@@ -315,7 +336,7 @@ type TestCallback<'a> = Box<
 
 // Compile the ACP handler stack once, rather than duplicating it for every
 // test closure and exceeding the debug compiler and compact-unwind budgets.
-async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
+async fn run_test_client(mut cfg: Config, test_fn: TestCallback<'_>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -323,7 +344,6 @@ async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
         )
         .with_writer(std::io::stderr)
         .try_init();
-    let mut cfg = Config::from_yaml(&cfg_yaml).expect("test config parses");
     // Mock models score from the test fixture, never from the shipped catalog: a
     // mock `opus` is not Claude Opus, and catalog edits must not move these tests.
     if cfg.score_table.is_none() {
@@ -382,14 +402,41 @@ async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
                   _cx| {
                 let observed = o_perm.clone();
                 async move {
-                    observed
-                        .lock()
-                        .unwrap()
-                        .permission_session_ids
-                        .push(req.session_id.0.to_string());
-                    responder.respond(RequestPermissionResponse::new(
-                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow")),
-                    ))
+                    let session = req.session_id.0.to_string();
+                    let (gate, denied, cancelled) = {
+                        let mut observed = observed.lock().unwrap();
+                        observed.permission_session_ids.push(session.clone());
+                        (
+                            observed.permission_gate.clone(),
+                            observed.permission_denied.contains(&session),
+                            observed.permission_cancelled.contains(&session),
+                        )
+                    };
+                    let kind = if denied {
+                        agent_client_protocol::schema::v1::PermissionOptionKind::RejectOnce
+                    } else {
+                        agent_client_protocol::schema::v1::PermissionOptionKind::AllowOnce
+                    };
+                    let choice = req
+                        .options
+                        .iter()
+                        .find(|option| option.kind == kind)
+                        .map_or("allow".into(), |option| option.option_id.clone());
+                    let answer = RequestPermissionResponse::new(if cancelled {
+                        RequestPermissionOutcome::Cancelled
+                    } else {
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(choice))
+                    });
+                    let Some(gate) = gate else {
+                        return responder.respond(answer);
+                    };
+                    tokio::spawn(async move {
+                        while !gate.exists() {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        let _ = responder.respond(answer);
+                    });
+                    Ok(())
                 }
             },
             on_receive_request!(),
@@ -7740,7 +7787,7 @@ async fn dispatch_receipt_reservation_survives_router_restart() {
                 assert!(matches!(
                     kory_router::agent_network::queue_message(&store, &sid, &serde_json::json!({
                         "id": "remote", "body": "agent input after restart", "mode": "interrupt",
-                    })),
+                    }), kory_router::agent_network::Reply::Command),
                     Err(kory_router::agent_network::Refusal::Later(_))
                 ));
                 assert!(kory_router::session_input::list(&store, &sid).unwrap().is_empty());
@@ -23174,6 +23221,8 @@ struct FakeAgentNetwork {
     messages: Arc<Mutex<Vec<FakeAgentMessage>>>,
     /// Addresses Source verified with the association `t-assoc`.
     verified: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The bearer of each call, by tool.
+    bearers: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// (id, to, body, mode, status)
@@ -23184,6 +23233,7 @@ impl FakeAgentNetwork {
         use axum::extract::State;
         async fn mcp(
             State(fake): State<FakeAgentNetwork>,
+            headers: axum::http::HeaderMap,
             body: String,
         ) -> axum::response::Response {
             use axum::response::IntoResponse;
@@ -23199,6 +23249,14 @@ impl FakeAgentNetwork {
                 "tools/call" => {
                     let name = message["params"]["name"].as_str().unwrap_or_default();
                     let args = message["params"]["arguments"].clone();
+                    let bearer = headers["authorization"].to_str().unwrap().to_string();
+                    fake.bearers
+                        .lock()
+                        .unwrap()
+                        .push((name.to_string(), bearer.clone()));
+                    let pinned = bearer
+                        .strip_prefix("Bearer agent-messaging|")
+                        .map(|identity| format!("s-workstation-{identity}"));
                     fake.calls
                         .lock()
                         .unwrap()
@@ -23213,9 +23271,10 @@ impl FakeAgentNetwork {
                     let mut messages = fake.messages.lock().unwrap();
                     match name {
                         "register_agent_session" => {
-                            let address = match args["session_id"].as_str() {
-                                Some(held) => held.to_string(),
-                                None => format!("s-{registered}"),
+                            let address = match (pinned, args["session_id"].as_str()) {
+                                (Some(pinned), _) => pinned,
+                                (None, Some(held)) => held.to_string(),
+                                (None, None) => format!("s-{registered}"),
                             };
                             let mut verified = fake.verified.lock().unwrap();
                             match args["workstation_association"] == "t-assoc" {
@@ -23253,6 +23312,12 @@ impl FakeAgentNetwork {
                             }
                             ok(serde_json::json!({}))
                         }
+                        "send_agent_message" => ok(serde_json::json!({"id": "m-sent",
+                            "to": args["to"], "mode": args["mode"], "status": "queued"})),
+                        "get_agent_message_status" => ok(serde_json::json!({"items":
+                            [{"id": args["message_ids"][0], "status": "accepted"}]})),
+                        "find_agent_sessions" => ok(serde_json::json!({"items":
+                            [{"session_id": "s-peer", "task": "peer", "can_message": true}]})),
                         _ => ok(serde_json::json!({})),
                     }
                 }
@@ -23513,6 +23578,701 @@ async fn a_launched_session_registers_its_start_request_and_workstation_associat
         Ok(())
     })
     .await;
+}
+
+/// Call a router tool as any process of this user could: through the helper,
+/// with a session's token.
+async fn unrelated_client_call(
+    socket: &std::path::Path,
+    token: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut child = tokio::process::Command::new(router_exe())
+        .args(["mcp-delegate", "--token", token, "--socket"])
+        .arg(socket)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    for request in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "unrelated", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}}),
+    ] {
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+        let answer = lines.next_line().await.unwrap().expect("an answer");
+        if request["id"] == 2 {
+            return serde_json::from_str(&answer).unwrap();
+        }
+    }
+    unreachable!()
+}
+
+/// Sessions of different people in one checkout on a shared workstation. Each
+/// message leaves under the identity of the connection it was sent on, whatever
+/// the agent asks for, and a session without a grant keeps the ordinary path.
+#[tokio::test]
+async fn sessions_with_messaging_grants_send_only_as_themselves() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-grants");
+    let log = temp_log("agent-network-grants");
+    let helpers = tempfile::tempdir().unwrap();
+    let ordinary = serde_json::to_string(&[
+        "-c",
+        "cat >> \"$1/ordinary\"; printf '{\"token\":\"t-1\"}'",
+        "ordinary",
+        helpers.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let script = r#"request=$(cat)
+        field() { printf '%s' "$request" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+        delegate=$(field delegate); grant=$(field grant)
+        printf '%s\n' "$request" >> "$1/granted"
+        printf '{"token":"%s|%s%s","purpose":"%s","expiresAt":%s000}' "$(field purpose)" \
+            "${grant#secret-}" "${delegate:+-$delegate}" "$(field purpose)" \
+            "$(( $(date +%s) + 200 ))""#;
+    let messaging = kory_router::config::McpCredentialCommand {
+        command: "/bin/sh".into(),
+        args: ["-c", script, "granted", helpers.path().to_str().unwrap()]
+            .map(String::from)
+            .into(),
+        timeout_ms: 5_000,
+        servers: Vec::new(),
+    };
+    // Its project chose an account: a grant must not message there at all.
+    let conflicted = checkout_with("git@github.com:example/app.git", &url);
+    std::fs::create_dir(conflicted.path().join(".kory")).unwrap();
+    std::fs::write(
+        conflicted.path().join(".kory/router.yaml"),
+        format!("mcp_accounts:\n  {url}: {{account: alternate}}\n"),
+    )
+    .unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {ordinary}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n\
+         agents:\n{}{}",
+        state.display(),
+        agent_yaml(
+            "parent",
+            &[("opus", 4)],
+            &[("MOCK_LOG", log.to_str().unwrap())]
+        ),
+        agent_yaml("a", &[("haiku", 1)], &[]),
+    );
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let observer = fake.clone();
+    let adapter_log = log.clone();
+    let secrets = helpers.path().to_path_buf();
+    let adjust = |cfg: &mut Config| {
+        cfg.agent_networks[0].gateway_url = Some(url);
+        cfg.agent_networks[0].messaging_credential_command = Some(messaging);
+    };
+    run_test_config(yaml, adjust, async move |cx, observed, shared| {
+        init(&cx).await?;
+        let open_in = async |cwd: &std::path::Path, grant: Option<&str>| {
+            let mut request = NewSessionRequest::new(cwd.to_path_buf());
+            if let Some(grant) = grant {
+                let mut meta = agent_client_protocol::schema::v1::Meta::new();
+                meta.insert(
+                    "router_acp".to_string(),
+                    serde_json::json!({"messaging_grant": grant, "launch_request": "lr-1"}),
+                );
+                request = request.meta(meta);
+            }
+            let sid = cx
+                .send_request(request)
+                .block_task()
+                .await?
+                .session_id
+                .0
+                .to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                "[router: candidate=parent/opus]\nMCP_LIST:router-delegate",
+            )
+            .await?;
+            Ok::<_, AcpError>(sid)
+        };
+        let open = async |grant: Option<&str>| open_in(joined.path(), grant).await;
+        let ada = open(Some("secret-grant-ada")).await?;
+        let bob = open(Some("secret-grant-bob")).await?;
+        let plain = open(None).await?;
+        let conflict = open_in(conflicted.path(), Some("secret-grant-carol")).await?;
+        for sid in [&ada, &bob] {
+            assert!(agent_text(&observed, sid).contains("agent_message_find,agent_message_send,agent_message_status"));
+        }
+        for sid in [&plain, &conflict] {
+            assert!(!agent_text(&observed, sid).contains("agent_message_send"));
+        }
+        let registered = async |count: usize| {
+            for _ in 0..300 {
+                if observer.calls("receive_agent_messages").len() >= count
+                    && observer.calls("register_agent_session").len() >= count
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(observer.calls("register_agent_session").len(), count);
+        };
+        registered(3).await;
+        let bearers = || observer.bearers.lock().unwrap().clone();
+        let mut registrations: Vec<String> = bearers()
+            .into_iter()
+            .filter(|(tool, _)| tool == "register_agent_session")
+            .map(|(_, bearer)| bearer)
+            .collect();
+        registrations.sort();
+        assert_eq!(
+            registrations,
+            [
+                "Bearer agent-messaging|grant-ada",
+                "Bearer agent-messaging|grant-bob",
+                "Bearer t-1"
+            ]
+        );
+        for call in observer.calls("register_agent_session") {
+            assert!(call.get("launch_request").is_none(), "{call}");
+        }
+
+        prompt_text(
+            &cx,
+            &ada,
+            "MCP_CALL:router-delegate agent_message_send {\"to\":\"s-workstation-grant-bob\",\"message\":\"hi\",\"id\":\"n-1\"}\n\
+             MCP_CALL:router-delegate agent_message_status {\"message_id\":\"m-sent\"}\n\
+             MCP_CALL:router-delegate agent_message_find {\"owner\":\"pat@example.org\"}",
+        )
+        .await?;
+        assert_eq!(
+            observer.calls("find_agent_sessions"),
+            [serde_json::json!({"owner": "pat@example.org"})]
+        );
+        assert!(agent_text(&observed, &ada).contains("s-peer"));
+        let sends_reach = async |count: usize| {
+            for _ in 0..200 {
+                if observer.calls("send_agent_message").len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let sent = observer.calls("send_agent_message");
+            assert_eq!(sent.len(), count, "{sent:?}");
+            sent
+        };
+        let sent = sends_reach(1).await;
+        assert_eq!(sent[0]["from_session"], "s-workstation-grant-ada");
+        assert_eq!(sent[0]["message_id"], "n-1");
+        // Naming the other live session as the sender is refused, not obeyed.
+        for field in ["from_session", "session"] {
+            prompt_text(
+                &cx,
+                &ada,
+                &format!(
+                    "MCP_CALL:router-delegate agent_message_send {{\"to\":\"s-peer\",\"message\":\"hi\",\"id\":\"n-2\",\"{field}\":\"{bob}\"}}"
+                ),
+            )
+            .await?;
+        }
+        prompt_text(
+            &cx,
+            &plain,
+            "MCP_CALL:router-delegate agent_message_send {\"to\":\"s-peer\",\"message\":\"hi\",\"id\":\"n-3\"}",
+        )
+        .await?;
+        assert_eq!(observer.calls("send_agent_message").len(), 1);
+        let cfg = shared.cfg.clone();
+        for (sid, cwd) in [
+            (&ada, joined.path()),
+            (&bob, joined.path()),
+            (&conflict, conflicted.path()),
+        ] {
+            let refused = kory_router::agent_network::send_remote(
+                &cfg,
+                &cfg.state_file,
+                sid,
+                cwd,
+                "s-peer",
+                "n-4",
+                "hi",
+                false,
+            )
+            .await;
+            assert!(refused.unwrap_err().contains("router tools"));
+        }
+
+        // One adapter process serves both sessions; each sends as itself.
+        let sends = |who: &str| {
+            (0..4)
+                .map(|n| {
+                    format!(
+                        "MCP_CALL:router-delegate agent_message_send {{\"to\":\"s-peer\",\"message\":\"from {who}\",\"id\":\"{who}-{n}\"}}\n"
+                    )
+                })
+                .collect::<String>()
+        };
+        let (ada_sends, bob_sends) = (sends("ada"), sends("bob"));
+        let (one, two) = tokio::join!(
+            prompt_text(&cx, &ada, &ada_sends),
+            prompt_text(&cx, &bob, &bob_sends)
+        );
+        one?;
+        two?;
+        let sent = sends_reach(9).await;
+        for message in &sent[1..] {
+            let who = message["body"].as_str().unwrap().strip_prefix("from ").unwrap();
+            assert_eq!(message["from_session"], format!("s-workstation-grant-{who}"));
+        }
+
+        observer.messages.lock().unwrap().push((
+            "m-1".into(),
+            "s-workstation-grant-bob".into(),
+            "TEXT:for-bob".into(),
+            "queue".into(),
+            "queued".into(),
+        ));
+        let events = wait_for_mock_prompt(&log, "for-bob").await;
+        let text = events
+            .iter()
+            .filter_map(|e| e["text"].as_str())
+            .find(|text| text.contains("for-bob"))
+            .unwrap();
+        assert!(text.contains("`agent_message_send` tool, `to`: `s-peer`"), "{text}");
+        assert!(!text.contains("--to-agent"), "{text}");
+
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "MCP_LIST:router-worker", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        let listed = run_delegate_task(&shared, &ada, args).await.unwrap();
+        assert!(
+            listed.contains("mcp-list:router-worker:agent_message_find,agent_message_send,agent_message_status"),
+            "{listed}"
+        );
+        registered(4).await;
+        let child = observer.calls("register_agent_session")[3].clone();
+        assert_eq!(child["parent_session"], "s-workstation-grant-ada");
+        let delegate_id = shared
+            .live_delegates
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let followup = serde_json::from_value::<DelegateFollowupArgs>(serde_json::json!({
+            "delegate_id": delegate_id,
+            "message": "MCP_CALL:router-worker agent_message_send {\"to\":\"s-peer\",\"message\":\"hi\",\"id\":\"n-5\"}",
+        }))
+        .unwrap();
+        run_delegate_followup(&shared, &ada, followup).await.unwrap();
+        let sent = sends_reach(10).await;
+        let from = sent[9]["from_session"].as_str().unwrap();
+        let digest = from.strip_prefix("s-workstation-grant-ada-").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            bearers()
+                .iter()
+                .rfind(|(tool, _)| tool == "send_agent_message")
+                .unwrap()
+                .1,
+            format!("Bearer agent-messaging|grant-ada-{digest}")
+        );
+
+        // Another process of this user, holding the tokens any of them can read
+        // in the helpers' arguments, speaks for neither session nor delegate.
+        let socket = shared.delegate_socket.get().unwrap().clone();
+        let tokens: Vec<String> = shared
+            .delegate_tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, binding)| binding.messaging)
+            .map(|(token, _)| token.clone())
+            .collect();
+        assert!(tokens.len() >= 3, "both sessions and the delegate");
+        let answers = futures::future::join_all(tokens.iter().map(|token| {
+            unrelated_client_call(&socket, token, "agent_message_send", serde_json::json!({
+                "to": "s-peer", "message": "forged", "id": "n-6"}))
+        }))
+        .await;
+        for answer in answers {
+            assert!(answer.to_string().contains("receipt"), "{answer}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sends_reach(10).await;
+        assert_eq!(observer.calls("register_agent_session").len(), 4);
+        Ok(())
+    })
+    .await;
+    let requests = std::fs::read_to_string(secrets.join("granted")).unwrap();
+    assert!(requests.contains("secret-grant-ada") && requests.contains("secret-grant-bob"));
+    assert!(!requests.contains("secret-grant-carol"));
+    let ordinary = std::fs::read_to_string(secrets.join("ordinary")).unwrap();
+    assert!(!ordinary.contains("secret-grant"));
+    let mut dirs = vec![state.parent().unwrap().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains("secret-grant"), "{}", path.display());
+                assert!(!text.contains("agent-messaging|"), "{}", path.display());
+            }
+        }
+    }
+    let adapter = String::from_utf8_lossy(&std::fs::read(&adapter_log).unwrap()).into_owned();
+    assert!(!adapter.contains("secret-grant") && !adapter.contains("agent-messaging|"));
+}
+
+/// The mock reports and asks about its calls the way codex-acp does.
+#[tokio::test]
+async fn agent_messages_leave_only_after_their_own_sessions_call_is_approved() {
+    let turn = format!(
+        "MCP_ASK\nMCP_CALL:router-delegate agent_message_send {}",
+        same_message()
+    );
+    let agent = agent_yaml("parent", &[("opus", 4)], &[]);
+    only_the_approved_session_sends("mock", agent, "parent/opus", &turn).await;
+}
+
+/// The installed adapters against a scripted provider on this machine, with a
+/// throwaway home and a made-up key: no account is read and no model runs.
+#[tokio::test]
+#[ignore = "needs claude-agent-acp and the Claude CLI"]
+async fn claude_sends_an_agent_message_only_after_approval() {
+    let provider = ScriptedProvider::serve().await;
+    let home = tempfile::tempdir().unwrap();
+    let environment = [
+        ("ANTHROPIC_BASE_URL", provider.as_str()),
+        ("ANTHROPIC_API_KEY", "made-up"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("ENABLE_TOOL_SEARCH", "false"),
+    ];
+    let agent = installed_adapter(
+        home.path(),
+        "claude-agent-acp",
+        "haiku",
+        &environment,
+        "default",
+    );
+    only_the_approved_session_sends("claude", agent, "installed/haiku", "send it").await;
+}
+
+#[tokio::test]
+#[ignore = "needs codex-acp"]
+async fn codex_sends_an_agent_message_only_after_approval() {
+    let provider = ScriptedProvider::serve().await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".codex")).unwrap();
+    std::fs::write(
+        home.path().join(".codex/config.toml"),
+        format!(
+            "model = \"gpt-5.5\"\nmodel_provider = \"scripted\"\n\
+             [model_providers.scripted]\nname = \"scripted\"\nbase_url = \"{provider}/v1\"\n\
+             wire_api = \"responses\"\nexperimental_bearer_token = \"made-up\"\n"
+        ),
+    )
+    .unwrap();
+    let agent = installed_adapter(home.path(), "codex-acp", "gpt-5.5", &[], "workspace-write");
+    only_the_approved_session_sends("codex", agent, "installed/gpt-5.5", "send it").await;
+}
+
+/// Run through a neutrally named script: the router manages the credentials of
+/// a command it knows as a provider's.
+fn installed_adapter(
+    home: &std::path::Path,
+    command: &str,
+    model: &str,
+    environment: &[(&str, &str)],
+    asking_mode: &str,
+) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let script = home.join("adapter");
+    std::fs::write(&script, format!("#!/bin/sh\nexec {command}\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut environment = environment.to_vec();
+    environment.push(("HOME", home.to_str().unwrap()));
+    agent_yaml("installed", &[(model, 4)], &environment)
+        .replace(mock_agent_exe(), script.to_str().unwrap())
+        .replace(
+            "    models:",
+            &format!("    mode_map: {{ auto: {asking_mode} }}\n    models:"),
+        )
+}
+
+fn same_message() -> serde_json::Value {
+    serde_json::json!({"to": "s-peer", "message": "same", "id": "same-1"})
+}
+
+/// Three sessions make the same call and wait for approval while an unrelated
+/// client makes it too, with all their tokens. Nothing leaves before an
+/// answer; then one is denied, one cancelled, and only the approved one sends.
+async fn only_the_approved_session_sends(name: &str, agent: String, candidate: &str, turn: &str) {
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    // Only the router reaches Source here.
+    std::fs::remove_file(joined.path().join(".mcp.json")).unwrap();
+    let state = temp_state_file(&format!("agent-network-approval-{name}"));
+    let gates = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n\
+         agents:\n{agent}",
+        state.display(),
+    );
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let adjust = messaging_with_grants(url);
+    run_test_config(yaml, adjust, async move |cx, observed, shared| {
+        init(&cx).await?;
+        let ada = granted_session(&cx, joined.path(), "grant-ada").await?;
+        let bob = granted_session(&cx, joined.path(), "grant-bob").await?;
+        let carol = granted_session(&cx, joined.path(), "grant-carol").await?;
+        eventually("all register", || {
+            fake.calls("register_agent_session").len() == 3
+        })
+        .await;
+        let outbound = || {
+            fake.calls("send_agent_message").len()
+                + fake.calls("find_agent_sessions").len()
+                + fake.calls("get_agent_message_status").len()
+        };
+        let gate = gates.path().join("answer");
+        {
+            let mut observed = observed.lock().unwrap();
+            observed.permission_gate = Some(gate.clone());
+            observed.permission_denied.insert(ada.clone());
+            observed.permission_cancelled.insert(carol.clone());
+        }
+        let turn = format!("[router: candidate={candidate}]\n{turn}");
+        let approvals = async {
+            eventually("all ask", || {
+                observed.lock().unwrap().permission_session_ids.len() == 3
+            })
+            .await;
+            let socket = shared.delegate_socket.get().unwrap().clone();
+            let tokens: Vec<String> = {
+                let tokens = shared.delegate_tokens.lock().unwrap();
+                tokens.keys().cloned().collect()
+            };
+            assert!(tokens.len() >= 3);
+            for (tool, arguments) in [
+                ("agent_message_send", same_message()),
+                ("agent_message_find", serde_json::json!({})),
+            ] {
+                let forged = tokens
+                    .iter()
+                    .map(|token| unrelated_client_call(&socket, token, tool, arguments.clone()));
+                futures::future::join_all(forged).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(outbound(), 0, "before an answer");
+            cx.send_notification(CancelNotification::new(carol.clone()))?;
+            std::fs::write(&gate, "").unwrap();
+            Ok::<_, AcpError>(())
+        };
+        // How a cancelled turn ends is the adapter's business.
+        let (_, denied, approved, checked) = tokio::join!(
+            prompt_text(&cx, &carol, &turn),
+            prompt_text(&cx, &ada, &turn),
+            prompt_text(&cx, &bob, &turn),
+            approvals
+        );
+        denied?;
+        approved?;
+        checked?;
+        eventually("the approved send", || outbound() >= 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = fake.calls("send_agent_message");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["from_session"], "s-workstation-grant-bob");
+        assert_eq!(outbound(), 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// A model provider that asks once for the router's send tool, then stops.
+struct ScriptedProvider;
+
+impl ScriptedProvider {
+    async fn serve() -> String {
+        use axum::response::IntoResponse;
+        async fn answer(uri: axum::http::Uri, body: axum::body::Bytes) -> axum::response::Response {
+            let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            };
+            let events = if uri.path().ends_with("/messages") {
+                ScriptedProvider::anthropic(&request)
+            } else if uri.path().ends_with("/responses") {
+                ScriptedProvider::openai(&request)
+            } else {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            };
+            let body: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            ([("content-type", "text/event-stream")], body).into_response()
+        }
+        let app = axum::Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}")
+    }
+
+    fn anthropic(request: &serde_json::Value) -> Vec<serde_json::Value> {
+        const SEND: &str = "mcp__router-delegate__agent_message_send";
+        let offered = request["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == SEND));
+        let answered = request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .any(|part| part["type"] == "tool_result");
+        let (start, delta, stop) = if offered && !answered {
+            (
+                serde_json::json!({"type": "tool_use", "id": format!("toolu_{}", uuid::Uuid::new_v4().simple()),
+                    "name": SEND, "input": {}}),
+                serde_json::json!({"type": "input_json_delta",
+                    "partial_json": same_message().to_string()}),
+                "tool_use",
+            )
+        } else {
+            (
+                serde_json::json!({"type": "text", "text": ""}),
+                serde_json::json!({"type": "text_delta", "text": "done"}),
+                "end_turn",
+            )
+        };
+        vec![
+            serde_json::json!({"type": "message_start", "message": {
+                "id": format!("msg_{}", uuid::Uuid::new_v4().simple()), "type": "message",
+                "role": "assistant", "model": request["model"], "content": [],
+                "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+            serde_json::json!({"type": "content_block_start", "index": 0, "content_block": start}),
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+            serde_json::json!({"type": "message_delta",
+                "delta": {"stop_reason": stop, "stop_sequence": null},
+                "usage": {"output_tokens": 1}}),
+            serde_json::json!({"type": "message_stop"}),
+        ]
+    }
+
+    /// Codex offers MCP tools only to a model that searches for them.
+    fn openai(request: &serde_json::Value) -> Vec<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let list = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+        let input = list(&request["input"]);
+        let has = |kind: &str| input.iter().any(|item| item["type"] == kind);
+        let found = input
+            .iter()
+            .filter(|item| item["type"] == "tool_search_output")
+            .flat_map(|item| list(&item["tools"]))
+            .find(|space| {
+                list(&space["tools"])
+                    .iter()
+                    .any(|tool| tool["name"] == "agent_message_send")
+            });
+        let searchable = list(&request["tools"])
+            .iter()
+            .any(|tool| tool["type"] == "tool_search");
+        let item = match found {
+            Some(space) if !has("function_call_output") => serde_json::json!({
+                "type": "function_call", "id": format!("fc_{id}"), "call_id": format!("call_{id}"),
+                "namespace": space["name"], "name": "agent_message_send",
+                "arguments": same_message().to_string()}),
+            None if searchable && !has("tool_search_output") => serde_json::json!({
+                "type": "tool_search_call", "execution": "client", "call_id": format!("call_{id}"),
+                "status": "completed", "arguments": {"query": "agent_message_send"}}),
+            _ => serde_json::json!({"type": "message", "role": "assistant",
+                "id": format!("msg_{id}"),
+                "content": [{"type": "output_text", "text": "done"}]}),
+        };
+        vec![
+            serde_json::json!({"type": "response.created", "response": {"id": format!("resp_{id}")}}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            serde_json::json!({"type": "response.completed", "response": {"id": format!("resp_{id}"),
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+        ]
+    }
+}
+
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// Give the first network a helper that answers `<purpose>|<grant>`.
+fn messaging_with_grants(url: String) -> impl FnOnce(&mut Config) {
+    let script = r#"request=$(cat)
+        field() { printf '%s' "$request" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+        printf '{"token":"%s|%s","purpose":"%s","expiresAt":%s000}' "$(field purpose)" \
+            "$(field grant)" "$(field purpose)" "$(( $(date +%s) + 200 ))""#;
+    move |cfg| {
+        cfg.agent_networks[0].gateway_url = Some(url);
+        cfg.agent_networks[0].messaging_credential_command =
+            Some(kory_router::config::McpCredentialCommand {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                timeout_ms: 5_000,
+                servers: Vec::new(),
+            });
+    }
+}
+
+async fn granted_session(
+    cx: &ConnectionTo<AgentPeer>,
+    cwd: &std::path::Path,
+    grant: &str,
+) -> Result<String, AcpError> {
+    let mut meta = agent_client_protocol::schema::v1::Meta::new();
+    meta.insert(
+        "router_acp".to_string(),
+        serde_json::json!({"messaging_grant": grant}),
+    );
+    let request = NewSessionRequest::new(cwd.to_path_buf()).meta(meta);
+    let session = cx.send_request(request).block_task().await?;
+    Ok(session.session_id.0.to_string())
 }
 
 /// A session already registered and verified without a start request takes
