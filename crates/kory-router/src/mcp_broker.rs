@@ -29,6 +29,10 @@
 //! Only the router sets it: request headers outside `FORWARD_HEADERS` are
 //! dropped, so a session cannot name a different model.
 //!
+//! A workstation ticket session's entries (and its delegates') have their own
+//! bearer, and each `tools/call` through them is sent only after the grant host
+//! approves that exact call (`dispatch_authorization::tool_gate`).
+//!
 //! No session can send metadata in the configured evidence key's namespace
 //! upstream: the proxy strips it from every request. A decision write (`put_decision`,
 //! `supersede_decision`, `resolve_conflict`, `link_work`, `link_anchor`) to a
@@ -52,6 +56,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::decision_evidence;
+use crate::dispatch_authorization::ToolGate;
 use crate::downstream::ProcessKey;
 use crate::mcp_oauth::{AccessError, RemoteServer, StatusState, TokenSource};
 
@@ -85,6 +90,14 @@ struct Entry {
     /// person evidence.
     gateway: bool,
     initialization: Option<InitializationObserver>,
+    ticket: Option<TicketGate>,
+}
+
+/// An entry of a workstation ticket session or its delegates. Its bearer opens
+/// no other entry, so the session cannot call through an ungated one.
+struct TicketGate {
+    bearer: String,
+    allows: ToolGate,
 }
 
 type InitializationObserver = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
@@ -234,6 +247,7 @@ impl Broker {
             model: None,
             gateway: false,
             initialization: None,
+            ticket: None,
         }
     }
 
@@ -344,7 +358,7 @@ impl Broker {
         session: Option<&str>,
         model: Option<&str>,
     ) -> Vec<McpServer> {
-        self.session_servers_observed(cwd, session, model, None)
+        self.session_servers_observed(cwd, session, model, None, None)
     }
 
     pub(crate) fn session_servers_observed(
@@ -353,16 +367,18 @@ impl Broker {
         session: Option<&str>,
         model: Option<&str>,
         initialization: Option<InitializationObserver>,
+        gate: Option<ToolGate>,
     ) -> Vec<McpServer> {
         let Some(addr) = self.addr.get() else {
             return Vec::new();
         };
         let mut out = Vec::new();
         // A previous adapter must not submit receipts for a later issuance.
-        let issuance = initialization
-            .as_ref()
-            .map(|_| uuid::Uuid::new_v4().to_string())
-            .unwrap_or_default();
+        let issuance = if initialization.is_some() || gate.is_some() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            String::new()
+        };
         for (remote, source) in self.brokered(cwd) {
             let id: String = Sha256::digest(
                 format!(
@@ -379,6 +395,13 @@ impl Broker {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
+            let ticket = gate.clone().map(|allows| TicketGate {
+                bearer: format!("Bearer {}", crate::mcp_oauth::random_token(32)),
+                allows,
+            });
+            let bearer = ticket
+                .as_ref()
+                .map_or_else(|| self.bearer(), |ticket| ticket.bearer.clone());
             self.entries.lock().unwrap().insert(
                 id.clone(),
                 Arc::new(Entry {
@@ -392,11 +415,12 @@ impl Broker {
                         .as_ref()
                         .is_some_and(|config| decision_evidence::is_gateway(config, &remote.url)),
                     initialization: initialization.clone(),
+                    ticket,
                 }),
             );
             out.push(McpServer::Http(
                 McpServerHttp::new(remote.name, format!("http://{addr}{PROXY_PATH}{id}"))
-                    .headers(vec![HttpHeader::new("Authorization", self.bearer())]),
+                    .headers(vec![HttpHeader::new("Authorization", bearer)]),
             ));
         }
         out
@@ -629,7 +653,12 @@ async fn handle(
         .get(header::AUTHORIZATION)
         .map(HeaderValue::as_bytes)
         .unwrap_or_default();
-    if !crate::mcp_oauth::constant_time_eq(presented, broker.bearer().as_bytes()) {
+    let entry = broker.entries.lock().unwrap().get(&entry).cloned();
+    let expected = match entry.as_ref().and_then(|entry| entry.ticket.as_ref()) {
+        Some(ticket) => ticket.bearer.clone(),
+        None => broker.bearer(),
+    };
+    if !crate::mcp_oauth::constant_time_eq(presented, expected.as_bytes()) {
         return json_response(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
     }
     if !matches!(method, Method::GET | Method::POST | Method::DELETE) {
@@ -639,7 +668,7 @@ async fn handle(
             .body(Body::empty())
             .unwrap();
     }
-    let Some(entry) = broker.entries.lock().unwrap().get(&entry).cloned() else {
+    let Some(entry) = entry else {
         return json_response(
             StatusCode::NOT_FOUND,
             json!({"error": "unknown MCP server"}),
@@ -681,15 +710,15 @@ async fn proxy(
         Ok(body) => body,
         Err(response) => return *response,
     };
+    let (body, action) = match gated_action(entry, &method, body) {
+        Ok(gated) => gated,
+        Err(response) => return *response,
+    };
     let call = tool_call(&body);
     if let Some((id, tool)) = &call
         && source.denies(&token, tool).await
     {
-        return json_response(
-            StatusCode::OK,
-            json!({"jsonrpc": "2.0", "id": id, "result": {"isError": true,
-                "content": [{"type": "text", "text": denied_message(&entry.name, tool)}]}}),
-        );
+        return tool_error(id, denied_message(&entry.name, tool));
     }
     // Grok and goose open with `server/discover`, which these upstreams
     // answer 404; reply locally so the client negotiates the legacy protocol.
@@ -704,6 +733,9 @@ async fn proxy(
             format!("{} MCP temporarily unavailable", entry.name),
         )
     };
+    if let Some(refused) = refuse_action(entry, &call, &action).await {
+        return refused;
+    }
     let Ok(mut upstream) = forward(broker, entry, &method, headers, &body, &token).await else {
         return unavailable();
     };
@@ -713,6 +745,10 @@ async fn proxy(
             Ok(token) => token,
             Err(error) => return access_failure(entry, error),
         };
+        // The first send was refused, so this one is a new action.
+        if let Some(refused) = refuse_action(entry, &call, &action).await {
+            return refused;
+        }
         upstream = match forward(broker, entry, &method, headers, &body, &token).await {
             Ok(upstream) => upstream,
             Err(()) => return unavailable(),
@@ -747,6 +783,83 @@ async fn proxy(
         }
     }
     upstream.into_response()
+}
+
+fn tool_error(id: &Value, text: String) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({"jsonrpc": "2.0", "id": id, "result": {"isError": true,
+            "content": [{"type": "text", "text": text}]}}),
+    )
+}
+
+/// What a ticket session's request asks the upstream to do, if it is a tool
+/// call. The body is re-serialized, so the upstream parses exactly what the
+/// grant host was shown; a batch or a body this parser refuses is not sent.
+fn gated_action(
+    entry: &Entry,
+    method: &Method,
+    body: Bytes,
+) -> Result<(Bytes, Option<Value>), Box<Response>> {
+    if entry.ticket.is_none() || *method != Method::POST {
+        return Ok((body, None));
+    }
+    let refused = || {
+        Box::new(rpc_error(
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "a ticket session must send one valid request at a time".into(),
+        ))
+    };
+    let message: Value = serde_json::from_slice(&body).map_err(|_| refused())?;
+    if !message.is_object() {
+        return Err(refused());
+    }
+    let action = if message["method"] == "tools/call" {
+        let tool = message.pointer("/params/name").and_then(Value::as_str);
+        let mut url = reqwest::Url::parse(&entry.upstream).map_err(|_| refused())?;
+        // Values the host is not shown, by name, so it can refuse to approve a
+        // call it does not see in full.
+        let mut omitted: Vec<String> = message["params"]
+            .as_object()
+            .into_iter()
+            .flat_map(|params| params.keys())
+            .filter(|key| !matches!(key.as_str(), "name" | "arguments"))
+            .map(|key| format!("params.{key}"))
+            .collect();
+        // Either may hold a credential.
+        if !url.username().is_empty() || url.password().is_some() {
+            omitted.push("url.credentials".into());
+        }
+        if url.query().is_some() {
+            omitted.push("url.query".into());
+        }
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        Some(json!({
+            "server": entry.name,
+            "url": url.as_str(),
+            "tool": tool.ok_or_else(refused)?,
+            "arguments": message.pointer("/params/arguments"),
+            "omitted": omitted,
+        }))
+    } else {
+        None
+    };
+    Ok((message.to_string().into(), action))
+}
+
+/// Ask about the action as the last thing before it is sent.
+async fn refuse_action(
+    entry: &Entry,
+    call: &Option<(Value, String)>,
+    action: &Option<Value>,
+) -> Option<Response> {
+    let (ticket, action) = (entry.ticket.as_ref()?, action.as_ref()?);
+    let refusal = (ticket.allows)(action.clone()).await.err()?;
+    let id = call.as_ref().map_or(&Value::Null, |(id, _)| id);
+    Some(tool_error(id, format!("{} MCP: {refusal}", entry.name)))
 }
 
 fn initialization_result(request: &[u8], response: &Upstream) -> Option<(&'static str, bool)> {
@@ -1674,6 +1787,7 @@ mod tests {
                     .unwrap()
                     .push((server.to_string(), phase.to_string(), ready))
             })),
+            None,
         );
         let [McpServer::Http(server)] = servers.as_slice() else {
             panic!("missing broker entry")
@@ -1987,6 +2101,106 @@ mod tests {
         let dir = project(&upstream_url);
         let answer = call_through(&broker, &dir, "s1", "mail_send").await;
         assert_eq!(answer["result"]["content"][0]["text"], "2 hits");
+    }
+
+    /// Each question is recorded; only the first `allowed` are answered yes.
+    fn counting_gate(allowed: usize) -> (ToolGate, Arc<Mutex<Vec<Value>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let gate: ToolGate = Arc::new(move |action| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(action);
+            let answer = if seen.len() <= allowed {
+                Ok(())
+            } else {
+                Err("revoked".to_string())
+            };
+            Box::pin(async move { answer })
+        });
+        (gate, asked)
+    }
+
+    #[tokio::test]
+    async fn a_gated_entry_asks_for_every_send_and_has_its_own_bearer() {
+        let (upstream_url, upstream) = fake_upstream().await;
+        upstream.refuse.lock().unwrap().push("old".into());
+        let (token_url, _) =
+            token_endpoint((200, json!({"access_token": "new", "expires_in": 3600}))).await;
+        let root = tempfile::tempdir().unwrap();
+        let stored = tokens("old", 3_600_000);
+        let (broker, dir) = broker_for(&upstream_url, &token_url, root.path(), stored).await;
+        let (open_url, open_bearer) = entry(&broker, &dir);
+        let (gate, asked) = counting_gate(1);
+        let servers =
+            broker.session_servers_observed(dir.path(), Some("s"), None, None, Some(gate));
+        let [McpServer::Http(http)] = servers.as_slice() else {
+            panic!("one http entry: {servers:?}");
+        };
+        let (url, bearer) = (http.url.clone(), http.headers[0].value.clone());
+        let write = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get", "arguments": {"sha": "abc"}}});
+
+        // Neither bearer opens the other entry.
+        for (url, bearer) in [(&open_url, &bearer), (&url, &open_bearer)] {
+            let crossed = send_raw(url, bearer, write.to_string()).await;
+            assert_eq!(crossed.status(), 401);
+        }
+        // A batch, or a body the router cannot read, could hide a call.
+        for hidden in [json!([write]).to_string(), "{".to_string()] {
+            assert_eq!(send_raw(&url, &bearer, hidden).await.status(), 400);
+        }
+        assert!(upstream.seen.lock().unwrap().is_empty());
+        assert!(asked.lock().unwrap().is_empty());
+
+        // The upstream refused the first send's bearer. By the second send the
+        // grant is gone.
+        let reply = send_raw(&url, &bearer, write.to_string()).await;
+        assert!(reply.text().await.unwrap().contains("revoked"));
+        let sent = upstream.seen.lock().unwrap().len();
+        assert_eq!(sent, 1, "only the send that was allowed left the router");
+        let action = json!({"server": "fake", "url": upstream_url, "tool": "get",
+            "arguments": {"sha": "abc"}, "omitted": []});
+        assert_eq!(*asked.lock().unwrap(), [action.clone(), action]);
+
+        // A repeated key is resolved once: what was asked about is what is sent.
+        upstream.refuse.lock().unwrap().clear();
+        let (gate, asked) = counting_gate(1);
+        let servers =
+            broker.session_servers_observed(dir.path(), Some("s"), None, None, Some(gate));
+        let [McpServer::Http(http)] = servers.as_slice() else {
+            panic!("one http entry: {servers:?}");
+        };
+        let twice = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get","name":"search"}}"#;
+        send_raw(&http.url, &http.headers[0].value, twice.into()).await;
+        let sent = upstream.seen.lock().unwrap().last().unwrap().0.clone();
+        assert_eq!(sent.matches("name").count(), 1, "{sent}");
+        assert_eq!(asked.lock().unwrap()[0]["tool"], "search");
+        assert!(sent.contains("search"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_gated_action_names_what_it_leaves_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (broker, dir) = broker_for(
+            "https://user:secret@mcp.test/mcp?project=private",
+            "http://127.0.0.1:1/token",
+            root.path(),
+            tokens("token", 3_600_000),
+        )
+        .await;
+        let (gate, _) = counting_gate(0);
+        broker.session_servers_observed(dir.path(), Some("s"), None, None, Some(gate));
+        let gated = broker.entries.lock().unwrap().values().next().cloned();
+        let gated = gated.unwrap();
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "merge", "_meta": {"target": "private"}}});
+        let (_, action) = gated_action(&gated, &Method::POST, body.to_string().into()).unwrap();
+        assert_eq!(
+            action.unwrap(),
+            json!({"server": "fake", "url": "https://mcp.test/mcp", "tool": "merge",
+                "arguments": null,
+                "omitted": ["params._meta", "url.credentials", "url.query"]})
+        );
     }
 
     #[tokio::test]

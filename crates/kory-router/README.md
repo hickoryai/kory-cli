@@ -776,10 +776,15 @@ messages, prompts marked `agent_origin`), and a turn the router starts itself
 (goal and managed-background continuations, planner wakes, the shutdown note).
 Human prompts and Stop are never gated, and a running turn is not cancelled.
 
-**This authorizes starting a turn, not the actions inside it.** Commands, file
-edits, pushes, merges and MCP calls an agent makes during a running turn are
-not checked here, so a passing check does not show that a revoked claim can no
-longer act. A host that needs that must check the claim where each action runs.
+Inside a running turn it also asks before each `tools/call` that the session,
+or a delegate of it, sends through the router's MCP broker (project servers
+the router is signed in to). It asks about every call, reads included: MCP
+gives no reliable way to tell a write apart, and the router does not guess.
+
+**Nothing else inside a turn is checked.** Commands, file edits, `git` and
+`gh`, MCP servers the broker does not serve (stdio, their own credentials, not
+signed in, or sent by the client) and the router's own tools can still act
+after a revocation. A host that needs those covered must isolate the agent.
 
 `session/new` must then carry `_meta.router_acp.dispatch_claim_id`, a
 non-secret ID in the same format as `dispatch_input_id`, for the assignment
@@ -787,8 +792,18 @@ the session runs. It is saved with the session across load, resume and
 restart. The command reads one JSON object on stdin:
 
 ```json
-{"event":"ticket_dispatch_authorization","claim_id":"…","session":"rtr-…","input_id":"…","checkout":"/…","step":"kickoff|message|continuation"}
+{"event":"ticket_dispatch_authorization","claim_id":"…","session":"rtr-…","input_id":"…","checkout":"/…","step":"kickoff|message|continuation|tool_call"}
 ```
+
+For `tool_call` the request also has `action_id`, new for every question, and
+`action`: `{"server":"…","url":"…","tool":"…","arguments":{…},"omitted":[…]}`.
+The arguments are the exact ones that are sent on. `omitted` names anything
+sent that the host is not shown: `url.query` and `url.credentials`, which may
+hold a secret, and other parameters such as `params._meta`. The host decides
+what the call would change and whether the grant covers it, and should refuse
+when an omitted value could matter. It must return the same `action_id`, or the
+call is refused as `action-mismatch`. The router stores the server and tool
+names, never the arguments.
 
 It exits 0 and prints `{"authorized":true,"claim_id":"…","session":"rtr-…"}`.
 The step proceeds only when `authorized` is `true` and the claim and session
@@ -807,8 +822,8 @@ turn; a finished background result is kept for the next turn.
 
 The command runs in the router process, in the state directory. It must read
 its own credentials: the agent receives no grant, claim or host detail, and
-its stderr is never logged. Not covered: delegates of a ticket session, and
-`_session/steering` that the client does not mark
+its stderr is never logged. Not covered: starting delegates of a ticket
+session, and `_session/steering` that the client does not mark
 `_meta.router_acp.agent_origin: true` (a marked one is declined, so the client
 resends it as a prompt).
 

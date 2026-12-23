@@ -7068,6 +7068,7 @@ pub(crate) fn mcp_servers_without_parent(
             Some(router_sid),
             Some(&candidate.model),
             Some(initialization),
+            crate::dispatch_authorization::tool_gate(shared, router_sid),
         ),
     );
     Ok(servers)

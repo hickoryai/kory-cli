@@ -2016,9 +2016,13 @@ async fn run_delegate_task_inner(
         // candidate's model upstream.
         crate::mcp_broker::merge_authoritative(
             &mut session_mcp,
-            shared
-                .mcp_broker
-                .session_servers(&cwd, None, Some(&candidate.model)),
+            shared.mcp_broker.session_servers_observed(
+                &cwd,
+                None,
+                Some(&candidate.model),
+                None,
+                crate::dispatch_authorization::tool_gate(shared, router_sid),
+            ),
         );
         // This delegate's own token. A planner child keeps one worker id across
         // attempts, so tearing this delegate down revokes this token only, never

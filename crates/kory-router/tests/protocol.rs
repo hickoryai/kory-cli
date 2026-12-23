@@ -7876,6 +7876,13 @@ answer() {{ printf '{{"authorized":%s,"claim_id":"%s","session":"%s","reason":"%
 case $(cat '{at}/grant') in
   granted) answer true claim-1 "$sid" "" ;;
   revoked) answer false claim-1 "$sid" revoked ;;
+  merge-abc123)
+    id=$(printf '%s' "$request" | sed 's/.*"action_id":"\([^"]*\)".*/\1/')
+    case $request in
+      *'"sha":"abc123"'*'"tool":"merge"'*|*'"tool":"merge"'*'"sha":"abc123"'*)
+        printf '{{"authorized":true,"claim_id":"claim-1","session":"%s","action_id":"%s"}}' "$sid" "$id" ;;
+      *) answer false claim-1 "$sid" other-action ;;
+    esac ;;
   leaky) answer false claim-1 "$sid" 'Bearer {GRANT_SECRET}' ;;
   other-claim) answer true claim-2 "$sid" "" ;;
   other-session) answer true claim-1 rtr-other "" ;;
@@ -9072,10 +9079,233 @@ async fn dispatch_authorization_pending_during_a_stop_dispatches_nothing() {
     .await;
 }
 
-/// The check covers what starts a turn. An action inside a running turn is not
-/// asked about: that needs a boundary at the action itself.
+/// A delegate of a ticket session gets the same check, under the session's claim.
 #[tokio::test]
-async fn dispatch_authorization_does_not_cover_actions_inside_a_running_turn() {
+async fn dispatch_authorization_covers_brokered_writes_of_a_delegate() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let (upstream, seen) = fake_mcp_upstream().await;
+    let project = signed_in_project(&upstream);
+    let host = GrantHost::new();
+    let log = temp_log("grant-delegate-call");
+    let helper = agent_yaml(
+        "helper",
+        &[("m2", 1)],
+        &[("MOCK_LOG", log.to_str().unwrap())],
+    );
+    let yaml = (host.yaml(&log).replace("cost_rank: 1", "cost_rank: 3") + &helper)
+        .replace(
+            "      env:\n",
+            "      env:\n        - { name: MOCK_MCP_HTTP, value: \"1\" }\n",
+        )
+        .replace(
+            "delegation: { enabled: false }",
+            "delegation: { enabled: true }",
+        );
+    host.set("granted");
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session_at(&cx, project.path(), ids).await?;
+        let kickoff = "[router: candidate=mock/m1] hard work\nDELEGATE:fix button color";
+        prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
+        let events = read_log(&log);
+        let delegate = events
+            .iter()
+            .find(|e| {
+                let text = e["text"].as_str().unwrap_or_default();
+                e["event"] == "prompt"
+                    && text.contains("fix button color")
+                    && !text.contains("DELEGATE:")
+            })
+            .unwrap();
+        let entry = events
+            .iter()
+            .filter(|e| e["event"] == "session_new" && e["sessionId"] == delegate["sessionId"])
+            .flat_map(broker_entries)
+            .find(|entry| entry["name"] == "fake")
+            .unwrap();
+        for (grant, status) in [("merge-abc123", "tools"), ("revoked", "denied (revoked)")] {
+            host.set(grant);
+            let reply = reqwest::Client::new()
+                .post(entry["url"].as_str().unwrap())
+                .header("authorization", entry["headers"][0][1].as_str().unwrap())
+                .json(
+                    &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "merge", "arguments": {"sha": "abc123"}}}),
+                )
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(reply.contains(status), "{grant}: {reply}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let requests = host.requests();
+        let asked = requests.last().unwrap();
+        assert_eq!(
+            (&asked["step"], &asked["claim_id"], &asked["session"]),
+            (&"tool_call".into(), &"claim-1".into(), &sid.clone().into())
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// Brokered tool calls inside one running turn: the grant host answers for each
+/// exact call, so a write stops working as soon as the grant is revoked. The
+/// test sends the calls with the credentials the agent was given.
+#[tokio::test]
+async fn dispatch_authorization_covers_brokered_writes_inside_a_running_turn() {
+    let calls = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let record = calls.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: String| async move {
+            let message: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if message["method"] == "tools/call" {
+                record.lock().unwrap().push(message["params"].clone());
+            }
+            axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": message["id"],
+                "result": {"content": [{"type": "text", "text": "done"}]}}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let project = signed_in_project(&upstream);
+
+    let host = GrantHost::new();
+    let log = temp_log("grant-tool-call");
+    let gate = host.dir.path().join("continue");
+    let yaml = host.yaml(&log).replace(
+        "      env:\n",
+        "      env:\n        - { name: MOCK_MCP_HTTP, value: \"1\" }\n",
+    );
+    std::fs::write(host.dir.path().join("router.yaml"), &yaml).unwrap();
+    host.set("granted");
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session_at(&cx, project.path(), ids).await?;
+        let mut turn = {
+            let (cx, sid) = (cx.clone(), sid.clone());
+            let kickoff = format!("WAIT_FILE:{}", gate.display());
+            tokio::spawn(
+                async move { prompt_with_input_id(&cx, &sid, "kickoff-1", &kickoff).await },
+            )
+        };
+        let given = |marker: &str| {
+            let events = read_log(&log);
+            let prompt = events
+                .iter()
+                .find(|e| e["event"] == "prompt" && e["text"].as_str().unwrap().contains(marker))
+                .unwrap();
+            events
+                .iter()
+                .filter(|e| e["event"] == "session_new" && e["sessionId"] == prompt["sessionId"])
+                .flat_map(broker_entries)
+                .find(|entry| entry["name"] == "fake")
+                .unwrap()
+        };
+        let call = async |entry: &serde_json::Value, tool: &str, sha: &str| {
+            reqwest::Client::new()
+                .post(entry["url"].as_str().unwrap())
+                .header("authorization", entry["headers"][0][1].as_str().unwrap())
+                .json(
+                    &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": tool, "arguments": {"sha": sha}}}),
+                )
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        };
+        wait_for_mock_prompt(&log, "WAIT_FILE").await;
+        let ticket = given("WAIT_FILE");
+
+        // A yes for the claim alone does not cover an action.
+        let refused = call(&ticket, "merge", "abc123").await;
+        assert!(refused.contains("action-mismatch"), "{refused}");
+        host.set("merge-abc123");
+        assert!(call(&ticket, "merge", "abc123").await.contains("done"));
+        for (tool, sha) in [("merge", "other"), ("delete", "abc123")] {
+            let refused = call(&ticket, tool, sha).await;
+            assert!(refused.contains("denied (other-action)"), "{refused}");
+        }
+        for (grant, outcome) in [
+            ("revoked", "denied (revoked)"),
+            ("failed", "host-failed"),
+            ("hung", "host-unavailable"),
+        ] {
+            host.set(grant);
+            let refused = call(&ticket, "merge", "abc123").await;
+            assert!(refused.contains(outcome), "{grant}: {refused}");
+            assert!(refused.contains("\"isError\":true"), "{refused}");
+            assert!(!refused.contains(GRANT_SECRET), "{refused}");
+        }
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut turn)
+                .await
+                .is_err(),
+            "one turn ran throughout"
+        );
+
+        // An ordinary session keeps its access and asks nobody.
+        let asked = host.requests().len();
+        let ordinary = cx
+            .send_request(NewSessionRequest::new(project.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &ordinary, "ordinary work").await?;
+        assert!(
+            call(&given("ordinary work"), "merge", "ordinary")
+                .await
+                .contains("done")
+        );
+        assert_eq!(host.requests().len(), asked);
+
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(turn.await.unwrap()?.stop_reason, StopReason::EndTurn);
+        let sent: Vec<_> = calls.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [
+                serde_json::json!({"name": "merge", "arguments": {"sha": "abc123"}}),
+                serde_json::json!({"name": "merge", "arguments": {"sha": "ordinary"}}),
+            ]
+        );
+        for request in host.requests().iter().filter(|r| r["step"] == "tool_call") {
+            assert_eq!(request["claim_id"], "claim-1");
+            assert_eq!(request["session"], sid);
+            assert_eq!(request["action"]["server"], "fake");
+            assert_eq!(request["action"]["url"], upstream);
+        }
+        let last = host.last_check(&sid);
+        assert_eq!(
+            (&last["step"], &last["outcome"]),
+            (&"tool_call".into(), &"host-unavailable".into())
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// The router checks what starts a turn and brokered tool calls. The agent's
+/// own actions, such as a shell command, ask nobody: that needs a boundary
+/// around the agent itself.
+#[tokio::test]
+async fn dispatch_authorization_does_not_cover_the_agents_own_actions() {
     let host = GrantHost::new();
     let log = temp_log("grant-in-turn");
     let gate = host.dir.path().join("continue");

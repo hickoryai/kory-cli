@@ -3,7 +3,9 @@
 //! The host that owns the grant answers for one exact claim and router session
 //! before each step the router takes on that session without a person: the
 //! ticket kickoff, an agent-origin message, and a turn the router starts
-//! itself. The router enforces the answer and never stores or caches a grant.
+//! itself. It also answers for each tool call the session makes through the
+//! MCP broker, including inside a running turn. The router enforces the answer
+//! and never stores or caches a grant.
 //! Unlike the router's usual fail-open reads, every unknown answer refuses.
 
 use std::path::Path;
@@ -24,6 +26,7 @@ pub(crate) enum Step {
     Kickoff,
     Message,
     Continuation,
+    ToolCall,
 }
 
 impl Step {
@@ -32,6 +35,7 @@ impl Step {
             Self::Kickoff => "kickoff",
             Self::Message => "message",
             Self::Continuation => "continuation",
+            Self::ToolCall => "tool_call",
         }
     }
 }
@@ -143,10 +147,12 @@ struct Answer {
     claim_id: String,
     session: String,
     #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default)]
     reason: Option<String>,
 }
 
-fn judge(stdout: &[u8], claim: &str, sid: &str) -> Result<(), Refusal> {
+fn judge(stdout: &[u8], claim: &str, sid: &str, action: Option<&str>) -> Result<(), Refusal> {
     let answer: Answer =
         serde_json::from_slice(stdout).map_err(|_| Refusal::new("malformed-answer"))?;
     if answer.claim_id != claim {
@@ -156,6 +162,10 @@ fn judge(stdout: &[u8], claim: &str, sid: &str) -> Result<(), Refusal> {
         return Err(Refusal::new("session-mismatch"));
     }
     if answer.authorized {
+        // A host that knows only claims cannot approve an action by accident.
+        if action.is_some() && answer.action_id.as_deref() != action {
+            return Err(Refusal::new("action-mismatch"));
+        }
         return Ok(());
     }
     Err(Refusal {
@@ -171,7 +181,12 @@ fn judge(stdout: &[u8], claim: &str, sid: &str) -> Result<(), Refusal> {
     })
 }
 
-async fn ask(shared: &Shared, sid: &str, step: Step) -> Result<(), Refusal> {
+async fn ask(
+    shared: &Shared,
+    sid: &str,
+    step: Step,
+    action: Option<Action>,
+) -> Result<(), Refusal> {
     let Some(host) = shared
         .cfg
         .ticket_dispatch
@@ -190,13 +205,18 @@ async fn ask(shared: &Shared, sid: &str, step: Step) -> Result<(), Refusal> {
         })
         .ok_or_else(|| Refusal::new("session-missing"))?;
     let claim = claim.ok_or_else(|| Refusal::new("claim-missing"))?;
-    let request = json!({
+    let mut request = json!({
         "event": "ticket_dispatch_authorization",
         "claim_id": claim,
         "session": sid,
         "input_id": input_id,
         "checkout": checkout,
         "step": step.name(),
+    });
+    let action_id = action.map(|action| {
+        request["action_id"] = json!(action.id);
+        request["action"] = action.request;
+        action.id
     });
     // Never the checkout: the ticket agent can write there.
     let cwd = shared
@@ -221,7 +241,7 @@ async fn ask(shared: &Shared, sid: &str, step: Step) -> Result<(), Refusal> {
     if output.code != Some(0) {
         return Err(Refusal::new("host-failed"));
     }
-    judge(&output.stdout, &claim, sid)
+    judge(&output.stdout, &claim, sid, action_id.as_deref())
 }
 
 /// Ask the grant's owner about this one step.
@@ -229,19 +249,37 @@ pub(crate) async fn check(shared: &Shared, sid: &str, step: Step) -> Result<Auth
     if let Some(exempt) = Authorized::exempt(shared, sid) {
         return Ok(exempt);
     }
+    ask_and_record(shared, sid, step, None).await
+}
+
+async fn ask_and_record(
+    shared: &Shared,
+    sid: &str,
+    step: Step,
+    action: Option<Action>,
+) -> Result<Authorized, Refusal> {
     let cancels = cancels(shared, sid).ok_or_else(|| Refusal::new("session-missing"))?;
-    let answer = ask(shared, sid, step).await;
+    // Which tool, never its arguments: they may hold private content.
+    let mut detail = json!({"step": step.name()});
+    if let Some(action) = &action {
+        detail["action_id"] = json!(action.id);
+        detail["server"] = action.request["server"].clone();
+        detail["tool"] = action.request["tool"].clone();
+    }
+    let answer = ask(shared, sid, step, action).await;
     let (outcome, reason) = match &answer {
         Ok(()) => ("authorized", None),
         Err(refusal) => (refusal.outcome, refusal.reason.as_deref()),
     };
+    detail["outcome"] = json!(outcome);
+    detail["reason"] = json!(reason);
     let recorded = shared.state.lock().unwrap().log_checked(
         sid,
         &LogEntry {
             kind: LOG_KIND.into(),
             role: "router".into(),
             summary: format!("{}: {outcome}", step.name()),
-            detail: Some(json!({"step": step.name(), "outcome": outcome, "reason": reason})),
+            detail: Some(detail),
             ..Default::default()
         },
     );
@@ -249,6 +287,44 @@ pub(crate) async fn check(shared: &Shared, sid: &str, step: Step) -> Result<Auth
         tracing::warn!(session = sid, %error, "ticket authorization outcome not recorded");
     }
     answer.map(|()| Authorized(Basis::Checked { step, cancels }))
+}
+
+/// One exact brokered tool call: `{server, url, tool, arguments, omitted}`.
+/// The ID is new for every question, so an answer cannot serve a second call.
+struct Action {
+    id: String,
+    request: Value,
+}
+
+/// Decides one brokered tool call, just before it is sent.
+pub(crate) type ToolGate =
+    Arc<dyn Fn(Value) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// The gate for a ticket session's broker entries and those of its delegates.
+/// None for every other session.
+pub(crate) fn tool_gate(shared: &Arc<Shared>, sid: &str) -> Option<ToolGate> {
+    if !required(shared, sid) {
+        return None;
+    }
+    let (owner, sid) = (Arc::downgrade(shared), sid.to_owned());
+    Some(Arc::new(move |request| {
+        let (owner, sid) = (owner.clone(), sid.clone());
+        Box::pin(async move {
+            let refused = |refusal: Refusal| Err(refusal.to_string());
+            let Some(shared) = owner.upgrade() else {
+                return refused(Refusal::new("session-missing"));
+            };
+            let action = Action {
+                id: uuid::Uuid::new_v4().to_string(),
+                request,
+            };
+            match ask_and_record(&shared, &sid, Step::ToolCall, Some(action)).await {
+                Ok(authorized) if authorized.current(&shared, &sid) => Ok(()),
+                Ok(_) => refused(Refusal::new("stopped")),
+                Err(refusal) => refused(refusal),
+            }
+        })
+    }))
 }
 
 /// Check outside the wake loop, then `resume` the step at once with the
@@ -334,7 +410,7 @@ mod tests {
     use super::*;
 
     fn outcome(answer: Value) -> Result<(), Refusal> {
-        judge(answer.to_string().as_bytes(), "claim-1", "rtr-1")
+        judge(answer.to_string().as_bytes(), "claim-1", "rtr-1", None)
     }
 
     #[test]
@@ -352,9 +428,27 @@ mod tests {
                 "malformed-answer",
             ),
             (outcome(json!({"authorized": true})), "malformed-answer"),
-            (judge(b"", "claim-1", "rtr-1"), "malformed-answer"),
+            (judge(b"", "claim-1", "rtr-1", None), "malformed-answer"),
         ] {
             assert_eq!(refused, Err(Refusal::new(expected)));
+        }
+    }
+
+    #[test]
+    fn a_tool_call_needs_an_answer_that_names_it() {
+        let judged = |extra: Value| {
+            let mut answer = json!({"authorized": true, "claim_id": "claim-1", "session": "rtr-1"});
+            answer["action_id"] = extra;
+            judge(
+                answer.to_string().as_bytes(),
+                "claim-1",
+                "rtr-1",
+                Some("call-1"),
+            )
+        };
+        assert_eq!(judged(json!("call-1")), Ok(()));
+        for other in [json!("call-2"), Value::Null] {
+            assert_eq!(judged(other), Err(Refusal::new("action-mismatch")));
         }
     }
 
