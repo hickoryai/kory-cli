@@ -1,0 +1,47 @@
+name: Resolve Model Family
+
+# Turns a model family into the provider wire id to use when a workflow's model variable
+# is unset. A separate job because the agent container has no Python, and so that it holds
+# no credentials and reads only the default branch, never pull request code.
+
+on:
+  workflow_call:
+    inputs:
+      family:
+        description: 'Model family, e.g. claude-opus'
+        required: true
+        type: string
+      model_list:
+        description: 'Repository path of the provider file or router catalog to choose from'
+        required: false
+        default: crates/kory-router/data/providers/claude.yaml
+        type: string
+    outputs:
+      model:
+        description: 'Newest wire id of the family in the model list'
+        value: ${{ jobs.resolve.outputs.model }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      model: ${{ steps.resolve.outputs.model }}
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Resolve model family
+        id: resolve
+        env:
+          FAMILY: ${{ inputs.family }}
+          MODEL_LIST: ${{ inputs.model_list }}
+        run: |
+          model=$(python3 .github/scripts/resolve-model-family.py "$FAMILY" "$MODEL_LIST")
+          echo "model=$model" >> "$GITHUB_OUTPUT"

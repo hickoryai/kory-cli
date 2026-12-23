@@ -75,7 +75,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  resolve-model:
+    if: |
+      (github.event_name == 'workflow_dispatch' && inputs.tag != 'stable') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch != 'stable')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/resolve-model.yml
+    with:
+      family: claude-opus
+
   generate-release-notes:
+    needs: resolve-model
     name: Generate Release Notes
     runs-on: ubuntu-latest
     # For workflow_run: release branch preflight builds are ignored by the trigger.
@@ -91,7 +104,7 @@ jobs:
       options: --user root
       env:
         GOOSE_PROVIDER: ${{ vars.GOOSE_PROVIDER || 'anthropic' }}
-        GOOSE_MODEL: ${{ vars.GOOSE_MODEL || 'claude-opus-4-5' }}
+        GOOSE_MODEL: ${{ vars.GOOSE_MODEL || needs.resolve-model.outputs.model }}
         ANTHROPIC_API_KEY: ${{ secrets.RELEASE_BOT_ANTHROPIC_KEY }}
         HOME: /tmp/goose-home
 

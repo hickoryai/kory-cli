@@ -206,4 +206,4 @@ ticket_context:
 skill_routing:
   - pattern: ship-pr
     # Opus 5 > Grok on quality; prefer Opus when the Claude seat is free.
-    candidates: ["*opus*", "*grok*", "*gpt-5.6-terra*"]
+    candidates: ["*opus*", "*grok*", "*terra*"]

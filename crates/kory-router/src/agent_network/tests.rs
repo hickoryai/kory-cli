@@ -59,6 +59,49 @@ struct FakeState {
     register_refusals: Vec<String>,
     /// Association tokens Source verifies, as workstation `w-1`.
     valid_associations: Vec<String>,
+    /// Take only verified-workstation tokens: `<audience>|<identity>|<n>`.
+    workstation_tokens: bool,
+    /// The Authorization header of each tool call.
+    tool_auth: Vec<String>,
+    /// Bearers refused as expired.
+    expired: Vec<String>,
+}
+
+/// The identity a workstation token carries, when it is for `audience`.
+fn workstation_identity(bearer: &str, audience: &str) -> Option<String> {
+    let mut parts = bearer.strip_prefix("Bearer ")?.split('|');
+    (parts.next()? == audience)
+        .then(|| parts.next())?
+        .map(str::to_string)
+}
+
+/// Source's rules for a verified workstation caller: its one derived address,
+/// and no workstation linking.
+fn pin_workstation(state: &FakeState, name: &str, args: &mut Value, bearer: &str) -> Option<Value> {
+    let Some(identity) = workstation_identity(bearer, "agent-messaging") else {
+        return Some(tool_error("another audience"));
+    };
+    let address = format!("s-workstation-{identity}");
+    for key in ["session_id", "from_session"] {
+        if args[key].as_str().is_some_and(|given| given != address) {
+            return Some(tool_error("this token may only act for its own session"));
+        }
+    }
+    if !args["workstation_association"].is_null() || !args["launch_request"].is_null() {
+        return Some(tool_error(
+            "verified workstation messaging cannot link workstations or launches",
+        ));
+    }
+    match name {
+        "register_agent_session" => args["session_id"] = json!(address),
+        "send_agent_message" if !state.sessions.get(&address).is_some_and(|s| s.live) => {
+            return Some(tool_error(
+                "register your pinned session before sending messages",
+            ));
+        }
+        _ => {}
+    }
+    None
 }
 
 #[derive(Clone, Default)]
@@ -310,7 +353,8 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
     }
 }
 
-async fn mcp(State(fake): State<Fake>, body: String) -> Response {
+async fn mcp(State(fake): State<Fake>, headers: HeaderMap, body: String) -> Response {
+    let bearer = headers["authorization"].to_str().unwrap().to_string();
     let message: Value = serde_json::from_str(&body).unwrap();
     let id = message["id"].clone();
     match message["method"].as_str().unwrap_or_default() {
@@ -321,7 +365,30 @@ async fn mcp(State(fake): State<Fake>, body: String) -> Response {
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
             let mut state = fake.state.lock().unwrap();
-            let mut result = call(&mut state, name, &message["params"]["arguments"]);
+            state.tool_auth.push(bearer.clone());
+            if state.expired.contains(&bearer) {
+                return axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32001, "message": "verified workstation token has expired"}}))
+                .into_response();
+            }
+            let mut args = message["params"]["arguments"].clone();
+            let sent = args.clone();
+            let refused = state
+                .workstation_tokens
+                .then(|| pin_workstation(&state, name, &mut args, &bearer))
+                .flatten();
+            let mut result = match refused {
+                Some(refused) => {
+                    state.calls.push((name.to_string(), sent));
+                    refused
+                }
+                None => {
+                    let result = call(&mut state, name, &args);
+                    // Assert on what the router sent, not on the pinned address.
+                    state.calls.last_mut().unwrap().1 = sent;
+                    result
+                }
+            };
             if state.gateway_replies && result["isError"] == false {
                 // FastMCP 3.4.10 serializes the gateway's string-returning tools this way.
                 result["_meta"] = json!({"fastmcp": {"wrap_result": true}});
@@ -349,7 +416,11 @@ async fn stream(
     let lease = header("x-kory-agent-lease");
     {
         let mut state = fake.state.lock().unwrap();
-        if state.refuse_stream || !header("authorization").starts_with("Bearer ") {
+        let bearer = header("authorization");
+        let foreign = state.workstation_tokens
+            && workstation_identity(&bearer, "agent-messaging-stream")
+                .is_none_or(|identity| address != format!("s-workstation-{identity}"));
+        if state.refuse_stream || foreign || !bearer.starts_with("Bearer ") {
             return StatusCode::FORBIDDEN.into_response();
         }
         state.stream_opens += 1;
@@ -482,7 +553,12 @@ impl Inbox for TestInbox {
 
     fn accept(&self, message: &Value) -> Result<(), Refusal> {
         self.accepted.fetch_add(1, Ordering::SeqCst);
-        queue_message(&self.store.lock().unwrap(), &self.sid, message)
+        queue_message(
+            &self.store.lock().unwrap(),
+            &self.sid,
+            message,
+            Reply::Command,
+        )
     }
 }
 
@@ -1243,17 +1319,17 @@ fn a_rejected_message_is_one_the_session_can_never_take() {
     let store = session.store.lock().unwrap();
     let missing_body = json!({"id": "m-1", "mode": "queue", "sender": {}});
     assert!(matches!(
-        queue_message(&store, &session.sid, &missing_body),
+        queue_message(&store, &session.sid, &missing_body, Reply::Command),
         Err(Refusal::Rejected(_))
     ));
     let bad_id = json!({"id": "m 1/../x", "body": "hi", "sender": {}});
     assert!(matches!(
-        queue_message(&store, &session.sid, &bad_id),
+        queue_message(&store, &session.sid, &bad_id, Reply::Command),
         Err(Refusal::Rejected(_))
     ));
     let unknown = json!({"id": "m-2", "body": "hi", "sender": {}});
     assert!(matches!(
-        queue_message(&store, "rtr-missing", &unknown),
+        queue_message(&store, "rtr-missing", &unknown, Reply::Command),
         Err(Refusal::Later(_))
     ));
 }
@@ -1290,6 +1366,7 @@ fn network(server: &str, repositories: &[&str]) -> AgentNetworkConfig {
         pr_command: Vec::new(),
         workstation: None,
         workstation_association_file: None,
+        messaging_credential_command: None,
     }
 }
 
@@ -1973,7 +2050,7 @@ async fn an_unverified_session_sends_a_newer_token_on_one_renewal() {
         session.start_attested(&source, attested("t-forged", Some("lr-1")));
 
     until("registration", || {
-        !fake.calls("register_agent_session").is_empty()
+        session.book(&source).live(&session.sid).is_some()
     })
     .await;
     let address = session.book(&source).get(&session.sid).unwrap();
@@ -2104,4 +2181,451 @@ async fn an_unverified_lease_holds_a_late_start_request_until_it_has_a_token() {
     assert_eq!(catch_up[0]["launch_request"], "lr-late");
     stop.send(true).unwrap();
     task.await.unwrap();
+}
+
+// ----------------------------------------------------------------------
+// Session messaging grants
+// ----------------------------------------------------------------------
+
+/// A gateway's helper: it answers `<purpose>|<grant>[-<delegate>]|<n>` and logs
+/// each request. A `declined` file beside the log makes it refuse; a
+/// `stream-url` file names where the stream token goes.
+fn grant_helper(dir: &Path) -> crate::config::McpCredentialCommand {
+    crate::config::McpCredentialCommand {
+        command: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"
+            request=$(cat)
+            [ -e "$1/declined" ] && exit 1
+            field() { printf '%s' "$request" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+            printf '%s\n' "$request" >> "$1/grant-requests"
+            n=$(wc -l < "$1/grant-requests")
+            delegate=$(field delegate)
+            url=
+            if [ -e "$1/stream-url" ] && [ "$(field purpose)" = agent-messaging-stream ]; then
+                url=$(printf ',"stream_url":"%s"' "$(cat "$1/stream-url")")
+            fi
+            printf '{"token":"%s|%s%s|%s","purpose":"%s","expiresAt":%s000%s}' \
+                "$(field purpose)" "$(field grant)" "${delegate:+-$delegate}" "$((n))" \
+                "$(field purpose)" "$(( $(date +%s) + 200 ))" "$url"
+            "#
+            .into(),
+            "grant-helper".into(),
+            dir.display().to_string(),
+        ],
+        timeout_ms: 5_000,
+        servers: Vec::new(),
+    }
+}
+
+fn grant_requests(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("grant-requests"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// `base` speaking for the session the host issued `grant` to. The router's
+/// own sign-in (`bearer-1`) stays present beside it.
+fn granted(base: &Source, dir: &Path, grant: &str) -> Arc<Source> {
+    Arc::new(
+        Source {
+            broker: base.broker.clone(),
+            server: base.server.clone(),
+            configured_gateway: false,
+            stream_url: base.stream_url.clone(),
+            token_tool: Some("must_not_be_called".into()),
+            session: None,
+        }
+        .for_session(SessionCredentials::new(
+            grant_helper(dir),
+            base.server.clone(),
+            grant.into(),
+            None,
+        )),
+    )
+}
+
+async fn workstation_source(root: &Path) -> (Fake, Arc<Source>) {
+    let (fake, source) = fake_source(root, "source").await;
+    fake.state.lock().unwrap().workstation_tokens = true;
+    (fake, source)
+}
+
+#[tokio::test]
+async fn a_granted_session_uses_only_its_two_scoped_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, base) = workstation_source(root.path()).await;
+    let session = Session::new();
+    let source = granted(&base, root.path(), "g1");
+    // An address the ordinary path saved earlier belongs to someone else.
+    session.book(&base).put(&session.sid, "s-ordinary");
+    let inbox = AttestedInbox {
+        inner: TestInbox {
+            store: session.store.clone(),
+            sid: session.sid.clone(),
+            meta: session.meta.clone(),
+            accepted: session.accepted.clone(),
+        },
+        attestation: Arc::new(Mutex::new(attested("t-1", Some("lr-1")))),
+    };
+    let (stop, task) = session.start_with(&source, inbox);
+    until("stream", || fake.opens() == 1).await;
+    let address = session.book(&source).live(&session.sid).unwrap();
+    assert_eq!(address, "s-workstation-g1");
+    let registered = fake.calls("register_agent_session");
+    assert!(registered[0].get("session_id").is_none());
+    assert!(!carries_association(&registered[0]));
+    assert!(registered[0].get("launch_request").is_none());
+
+    let id = fake.push(&address, "hello", "queue");
+    until("idle delivery", || fake.status(&id) == "accepted").await;
+    fake.kill_streams(4401);
+    until("reconnect", || fake.opens() == 2).await;
+    fake.kill_streams(4410);
+    until("re-registration", || {
+        fake.calls("register_agent_session").len() == 2
+    })
+    .await;
+    assert_eq!(
+        fake.calls("register_agent_session")[1]["session_id"],
+        address
+    );
+    until("stream again", || fake.opens() >= 3).await;
+
+    let expired = fake.state.lock().unwrap().tool_auth.last().unwrap().clone();
+    fake.state.lock().unwrap().expired.push(expired.clone());
+    let sent = send_via(&source, Some(&address), "s-peer", "ask-1", "hi", false)
+        .await
+        .unwrap();
+    assert_eq!(sent["status"], "queued");
+    {
+        let state = fake.state.lock().unwrap();
+        assert_ne!(state.tool_auth.last().unwrap(), &expired);
+        assert!(
+            state
+                .tool_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer agent-messaging|g1|")),
+            "{:?}",
+            state.tool_auth
+        );
+        assert!(
+            state
+                .stream_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer agent-messaging-stream|g1|"))
+        );
+        assert_ne!(state.stream_auth[0], state.stream_auth[1]);
+        assert!(
+            !state
+                .calls
+                .iter()
+                .any(|(tool, _)| tool == "must_not_be_called")
+        );
+    }
+    let requests = grant_requests(root.path());
+    assert!(requests.iter().all(|request| request["grant"] == "g1"
+        && request.get("delegate").is_none()
+        && request["url"] == json!(base.server.url)));
+    for purpose in ["agent-messaging", "agent-messaging-stream"] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request["purpose"] == purpose && request["rejected"] == true),
+            "the refused {purpose} token was replaced: {requests:?}"
+        );
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert!(!fake.session(&address).unwrap().live);
+    assert_eq!(
+        session.book(&base).get(&session.sid).as_deref(),
+        Some("s-ordinary")
+    );
+}
+
+/// A gateway that only relays tools, and the Source behind it on another
+/// origin, which alone has the receive stream.
+#[tokio::test]
+async fn a_granted_stream_goes_where_the_helper_sends_its_receive_only_token() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    fake.state.lock().unwrap().workstation_tokens = true;
+    let gateway = serve(
+        Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(fake.clone()),
+    )
+    .await;
+    let source_origin = serve(
+        Router::new()
+            .route("/mcp/agent-stream", get(stream))
+            .with_state(fake.clone()),
+    )
+    .await;
+    let elsewhere = format!(
+        "{}/mcp/agent-stream",
+        source_origin.replace("http://", "ws://")
+    );
+    let base = |stream_url: Option<String>| {
+        Source::new(
+            Broker::new(root.path().to_path_buf(), None, None),
+            server("source", &format!("{gateway}/mcp")),
+            &AgentNetworkConfig {
+                stream_url,
+                ..network("source", &["example/*"])
+            },
+        )
+    };
+
+    // Configuration alone never sends a token to another origin: the link polls.
+    let session = Session::new();
+    let source = granted(&base(Some(elsewhere.clone())), root.path(), "g1");
+    let (stop, task) = session.start(&source);
+    until("registration", || {
+        session.book(&source).live(&session.sid).is_some()
+    })
+    .await;
+    let polled = fake.push("s-workstation-g1", "polled", "queue");
+    until("polled delivery", || fake.status(&polled) == "accepted").await;
+    assert_eq!(fake.opens(), 0);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+
+    std::fs::write(root.path().join("stream-url"), &elsewhere).unwrap();
+    let session = Session::new();
+    let source = granted(&base(None), root.path(), "g2");
+    let (stop, task) = session.start(&source);
+    until("stream on Source", || fake.opens() == 1).await;
+    let idle = fake.push("s-workstation-g2", "idle", "queue");
+    until("idle delivery", || fake.status(&idle) == "accepted").await;
+    fake.kill_streams(4401);
+    until("reconnect", || fake.opens() == 2).await;
+    let again = fake.push("s-workstation-g2", "again", "queue");
+    until("delivery after reconnect", || {
+        fake.status(&again) == "accepted"
+    })
+    .await;
+    {
+        let state = fake.state.lock().unwrap();
+        assert_ne!(state.stream_auth[0], state.stream_auth[1]);
+        assert!(
+            state
+                .stream_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer agent-messaging-stream|g2|"))
+        );
+        assert!(
+            state
+                .tool_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer agent-messaging|"))
+        );
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_declined_grant_never_falls_back_to_another_credential() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, base) = workstation_source(root.path()).await;
+    std::fs::write(root.path().join("declined"), "").unwrap();
+    let session = Session::new();
+    let source = granted(&base, root.path(), "g1");
+    let (stop, task) = session.start(&source);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!task.is_finished(), "the link keeps trying");
+    assert!(
+        send_via(&source, None, "s-peer", "ask-1", "hi", false)
+            .await
+            .is_err()
+    );
+    assert!(fake.state.lock().unwrap().tool_auth.is_empty());
+    assert!(fake.state.lock().unwrap().stream_auth.is_empty());
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_grant_for_another_identity_registers_that_identitys_address() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, base) = workstation_source(root.path()).await;
+    let session = Session::new();
+    let source = granted(&base, root.path(), "g2");
+    session
+        .book(&source)
+        .put(&session.sid, "s-workstation-earlier");
+    let (stop, task) = session.start(&source);
+    until("stream", || fake.opens() == 1).await;
+    assert_eq!(
+        session.book(&source).live(&session.sid).as_deref(),
+        Some("s-workstation-g2")
+    );
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_newer_registration_fences_a_granted_link() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, base) = workstation_source(root.path()).await;
+    let session = Session::new();
+    let (_old_stop, old) = session.start(&granted(&base, root.path(), "g1"));
+    until("stream", || fake.opens() == 1).await;
+    let (stop, task) = session.start(&granted(&base, root.path(), "g1"));
+    tokio::time::timeout(Duration::from_secs(10), old)
+        .await
+        .expect("the replaced link stops")
+        .unwrap();
+    assert_eq!(fake.session("s-workstation-g1").unwrap().epoch, 2);
+    assert!(!task.is_finished());
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_granted_registration_reports_registered_without_a_workstation() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = git_checkout("git@github.com:example/app.git", None);
+    let (fake, base) = fake_source_with_network(
+        root.path(),
+        network("source", &["example/*"]),
+        Some(checkout.path()),
+    )
+    .await;
+    fake.state.lock().unwrap().workstation_tokens = true;
+    let session = Session::new();
+    let source = granted(&base, root.path(), "g1");
+    let state_file = session.dir.path().join("state.db");
+    let mut cfg = Config::from_yaml(
+        "agents:\n  - name: mock\n    command: { type: stdio, command: mock-agent }\n    \
+         model_selection: { type: config-option }\n    models:\n      - { id: m1, cost_rank: 1 }",
+    )
+    .unwrap();
+    cfg.state_file = state_file.clone();
+    cfg.agent_networks = vec![AgentNetworkConfig {
+        gateway_url: Some(base.server.url.clone()),
+        messaging_credential_command: Some(grant_helper(root.path())),
+        ..network("source", &["example/*"])
+    }];
+    let query = || query_registration(&cfg, &session.sid, "source");
+    let refused = |cfg: &Config, sid: &str| {
+        refuse_granted_sender(cfg, &state_file, sid, checkout.path()).is_err()
+    };
+    assert!(!refused(&cfg, &session.sid));
+    let mark = grant_mark(&state_file, &session.sid);
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    std::fs::write(&mark, "").unwrap();
+    // Before it registers, and for its delegates, too.
+    assert!(refused(&cfg, &session.sid));
+    assert!(refused(&cfg, &format!("{}::delegate-d1", session.sid)));
+    let mut without_command = cfg.clone();
+    without_command.agent_networks[0].messaging_credential_command = None;
+    assert!(!refused(&without_command, &session.sid));
+    let inbox = TestInbox {
+        store: session.store.clone(),
+        sid: session.sid.clone(),
+        meta: session.meta.clone(),
+        accepted: session.accepted.clone(),
+    };
+    let mut link = Link::new(
+        source.clone(),
+        session.book(&source),
+        session.sid.clone(),
+        inbox,
+    )
+    .with_timing(fast());
+    link.registration_cwd = Some(checkout.path().to_path_buf());
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(link.run(stopped));
+    until("stream", || fake.opens() == 1).await;
+    assert_eq!(
+        query(),
+        json!({"status": "registered", "source_session_id": "s-workstation-g1"})
+    );
+    let renewals = fake.calls("renew_agent_session").len();
+    until("a renewal while the stream is up", || {
+        fake.calls("renew_agent_session").len() > renewals
+    })
+    .await;
+    assert_eq!(query()["status"], "registered");
+    for refused in [
+        remote_status(
+            &cfg,
+            &state_file,
+            &session.sid,
+            checkout.path(),
+            "s-peer",
+            "m-1",
+        )
+        .await,
+        send_remote(
+            &cfg,
+            &state_file,
+            &session.sid,
+            checkout.path(),
+            "s-peer",
+            "ask-1",
+            "hi",
+            false,
+        )
+        .await,
+    ] {
+        assert!(refused.unwrap_err().contains(SEND_TOOL_NAME));
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(query(), json!({"status": "unknown"}));
+    assert!(refused(&cfg, &session.sid));
+
+    let mut dirs = vec![session.dir.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            assert!(!text.contains("agent-messaging|"), "{}", path.display());
+        }
+    }
+}
+
+#[test]
+fn a_chosen_account_conflicts_with_a_grant_and_neither_replaces_the_other() {
+    let checkout = git_checkout("git@github.com:example/app.git", None);
+    let routed = |network: AgentNetworkConfig| route(&[network], checkout.path()).unwrap();
+    let with_command = || AgentNetworkConfig {
+        messaging_credential_command: Some(grant_helper(checkout.path())),
+        ..configured_network()
+    };
+    let (granted, ungranted) = (true, false);
+    let ordinary = Some(false);
+    assert_eq!(routed(configured_network()).joins_with(granted), ordinary);
+    assert_eq!(routed(with_command()).joins_with(granted), Some(true));
+    assert_eq!(routed(with_command()).joins_with(ungranted), ordinary);
+    let settings = checkout.path().join(".kory/router.yaml");
+    std::fs::create_dir(settings.parent().unwrap()).unwrap();
+    // `null` explicitly selects the shared system login: also a choice.
+    for account in ["alternate", "null"] {
+        std::fs::write(
+            &settings,
+            format!("mcp_accounts:\n  {GATEWAY}: {{account: {account}}}\n"),
+        )
+        .unwrap();
+        let conflicted = routed(with_command());
+        assert_eq!(conflicted.grants, Grants::Conflict, "{account}");
+        assert_eq!(conflicted.joins_with(granted), None, "{account}");
+        assert_eq!(conflicted.joins_with(ungranted), ordinary, "{account}");
+        assert_eq!(
+            routed(configured_network()).joins_with(granted),
+            ordinary,
+            "{account}"
+        );
+    }
 }

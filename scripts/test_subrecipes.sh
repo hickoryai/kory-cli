@@ -22,7 +22,10 @@ export PATH="$SCRIPT_DIR/target/debug:$PATH"
 # Set default provider and model if not already set
 # Use fast model for CI to speed up tests
 export GOOSE_PROVIDER="${GOOSE_PROVIDER:-anthropic}"
-export GOOSE_MODEL="${GOOSE_MODEL:-claude-haiku-4-5}"
+if [ -z "$GOOSE_MODEL" ]; then
+  GOOSE_MODEL=$(python3 .github/scripts/resolve-model-family.py claude-haiku crates/kory-router/data/providers/claude.yaml)
+fi
+export GOOSE_MODEL
 
 echo "Using provider: $GOOSE_PROVIDER"
 echo "Using model: $GOOSE_MODEL"

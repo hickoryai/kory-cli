@@ -1070,7 +1070,7 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                 let cwd = cwd.ok_or_else(|| anyhow::anyhow!("--to-agent requires --cwd"))?;
                 let id = id.as_deref().expect("clap requires id");
                 let report = if status {
-                    crate::agent_network::remote_status(&cfg, &cwd, &to, id).await
+                    crate::agent_network::remote_status(&cfg, &path, &session, &cwd, &to, id).await
                 } else {
                     use std::io::Read;
                     let file = message_file.expect("clap requires a message file");

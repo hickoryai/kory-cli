@@ -83,6 +83,9 @@
 //! - `MCP_CALL:<server> <tool> <json args>` — call any tool on the named MCP
 //!   server from `session/new` (in order, before other directives) and echo
 //!   `mcp:<tool>:<text>`; works for `router-delegate` and `router-worker`.
+//!   `agent_message_*` calls share one connection per prompt and are reported
+//!   as tool calls with their results, the way codex-acp does.
+//! - `MCP_ASK` — request permission before each `agent_message_*` call
 //! - `MCP_LIST:<server>` — call `tools/list` on the named MCP server and echo
 //!   the advertised tool names.
 //! - `DELEGATE:<task>` — call the `delegate_task` tool on the MCP server
@@ -1090,6 +1093,8 @@ async fn run_prompt(
         }
     }
 
+    let ask_first = text.lines().any(|line| line.trim() == "MCP_ASK");
+    let mut message_clients: HashMap<String, McpClient> = HashMap::new();
     // MCP_CALL:<server> <tool> <json args> — one call each, in order.
     for spec in text
         .lines()
@@ -1113,16 +1118,81 @@ async fn run_prompt(
             reply.push(format!("mcp-error:no {server_name} MCP server"));
             continue;
         };
-        let result = match McpClient::spawn(server).await {
-            Ok(mut client) => {
-                let result = client
-                    .request("tools/call", json!({"name": tool, "arguments": arguments}))
-                    .await;
-                client.shutdown().await;
-                result
-            }
-            Err(err) => Err(err),
+        let messaging = tool.starts_with("agent_message_");
+        let call_id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
+        let report = |update: SessionUpdate| {
+            let _ = cx.send_notification(SessionNotification::new(session_id.clone(), update));
         };
+        let ended = |status, output: Value| {
+            let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new()
+                .status(status)
+                .raw_output(output);
+            report(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                call_id.clone(),
+                fields,
+            )));
+        };
+        if messaging {
+            report(SessionUpdate::ToolCall(
+                ToolCall::new(call_id.clone(), format!("{server_name}: {tool}"))
+                    .status(ToolCallStatus::InProgress)
+                    .raw_input(
+                        json!({"server": server_name, "tool": tool, "arguments": arguments}),
+                    ),
+            ));
+            if ask_first {
+                let request = RequestPermissionRequest::new(
+                    session_id.clone(),
+                    ToolCallUpdate::new(call_id.clone(), Default::default()),
+                    vec![
+                        PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+                        PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
+                    ],
+                );
+                let allowed = matches!(
+                    cx.send_request(request).block_task().await.map(|r| r.outcome),
+                    Ok(RequestPermissionOutcome::Selected(choice)) if &*choice.option_id.0 == "allow"
+                );
+                if !allowed {
+                    ended(ToolCallStatus::Failed, json!({"error": "denied"}));
+                    reply.push(format!("mcp-denied:{tool}"));
+                    continue;
+                }
+            }
+        }
+        let result = if messaging {
+            let client = match message_clients.entry(server_name.to_string()) {
+                std::collections::hash_map::Entry::Occupied(client) => Ok(client.into_mut()),
+                std::collections::hash_map::Entry::Vacant(slot) => McpClient::spawn(server)
+                    .await
+                    .map(|client| slot.insert(client)),
+            };
+            match client {
+                Ok(client) => {
+                    client
+                        .request("tools/call", json!({"name": tool, "arguments": arguments}))
+                        .await
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            match McpClient::spawn(server).await {
+                Ok(mut client) => {
+                    let result = client
+                        .request("tools/call", json!({"name": tool, "arguments": arguments}))
+                        .await;
+                    client.shutdown().await;
+                    result
+                }
+                Err(err) => Err(err),
+            }
+        };
+        if messaging && let Ok(value) = &result {
+            ended(
+                ToolCallStatus::Completed,
+                json!({"result": {"content": value["content"]}, "error": null}),
+            );
+        }
         match result {
             Ok(value) => {
                 let text = value["content"][0]["text"].as_str().unwrap_or("");
@@ -1134,6 +1204,9 @@ async fn run_prompt(
             }
             Err(err) => reply.push(format!("mcp-error:{tool}:{err}")),
         }
+    }
+    for (_, client) in message_clients {
+        client.shutdown().await;
     }
 
     let planner_tasks: Vec<_> = text

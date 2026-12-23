@@ -10,7 +10,7 @@
 #
 # Knobs:
 #   GOOSE_PROVIDER (default: anthropic)
-#   GOOSE_MODEL    (default: claude-haiku-4-5)
+#   GOOSE_MODEL    (default: newest claude-haiku in the router catalog)
 #   SKIP_BUILD     skip cargo build (assumes target/debug/kory already exists)
 #   KEEP_TESTDIR   don't rm the temp workdir on exit (for debugging)
 #
@@ -41,7 +41,10 @@ GOOSE_BIN="$SCRIPT_DIR/target/debug/kory"
 export PATH="$SCRIPT_DIR/target/debug:$PATH"
 
 export GOOSE_PROVIDER="${GOOSE_PROVIDER:-anthropic}"
-export GOOSE_MODEL="${GOOSE_MODEL:-claude-haiku-4-5}"
+if [ -z "$GOOSE_MODEL" ]; then
+  GOOSE_MODEL=$(python3 .github/scripts/resolve-model-family.py claude-haiku crates/kory-router/data/providers/claude.yaml)
+fi
+export GOOSE_MODEL
 
 echo "Using provider: $GOOSE_PROVIDER"
 echo "Using model:    $GOOSE_MODEL"

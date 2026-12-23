@@ -510,6 +510,7 @@ assistant text.
 - **Outage cordons and waits.** A provider outage (HTTP 5xx, overloaded, transport failure) cordons that exact model on every account of its lineage for `failover.outage_cordon_secs`: the same model on another account is down too, so failover moves to a different model, across families when needed, and a human pick is no exception. A local adapter failure (process exited, connection closed) only respawns that process. When nothing else can serve, the prompt stays open: the router announces the wait, retries the old model when its cordon ends (within `failover.max_wait_secs`), and announces the retry. A completed turn resets the per-prompt `max_attempts` budget, so a long prompt that runs through background waits does not inherit the failures of turns it already recovered from.
 - **Hard and soft cordons.** A usage cordon is **soft** when the configured `reserve_capacity` is reached while plan or overage headroom remains; true exhaustion, a member limit, and error-driven cordons are **hard**. Both interrupt active parent and delegate requests as soon as the router observes the threshold, without waiting for a turn boundary. Each request continues on an eligible account with a SQLite history lookup, preserving partial work and checking uncertain tool effects. The reserved account is not asked for a summary. Idle delegates migrate before their next request. Worker identity, assignment, attempt, workspace and public `delegate_id` survive the handoff; cancellation never starts a replacement. Recovery honors `failover.enabled`, `failover.max_attempts`, model constraints and concurrency limits. `soft` describes the reason, not permission to consume the reserve.
 - **Labeled notices.** Every failover, cordon switch, per-request fallback and retry leads its `router-acp ·` block with a labeled headline (`GPT-6.1 Sol outage: switching to Claude Opus 5.5`, `Reserve reached: switching to …`, `GPT-6.1 Sol outage: no other model can serve; retrying GPT-6.1 Sol in 5m (at …)`). The block starts on a fresh paragraph, never glued to the model's sentence. The same chunk carries a typed copy in `_meta.router_acp.notices[]`: `{kind: failover|switch|retry|retry_wait, reason: outage|account_limit|reserve|capacity|context_overflow|auth|rejected, cordon: hard|soft, label, headline, from, to, handoff: summary|lookup|null, retry_at, detail}`. Each delivered block is logged as a `router_notice` row, and `session/load` replays it with its typed copy. A Codex transport error printed as reply text is held out of the prose and carried in the notice detail (`provider: …`) when the turn fails over on it.
+- **New-model notice.** The first time a router process pins a model that borrows an older version's scores or settings, it says so once. `_meta.router_acp.notices[]` carries `{kind: provisional_model, reason: unscored|discovered, model, inherited_from, headline}`: `unscored` is a catalogued model without benchmark results, `discovered` one the provider offered before the catalog listed it. Under `disclosure: chunk` the headline is also shown in the reply. Under `disclosure: meta` it is not, so a reply that must be JSON stays exactly what the model wrote. `session/load` replays it the same way.
 - **Automatic respawn.** A downstream process that died is respawned and re-probed at the next routing decision (subject to `failover.respawn_cooldown_secs`), so a recovered agent rejoins the pool without restarting the router. An explicit switch to a dead model revives it immediately, cooldown or not.
 
 Codex can report an exhausted HTTP 5xx connection failure as assistant text and still mark the turn complete. The router recognizes that terminal error only when its proxy observed the matching failed HTTP response in that turn. It starts normal outage recovery, preserving partial work and the human's model pick when that model remains eligible. Quoted errors in successful replies and errors from earlier turns do not trigger recovery. Recovery uses the existing `failover.max_attempts` budget and cordons the model like any provider outage. With failover disabled, the turn returns an error instead of false success.
@@ -709,7 +710,10 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 dispatch-aut
 `registration` takes the configured `agent_networks[].server` name. A
 `verified` result contains `source_session_id` and `workstation_id` from a
 fresh Source response for the live lease. Compare both identities with the
-assignment before proceeding. An unverified session, a restarted link awaiting
+assignment before proceeding. A session that messages with a
+[grant](#session-messaging-grants) answers `registered` with
+`source_session_id` alone, because Source verifies no workstation for it. Any
+other unverified session, a restarted link awaiting
 verification, or stale evidence yields `unknown`. The lookup makes no Source
 request and conveys no authorization.
 
@@ -1643,6 +1647,111 @@ inside the router. Providers receive only their ordinary MCP servers and tools.
 The MCP bearer stays on the gateway's origin. A separately configured stream
 token tool can supply a credential for the receive stream.
 
+### Session messaging grants
+
+On a shared workstation, sessions of different people run under one account, so
+no sign-in on that account may speak for all of them. There the host gives each
+session it starts a grant, and a helper exchanges the grant for tokens that
+carry that session's identity (Kory Source `docs/agent-network.md`, "Verified
+shared workstations"). Nobody signs in through a browser.
+
+```yaml
+agent_networks:
+  - server: source
+    repositories: [example-org/*]
+    gateway_url: https://gateway.example/mcp
+    messaging_credential_command: { command: ~/bin/messaging-credential }  # args, timeout_ms (5000)
+```
+
+The command needs `gateway_url`, so that no project file decides where tokens
+go. A session uses its grant when the network has the command and the host sent
+`_meta.router_acp.messaging_grant` on `session/new`, `session/load` or
+`session/resume`. Sessions without a grant, and networks without the command,
+work as before. The choice is made when the session's link starts and lasts
+until the session closes; a grant that arrives later is ignored. A granted
+session never uses the router's sign-in, `mcp_credential_command` or
+`stream_token_tool`, even when the helper declines: it stays unregistered and
+asks again.
+
+**Chosen accounts.** When the project chose an account for the server in
+`mcp_accounts` or `.mcp.json` (`null`, the shared system login, included), it
+conflicts with the grant. The session then has no agent messaging: it neither
+registers nor gets the tools, `send-input --to-agent` is refused, and the log
+has a warning. The chosen account still serves the project's other MCP use and
+sessions without a grant.
+
+**Host.** Send the same opaque, unguessable grant whenever you open the same
+logical session, and a different one for every other session. Keep it out of the
+session's environment and files. The router holds it in memory, passes it only
+to the helper's stdin, and never logs or stores it.
+
+**Helper.** It runs once per token and reads one JSON object on stdin:
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `purpose` | `agent-messaging` (the tools) or `agent-messaging-stream` (the receive stream) |
+| `grant` | The session's grant |
+| `delegate` | Only for a delegate: 64 hex digits naming it within the session |
+| `name`, `url`, `resource` | The server, as `mcp_credential_command` receives them |
+| `rejected` | `true` when the server refused the previous token |
+
+It prints `{"token", "expiresAt", "purpose", "stream_url"?}`, with `expiresAt` in milliseconds
+since the epoch, or exits nonzero to decline. The router refuses a token for
+another purpose, without `expiresAt`, already expired, or valid for more than
+300 seconds from now. Sign the same `sub`, `owner` and `session` into both
+purposes and every refresh, and a distinct `session` for each `delegate`.
+Decline an unknown grant and any `url` that is not your gateway.
+
+`stream_url` is for the stream purpose only: the `wss://` address, without
+credentials or fragment, that takes this receive-only token. Give it when the
+stream is not on the gateway, as with a gateway that relays only tools. The
+router then opens the stream there with that token and nothing else. Without
+it, the stream is opened only on the server's own origin, and messages are
+polled if there is none.
+
+**Messaging.** A granted session, and each of its delegates, gets three tools on
+its own router tool connection:
+
+| Tool | Arguments |
+| --- | --- |
+| `agent_message_find` | Optional `owner`, `workstation`, `repo`, `ticket`, `query`. Lists running sessions with their address and `can_message`, by Source's own policy for this session |
+| `agent_message_send` | `to`, `message`, `id`, optional `interrupt` |
+| `agent_message_status` | `message_id` |
+
+No argument names the sender, and `kory send-input --to-agent`, whose caller
+does, is refused for these sessions.
+
+**Who is calling.** Other processes of the same user can read a tool
+connection's token in the helper's arguments, and one adapter process can serve
+several sessions, so the token is only a claim. A connection proves itself with
+its first messaging call. The router answers that call with a one-time receipt
+and sends nothing. Only the session's own agent can bring the receipt back: it
+gets a result only after the call was allowed to run, and its adapter then
+reports that result over the session's ACP connection. The router accepts the
+exact receipt only there, as the completed result of its own tool. A pending,
+denied, cancelled or forged call therefore sends nothing. A first
+`agent_message_send` answers `sending` and goes out when the receipt is back,
+normally at once; `agent_message_status` reports the outcome. A first
+`agent_message_find` or `agent_message_status` asks to be called again. A
+receipt expires after 60 seconds. Later calls on a proven connection run
+directly.
+
+This needs an adapter that reports MCP tool calls with their server, tool and
+result as `claude-agent-acp` and `codex-acp` do. Other adapters receive messages
+but send none.
+
+The host must keep agent tools and other users' processes from tampering with
+the router, its adapters, their model CLIs and the `mcp-delegate` helpers:
+no access to their memory, open files or pipes (`ptrace`, `/proc/<pid>/mem`,
+`/proc/<pid>/fd`), and no write access to the `kory` binary or the router's
+socket. A separate user, or a PID and mount namespace, does this. A process
+with that access is indistinguishable from the agent itself.
+
+Source refuses `workstation_association` and `launch_request` with these
+tokens, so neither is sent, and the session is not listed under a verified
+workstation or linked to a start request.
+
 ## Configuration reference
 
 See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete annotated example, or [`examples/router-preferred.yaml`](examples/router-preferred.yaml) for a real four-agent (Claude/Codex/Grok/Kimi) starting config; `- name: gemini` adds Gemini from its preset.
@@ -1658,13 +1767,13 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `history` | `30d` | How long to keep sessions before auto-pruning (with their rows in every table). Duration string: `30d`, `12h`, `90m`, `3600s`, or a bare number of days. Pruned by the background maintenance worker (see [State DB maintenance](#state-db-maintenance)). |
 | `score_table` | built-in | Path to a score file whose quality numbers override the shipped ones (agents still inherit their models from `data/providers/<name>.yaml`). |
 | `model_catalog.refresh` | Check kory-cli main daily for model metadata. Defaults to `true`. |
-| `disclosure` | `chunk` | `chunk` = visible status line before the first response; `meta` = attach route details under `_meta.router_acp` on the first forwarded update. |
+| `disclosure` | `chunk` | `chunk` = visible status line before the first response; `meta` = attach route details under `_meta.router_acp` on the first forwarded update. The new-model notice is metadata only under `meta`; failover, account switch and account limit notices stay visible in both modes. |
 | `probe_timeout_ms` | `120000` | Timeout for downstream initialize/probe/session-open calls. |
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
 | `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset refuses every session with a `dispatch_claim_id` and checks nothing else. See [Ticket authorization](#ticket-authorization). |
 | `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch. Unset refuses every session with a `dispatch_claim_id`; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
-| `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name) and `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. |
+| `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |
 | `classifier.backend` | `heuristic` | `heuristic` or `local-model`. |
