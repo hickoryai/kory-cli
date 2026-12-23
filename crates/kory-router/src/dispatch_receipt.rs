@@ -46,7 +46,7 @@ pub(crate) fn begin(
     sid: &str,
     input_id: &str,
     eligible: bool,
-    retry_offered: bool,
+    offer: Option<&str>,
 ) -> rusqlite::Result<bool> {
     let mut conn = open(
         shard,
@@ -58,8 +58,8 @@ pub(crate) fn begin(
         && tx.execute(
             "UPDATE first_prompts SET status = 'pending'
          WHERE session_id = ?1 AND input_id = ?2
-           AND (status = 'fresh' OR (?3 AND status = 'unsent'))",
-            params![sid, input_id, retry_offered],
+           AND (status = 'fresh' OR status = ?3)",
+            params![sid, input_id, offer],
         )? == 1;
     if !first {
         tx.execute(
@@ -91,8 +91,9 @@ const SETTLE_BUSY_WAIT: Duration = Duration::from_secs(2);
 
 /// Record that a claimed input was never sent, unless `stopped` says so by the
 /// time both databases are writable. Only for a failure known to come before
-/// any handoff. `unsent` is still held: the process that offers a retry may use
-/// it, and `offer_retry` opens it to a later process.
+/// any handoff. `offer` is a status unique to this attempt and still held: the
+/// process that offers the retry may use it, and `offer_retry` opens it to a
+/// later process.
 ///
 /// The logged prompt is relabeled first: it stays in the audit log but leaves
 /// the conversation, and an interruption between the two writes leaves the
@@ -101,6 +102,7 @@ pub(crate) fn mark_unsent(
     shard: &Path,
     sid: &str,
     input_id: &str,
+    offer: &str,
     stopped: impl Fn() -> bool,
 ) -> rusqlite::Result<bool> {
     let log = Connection::open_with_flags(shard, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -110,19 +112,20 @@ pub(crate) fn mark_unsent(
          WHERE router_session_id = ?1 AND kind = 'user_prompt'",
         [sid],
     )?;
-    transition_unless(shard, sid, input_id, "pending", "unsent", stopped)
+    transition_unless(shard, sid, input_id, "pending", offer, stopped)
 }
 
 /// Let the input be launched again after a router restart too. Only once the
 /// reply offering the retry has been sent: until then a restart must find the
-/// input held.
+/// input held. A late call finds another status once a newer attempt began.
 pub(crate) fn offer_retry(
     shard: &Path,
     sid: &str,
     input_id: &str,
+    offer: &str,
     stopped: impl Fn() -> bool,
 ) -> rusqlite::Result<bool> {
-    transition_unless(shard, sid, input_id, "unsent", "fresh", stopped)
+    transition_unless(shard, sid, input_id, offer, "fresh", stopped)
 }
 
 fn transition_unless(
@@ -241,5 +244,41 @@ pub(crate) fn remove(shard: &Path, sid: &str) {
         && !crate::state::is_busy(&error)
     {
         tracing::warn!(%error, session = sid, "cannot remove first prompt receipt");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Attempt A's reply is out, but its write is late: attempt B has already
+    /// used the offer, failed, and either been stopped or not replied yet.
+    #[test]
+    fn a_late_offer_never_opens_a_newer_attempt() {
+        for b_stopped in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let shard = dir.path().join("shard.db");
+            Connection::open(&shard)
+                .unwrap()
+                .execute_batch("CREATE TABLE session_log (router_session_id TEXT, kind TEXT)")
+                .unwrap();
+            let start = |offer| begin(&shard, "s", "kick", true, offer).unwrap();
+            let fail = |offer, stopped| mark_unsent(&shard, "s", "kick", offer, || stopped);
+            let publish = |offer| offer_retry(&shard, "s", "kick", offer, || false).unwrap();
+            track(&shard, "s", "kick").unwrap();
+
+            assert!(start(None));
+            assert!(fail("unsent:a", false).unwrap());
+            assert!(start(Some("unsent:a")));
+            assert_eq!(fail("unsent:b", b_stopped).unwrap(), !b_stopped);
+
+            assert!(!publish("unsent:a"), "the older offer is void");
+            assert!(!start(None), "a restarted router refuses the input");
+            assert!(!start(Some("unsent:a")), "the older offer admits nothing");
+
+            // B's own offer still works once B has replied.
+            assert_eq!(publish("unsent:b"), !b_stopped);
+            assert_eq!(start(None), !b_stopped);
+        }
     }
 }

@@ -8444,7 +8444,7 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
                     reader
                         .execute_batch(
                             "CREATE TRIGGER frozen BEFORE UPDATE ON first_prompts
-                             WHEN OLD.status = 'fresh' OR (NEW.status = 'fresh' AND OLD.status = 'unsent')
+                             WHEN OLD.status = 'fresh' OR (NEW.status = 'fresh' AND OLD.status LIKE 'unsent:%')
                              BEGIN SELECT RAISE(ABORT, 'frozen'); END;
                              BEGIN; SELECT count(*) FROM first_prompts;",
                         )
@@ -8509,7 +8509,7 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
                     .await
                     .is_err()
             );
-            assert_eq!(stored_receipt(&shared, &sid), "unsent");
+            assert!(stored_receipt(&shared, &sid).starts_with("unsent:"));
             assert_eq!(prompts_logged(&log), 0);
             Ok(())
         })

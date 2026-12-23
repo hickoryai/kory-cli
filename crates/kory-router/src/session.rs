@@ -13510,12 +13510,12 @@ async fn handle_dispatch_input(
         crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&router_sid);
     let sid = router_sid.clone();
     let begin_shard = shard.clone();
-    let retry_offered = shared
-        .with_session(&router_sid, |s| s.kickoff.retry_offered)
-        .unwrap_or(false);
+    let offer = shared
+        .with_session(&router_sid, |s| s.kickoff.offer.clone())
+        .flatten();
     let begin_input = input_id.clone();
     let begun = run_receipt_io(move || {
-        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible, retry_offered)
+        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible, offer.as_deref())
     })
     .await;
     match begun {
@@ -13558,20 +13558,15 @@ async fn handle_dispatch_input(
         }
         launched => launched,
     };
-    let offered = |shared: &Shared, sid: &str| {
-        shared
-            .with_session(sid, |s| s.kickoff.retry_offered)
-            .unwrap_or(false)
-    };
-    let retry_offered = offered(&shared, &router_sid);
+    let offer = shared
+        .with_session(&router_sid, |s| s.kickoff.offer.clone())
+        .flatten();
     drop(activity);
     responder.respond_with_result(result)?;
-    if retry_offered {
+    if let Some(offer) = offer {
         let stored = run_receipt_io(move || {
-            crate::dispatch_receipt::offer_retry(&shard, &router_sid, &input_id, || {
-                // A retry that already began withdraws this attempt's offer.
+            crate::dispatch_receipt::offer_retry(&shard, &router_sid, &input_id, &offer, || {
                 turn_stopped(&shared, &router_sid, Some(&cancellation))
-                    || !offered(&shared, &router_sid)
             })
         })
         .await;
@@ -13634,8 +13629,9 @@ pub(crate) struct KickoffProgress {
     settled: bool,
     /// A pre-classifier model may hold the prompt text.
     pub(crate) evaluated: bool,
-    /// The failed launch's reply offers a retry, so this process may accept one.
-    retry_offered: bool,
+    /// The receipt status under which this attempt's reply offers a retry, so
+    /// this process may accept one.
+    offer: Option<String>,
     stage: &'static str,
 }
 
@@ -13675,22 +13671,28 @@ async fn settle_failed_kickoff(
     let evaluated = evaluated
         || (shared.cfg.classifier.backend == crate::config::ClassifierBackend::LocalModel
             && shared.cfg.classifier.local_model.is_some());
-    let mut unsent = false;
+    let mut offer = None;
     let advice = if evaluated {
         "a routing classifier may have received it, so it cannot be retried"
     } else {
         let (task_shared, task_sid) = (shared.clone(), sid.to_owned());
         let (task_shard, task_input) = (shard.to_owned(), input_id.to_owned());
         let task_cancellation = cancellation.clone();
+        let unsent = format!("unsent:{}", uuid::Uuid::new_v4());
+        let task_offer = unsent.clone();
         let outcome = run_receipt_io(move || {
-            crate::dispatch_receipt::mark_unsent(&task_shard, &task_sid, &task_input, || {
-                turn_stopped(&task_shared, &task_sid, Some(&task_cancellation))
-            })
+            crate::dispatch_receipt::mark_unsent(
+                &task_shard,
+                &task_sid,
+                &task_input,
+                &task_offer,
+                || turn_stopped(&task_shared, &task_sid, Some(&task_cancellation)),
+            )
         })
         .await;
         match outcome {
             Ok(true) => {
-                unsent = true;
+                offer = Some(unsent);
                 "retry with the same input ID"
             }
             Ok(false) => "its receipt changed, so it cannot be retried",
@@ -13703,7 +13705,7 @@ async fn settle_failed_kickoff(
     let stopped = cancellation.is_cancelled()
         || shared
             .with_session(sid, |s| {
-                s.kickoff.retry_offered = unsent && !s.cancelled;
+                s.kickoff.offer = offer.filter(|_| !s.cancelled);
                 s.cancelled
             })
             .unwrap_or(true);
