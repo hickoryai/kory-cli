@@ -252,7 +252,7 @@ pub struct DelegateResume {
     history: Vec<String>,
     failed_candidates: Vec<CandidateId>,
     temporary_accounts: Vec<String>,
-    auth_failure: Option<CandidateId>,
+    auth_failures: Vec<CandidateId>,
     delegate_id: Option<String>,
     worker_id: Option<String>,
     turns: u32,
@@ -1879,7 +1879,20 @@ async fn run_delegate_task_inner(
     pool.retain(|v| {
         !args.resume.failed_candidates.contains(&v.id)
             && !args.resume.temporary_accounts.contains(&v.id.agent)
+            && !args
+                .resume
+                .auth_failures
+                .iter()
+                .any(|id| id.agent == v.id.agent)
     });
+    // A new assignment has a fresh failover budget. Prefer a peer over a
+    // recently rejected seat, but keep the last route and exact pins usable.
+    if pool.len() > 1 {
+        let recent = crate::auth::recent_delegate_failures(shared);
+        if pool.iter().any(|v| !recent.contains(&v.id.agent)) {
+            pool.retain(|v| !recent.contains(&v.id.agent));
+        }
+    }
     if let Some(hinted) = &hinted {
         // Honor the hint only when it survives the cost scoping.
         if pool.iter().any(|v| &v.id == hinted) {
@@ -1896,7 +1909,7 @@ async fn run_delegate_task_inner(
         ));
     }
     if pool.is_empty()
-        && let Some(candidate) = &args.resume.auth_failure
+        && let Some(candidate) = args.resume.auth_failures.last()
     {
         return Err(format!(
             "Authentication required on {candidate}; no eligible delegate alternative"
@@ -2015,6 +2028,14 @@ async fn run_delegate_task_inner(
             }
         }
         let candidate = rc.candidate.clone();
+        if args
+            .resume
+            .auth_failures
+            .iter()
+            .any(|id| id.agent == candidate.agent)
+        {
+            continue;
+        }
         // `agents[].max_delegates`: skip a full agent while another ranked
         // candidate remains, otherwise wait for its next free slot. The permit
         // is held for as long as this turn runs.
@@ -2505,18 +2526,13 @@ async fn run_delegate_task_inner(
                         Ok(resp)
                     }
                 });
-                if result
-                    .as_ref()
-                    .is_err_and(crate::downstream::is_auth_required)
-                {
-                    crate::auth::note_auth_failure_for_request(
-                        shared,
-                        &candidate.agent,
-                        "Authentication unavailable",
-                        prompt_generation.as_deref(),
-                    )
-                    .await;
-                }
+                record_delegate_auth(
+                    shared,
+                    &candidate.agent,
+                    prompt_generation.as_deref(),
+                    &result,
+                )
+                .await;
                 shared
                     .state
                     .lock()
@@ -2654,13 +2670,13 @@ async fn run_delegate_task_inner(
                 drop_delegate_token(shared, worker_token.as_deref());
                 tracing::warn!(candidate = %candidate, error = %err, "delegate candidate failed");
                 if crate::downstream::is_auth_required(&err) {
-                    crate::auth::note_auth_failure_for_request(
+                    crate::auth::delegate_auth_failure(
                         shared,
                         &candidate.agent,
-                        format!("{} is not signed in", candidate.agent),
                         request_generation.as_deref(),
                     )
                     .await;
+                    args.resume.auth_failures.push(candidate.clone());
                 }
                 let class = crate::limits::classify_failure(&err);
                 let human = crate::session::apply_failure(shared, &candidate, &err, &class);
@@ -2677,6 +2693,27 @@ async fn run_delegate_task_inner(
         }
     }
     Err(last_err.unwrap_or_else(|| "no delegate candidate could open a session".to_string()))
+}
+
+async fn record_delegate_auth(
+    shared: &Arc<Shared>,
+    agent: &str,
+    generation: Option<&str>,
+    result: &Result<agent_client_protocol::schema::v1::PromptResponse, AcpError>,
+) {
+    match result {
+        Err(err) if crate::downstream::is_auth_required(err) => {
+            crate::auth::delegate_auth_failure(shared, agent, generation).await;
+        }
+        Ok(resp) if resp.stop_reason == StopReason::EndTurn => {
+            shared
+                .auth
+                .lock()
+                .unwrap()
+                .delegate_succeeded(agent, generation);
+        }
+        _ => {}
+    }
 }
 
 /// What `gate_turns` needs to continue one delegate session.
@@ -3155,7 +3192,7 @@ fn delegate_failover(
             .temporary_accounts
             .push(candidate.agent.clone());
     } else if auth_required {
-        resumed.resume.auth_failure = Some(candidate.clone());
+        resumed.resume.auth_failures.push(candidate.clone());
     }
     crate::session::notify_user(
         shared,
@@ -3989,18 +4026,13 @@ async fn run_delegate_followup_inner(
             Ok(resp)
         }
     });
-    if result
-        .as_ref()
-        .is_err_and(crate::downstream::is_auth_required)
-    {
-        crate::auth::note_auth_failure_for_request(
-            shared,
-            &candidate.agent,
-            "Authentication unavailable",
-            request_generation.as_deref(),
-        )
-        .await;
-    }
+    record_delegate_auth(
+        shared,
+        &candidate.agent,
+        request_generation.as_deref(),
+        &result,
+    )
+    .await;
     if let Some(live) = shared
         .live_delegates
         .lock()
@@ -4022,7 +4054,7 @@ async fn run_delegate_followup_inner(
         // Each follow-up owns a new bounded retry budget.
         resume_args.resume.failed_candidates.clear();
         resume_args.resume.temporary_accounts.clear();
-        resume_args.resume.auth_failure = None;
+        resume_args.resume.auth_failures.clear();
         if let Some(mut resumed) =
             delegate_failover(shared, router_sid, &candidate, &resume_args, err)
         {

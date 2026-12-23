@@ -1781,7 +1781,12 @@ marks an account auth-pending. A definitive refresh rejection for the current
 credential generation removes that account from routing. Unknown failures stay
 retryable. Fresh and kept-open delegate prompts can continue on another eligible
 candidate within the turn's failover budget. They retain the assignment and
-history lookup. When the proxy exhausts its temporary credential retries and
+history lookup. After an authentication rejection, a delegate skips every
+model on that account for the rest of the turn. If repair is inconclusive,
+the running router prefers other eligible accounts for new delegate attempts
+for up to 15 minutes. A changed credential or a successful turn on the account
+ends that preference. It never overrides an exact pin or removes the last
+eligible account from a new attempt. When the proxy exhausts its temporary credential retries and
 Claude returns a managed-credential 503, the delegate skips all models on that
 account for the rest of the turn. The next turn can use the account again.
 An exact candidate hint still forbids substitution. If no

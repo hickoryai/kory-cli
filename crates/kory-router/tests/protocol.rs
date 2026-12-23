@@ -5288,6 +5288,70 @@ async fn delegate_503_respects_account_scope_exact_hints_and_unrelated_errors() 
 }
 
 #[tokio::test]
+async fn delegate_auth_retry_prefers_a_peer_without_overriding_exact_hints() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+
+    for mode in ["prefer", "exact"] {
+        let state = temp_state_file("delegate-auth-retry");
+        let log = temp_log("delegate-auth-retry");
+        let yaml = format!(
+            "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true, candidate_hints: {mode}}}\nfailover: {{max_attempts: 1}}\nagents:\n{}{}{}",
+            state.display(),
+            agent_yaml("parent", &[("opus", 4)], &[]),
+            agent_yaml(
+                "a",
+                &[("haiku", 1), ("sonnet", 2)],
+                &[
+                    ("MOCK_LOG", &log.display().to_string()),
+                    ("MOCK_FAIL_PROMPT_MSG", "Authentication required"),
+                    ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                    ("MOCK_FAIL_AS_TEXT", "1"),
+                ]
+            ),
+            agent_yaml("b", &[("haiku", 1)], &[]),
+        );
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+            let task = |model: &str| {
+                serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+                    "task": "same assignment", "hints": {"candidate": format!("a/{model}")}
+                }))
+                .unwrap()
+            };
+            // One attempt per dispatch isolates the fresh retry from in-turn failover.
+            let error = run_delegate_task(&shared, &sid, task("haiku"))
+                .await
+                .unwrap_err();
+            assert!(error.contains("Authentication required"), "{error}");
+            assert!(shared.auth_rejection("a").is_none());
+            let retry = run_delegate_task(&shared, &sid, task("haiku"))
+                .await
+                .unwrap();
+            if mode == "exact" {
+                assert!(retry.contains("a/haiku"), "{retry}");
+            } else {
+                assert!(retry.contains("b/haiku"), "{retry}");
+                let sibling = run_delegate_task(&shared, &sid, task("sonnet"))
+                    .await
+                    .unwrap();
+                assert!(sibling.contains("b/haiku"), "{sibling}");
+                assert_eq!(
+                    read_log(&log)
+                        .iter()
+                        .filter(|e| e["event"] == "prompt")
+                        .count(),
+                    1
+                );
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn delegate_auth_exhaustion_does_not_reopen_the_failed_pool() {
     use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
 
@@ -5299,7 +5363,7 @@ async fn delegate_auth_exhaustion_does_not_reopen_the_failed_pool() {
         agent_yaml("parent", &[("opus", 4)], &[]),
         agent_yaml(
             "a",
-            &[("haiku", 1)],
+            &[("haiku", 1), ("sonnet", 2)],
             &[
                 ("MOCK_LOG", &log.display().to_string()),
                 ("MOCK_FAIL_PROMPT_MSG", "Authentication required"),
@@ -5312,10 +5376,10 @@ async fn delegate_auth_exhaustion_does_not_reopen_the_failed_pool() {
         init(&cx).await?;
         let sid = new_session(&cx).await?.session_id.0.to_string();
         prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
-        let args = DelegateTaskArgs {
-            task: "attempt once".into(),
-            ..Default::default()
-        };
+        let args: DelegateTaskArgs = serde_json::from_value(serde_json::json!({
+            "task": "attempt once", "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
         let error = run_delegate_task(&shared, &sid, args.clone())
             .await
             .unwrap_err();
