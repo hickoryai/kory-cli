@@ -178,9 +178,18 @@ pub(crate) fn approval_answered(shared: &Arc<Shared>, sid: &str, id: &str) -> Re
     .map(|_| ())
 }
 
+/// `tokio::spawn` through one boxed future type. Each distinct type spawned
+/// directly compiles its own copy of Tokio's task code into every binary.
+pub(crate) fn spawn_task(
+    task: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let task: futures::future::BoxFuture<'static, ()> = Box::pin(task);
+    tokio::spawn(task)
+}
+
 pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let shared = shared.clone();
-    tokio::spawn(async move {
+    spawn_task(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tick.tick().await;
@@ -330,7 +339,7 @@ fn dispatch_pending(
     }
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    spawn_task(async move {
         let _activity = activity;
         match deliver(&shared, &sid, authorized).await {
             Ok(()) => crate::session::clear_delivery_failure(&shared, &sid),
@@ -458,7 +467,7 @@ fn finish_deferred_custody(shared: &Arc<Shared>, sid: &str, run: &planner_workfl
     }
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    spawn_task(async move {
         let checked = tokio::task::spawn_blocking(move || {
             batch
                 .into_iter()
@@ -637,7 +646,7 @@ fn steer_pending(
     });
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    spawn_task(async move {
         // Recheck foreground work before waking a parked model; the atomic
         // parked channel below also protects a turn that resumes after this check.
         if !interrupt && crate::planner_watchdog::tools_in_flight(&shared, &sid) {

@@ -274,7 +274,7 @@ pub(crate) fn defer(
     }
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    crate::planner_wake::spawn_task(async move {
         let answer = check(&shared, &sid, step).await;
         let first_refusal = shared
             .with_session(&sid, |s| {

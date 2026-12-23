@@ -467,7 +467,7 @@ fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorize
         }
         let shared = shared.clone();
         let sid = sid.to_string();
-        tokio::spawn(async move {
+        crate::planner_wake::spawn_task(async move {
             let blocks = prompt_blocks(&id, &input);
             // A model switch is applied only when a prompt starts a turn: steered
             // into the running turn, `[router: switch=…]` reached the current
@@ -553,7 +553,7 @@ fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorize
     crate::planner_preempt::begin_router_turn(shared, sid);
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    crate::planner_wake::spawn_task(async move {
         let _activity = activity;
         let result = deliver(&shared, &sid, &id, &input, authorized).await;
         crate::planner_preempt::end_router_turn(&shared, &sid);
@@ -905,7 +905,7 @@ pub(crate) fn tick_delegates(shared: &Arc<Shared>, parent: &str) {
         }
         let shared = shared.clone();
         let parent = parent.to_string();
-        tokio::spawn(async move {
+        crate::planner_wake::spawn_task(async move {
             let port = RouterPort(shared.clone());
             let release = || {
                 shared
