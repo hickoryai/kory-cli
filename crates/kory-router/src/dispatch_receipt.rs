@@ -84,10 +84,46 @@ pub(crate) fn finish(
     transition(shard, sid, input_id, "pending", status)
 }
 
-/// Free a claimed input for another attempt. Only for a failure known to come
-/// before any handoff.
-pub(crate) fn reopen(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
-    transition(shard, sid, input_id, "pending", "fresh")
+/// A failed launch has nothing else to do, and giving up costs the input.
+const REOPEN_BUSY_WAIT: Duration = Duration::from_secs(2);
+
+/// Free a claimed input for another attempt, unless `stopped` says so by the
+/// time both databases are writable. Only for a failure known to come before
+/// any handoff.
+///
+/// The logged prompt is relabeled first: it stays in the audit log but leaves
+/// the conversation, and an interruption between the two writes leaves the
+/// input held. This uses its own connections, never the shared state lock.
+pub(crate) fn reopen(
+    shard: &Path,
+    sid: &str,
+    input_id: &str,
+    stopped: impl Fn() -> bool,
+) -> rusqlite::Result<bool> {
+    let log = Connection::open_with_flags(shard, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    log.busy_timeout(REOPEN_BUSY_WAIT)?;
+    log.execute(
+        "UPDATE session_log SET kind = 'unsent_prompt'
+         WHERE router_session_id = ?1 AND kind = 'user_prompt'",
+        [sid],
+    )?;
+    let mut conn = open(shard, OpenFlags::SQLITE_OPEN_READ_WRITE, REOPEN_BUSY_WAIT)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if stopped() {
+        return Ok(false);
+    }
+    let freed = tx.execute(
+        "UPDATE first_prompts SET status = 'fresh'
+         WHERE session_id = ?1 AND input_id = ?2 AND status = 'pending'",
+        params![sid, input_id],
+    )? == 1;
+    tx.commit()?;
+    Ok(freed)
+}
+
+/// Take back a `reopen` that a Stop overtook.
+pub(crate) fn hold(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+    transition(shard, sid, input_id, "fresh", "pending")
 }
 
 pub(crate) fn confirm_delivery(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {

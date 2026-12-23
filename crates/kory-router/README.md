@@ -747,7 +747,8 @@ The codes are `no-provider-available`, `provider-unavailable`,
 the router's log. The input stays used, and the error does not offer a retry,
 when handoff may have begun, when a routing classifier may have read the prompt
 (a pre-classifier evaluator was asked, or a `local-model` classifier is
-configured), after Stop, and when the router died during the launch. The
+configured), after a Stop at any point before the error is returned, when the
+receipt could not be reset, and when the router died during the launch. The
 receipt reads `unknown` in all of these cases, including after a retryable
 failure: only the error to the launch request offers a retry.
 

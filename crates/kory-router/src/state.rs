@@ -967,20 +967,6 @@ impl StateStore {
         .unwrap_or_else(|| Err(missing_shard(router_session_id)))
     }
 
-    /// Keep a prompt no provider received in the audit log, but out of the
-    /// conversation.
-    pub(crate) fn relabel_unsent_prompt(&self, router_session_id: &str) -> rusqlite::Result<()> {
-        self.with_file(router_session_id, |file| {
-            file.conn.execute(
-                "UPDATE session_log SET kind = 'unsent_prompt'
-                 WHERE router_session_id = ?1 AND kind = 'user_prompt'",
-                [router_session_id],
-            )
-        })?
-        .unwrap_or_else(|| Err(missing_shard(router_session_id)))
-        .map(drop)
-    }
-
     pub fn log_buffered(&self, router_session_id: &str, entry: LogEntry) {
         self.write_to(router_session_id, |file| {
             file.log_buffered(router_session_id, entry)

@@ -8274,13 +8274,13 @@ async fn dispatch_kickoff_retry_keeps_the_provider_already_chosen() {
         let prompt = "[router: effort=high] assigned work";
         let error = prompt_with_input_id(&cx, &sid, "kickoff-1", prompt)
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("provider-unavailable; retry with the same input ID"),
-            "{error}"
+            .unwrap_err();
+        assert_eq!(error.message, "Internal error");
+        assert_eq!(
+            error.data.unwrap(),
+            "first ticket prompt did not start: provider-unavailable; \
+             retry with the same input ID"
         );
-        assert!(!error.contains("effort change failed"), "{error}");
         assert!(shared.pinned_route(&sid).is_some());
         assert_eq!(stored_receipt(&shared, &sid), "fresh");
         assert_eq!(prompts_logged(&log), 0);
@@ -8292,6 +8292,100 @@ async fn dispatch_kickoff_retry_keeps_the_provider_already_chosen() {
         Ok(())
     })
     .await;
+}
+
+/// Another process holds the receipt database while a failed launch is being
+/// settled. The router keeps working, and a Stop in that window wins.
+#[tokio::test]
+async fn dispatch_kickoff_settlement_waits_without_blocking_and_yields_to_a_stop() {
+    for stop in [false, true] {
+        let host = GrantHost::new();
+        host.set("granted");
+        let log = temp_log("kickoff-settlement");
+        // Ticket enrichment holds the launch until the test owns the database.
+        let slow = host.dir.path().join("slow.sh");
+        std::fs::write(
+            &slow,
+            "touch \"$0.started\"; until test -e \"$0.go\"; do sleep 0.05; done; echo ticket\n",
+        )
+        .unwrap();
+        let yaml = broken_provider_yaml(
+            &host,
+            &log,
+            "MOCK_EXIT_AFTER_INIT",
+            &format!(
+                "ticket_context: [{{ prefix: ABC-, command: [/bin/sh, '{}', $TICKET] }}]\n",
+                slow.display()
+            ),
+        );
+        run_test_shared(yaml, async |cx, _, shared| {
+            init(&cx).await?;
+            let ids = serde_json::json!({
+                "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+            });
+            let sid = new_claimed_session(&cx, ids).await?;
+            wait_for_provider_exit(&shared).await;
+            let shard = shared.state.lock().unwrap().file_for(&sid);
+            let relabeled = || {
+                rusqlite::Connection::open(&shard)
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM session_log
+                         WHERE router_session_id = ?1 AND kind = 'unsent_prompt'",
+                        [&sid],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .is_ok_and(|rows| rows == 1)
+            };
+            let until = async |ready: &dyn Fn() -> bool| {
+                for _ in 0..500 {
+                    if ready() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("the launch did not get there");
+            };
+            let started = host.dir.path().join("slow.sh.started");
+            let launch = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work ABC-123");
+            let (result, ()) = tokio::join!(launch, async {
+                until(&|| started.exists()).await;
+                let owner =
+                    rusqlite::Connection::open(dispatch_receipt_path(&shared, &sid)).unwrap();
+                owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+                std::fs::write(host.dir.path().join("slow.sh.go"), "").unwrap();
+                until(&relabeled).await;
+                // The settlement now waits for `owner`. This test shares one
+                // thread with the router, so a blocked reply path stops it too.
+                let asked = std::time::Instant::now();
+                drop(shared.state.lock().unwrap());
+                new_session(&cx).await.unwrap();
+                assert!(asked.elapsed() < Duration::from_secs(1));
+                if stop {
+                    cx.send_notification(CancelNotification::new(sid.clone()))
+                        .unwrap();
+                    until(&|| shared.with_session(&sid, |s| s.cancelled).unwrap()).await;
+                }
+                owner.execute_batch("ROLLBACK").unwrap();
+            });
+            std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+            let retry = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work ABC-123");
+            if stop {
+                assert_eq!(result?.stop_reason, StopReason::Cancelled);
+                assert_eq!(stored_receipt(&shared, &sid), "pending");
+                assert!(retry.await.is_err());
+                assert_eq!(prompts_logged(&log), 0);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("retry with the same input ID"), "{error}");
+                retry.await?;
+                assert_eq!(stored_receipt(&shared, &sid), "delivered");
+                assert_eq!(prompts_logged(&log), 1);
+            }
+            Ok(())
+        })
+        .await;
+    }
 }
 
 /// Each of these leaves the input used: a provider may hold it, a classifier

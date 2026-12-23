@@ -1693,7 +1693,8 @@ async fn main() {
                             && mock.fail_effort_in.fetch_sub(1, SeqCst) == 1
                         {
                             return responder.respond_with_error(
-                                AcpError::internal_error().data("effort change failed"),
+                                AcpError::new(-32603, "synthetic provider message")
+                                    .data("effort change failed"),
                             );
                         }
                         if !["low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
