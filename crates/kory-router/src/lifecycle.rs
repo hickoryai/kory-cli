@@ -281,6 +281,7 @@ fn close(shared: &Arc<Shared>, sid: &str) {
     if let Some(pin) = session.and_then(|s| s.pin) {
         close_downstream_session(shared, &pin.process_key, &pin.downstream_sid);
     }
+    crate::ticket_launch::end(shared, sid);
 }
 
 pub fn on_session_close(

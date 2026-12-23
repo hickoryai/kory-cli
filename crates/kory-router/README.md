@@ -792,7 +792,9 @@ receives its prompt. This covers the first agent, failover, delegates, planner
 children, routing evaluators and titles. There is no fallback to an agent's
 ordinary process, and nothing the agent, its `command` or the session request
 says counts as isolation. Each of these provider sessions gets a process of its
-own, which ends with it.
+own, which ends with it. Closing or deleting the ticket session ends all of
+them, including one that is still launching. No agent session opens for a
+session that is not live, because nothing then shows whether it was a ticket.
 
 The router runs the launcher with the agent's environment and writes one line:
 

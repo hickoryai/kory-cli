@@ -262,13 +262,15 @@ fn mcp_startup_timeout_env(
     }
 }
 
+pub(crate) fn unknown_target(key: &ProcessKey) -> AcpError {
+    AcpError::internal_error().data(format!("unknown target {key}"))
+}
+
 /// Spawn the downstream process and its client connection as a contained
 /// task on the upstream connection. Failures are recorded in shared state
 /// instead of tearing down the router.
 pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<(), AcpError> {
-    let spec = shared
-        .target_spec(key)
-        .ok_or_else(|| AcpError::internal_error().data(format!("unknown target {key}")))?;
+    let spec = shared.target_spec(key).ok_or_else(|| unknown_target(key))?;
     let mut acp_agent = make_process_transport(shared, &spec);
     // A seat whose CLI this machine lacks is cordoned here only, in memory:
     // its candidates stay invalid for this router's life and nothing spawns.
@@ -342,7 +344,8 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
     let task_key = key.clone();
     let (stop, stopped) = {
         let mut targets = shared.targets.lock().unwrap();
-        let target = targets.get_mut(key).unwrap();
+        // Removed while credentials loaded: a ticket session closed.
+        let target = targets.get_mut(key).ok_or_else(|| unknown_target(key))?;
         target.credential_generation = credential.as_ref().map(|c| c.generation.clone());
         if shared
             .account_login
@@ -628,7 +631,9 @@ async fn probe_target_inner(shared: &Arc<Shared>, key: &ProcessKey) -> ProbeOutc
     let Some(conn) = shared.target_conn(key) else {
         return ProbeOutcome::Failed(format!("target {key} has no live connection"));
     };
-    let spec = shared.target_spec(key).expect("spec exists");
+    let Some(spec) = shared.target_spec(key) else {
+        return ProbeOutcome::Failed(format!("target {key} was removed"));
+    };
 
     // 1. initialize, passing through the upstream client's capabilities so
     //    fs/terminal callbacks relay cleanly.

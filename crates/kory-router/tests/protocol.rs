@@ -9326,6 +9326,103 @@ async fn a_claimed_ticket_is_held_on_restore_until_its_grant_and_launcher_are_ba
     .await;
 }
 
+/// The next candidate is tried after the first launch fails. By then nothing
+/// says that the session was a ticket, so it must not start as an ordinary one.
+#[tokio::test]
+async fn a_ticket_closed_or_deleted_during_its_launch_starts_nothing_else() {
+    use agent_client_protocol::schema::v1::{CloseSessionRequest, DeleteSessionRequest};
+    for delete in [false, true] {
+        let host = GrantHost::new();
+        let log = temp_log("ticket-deleted");
+        host.set("granted");
+        host.launcher("silent");
+        // Only ending the launch can finish it within this test.
+        let yaml = with_helper(&host, &log).replace("timeout_ms: 3000", "timeout_ms: 60000");
+        run_test_shared(yaml, async |cx, _, shared| {
+            init(&cx).await?;
+            let ordinary = new_session(&cx).await?.session_id.to_string();
+            let sid = new_ticket(&cx).await?;
+            let sessions = |log: &PathBuf| {
+                let new = |e: &serde_json::Value| e["event"] == "session_new";
+                read_log(log).into_iter().filter(new).count()
+            };
+            let before = sessions(&log);
+            let turn = {
+                let (cx, sid) = (cx.clone(), sid.clone());
+                tokio::spawn(async move {
+                    prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await
+                })
+            };
+            for _ in 0..100 {
+                if !host.launches().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(host.launches().len(), 1);
+            if delete {
+                let request = DeleteSessionRequest::new(sid.clone());
+                cx.send_request(request).block_task().await?;
+            } else {
+                let request = CloseSessionRequest::new(sid.clone());
+                cx.send_request(request).block_task().await?;
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(10), turn).await;
+            let ended = ended.expect("the launch ended with its session").unwrap();
+            assert!(
+                !matches!(&ended, Ok(r) if r.stop_reason == StopReason::EndTurn),
+                "{ended:?}"
+            );
+            assert_eq!(sessions(&log), before, "no agent opened a session");
+            assert_eq!(host.launches().len(), 1, "no other launch");
+            assert!(shared.dedicated_targets.lock().unwrap().is_empty());
+            assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
+
+            prompt_text(&cx, &ordinary, "ordinary").await?;
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// A delete at any moment of a launch leaves no process and a working router.
+#[tokio::test]
+async fn deleting_a_ticket_at_any_moment_of_its_launch_leaves_nothing_behind() {
+    let host = GrantHost::new();
+    let log = temp_log("ticket-delete-race");
+    host.set("granted");
+    run_test_shared(host.yaml(&log), async |cx, _, shared| {
+        init(&cx).await?;
+        let mut turns = Vec::new();
+        for delay in 0..40u64 {
+            let (cx, sid) = (cx.clone(), new_ticket(&cx).await?);
+            turns.push(tokio::spawn(async move {
+                let turn = {
+                    let (cx, sid) = (cx.clone(), sid.clone());
+                    tokio::spawn(async move {
+                        prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await
+                    })
+                };
+                tokio::time::sleep(Duration::from_millis(delay * 10)).await;
+                let delete = agent_client_protocol::schema::v1::DeleteSessionRequest::new(sid);
+                cx.send_request(delete).block_task().await.unwrap();
+                let _ = turn.await.unwrap();
+            }));
+        }
+        for turn in turns {
+            let ended = tokio::time::timeout(Duration::from_secs(30), turn).await;
+            ended.expect("every turn ends").unwrap();
+        }
+        assert!(shared.dedicated_targets.lock().unwrap().is_empty());
+        let targets = shared.targets.lock().unwrap().len();
+        assert_eq!(targets, 1, "only the ordinary adapter");
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        prompt_text(&cx, &ordinary, "ordinary").await?;
+        Ok(())
+    })
+    .await;
+}
+
 /// Everything else a ticket session opens takes the same way in, and its
 /// processes end with it.
 #[tokio::test]

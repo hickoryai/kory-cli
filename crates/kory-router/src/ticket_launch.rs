@@ -22,6 +22,7 @@ use crate::downstream::{ProcessKey, ProcessTargetSpec};
 use crate::session::{Shared, TargetRuntime};
 
 const MAX_CONFIRMATION: usize = 4096;
+const CLOSED: &str = "the session is closed";
 
 /// How one ticket adapter must be started. Kept in its target, so a restart of
 /// the process goes through the launcher too.
@@ -32,34 +33,27 @@ pub struct TicketLaunch {
     binding: Value,
 }
 
-/// The launch a downstream session of `owner` needs: none for an ordinary
-/// session, an error for a ticket session that cannot be protected.
+/// The launch a downstream session of `owner` needs: none for a live ordinary
+/// session, an error for a ticket session that cannot be protected. Also an
+/// error without a live owner: once a session is closed or deleted, nothing
+/// says whether it was a ticket.
 pub(crate) fn required(
     shared: &Shared,
     owner: &str,
     cwd: &Path,
 ) -> Result<Option<TicketLaunch>, AcpError> {
-    if !crate::dispatch_authorization::required(shared, owner) {
-        // Closed while this open was under way: only its saved state still
-        // says that it is a ticket.
-        let saved = shared.with_session(owner, |_| ()).is_none()
-            && shared.state.lock().unwrap().get(owner).is_some_and(|s| {
-                s.session_config
-                    .is_some_and(|config| config["dispatch_claim_id"].is_string())
-            });
-        return if saved {
-            Err(refused("the session is closed"))
-        } else {
-            Ok(None)
-        };
-    }
-    let (_, launcher) = crate::dispatch_authorization::hosts(shared)
-        .ok_or_else(|| refused("no grant command and launcher are configured"))?;
     let binding = shared
         .with_session(owner, |s| {
-            json!({"claim_id": s.dispatch_claim_id, "session": owner, "checkout": s.cwd, "cwd": cwd})
+            crate::dispatch_authorization::protected(shared, s).then(|| {
+                json!({"claim_id": s.dispatch_claim_id, "session": owner, "checkout": s.cwd, "cwd": cwd})
+            })
         })
-        .ok_or_else(|| refused("the session is closed"))?;
+        .ok_or_else(|| AcpError::invalid_request().data(CLOSED))?;
+    let Some(binding) = binding else {
+        return Ok(None);
+    };
+    let (_, launcher) = crate::dispatch_authorization::hosts(shared)
+        .ok_or_else(|| refused("no grant command and launcher are configured"))?;
     Ok(Some(TicketLaunch {
         launcher: launcher.clone(),
         binding,
@@ -147,6 +141,25 @@ pub(crate) fn retire(shared: &Shared, key: &ProcessKey) {
     }
 }
 
+/// End every process of a closed ticket session, also one still launching. The
+/// caller has already removed the session, so `Opening::new` starts no more.
+pub(crate) fn end(shared: &Shared, sid: &str) {
+    let keys: Vec<ProcessKey> = shared
+        .targets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, target)| {
+            let launch = target.spec.launch.as_ref();
+            launch.is_some_and(|launch| launch.binding["session"] == sid)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        retire(shared, &key);
+    }
+}
+
 /// Retires the process unless its session opened, also when the open is
 /// cancelled.
 pub(crate) struct Opening {
@@ -170,13 +183,20 @@ impl Opening {
             key = ProcessKey(format!("ticket-{}", uuid::Uuid::new_v4()));
         }
         spec.key = key.clone();
+        let owner = launch.binding["session"].as_str().unwrap_or_default();
+        let owner = owner.to_owned();
         spec.launch = Some(launch);
         dedicate(shared, spec);
-        Ok(Self {
+        let opening = Self {
             shared: shared.clone(),
             key,
             opened: false,
-        })
+        };
+        // Registered first: a close from here on finds it in `end`.
+        if shared.with_session(&owner, |_| ()).is_none() {
+            return Err(refused(CLOSED));
+        }
+        Ok(opening)
     }
 }
 

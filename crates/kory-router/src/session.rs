@@ -5564,7 +5564,7 @@ pub(crate) async fn ensure_target_ready(
             let targets = shared.targets.lock().unwrap();
             let t = targets
                 .get(key)
-                .ok_or_else(|| AcpError::internal_error().data(format!("unknown target {key}")))?;
+                .ok_or_else(|| crate::downstream::unknown_target(key))?;
             t.conn.is_some() && t.init.is_some() && !t.auth_pending
         };
         // initialize returns before the probe discovers the model selector.
@@ -5580,7 +5580,7 @@ pub(crate) async fn ensure_target_ready(
         .unwrap()
         .get(key)
         .map(|t| t.start_gate.clone())
-        .expect("target checked above");
+        .ok_or_else(|| crate::downstream::unknown_target(key))?;
     let _gate = tokio::time::timeout(std::time::Duration::from_secs(30), gate.lock())
         .await
         .map_err(|_| {
@@ -5593,7 +5593,9 @@ pub(crate) async fn ensure_target_ready(
     }
     let (needs_start, dead) = {
         let mut targets = shared.targets.lock().unwrap();
-        let t = targets.get_mut(key).expect("target checked above");
+        let t = targets
+            .get_mut(key)
+            .ok_or_else(|| crate::downstream::unknown_target(key))?;
         if t.conn.is_none() {
             t.last_respawn = Some(std::time::Instant::now());
         }

@@ -15,7 +15,7 @@ use agent_client_protocol::schema::v1::{Error as AcpError, PromptRequest};
 use serde_json::{Value, json};
 
 use crate::config::PlannerHostConfig;
-use crate::session::Shared;
+use crate::session::{RouterSession, Shared};
 use crate::state::{LogEntry, StateStore};
 
 const LOG_KIND: &str = "dispatch_authorization";
@@ -137,12 +137,16 @@ pub(crate) struct Deferred {
 
 /// A claim is protected whatever this router's configuration says, so a missing
 /// one holds the session. An input ID alone only reserves the first prompt.
+pub(crate) fn protected(shared: &Shared, session: &RouterSession) -> bool {
+    session.dispatch_claim_id.is_some()
+        || (session.dispatch_input_id.is_some() && shared.cfg.ticket_dispatch.is_some())
+}
+
+/// False for a session that is not live. Anything that starts or serves an
+/// agent must refuse that case itself.
 pub(crate) fn required(shared: &Shared, sid: &str) -> bool {
     shared
-        .with_session(sid, |s| {
-            s.dispatch_claim_id.is_some()
-                || (s.dispatch_input_id.is_some() && shared.cfg.ticket_dispatch.is_some())
-        })
+        .with_session(sid, |s| protected(shared, s))
         .unwrap_or(false)
 }
 
@@ -305,9 +309,13 @@ pub(crate) type ToolGate =
     Arc<dyn Fn(Value) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
 /// The gate for a ticket session's broker entries and those of its delegates.
-/// None for every other session.
+/// None for every other live session. One that is not live may be a ticket, so
+/// its calls are decided when they are made.
 pub(crate) fn tool_gate(shared: &Arc<Shared>, sid: &str) -> Option<ToolGate> {
-    if !required(shared, sid) {
+    let ordinary = |shared: &Shared, sid: &str| {
+        shared.with_session(sid, |s| !protected(shared, s)) == Some(true)
+    };
+    if ordinary(shared, sid) {
         return None;
     }
     let (owner, sid) = (Arc::downgrade(shared), sid.to_owned());
@@ -318,6 +326,9 @@ pub(crate) fn tool_gate(shared: &Arc<Shared>, sid: &str) -> Option<ToolGate> {
             let Some(shared) = owner.upgrade() else {
                 return refused(Refusal::new("session-missing"));
             };
+            if ordinary(&shared, &sid) {
+                return Ok(());
+            }
             let action = Action {
                 id: uuid::Uuid::new_v4().to_string(),
                 request,
@@ -439,7 +450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_stays_protected_without_configuration_or_after_a_close() {
+    async fn a_claim_needs_configuration_and_every_open_needs_a_live_session() {
         let dir = tempfile::tempdir().unwrap();
         let yaml = format!(
             "state_file: {}/state.db\nagents:\n  - name: a\n    \
@@ -489,7 +500,10 @@ mod tests {
             assert_eq!(tool_gate(&shared, &sid).is_some(), protected);
             assert_eq!(launch(&sid).is_err(), protected);
             shared.sessions.lock().unwrap().remove(&sid);
-            assert_eq!(launch(&sid).is_err(), protected, "closed: {claim:?}");
+            assert!(launch(&sid).is_err(), "closed: {claim:?}");
+            shared.state.lock().unwrap().remove(&sid);
+            assert!(launch(&sid).is_err(), "deleted: {claim:?}");
+            assert!(tool_gate(&shared, &sid).is_some(), "deleted: {claim:?}");
         }
     }
 
