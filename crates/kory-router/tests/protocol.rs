@@ -8466,6 +8466,120 @@ async fn dispatch_kickoff_retry_offer_is_withdrawn_by_a_later_stop() {
     .await;
 }
 
+/// The router dies after a stored offer. A Stop it received must hold the input
+/// even if only one of its two records was written; without a Stop the retry
+/// still runs once.
+#[tokio::test]
+async fn dispatch_kickoff_stop_survives_a_crash_with_either_record_missing() {
+    for lost in [None, Some("withdrawal"), Some("log")] {
+        let host = GrantHost::new();
+        host.set("granted");
+        let log = temp_log("kickoff-crash");
+        let yaml = broken_provider_yaml(&host, &log, "MOCK_EXIT_AFTER_INIT", "");
+        let crash = tempfile::tempdir().unwrap();
+        let mut sid = String::new();
+        run_test_shared(yaml.clone(), async |cx, _, shared| {
+            init(&cx).await?;
+            let ids = serde_json::json!({
+                "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+            });
+            sid = new_claimed_session(&cx, ids).await?;
+            wait_for_provider_exit(&shared).await;
+            // A Stop before the failed launch says nothing about its retry.
+            cx.send_notification(CancelNotification::new(sid.clone()))?;
+            while !shared.with_session(&sid, |s| s.cancelled).unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                    .await
+                    .is_err()
+            );
+            wait_for_receipt(&shared, &sid, "retryable").await;
+            let receipts = dispatch_receipt_path(&shared, &sid);
+            let shard = shared.state.lock().unwrap().file_for(&sid);
+            let run = |path: &Path, sql: &str| {
+                rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute_batch(sql)
+                    .unwrap()
+            };
+            match lost {
+                Some("withdrawal") => run(
+                    &receipts,
+                    "CREATE TRIGGER lost BEFORE UPDATE ON first_prompts
+                     BEGIN SELECT RAISE(ABORT, 'lost'); END",
+                ),
+                Some(_) => run(
+                    &shard,
+                    "CREATE TRIGGER lost BEFORE INSERT ON session_log
+                     WHEN NEW.kind = 'client_turn_cancel'
+                     BEGIN SELECT RAISE(ABORT, 'lost'); END",
+                ),
+                None => {}
+            }
+            if lost.is_some() {
+                cx.send_notification(CancelNotification::new(sid.clone()))?;
+                while !shared.with_session(&sid, |s| s.cancelled).unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            let kept = if lost == Some("log") {
+                "pending"
+            } else {
+                "retryable"
+            };
+            wait_for_receipt(&shared, &sid, kept).await;
+            // What a crash at this point leaves on disk.
+            let copied = std::process::Command::new("cp")
+                .arg("-r")
+                .arg(host.dir.path().join("."))
+                .arg(crash.path())
+                .status()
+                .unwrap();
+            assert!(copied.success());
+            let image = |path: &Path| {
+                crash
+                    .path()
+                    .join(path.strip_prefix(host.dir.path()).unwrap())
+            };
+            run(&image(&receipts), "DROP TRIGGER IF EXISTS lost");
+            run(&image(&shard), "DROP TRIGGER IF EXISTS lost");
+            Ok(())
+        })
+        .await;
+
+        std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+        let state = |dir: &Path| format!("state_file: {}/state.db", dir.display());
+        assert!(yaml.contains(&state(host.dir.path())));
+        let yaml = yaml.replace(&state(host.dir.path()), &state(crash.path()));
+        let config = crash.path().join("router.yaml");
+        std::fs::write(&config, &yaml).unwrap();
+        let status = |sid: &str| dispatch_input_status(&config, sid, "kickoff-1");
+        assert_eq!(status(&sid) == "retryable", lost.is_none(), "{lost:?}");
+        run_test_shared(yaml, async |cx, _, _| {
+            init(&cx).await?;
+            cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+                sid.clone(),
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await?;
+            let retry = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await;
+            assert_eq!(retry.is_ok(), lost.is_none(), "{lost:?}: {retry:?}");
+            assert_eq!(prompts_logged(&log), usize::from(lost.is_none()));
+            let settled = if lost.is_none() {
+                "accepted"
+            } else {
+                "unknown"
+            };
+            assert_eq!(status(&sid), settled);
+            Ok(())
+        })
+        .await;
+    }
+}
+
 /// The receipt is already marked unsent when a Stop arrives, or when the router
 /// dies before it can store the retry it offered. A restart must refuse both.
 #[tokio::test]

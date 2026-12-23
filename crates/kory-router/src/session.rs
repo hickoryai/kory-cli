@@ -15134,18 +15134,25 @@ fn apply_skill_route(
     Ok(())
 }
 
-/// The receipt may be busy, so the write leaves the message loop. Until it
-/// lands, `KickoffProgress::stopped` refuses a retry in this process.
-fn withdraw_kickoff_retry(shared: &Shared, sid: &str, input_id: Option<String>) {
-    let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
-    let sid = sid.to_owned();
-    let withdraw: ReceiptIo = Box::new(move || {
-        let input_id = input_id.unwrap_or_default();
-        crate::dispatch_receipt::withdraw_retry(&shard, &sid, &input_id).inspect_err(
-            |error| tracing::error!(%error, "cannot withdraw the stopped kickoff's retry"),
-        )
+/// The Stop is already in the session log, which alone holds the input. This
+/// second record covers a log that could not be written, so it is retried until
+/// it lands. It may wait for a busy receipt and must not block the message loop.
+fn withdraw_kickoff_retry(shared: &Arc<Shared>, sid: &str, input_id: Option<String>) {
+    let (shared, sid) = (shared.clone(), sid.to_owned());
+    let input_id = input_id.unwrap_or_default();
+    let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&sid);
+    crate::planner_wake::spawn_task(async move {
+        while shared.dispatch_reserved(&sid) {
+            let (shard, task_sid, input_id) = (shard.clone(), sid.clone(), input_id.clone());
+            let withdrawn = run_receipt_io(move || {
+                crate::dispatch_receipt::withdraw_retry(&shard, &task_sid, &input_id)
+            })
+            .await;
+            let Err(error) = withdrawn else { return };
+            tracing::warn!(session = sid, %error, "cannot withdraw the stopped kickoff's retry yet");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
     });
-    tokio::task::spawn_blocking(withdraw);
 }
 
 fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpError> {
@@ -15169,6 +15176,7 @@ fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpEr
             .and_then(|meta| meta.get("auto_ship_armed"))
             .and_then(Value::as_bool)
             == Some(true);
+    let kickoff_stop = human_stop && shared.dispatch_reserved(&router_sid);
     let hold = human_stop && !auto_ship && run.as_ref().is_some_and(|run| run.parent_role());
     let release_hold = auto_ship && run.as_ref().is_some_and(|run| run.stopped_by_client());
     // Write the hold before interrupting the turn so its next wake sees it.
@@ -15202,6 +15210,7 @@ fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpEr
                     "Client cancelled the current turn and its delegates".into()
                 }
             },
+            detail: kickoff_stop.then(|| json!({"kickoff_stop": true})),
             ..Default::default()
         },
     );
@@ -15209,7 +15218,7 @@ fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpEr
         .with_session(&router_sid, |s| {
             s.cancelled = true;
             s.cancels += 1;
-            if human_stop && s.dispatch_reserved() {
+            if kickoff_stop {
                 s.kickoff.stopped = true;
                 withdraw_kickoff_retry(&shared, &router_sid, s.dispatch_input_id.clone());
             }

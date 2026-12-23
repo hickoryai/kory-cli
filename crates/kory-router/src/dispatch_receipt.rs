@@ -56,6 +56,7 @@ pub(crate) fn begin(
         DEFERRABLE_BUSY_WAIT,
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let retry = retry.filter(|_| offer_stands(shard, sid));
     let first = eligible
         && tx.execute(
             "UPDATE first_prompts SET status = 'pending'
@@ -129,6 +130,30 @@ pub(crate) fn offer_retry(
     stopped: impl Fn() -> bool,
 ) -> rusqlite::Result<bool> {
     transition_unless(shard, sid, input_id, offer, "retryable", &stopped)
+}
+
+/// Whether no Stop was logged since the last failed launch. The log and the
+/// receipt are separate files: a Stop that reached either one holds the input,
+/// and so does a log that cannot be read.
+fn offer_stands(shard: &Path, sid: &str) -> bool {
+    let read = || {
+        let log = Connection::open_with_flags(shard, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        log.busy_timeout(DEFERRABLE_BUSY_WAIT)?;
+        log.query_row(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM session_log
+                 WHERE router_session_id = ?1 AND kind = 'client_turn_cancel'
+                   AND json_extract(detail, '$.kickoff_stop')
+                   AND id > (SELECT coalesce(max(id), 0) FROM session_log
+                             WHERE router_session_id = ?1 AND kind = 'unsent_prompt'))",
+            [sid],
+            |row| row.get(0),
+        )
+    };
+    read().unwrap_or_else(|error: rusqlite::Error| {
+        tracing::warn!(%error, session = sid, "cannot rule out a Stop; the kickoff stays held");
+        false
+    })
 }
 
 /// A Stop after a failed launch takes its offer back, published or not.
@@ -247,7 +272,7 @@ pub(crate) fn status(path: &Path, sid: &str, input_id: &str) -> &'static str {
         // Older builds wrote `accepted` on local enqueue alone.
         Ok("delivered") => "accepted",
         Ok("proven_unsent") => "proven_unsent",
-        Ok("retryable") => "retryable",
+        Ok("retryable") if offer_stands(&shard, sid) => "retryable",
         _ => "unknown",
     }
 }
@@ -282,7 +307,7 @@ mod tests {
             let shard = dir.path().join("shard.db");
             Connection::open(&shard)
                 .unwrap()
-                .execute_batch("CREATE TABLE session_log (router_session_id TEXT, kind TEXT)")
+                .execute_batch("CREATE TABLE session_log (id INTEGER PRIMARY KEY, router_session_id TEXT,\n                     kind TEXT, detail TEXT)")
                 .unwrap();
             let start = |retry| begin(&shard, "s", "kick", true, retry).unwrap();
             let fail = |offer, stopped| mark_unsent(&shard, "s", "kick", offer, || stopped);

@@ -757,7 +757,10 @@ routing classifier may have read the prompt (a pre-classifier evaluator was
 asked, or a `local-model` classifier is configured), when the receipt could
 not be reset, and when the router died during the launch or before it stored
 the offer. A Stop during the launch or after its error does the same; it
-withdraws an offer already stored. An unused reservation also reads `unknown`.
+withdraws an offer already stored. The router records that Stop in both the
+session log and the receipt, and either one is enough to hold the input after
+a restart; a log that cannot be read holds it too. An unused reservation also
+reads `unknown`.
 
 An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
