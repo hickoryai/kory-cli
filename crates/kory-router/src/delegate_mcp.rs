@@ -939,10 +939,10 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
                         });
                     }
                     if messaging
-                        && [crate::agent_network::SEND_TOOL_NAME, crate::agent_network::STATUS_TOOL_NAME]
-                            .contains(&req.name.as_str())
+                        && crate::agent_network::SESSION_TOOLS.contains(&req.name.as_str())
                     {
-                        // The sender is this connection's own session.
+                        // The session this connection claims. The token alone
+                        // proves nothing: its adapter must report the call.
                         let sender = match &worker {
                             None => Some(router_sid),
                             Some(_) => shared.delegate_tokens.lock().unwrap().get(&token)
@@ -4320,6 +4320,7 @@ mod tests {
         assert_eq!(
             names(&listed_tools(false, false, true, &[])),
             [
+                crate::agent_network::FIND_TOOL_NAME,
                 crate::agent_network::SEND_TOOL_NAME,
                 crate::agent_network::STATUS_TOOL_NAME
             ]

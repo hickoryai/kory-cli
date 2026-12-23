@@ -205,12 +205,6 @@ pub(super) fn has_proof(book: &AddressBook, sid: &str, network: &str) -> bool {
     lookup(&proof_book(book), sid, network).is_some()
 }
 
-/// Whether the session's latest link used a messaging grant.
-pub(super) fn granted(state_file: &Path, sid: &str) -> bool {
-    let book = AddressBook::new(state_file, "registration-proofs");
-    read(&path_for(&book, sid)).is_some_and(|record| record.granted)
-}
-
 pub(crate) fn query(cfg: &Config, sid: &str, network: &str) -> Value {
     let proof = (|| {
         let book = AddressBook::new(&cfg.state_file, "registration-proofs");

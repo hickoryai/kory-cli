@@ -315,7 +315,8 @@ impl Broker {
             let token = credentials
                 .token(Purpose::Tools, rejected)
                 .await
-                .map_err(CallFailure::Transient)?;
+                .map_err(CallFailure::Transient)?
+                .token;
             match call_once(
                 &self.gateway_http,
                 &server.url,

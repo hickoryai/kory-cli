@@ -111,7 +111,7 @@ instructions: |
   resolution with and without project MCP, the exact credential helper request,
   no provider MCP gateway, one persisted registration address, idle delivery,
   a second delivery after forced reconnect, that a session with a messaging
-  grant sends only as itself, the verified workstation binding,
+  grant sends only as itself, that another process with its connection token cannot, the verified workstation binding,
   durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, and read-only behavior. Report exit statuses and test
   counts. Run all five commands sequentially in one shell invocation, printing each
   command's exit status before starting the next. Use the local fixtures only.

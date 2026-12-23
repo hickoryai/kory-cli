@@ -1503,14 +1503,22 @@ agent_networks:
     messaging_credential_command: { command: ~/bin/messaging-credential }  # args, timeout_ms (5000)
 ```
 
-A session uses its grant when the network has the command, the host sent
+The command needs `gateway_url`, so that no project file decides where tokens
+go. A session uses its grant when the network has the command and the host sent
 `_meta.router_acp.messaging_grant` on `session/new`, `session/load` or
-`session/resume`, and the project chose no account in `mcp_accounts` or
-`.mcp.json`. All other sessions work as before. The choice is made when the
-session's link starts and lasts until the session closes; a grant that arrives
-later is ignored. A granted session never uses the router's sign-in,
-`mcp_credential_command` or `stream_token_tool`, even when the helper declines:
-it stays unregistered and asks again.
+`session/resume`. Sessions without a grant, and networks without the command,
+work as before. The choice is made when the session's link starts and lasts
+until the session closes; a grant that arrives later is ignored. A granted
+session never uses the router's sign-in, `mcp_credential_command` or
+`stream_token_tool`, even when the helper declines: it stays unregistered and
+asks again.
+
+**Chosen accounts.** When the project chose an account for the server in
+`mcp_accounts` or `.mcp.json` (`null`, the shared system login, included), it
+conflicts with the grant. The session then has no agent messaging: it neither
+registers nor gets the tools, `send-input --to-agent` is refused, and the log
+has a warning. The chosen account still serves the project's other MCP use and
+sessions without a grant.
 
 **Host.** Send the same opaque, unguessable grant whenever you open the same
 logical session, and a different one for every other session. Keep it out of the
@@ -1528,22 +1536,42 @@ to the helper's stdin, and never logs or stores it.
 | `name`, `url`, `resource` | The server, as `mcp_credential_command` receives them |
 | `rejected` | `true` when the server refused the previous token |
 
-It prints `{"token", "expiresAt", "purpose"}`, with `expiresAt` in milliseconds
+It prints `{"token", "expiresAt", "purpose", "stream_url"?}`, with `expiresAt` in milliseconds
 since the epoch, or exits nonzero to decline. The router refuses a token for
 another purpose, without `expiresAt`, already expired, or valid for more than
 300 seconds from now. Sign the same `sub`, `owner` and `session` into both
 purposes and every refresh, and a distinct `session` for each `delegate`.
-Decline an unknown grant and any `url` that is not your gateway: a project file
-can name it. The receive stream must be on the server's origin.
+Decline an unknown grant and any `url` that is not your gateway.
 
-**Sending.** A granted session, and each of its delegates, gets
-`agent_message_send` (`to`, `message`, `id`, optional `interrupt`) and
-`agent_message_status` (`message_id`) on its own router tool connection. The
-sender is the session that connection belongs to; no argument names it.
-`kory send-input --to-agent`, whose caller names the sender, is refused for
-these sessions. A process that can read another session's router connection
-token or the router's memory can still act as that session, so the host must
-isolate agents from each other's processes.
+`stream_url` is for the stream purpose only: the `wss://` address, without
+credentials or fragment, that takes this receive-only token. Give it when the
+stream is not on the gateway, as with a gateway that relays only tools. The
+router then opens the stream there with that token and nothing else. Without
+it, the stream is opened only on the server's own origin, and messages are
+polled if there is none.
+
+**Messaging.** A granted session, and each of its delegates, gets three tools on
+its own router tool connection:
+
+| Tool | Arguments |
+| --- | --- |
+| `agent_message_find` | Optional `owner`, `workstation`, `repo`, `ticket`, `query`. Lists running sessions with their address and `can_message`, by Source's own policy for this session |
+| `agent_message_send` | `to`, `message`, `id`, optional `interrupt` |
+| `agent_message_status` | `message_id` |
+
+No argument names the sender, and `kory send-input --to-agent`, whose caller
+does, is refused for these sessions.
+
+**Who is calling.** Other processes of the same user can read a tool
+connection's token in the helper's arguments, and one adapter process can serve
+several sessions. So the token only says which session a call claims to come
+from. The router runs a call only while that session's own adapter reports the
+same open tool call, with the same arguments, over its ACP connection, and each
+report admits one call. An adapter that reports no arguments cannot use these
+tools. The host must keep agent tools away from the memory and open files
+(`/proc/<pid>/mem`, `/proc/<pid>/fd`) of the router and its adapters, for
+example with a separate user or PID namespace: a process that can write to an
+adapter's pipe can report calls as its sessions.
 
 Source refuses `workstation_association` and `launch_request` with these
 tokens, so neither is sent, and the session is not listed under a verified

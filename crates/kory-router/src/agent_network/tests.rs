@@ -2188,7 +2188,8 @@ async fn an_unverified_lease_holds_a_late_start_request_until_it_has_a_token() {
 // ----------------------------------------------------------------------
 
 /// A gateway's helper: it answers `<purpose>|<grant>[-<delegate>]|<n>` and logs
-/// each request. A `declined` file beside the log makes it refuse.
+/// each request. A `declined` file beside the log makes it refuse; a
+/// `stream-url` file names where the stream token goes.
 fn grant_helper(dir: &Path) -> crate::config::McpCredentialCommand {
     crate::config::McpCredentialCommand {
         command: "/bin/sh".into(),
@@ -2201,9 +2202,13 @@ fn grant_helper(dir: &Path) -> crate::config::McpCredentialCommand {
             printf '%s\n' "$request" >> "$1/grant-requests"
             n=$(wc -l < "$1/grant-requests")
             delegate=$(field delegate)
-            printf '{"token":"%s|%s%s|%s","purpose":"%s","expiresAt":%s000}' \
+            url=
+            if [ -e "$1/stream-url" ] && [ "$(field purpose)" = agent-messaging-stream ]; then
+                url=$(printf ',"stream_url":"%s"' "$(cat "$1/stream-url")")
+            fi
+            printf '{"token":"%s|%s%s|%s","purpose":"%s","expiresAt":%s000%s}' \
                 "$(field purpose)" "$(field grant)" "${delegate:+-$delegate}" "$((n))" \
-                "$(field purpose)" "$(( $(date +%s) + 200 ))"
+                "$(field purpose)" "$(( $(date +%s) + 200 ))" "$url"
             "#
             .into(),
             "grant-helper".into(),
@@ -2342,6 +2347,88 @@ async fn a_granted_session_uses_only_its_two_scoped_tokens() {
     );
 }
 
+/// A gateway that only relays tools, and the Source behind it on another
+/// origin, which alone has the receive stream.
+#[tokio::test]
+async fn a_granted_stream_goes_where_the_helper_sends_its_receive_only_token() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    fake.state.lock().unwrap().workstation_tokens = true;
+    let gateway = serve(
+        Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(fake.clone()),
+    )
+    .await;
+    let source_origin = serve(
+        Router::new()
+            .route("/mcp/agent-stream", get(stream))
+            .with_state(fake.clone()),
+    )
+    .await;
+    let elsewhere = format!(
+        "{}/mcp/agent-stream",
+        source_origin.replace("http://", "ws://")
+    );
+    let base = |stream_url: Option<String>| {
+        Source::new(
+            Broker::new(root.path().to_path_buf(), None, None),
+            server("source", &format!("{gateway}/mcp")),
+            &AgentNetworkConfig {
+                stream_url,
+                ..network("source", &["example/*"])
+            },
+        )
+    };
+
+    // Configuration alone never sends a token to another origin: the link polls.
+    let session = Session::new();
+    let source = granted(&base(Some(elsewhere.clone())), root.path(), "g1");
+    let (stop, task) = session.start(&source);
+    until("registration", || {
+        session.book(&source).live(&session.sid).is_some()
+    })
+    .await;
+    let polled = fake.push("s-workstation-g1", "polled", "queue");
+    until("polled delivery", || fake.status(&polled) == "accepted").await;
+    assert_eq!(fake.opens(), 0);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+
+    std::fs::write(root.path().join("stream-url"), &elsewhere).unwrap();
+    let session = Session::new();
+    let source = granted(&base(None), root.path(), "g2");
+    let (stop, task) = session.start(&source);
+    until("stream on Source", || fake.opens() == 1).await;
+    let idle = fake.push("s-workstation-g2", "idle", "queue");
+    until("idle delivery", || fake.status(&idle) == "accepted").await;
+    fake.kill_streams(4401);
+    until("reconnect", || fake.opens() == 2).await;
+    let again = fake.push("s-workstation-g2", "again", "queue");
+    until("delivery after reconnect", || {
+        fake.status(&again) == "accepted"
+    })
+    .await;
+    {
+        let state = fake.state.lock().unwrap();
+        assert_ne!(state.stream_auth[0], state.stream_auth[1]);
+        assert!(
+            state
+                .stream_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer agent-messaging-stream|g2|"))
+        );
+        assert!(
+            state
+                .tool_auth
+                .iter()
+                .all(|auth| auth.starts_with("Bearer agent-messaging|"))
+        );
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_declined_grant_never_falls_back_to_another_credential() {
     let root = tempfile::tempdir().unwrap();
@@ -2422,10 +2509,23 @@ async fn a_granted_registration_reports_registered_without_a_workstation() {
     cfg.state_file = state_file.clone();
     cfg.agent_networks = vec![AgentNetworkConfig {
         gateway_url: Some(base.server.url.clone()),
+        messaging_credential_command: Some(grant_helper(root.path())),
         ..network("source", &["example/*"])
     }];
     let query = || query_registration(&cfg, &session.sid, "source");
-    assert!(refuse_granted_sender(&state_file, &session.sid).is_ok());
+    let refused = |cfg: &Config, sid: &str| {
+        refuse_granted_sender(cfg, &state_file, sid, checkout.path()).is_err()
+    };
+    assert!(!refused(&cfg, &session.sid));
+    let mark = grant_mark(&state_file, &session.sid);
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    std::fs::write(&mark, "").unwrap();
+    // Before it registers, and for its delegates, too.
+    assert!(refused(&cfg, &session.sid));
+    assert!(refused(&cfg, &format!("{}::delegate-d1", session.sid)));
+    let mut without_command = cfg.clone();
+    without_command.agent_networks[0].messaging_credential_command = None;
+    assert!(!refused(&without_command, &session.sid));
     let inbox = TestInbox {
         store: session.store.clone(),
         sid: session.sid.clone(),
@@ -2480,7 +2580,7 @@ async fn a_granted_registration_reports_registered_without_a_workstation() {
     stop.send(true).unwrap();
     task.await.unwrap();
     assert_eq!(query(), json!({"status": "unknown"}));
-    assert!(refuse_granted_sender(&state_file, &session.sid).is_err());
+    assert!(refused(&cfg, &session.sid));
 
     let mut dirs = vec![session.dir.path().to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -2497,17 +2597,18 @@ async fn a_granted_registration_reports_registered_without_a_workstation() {
 }
 
 #[test]
-fn a_grant_is_used_only_where_the_network_takes_it_and_no_account_is_chosen() {
+fn a_chosen_account_conflicts_with_a_grant_and_neither_replaces_the_other() {
     let checkout = git_checkout("git@github.com:example/app.git", None);
-    let takes = |network: AgentNetworkConfig| {
-        route(&[network], checkout.path()).is_some_and(|route| route.takes_grant)
-    };
+    let routed = |network: AgentNetworkConfig| route(&[network], checkout.path()).unwrap();
     let with_command = || AgentNetworkConfig {
         messaging_credential_command: Some(grant_helper(checkout.path())),
         ..configured_network()
     };
-    assert!(!takes(configured_network()));
-    assert!(takes(with_command()));
+    let (granted, ungranted) = (true, false);
+    let ordinary = Some(false);
+    assert_eq!(routed(configured_network()).joins_with(granted), ordinary);
+    assert_eq!(routed(with_command()).joins_with(granted), Some(true));
+    assert_eq!(routed(with_command()).joins_with(ungranted), ordinary);
     let settings = checkout.path().join(".kory/router.yaml");
     std::fs::create_dir(settings.parent().unwrap()).unwrap();
     // `null` explicitly selects the shared system login: also a choice.
@@ -2517,6 +2618,14 @@ fn a_grant_is_used_only_where_the_network_takes_it_and_no_account_is_chosen() {
             format!("mcp_accounts:\n  {GATEWAY}: {{account: {account}}}\n"),
         )
         .unwrap();
-        assert!(!takes(with_command()), "{account}");
+        let conflicted = routed(with_command());
+        assert_eq!(conflicted.grants, Grants::Conflict, "{account}");
+        assert_eq!(conflicted.joins_with(granted), None, "{account}");
+        assert_eq!(conflicted.joins_with(ungranted), ordinary, "{account}");
+        assert_eq!(
+            routed(configured_network()).joins_with(granted),
+            ordinary,
+            "{account}"
+        );
     }
 }

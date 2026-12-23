@@ -1982,7 +1982,8 @@ pub struct AgentNetworkConfig {
     pub workstation_association_file: Option<PathBuf>,
     /// Exchanges a session's host-issued messaging grant for short-lived
     /// agent-network tokens (`agent_network`, "Session messaging grants").
-    /// Sessions without a grant never run it.
+    /// Sessions without a grant never run it. Needs `gateway_url`, so no
+    /// project file names where the tokens go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messaging_credential_command: Option<McpCredentialCommand>,
 }
@@ -3124,12 +3125,13 @@ impl Config {
                 ));
             }
             if let Some(helper) = &network.messaging_credential_command
-                && (helper.command.trim().is_empty()
+                && (network.gateway_url.is_none()
+                    || helper.command.trim().is_empty()
                     || helper.timeout_ms == 0
                     || !helper.servers.is_empty())
             {
                 return Err(ConfigError(
-                    "agent_networks: messaging_credential_command needs a command and a positive timeout_ms, and takes no servers".into(),
+                    "agent_networks: messaging_credential_command needs a gateway_url, a command and a positive timeout_ms, and takes no servers".into(),
                 ));
             }
             if let Some(url) = &network.stream_url
@@ -3771,6 +3773,7 @@ routers:
         assert!(cfg.agent_networks[0].messaging_credential_command.is_none());
         let cfg = Config::from_yaml(&with(
             "  - server: source\n    repositories: [example/*]\n    \
+             gateway_url: https://gateway.example/mcp\n    \
              messaging_credential_command: { command: ~/bin/messaging }\n",
         ))
         .unwrap();
@@ -3781,10 +3784,15 @@ routers:
         assert!(!helper.command.starts_with('~'), "tilde expands");
         for bad in [
             "  - server: source\n    repositories: [example/*]\n    \
+             messaging_credential_command: { command: x }\n",
+            "  - server: source\n    repositories: [example/*]\n    \
+             gateway_url: https://gateway.example/mcp\n    \
              messaging_credential_command: { command: ' ' }\n",
             "  - server: source\n    repositories: [example/*]\n    \
+             gateway_url: https://gateway.example/mcp\n    \
              messaging_credential_command: { command: x, timeout_ms: 0 }\n",
             "  - server: source\n    repositories: [example/*]\n    \
+             gateway_url: https://gateway.example/mcp\n    \
              messaging_credential_command: { command: x, servers: [source] }\n",
             "  - server: ''\n    repositories: [example/*]\n",
             "  - server: source\n    repositories: []\n",

@@ -43,14 +43,16 @@
 //!   sessions run under one account, so no sign-in there may speak for all of
 //!   them. A session the host opened with `_meta.router_acp.messaging_grant`,
 //!   on a network with `messaging_credential_command` and in a project that
-//!   chose no `mcp_accounts` account, uses only tokens that command issues for
+//!   chose no `mcp_accounts` account (one that did sends and receives nothing:
+//!   neither identity may stand in for the other), uses only tokens that command issues for
 //!   the grant (`credentials`): never the router's sign-in or the ordinary
 //!   credential helper, not even when the command declines. A delegate uses
 //!   its parent's grant under its own delegate id. The path is fixed when
 //!   the link starts, and its addresses are saved apart. Source refuses the
 //!   association and launch fields there, so they are never sent. These
-//!   sessions send through router tools on their own connection
-//!   (`send_from_session`); `send-input --to-agent`, whose caller names the
+//!   sessions find and message others through router tools
+//!   (`call_session_tool`), admitted only when the session's adapter reports
+//!   the call (`tool_calls`); `send-input --to-agent`, whose caller names the
 //!   sender, is refused for them.
 //! - **Shutdown.** A session that closes, or a router that exits, closes its
 //!   registration.
@@ -335,6 +337,7 @@ static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, (String, Strin
 pub(crate) mod credentials;
 use credentials::{Purpose, SessionCredentials};
 mod registration;
+pub(crate) mod tool_calls;
 pub(crate) use registration::query as query_registration;
 
 fn digest_hex(text: &str) -> String {
@@ -624,18 +627,22 @@ impl Source {
                 _ => Err(StreamError::Refused { token: None }),
             };
         }
-        let url = self
+        let own_origin = self
             .stream_url
             .clone()
             .filter(|url| same_origin(url, &self.server.url))
-            .ok_or(StreamError::Refused { token: None })?;
+            .ok_or(StreamError::Refused { token: None });
         if let Some(credentials) = &self.session {
-            let token = credentials
+            let minted = credentials
                 .token(Purpose::Stream, rejected)
                 .await
                 .map_err(|_| StreamError::Unavailable)?;
-            return Ok((url, token));
+            // Only the trusted helper may send the stream elsewhere, and only
+            // with the receive-only token it issued for it.
+            let url = minted.stream_url.map_or(own_origin, Ok)?;
+            return Ok((url, minted.token));
         }
+        let url = own_origin?;
         let token = self
             .broker
             .bearer_for(&self.server, self.configured_gateway, rejected)
@@ -1607,23 +1614,49 @@ enum Joined {
     },
 }
 
-/// A checkout's network, and whether a messaging grant would be used there.
+/// A checkout's network, and what a messaging grant would do there.
 struct Route {
     network: AgentNetworkConfig,
     server: RemoteServer,
     repo: String,
-    takes_grant: bool,
+    grants: Grants,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grants {
+    /// The network takes none: every session keeps the ordinary path.
+    Ignored,
+    Used,
+    /// The project chose an account. The grant speaks for another identity,
+    /// and the account must not speak for the grant's: no messaging.
+    Conflict,
+}
+
+impl Route {
+    /// Whether a session joins with its grant; none when it may not join.
+    fn joins_with(&self, has_grant: bool) -> Option<bool> {
+        match (has_grant, self.grants) {
+            (true, Grants::Conflict) => None,
+            (true, Grants::Used) => Some(true),
+            _ => Some(false),
+        }
+    }
 }
 
 fn route(networks: &[AgentNetworkConfig], cwd: &Path) -> Option<Route> {
     let (network, server, repo) = resolve(networks, cwd)?;
-    let takes_grant = network.messaging_credential_command.is_some()
-        && !crate::mcp_oauth::account_chosen(cwd, &server);
+    let grants = if network.messaging_credential_command.is_none() {
+        Grants::Ignored
+    } else if crate::mcp_oauth::account_chosen(cwd, &server) {
+        Grants::Conflict
+    } else {
+        Grants::Used
+    };
     Some(Route {
         network,
         server,
         repo,
-        takes_grant,
+        grants,
     })
 }
 
@@ -1639,6 +1672,7 @@ pub struct Links {
     /// The messaging grant of each session, held in memory only. A session
     /// keeps the one its link started with.
     grants: Mutex<HashMap<String, Arc<str>>>,
+    tool_calls: tool_calls::ToolCalls,
 }
 
 impl Links {
@@ -1653,6 +1687,20 @@ impl Links {
     fn grant(&self, sid: &str) -> Option<Arc<str>> {
         self.grants.lock().unwrap().get(sid).cloned()
     }
+}
+
+/// A `session/update` the adapter serving `sid` sent this router.
+pub(crate) fn note_update(shared: &Shared, sid: &str, params: &Value) {
+    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    if shared.agent_network.grant(holder).is_some() {
+        shared.agent_network.tool_calls.note(sid, &params["update"]);
+    }
+}
+
+/// The mark that `sid` holds a grant, for the `send-input` command, which runs
+/// outside this process. It says nothing about the grant.
+fn grant_mark(state_file: &Path, sid: &str) -> PathBuf {
+    AddressBook::new(state_file, "granted").file(sid)
 }
 
 /// Hold the host's `_meta.router_acp` messaging grant and start request of a
@@ -1683,16 +1731,26 @@ pub fn note_host_meta(
             .unwrap()
             .insert(sid.to_string(), request.to_string());
     }
-    if let Some(grant) = field("messaging_grant") {
-        let joined = links.joined.lock().unwrap();
-        if !joined.contains_key(sid) {
-            links
-                .grants
-                .lock()
-                .unwrap()
-                .insert(sid.to_string(), grant.into());
-        }
+    let joined = links.joined.lock().unwrap();
+    if joined.contains_key(sid) {
+        return;
     }
+    let mark = grant_mark(&shared.cfg.state_file, sid);
+    let Some(grant) = field("messaging_grant") else {
+        links.grants.lock().unwrap().remove(sid);
+        let _ = std::fs::remove_file(mark);
+        return;
+    };
+    let marked = std::fs::create_dir_all(mark.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| std::fs::write(&mark, ""));
+    if let Err(error) = marked {
+        tracing::warn!(sid, %error, "cannot mark a session that holds a messaging grant");
+    }
+    links
+        .grants
+        .lock()
+        .unwrap()
+        .insert(sid.to_string(), grant.into());
 }
 
 fn start(
@@ -1795,13 +1853,20 @@ async fn reconcile(shared: &Arc<Shared>) {
         let resolved = tokio::task::spawn_blocking(move || {
             let own = route(&networks, &cwd)?;
             let has_grant = grant.is_some();
-            let grant = grant.filter(|_| own.takes_grant);
+            let Some(granted) = own.joins_with(has_grant) else {
+                tracing::warn!(
+                    checkout = %cwd.display(),
+                    "no agent messaging: the project's chosen MCP account conflicts with this \
+                     session's messaging grant"
+                );
+                return None;
+            };
+            let grant = grant.filter(|_| granted);
             let parent_joins = parent_cwd
                 .and_then(|cwd| route(&networks, &cwd))
                 .is_some_and(|parent| {
                     parent.server.store_key() == own.server.store_key()
-                        && parent_granted.unwrap_or(has_grant && parent.takes_grant)
-                            == grant.is_some()
+                        && parent_granted.or_else(|| parent.joins_with(has_grant)) == Some(granted)
                 });
             Some((own, grant, parent_joins, cwd))
         })
@@ -1839,6 +1904,10 @@ async fn reconcile(shared: &Arc<Shared>) {
         .lock()
         .unwrap()
         .retain(|sid, _| sessions.contains_key(sid) || joined.contains_key(sid));
+    shared.agent_network.tool_calls.retain(|sid| {
+        let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+        sessions.contains_key(holder)
+    });
 }
 
 /// The supervisor `serve` runs: each loaded session gets its link, each
@@ -1896,16 +1965,34 @@ pub fn joined_sessions(shared: &Shared) -> Vec<String> {
 
 pub const SEND_TOOL_NAME: &str = "agent_message_send";
 pub const STATUS_TOOL_NAME: &str = "agent_message_status";
+pub const FIND_TOOL_NAME: &str = "agent_message_find";
+pub(crate) const SESSION_TOOLS: [&str; 3] = [SEND_TOOL_NAME, STATUS_TOOL_NAME, FIND_TOOL_NAME];
 
 /// Whether `sid`, or a delegate of it, messages with a grant when it works in
 /// `cwd`: its router connection then carries the tools.
 pub(crate) fn sends_with_grant(shared: &Shared, sid: &str, cwd: &Path) -> bool {
     shared.agent_network.grant(sid).is_some()
-        && route(&shared.cfg.agent_networks, cwd).is_some_and(|route| route.takes_grant)
+        && route(&shared.cfg.agent_networks, cwd).is_some_and(|route| route.grants == Grants::Used)
 }
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
     vec![
+        json!({
+            "name": FIND_TOOL_NAME,
+            "description": "Find running agent sessions to message. Each has its address \
+                 (session_id), task, owner, repository and can_message: whether this session \
+                 may message it. Every filter is optional.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string" },
+                    "workstation": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "ticket": { "type": "string" },
+                    "query": { "type": "string" }
+                }
+            }
+        }),
         json!({
             "name": SEND_TOOL_NAME,
             "description": "Send a message to another agent on the agent network, from this \
@@ -1916,7 +2003,8 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "The recipient's agent-network address."
+                        "description": "The recipient's address, from agent_message_find or a \
+                             message you received."
                     },
                     "message": { "type": "string" },
                     "id": {
@@ -1951,6 +2039,21 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FindArgs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workstation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
@@ -1967,8 +2070,9 @@ struct StatusArgs {
     message_id: String,
 }
 
-/// Run one of `tool_definitions` as `sid`, which the caller took from the
-/// connection and never from the arguments.
+/// Run one of `tool_definitions` as `sid`, the session the connection claims
+/// (never one the arguments name), once that session's adapter vouches for
+/// the call.
 pub(crate) async fn call_session_tool(
     shared: &Shared,
     sid: &str,
@@ -1979,10 +2083,28 @@ pub(crate) async fn call_session_tool(
         Some(Joined::Running { source, .. }) if source.session.is_some() => source.clone(),
         _ => return Err("this session is not on the agent network yet; try again shortly".into()),
     };
+    let arguments = tool_calls::object(arguments);
+    if !shared
+        .agent_network
+        .tool_calls
+        .admit(sid, tool, &arguments)
+        .await
+    {
+        return Err(format!(
+            "{tool} refused: this session's agent did not report making this call"
+        ));
+    }
     let invalid = |error: serde_json::Error| format!("invalid {tool} arguments: {error}");
     if tool == STATUS_TOOL_NAME {
         let args: StatusArgs = serde_json::from_value(arguments).map_err(invalid)?;
         return status_via(&source, "", &args.message_id).await;
+    }
+    if tool == FIND_TOOL_NAME {
+        let args: FindArgs = serde_json::from_value(arguments).map_err(invalid)?;
+        return source
+            .call("find_agent_sessions", json!(args))
+            .await
+            .map_err(|error| error.to_string());
     }
     let args: SendArgs = serde_json::from_value(arguments).map_err(invalid)?;
     let state_file = shared.state.lock().unwrap().path().to_path_buf();
@@ -2005,9 +2127,17 @@ pub(crate) async fn call_session_tool(
 // ----------------------------------------------------------------------
 
 /// This command's caller names the sender, so it never speaks for a session
-/// whose identity comes from a messaging grant.
-fn refuse_granted_sender(state_file: &Path, sid: &str) -> Result<(), String> {
-    if registration::granted(state_file, sid) {
+/// with a messaging grant, or its delegate, on a network that takes grants.
+fn refuse_granted_sender(
+    cfg: &Config,
+    state_file: &Path,
+    sid: &str,
+    cwd: &Path,
+) -> Result<(), String> {
+    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    if grant_mark(state_file, holder).exists()
+        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
+    {
         return Err(format!(
             "session {sid} sends agent messages only through its own router tools \
              `{SEND_TOOL_NAME}` and `{STATUS_TOOL_NAME}`"
@@ -2053,7 +2183,7 @@ pub async fn send_remote(
     message: &str,
     interrupt: bool,
 ) -> Result<Value, String> {
-    refuse_granted_sender(state_file, sid)?;
+    refuse_granted_sender(cfg, state_file, sid, cwd)?;
     let source = remote_source(cfg, cwd)?;
     let from = AddressBook::new(state_file, &source.key()).get(sid);
     send_via(&source, from.as_deref(), to, id, message, interrupt).await
@@ -2093,7 +2223,7 @@ pub async fn remote_status(
     to: &str,
     message_id: &str,
 ) -> Result<Value, String> {
-    refuse_granted_sender(state_file, sid)?;
+    refuse_granted_sender(cfg, state_file, sid, cwd)?;
     status_via(&remote_source(cfg, cwd)?, to, message_id).await
 }
 

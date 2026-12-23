@@ -297,8 +297,23 @@ where
         std::sync::Arc<kory_router::session::Shared>,
     ) -> Result<(), AcpError>,
 {
+    run_test_config(cfg_yaml, |_| (), test_fn).await;
+}
+
+/// Like `run_test_shared`, with a last change to the parsed configuration:
+/// loopback fixtures cannot offer the HTTPS some settings require.
+async fn run_test_config<F>(cfg_yaml: String, adjust: impl FnOnce(&mut Config), test_fn: F)
+where
+    F: AsyncFnOnce(
+        ConnectionTo<AgentPeer>,
+        ObservedHandle,
+        std::sync::Arc<kory_router::session::Shared>,
+    ) -> Result<(), AcpError>,
+{
+    let mut cfg = Config::from_yaml(&cfg_yaml).expect("test config parses");
+    adjust(&mut cfg);
     run_test_client(
-        cfg_yaml,
+        cfg,
         Box::new(move |cx, observed, shared| Box::pin(test_fn(cx, observed, shared))),
     )
     .await;
@@ -315,7 +330,7 @@ type TestCallback<'a> = Box<
 
 // Compile the ACP handler stack once, rather than duplicating it for every
 // test closure and exceeding the debug compiler and compact-unwind budgets.
-async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
+async fn run_test_client(mut cfg: Config, test_fn: TestCallback<'_>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -323,7 +338,6 @@ async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
         )
         .with_writer(std::io::stderr)
         .try_init();
-    let mut cfg = Config::from_yaml(&cfg_yaml).expect("test config parses");
     // Mock models score from the test fixture, never from the shipped catalog: a
     // mock `opus` is not Claude Opus, and catalog edits must not move these tests.
     if cfg.score_table.is_none() {
@@ -23269,6 +23283,8 @@ impl FakeAgentNetwork {
                             "to": args["to"], "mode": args["mode"], "status": "queued"})),
                         "get_agent_message_status" => ok(serde_json::json!({"items":
                             [{"id": args["message_ids"][0], "status": "accepted"}]})),
+                        "find_agent_sessions" => ok(serde_json::json!({"items":
+                            [{"session_id": "s-peer", "task": "peer", "can_message": true}]})),
                         _ => ok(serde_json::json!({})),
                     }
                 }
@@ -23531,6 +23547,45 @@ async fn a_launched_session_registers_its_start_request_and_workstation_associat
     .await;
 }
 
+/// Call a router tool as any process of this user could: through the helper,
+/// with a session's token.
+async fn unrelated_client_call(
+    socket: &std::path::Path,
+    token: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut child = tokio::process::Command::new(router_exe())
+        .args(["mcp-delegate", "--token", token, "--socket"])
+        .arg(socket)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    for request in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "unrelated", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}}),
+    ] {
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+        let answer = lines.next_line().await.unwrap().expect("an answer");
+        if request["id"] == 2 {
+            return serde_json::from_str(&answer).unwrap();
+        }
+    }
+    unreachable!()
+}
+
 /// Sessions of different people in one checkout on a shared workstation. Each
 /// message leaves under the identity of the connection it was sent on, whatever
 /// the agent asks for, and a session without a grant keeps the ordinary path.
@@ -23559,15 +23614,27 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
         printf '{"token":"%s|%s%s","purpose":"%s","expiresAt":%s000}' "$(field purpose)" \
             "${grant#secret-}" "${delegate:+-$delegate}" "$(field purpose)" \
             "$(( $(date +%s) + 200 ))""#;
-    let messaging =
-        serde_json::to_string(&["-c", script, "granted", helpers.path().to_str().unwrap()])
-            .unwrap();
+    let messaging = kory_router::config::McpCredentialCommand {
+        command: "/bin/sh".into(),
+        args: ["-c", script, "granted", helpers.path().to_str().unwrap()]
+            .map(String::from)
+            .into(),
+        timeout_ms: 5_000,
+        servers: Vec::new(),
+    };
+    // Its project chose an account: a grant must not message there at all.
+    let conflicted = checkout_with("git@github.com:example/app.git", &url);
+    std::fs::create_dir(conflicted.path().join(".kory")).unwrap();
+    std::fs::write(
+        conflicted.path().join(".kory/router.yaml"),
+        format!("mcp_accounts:\n  {url}: {{account: alternate}}\n"),
+    )
+    .unwrap();
     let yaml = format!(
         "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
          delegation: {{enabled: true, max_concurrent: 2}}\n\
          mcp_credential_command: {{ command: /bin/sh, args: {ordinary}, servers: [source] }}\n\
-         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
-         messaging_credential_command: {{ command: /bin/sh, args: {messaging} }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n\
          agents:\n{}{}",
         state.display(),
         agent_yaml(
@@ -23582,10 +23649,14 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
     let observer = fake.clone();
     let adapter_log = log.clone();
     let secrets = helpers.path().to_path_buf();
-    run_test_shared(yaml, async move |cx, observed, shared| {
+    let adjust = |cfg: &mut Config| {
+        cfg.agent_networks[0].gateway_url = Some(url);
+        cfg.agent_networks[0].messaging_credential_command = Some(messaging);
+    };
+    run_test_config(yaml, adjust, async move |cx, observed, shared| {
         init(&cx).await?;
-        let open = async |grant: Option<&str>| {
-            let mut request = NewSessionRequest::new(joined.path().to_path_buf());
+        let open_in = async |cwd: &std::path::Path, grant: Option<&str>| {
+            let mut request = NewSessionRequest::new(cwd.to_path_buf());
             if let Some(grant) = grant {
                 let mut meta = agent_client_protocol::schema::v1::Meta::new();
                 meta.insert(
@@ -23609,13 +23680,17 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
             .await?;
             Ok::<_, AcpError>(sid)
         };
+        let open = async |grant: Option<&str>| open_in(joined.path(), grant).await;
         let ada = open(Some("secret-grant-ada")).await?;
         let bob = open(Some("secret-grant-bob")).await?;
         let plain = open(None).await?;
+        let conflict = open_in(conflicted.path(), Some("secret-grant-carol")).await?;
         for sid in [&ada, &bob] {
-            assert!(agent_text(&observed, sid).contains("agent_message_send,agent_message_status"));
+            assert!(agent_text(&observed, sid).contains("agent_message_find,agent_message_send,agent_message_status"));
         }
-        assert!(!agent_text(&observed, &plain).contains("agent_message_send"));
+        for sid in [&plain, &conflict] {
+            assert!(!agent_text(&observed, sid).contains("agent_message_send"));
+        }
         let registered = async |count: usize| {
             for _ in 0..300 {
                 if observer.calls("receive_agent_messages").len() >= count
@@ -23651,9 +23726,15 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
             &cx,
             &ada,
             "MCP_CALL:router-delegate agent_message_send {\"to\":\"s-workstation-grant-bob\",\"message\":\"hi\",\"id\":\"n-1\"}\n\
-             MCP_CALL:router-delegate agent_message_status {\"message_id\":\"m-sent\"}",
+             MCP_CALL:router-delegate agent_message_status {\"message_id\":\"m-sent\"}\n\
+             MCP_CALL:router-delegate agent_message_find {\"owner\":\"pat@example.org\"}",
         )
         .await?;
+        assert_eq!(
+            observer.calls("find_agent_sessions"),
+            [serde_json::json!({"owner": "pat@example.org"})]
+        );
+        assert!(agent_text(&observed, &ada).contains("s-peer"));
         let sent = observer.calls("send_agent_message");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["from_session"], "s-workstation-grant-ada");
@@ -23677,12 +23758,16 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
         .await?;
         assert_eq!(observer.calls("send_agent_message").len(), 1);
         let cfg = shared.cfg.clone();
-        for sid in [&ada, &bob] {
+        for (sid, cwd) in [
+            (&ada, joined.path()),
+            (&bob, joined.path()),
+            (&conflict, conflicted.path()),
+        ] {
             let refused = kory_router::agent_network::send_remote(
                 &cfg,
                 &cfg.state_file,
                 sid,
-                joined.path(),
+                cwd,
                 "s-peer",
                 "n-4",
                 "hi",
@@ -23690,6 +23775,30 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
             )
             .await;
             assert!(refused.unwrap_err().contains("router tools"));
+        }
+
+        // One adapter process serves both sessions; each sends as itself.
+        let sends = |who: &str| {
+            (0..4)
+                .map(|n| {
+                    format!(
+                        "MCP_CALL:router-delegate agent_message_send {{\"to\":\"s-peer\",\"message\":\"from {who}\",\"id\":\"{who}-{n}\"}}\n"
+                    )
+                })
+                .collect::<String>()
+        };
+        let (ada_sends, bob_sends) = (sends("ada"), sends("bob"));
+        let (one, two) = tokio::join!(
+            prompt_text(&cx, &ada, &ada_sends),
+            prompt_text(&cx, &bob, &bob_sends)
+        );
+        one?;
+        two?;
+        let sent = observer.calls("send_agent_message");
+        assert_eq!(sent.len(), 9);
+        for message in &sent[1..] {
+            let who = message["body"].as_str().unwrap().strip_prefix("from ").unwrap();
+            assert_eq!(message["from_session"], format!("s-workstation-grant-{who}"));
         }
 
         observer.messages.lock().unwrap().push((
@@ -23714,7 +23823,7 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
         .unwrap();
         let listed = run_delegate_task(&shared, &ada, args).await.unwrap();
         assert!(
-            listed.contains("mcp-list:router-worker:agent_message_send,agent_message_status"),
+            listed.contains("mcp-list:router-worker:agent_message_find,agent_message_send,agent_message_status"),
             "{listed}"
         );
         registered(4).await;
@@ -23735,8 +23844,8 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
         .unwrap();
         run_delegate_followup(&shared, &ada, followup).await.unwrap();
         let sent = observer.calls("send_agent_message");
-        assert_eq!(sent.len(), 2);
-        let from = sent[1]["from_session"].as_str().unwrap();
+        assert_eq!(sent.len(), 10);
+        let from = sent[9]["from_session"].as_str().unwrap();
         let digest = from.strip_prefix("s-workstation-grant-ada-").unwrap();
         assert_eq!(digest.len(), 64);
         assert_eq!(
@@ -23747,11 +23856,36 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
                 .1,
             format!("Bearer agent-messaging|grant-ada-{digest}")
         );
+
+        // Another process of this user, holding the tokens any of them can read
+        // in the helpers' arguments, speaks for neither session nor delegate.
+        let socket = shared.delegate_socket.get().unwrap().clone();
+        let tokens: Vec<String> = shared
+            .delegate_tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, binding)| binding.messaging)
+            .map(|(token, _)| token.clone())
+            .collect();
+        assert!(tokens.len() >= 3, "both sessions and the delegate");
+        let answers = futures::future::join_all(tokens.iter().map(|token| {
+            unrelated_client_call(&socket, token, "agent_message_send", serde_json::json!({
+                "to": "s-peer", "message": "forged", "id": "n-6"}))
+        }))
+        .await;
+        for answer in answers {
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            assert!(answer.to_string().contains("did not report"), "{answer}");
+        }
+        assert_eq!(observer.calls("send_agent_message").len(), 10);
+        assert_eq!(observer.calls("register_agent_session").len(), 4);
         Ok(())
     })
     .await;
     let requests = std::fs::read_to_string(secrets.join("granted")).unwrap();
     assert!(requests.contains("secret-grant-ada") && requests.contains("secret-grant-bob"));
+    assert!(!requests.contains("secret-grant-carol"));
     let ordinary = std::fs::read_to_string(secrets.join("ordinary")).unwrap();
     assert!(!ordinary.contains("secret-grant"));
     let mut dirs = vec![state.parent().unwrap().to_path_buf()];

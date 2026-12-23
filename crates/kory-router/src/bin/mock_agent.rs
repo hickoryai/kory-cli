@@ -76,7 +76,8 @@
 //!   `DELEGATE:` call in the same prompt (exercises the hint resolution path).
 //! - `DELEGATE_EFFORT:<level>` — attach `hints.effort` to every `DELEGATE:`
 //!   call in the same prompt.
-//! - `MCP_CALL:<server> <tool> <json args>` — call any tool on the named MCP
+//! - `MCP_CALL:<server> <tool> <json args>` (an `agent_message_*` tool is first
+//!   reported as a `tool_call`, as codex-acp does) — call any tool on the named MCP
 //!   server from `session/new` (in order, before other directives) and echo
 //!   `mcp:<tool>:<text>`; works for `router-delegate` and `router-worker`.
 //! - `MCP_LIST:<server>` — call `tools/list` on the named MCP server and echo
@@ -1090,6 +1091,18 @@ async fn run_prompt(
             reply.push(format!("mcp-error:no {server_name} MCP server"));
             continue;
         };
+        if tool.starts_with("agent_message_") {
+            let call = ToolCall::new(
+                format!("mcp-{}", uuid::Uuid::new_v4().simple()),
+                format!("{server_name}: {tool}"),
+            )
+            .status(ToolCallStatus::InProgress)
+            .raw_input(json!({"server": server_name, "tool": tool, "arguments": arguments}));
+            let _ = cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCall(call),
+            ));
+        }
         let result = match McpClient::spawn(server).await {
             Ok(mut client) => {
                 let result = client

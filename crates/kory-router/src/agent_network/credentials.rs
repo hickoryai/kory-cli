@@ -39,8 +39,11 @@ impl Purpose {
     }
 }
 
-struct Minted {
-    token: String,
+#[derive(Clone)]
+pub(crate) struct Minted {
+    pub(crate) token: String,
+    /// Where the helper says this stream token goes. Never set for the tools.
+    pub(crate) stream_url: Option<String>,
     expires_at: i64,
 }
 
@@ -85,7 +88,7 @@ impl SessionCredentials {
         &self,
         purpose: Purpose,
         rejected: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<Minted, String> {
         let slot = match purpose {
             Purpose::Tools => &self.tools,
             Purpose::Stream => &self.stream,
@@ -109,7 +112,7 @@ impl SessionCredentials {
         slot.minted
             .as_ref()
             .filter(|minted| minted.expires_at > now_ms())
-            .map(|minted| minted.token.clone())
+            .cloned()
             .ok_or_else(|| "the messaging credential helper supplied no usable token".into())
     }
 
@@ -163,9 +166,33 @@ fn accept(answer: &Value, purpose: Purpose, now: i64) -> Result<Minted, &'static
     if expires_at - now > MAX_LIFETIME_MS {
         return Err("it lasts longer than 300 seconds");
     }
+    let stream_url = match answer.get("stream_url") {
+        None | Some(Value::Null) => None,
+        Some(_) if purpose != Purpose::Stream => return Err("only a stream has a stream_url"),
+        Some(url) => Some(
+            url.as_str()
+                .filter(|url| valid_stream_url(url))
+                .ok_or("stream_url is not a plain wss:// URL")?
+                .to_string(),
+        ),
+    };
     Ok(Minted {
         token: token.to_string(),
+        stream_url,
         expires_at,
+    })
+}
+
+/// `wss` with a host and no credentials or fragment. Plain `ws` only to this
+/// machine.
+fn valid_stream_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+        (url.scheme() == "wss" || url.scheme() == "ws" && loopback)
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
     })
 }
 
@@ -223,6 +250,39 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_stream_token_may_name_only_a_secure_destination() {
+        let accepts = |purpose: Purpose, url: &str| {
+            let answer = json!({"token": "t", "purpose": purpose.as_str(), "expiresAt": 2,
+                "stream_url": url});
+            accept(&answer, purpose, 1).is_ok()
+        };
+        let url = "wss://source.example/mcp/agent-stream";
+        assert!(accepts(Purpose::Stream, url));
+        assert!(accepts(Purpose::Stream, "ws://127.0.0.1:9/stream"));
+        assert!(!accepts(Purpose::Tools, url));
+        for bad in [
+            "ws://source.example/mcp/agent-stream",
+            "https://source.example/mcp/agent-stream",
+            "wss://user:pass@source.example/stream",
+            "wss://source.example/stream#x",
+            "/mcp/agent-stream",
+            "",
+        ] {
+            assert!(!accepts(Purpose::Stream, bad), "{bad}");
+        }
+    }
+
+    async fn token(
+        credentials: &SessionCredentials,
+        rejected: Option<&str>,
+    ) -> Result<String, String> {
+        credentials
+            .token(Purpose::Tools, rejected)
+            .await
+            .map(|minted| minted.token)
+    }
+
     #[tokio::test]
     async fn a_live_token_is_reused_and_a_refused_one_is_never_returned_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -234,31 +294,17 @@ mod tests {
             printf '{"token":"t-%s","purpose":"agent-messaging","expiresAt":%s}' "$((n))" "$at""#,
             &log,
         );
-        let first = credentials.token(Purpose::Tools, None).await.unwrap();
-        assert_eq!(
-            credentials.token(Purpose::Tools, None).await.unwrap(),
-            first
-        );
-        let second = credentials
-            .token(Purpose::Tools, Some(&first))
-            .await
-            .unwrap();
+        let first = token(&credentials, None).await.unwrap();
+        assert_eq!(token(&credentials, None).await.unwrap(), first);
+        let second = token(&credentials, Some(&first)).await.unwrap();
         assert_ne!(first, second);
         assert_eq!(
-            credentials
-                .token(Purpose::Tools, Some(&first))
-                .await
-                .unwrap(),
+            token(&credentials, Some(&first)).await.unwrap(),
             second,
             "another caller already replaced the refused token"
         );
-        assert!(
-            credentials
-                .token(Purpose::Tools, Some(&second))
-                .await
-                .is_err()
-        );
-        assert!(credentials.token(Purpose::Tools, None).await.is_err());
+        assert!(token(&credentials, Some(&second)).await.is_err());
+        assert!(token(&credentials, None).await.is_err());
         let requests: Vec<Value> = std::fs::read_to_string(&log)
             .unwrap()
             .lines()
