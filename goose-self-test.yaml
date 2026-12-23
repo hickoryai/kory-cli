@@ -17,6 +17,7 @@ activities:
   - Test load tool for knowledge injection and discovery
   - Test delegate tool for task delegation
   - Validate live child-session model and elapsed-time labels
+  - Validate named Kory Source links and their plain-terminal form
   - Test multi-turn thinking preservation for providers that reject replayed reasoning_content
   - Test Z.AI Coding Plan streamed tool calls and interruption recovery
   - Validate ACP thinking-effort discovery, forwarding, and provider switching
@@ -35,7 +36,7 @@ parameters:
     input_type: string
     requirement: optional
     default: "all"
-    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, nightly-parity, advanced"
+    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, source-links, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, nightly-parity, advanced"
 
   - key: test_depth
     input_type: string
@@ -564,6 +565,19 @@ prompt: |
      `reasoning_content` on subsequent tool-result turns. Never log API keys.
 
   Log results to: {{ workspace_dir }}/zai_coding_plan.md
+  {% endif %}
+
+  {% if test_phases == "all" or "source-links" in test_phases %}
+  ## Named Kory Source Links
+
+  From a source checkout, run `GOOSE_DISABLE_KEYRING=1 cargo test -p goose-cli --lib source_links`.
+  Verify references read as an icon and title on every surface, that a terminal without labeled
+  links gets the whole address (below the row when it does not fit), that an address Kory Source
+  has not vouched for is never shown as its item, and that code, JSON and piped output keep the
+  original ids. These tests use a fake Kory Source; do not call the live one.
+  Record the interactive click check as NOT RUN when no interactive terminal is available.
+
+  Log results to: {{ workspace_dir }}/source_links.md
   {% endif %}
 
   {% if test_phases == "all" or "clipboard" in test_phases %}

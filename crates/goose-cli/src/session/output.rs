@@ -1375,7 +1375,7 @@ impl ThinkingBlock {
             }];
             let mark = super::child_sessions::tool_call_mark(&id);
             let width = self.width.or_else(terminal_width);
-            let line = super::history_groups::render_group_line(
+            let line = super::history_groups::render_finished_line(
                 super::history_groups::GroupKind::Thinking,
                 &items,
                 width,
@@ -1716,8 +1716,12 @@ fn print_context_boundary(label: &str) {
         outln!();
     }
     outln!();
-    for line in context_boundary_lines(label, terminal_width().unwrap_or(80)) {
+    let title = source_links::row(label, true);
+    for line in context_boundary_lines(&title, terminal_width().unwrap_or(80)) {
         outln!("{}", style(line).red().bold());
+    }
+    for line in source_links::list(label) {
+        outln!("{line}");
     }
     outln!();
 }
@@ -1748,6 +1752,11 @@ fn context_boundary_lines(label: &str, width: usize) -> Vec<String> {
 /// `print_tool_call_line` for call `id`: the line carries the relay's mark, so a click on it
 /// opens that call. The mark shows nothing and is on the line itself, captured or not.
 fn print_marked_tool_call_line(summary: &str, id: Option<&str>) {
+    print_marked_line(summary, id, false);
+}
+
+/// `print_marked_tool_call_line`, with Kory Source references as titles when `linked`.
+fn print_marked_line(summary: &str, id: Option<&str>, linked: bool) {
     finish_live_history_group();
     set_reply_open(false);
     if !at_line_start() {
@@ -1756,14 +1765,23 @@ fn print_marked_tool_call_line(summary: &str, id: Option<&str>) {
     let mark = id
         .map(super::child_sessions::tool_call_mark)
         .unwrap_or_default();
-    let (kind, detail) = super::history_groups::classify_tool_call(None, summary, None, summary);
+    let (kind, written) = super::history_groups::classify_tool_call(None, summary, None, summary);
+    // Classifying removes escape sequences, so links are drawn after it.
+    let detail = if linked {
+        source_links::row(&written, true)
+    } else {
+        written.clone()
+    };
     let items = [super::history_groups::GroupItem {
         description: None,
         id: id.unwrap_or_default().to_string(),
         detail,
         status: super::tool_calls::CallStatus::Done,
     }];
-    let line = super::history_groups::render_group_line(kind, &items, terminal_width());
+    let mut line = super::history_groups::render_group_line(kind, &items, terminal_width());
+    if linked {
+        line = source_links::with_addresses(line, &written, terminal_width());
+    }
     outln!("{mark}{line}");
 }
 
@@ -1886,7 +1904,7 @@ fn print_external_message(message: &super::router_notices::ExternalMessage, noti
         detail: message.body.clone(),
         status: super::tool_calls::CallStatus::Done,
     }];
-    let line = super::history_groups::render_group_line(
+    let line = super::history_groups::render_finished_line(
         super::history_groups::GroupKind::ExternalMessage,
         &items,
         terminal_width(),
@@ -1925,7 +1943,7 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
             super::router_notices::Segment::Notice(notice) => {
                 flush_markdown_buffer(buffer, theme);
                 if let Some(label) = super::router_notices::context_boundary(&notice) {
-                    print_context_boundary(&source_links::row(&label, true));
+                    print_context_boundary(&label);
                     for detail in notice.lines().skip(1) {
                         print_status_line(detail);
                     }
@@ -1935,12 +1953,10 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
                     print_external_message(&message, &super::router_notices::notice_id(&notice));
                     continue;
                 }
-                print_marked_tool_call_line(
-                    &source_links::row(
-                        &sanitize_terminal_line(&super::router_notices::summary(&notice)),
-                        true,
-                    ),
+                print_marked_line(
+                    &sanitize_terminal_line(&super::router_notices::summary(&notice)),
                     Some(&super::router_notices::notice_id(&notice)),
+                    true,
                 );
             }
         }

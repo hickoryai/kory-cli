@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 
+use crate::session::source_links;
 use cliclack::{confirm, multiselect, select};
 use etcetera::home_dir;
 use goose::session::{
     export_session_to_html, export_session_to_markdown, generate_diagnostics, DiagnosticsLevel,
     Session, SessionManager, SessionType,
 };
-use goose::utils::safe_truncate;
 use regex::Regex;
 use std::fs;
 use std::io::{self, Write};
@@ -31,7 +31,7 @@ async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session
         println!(
             "- {} {} ({})",
             session.id,
-            session.name,
+            source_links::text(&session.name),
             display_path_with_tilde(&session.working_dir)
         );
     }
@@ -70,7 +70,7 @@ fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Sessio
             } else {
                 &s.name
             };
-            let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
+            let truncated_desc = source_links::label(desc, TRUNCATED_DESC_LENGTH);
             let display_text = format!(
                 "{} - {} ({}) - {}",
                 session_activity_at(s),
@@ -252,7 +252,7 @@ pub async fn handle_session_list(
                 let output = format!(
                     "{} - {} - {} - {}",
                     session.id,
-                    session.name,
+                    source_links::text(&session.name),
                     session_activity_at(&session),
                     display_path_with_tilde(&session.working_dir)
                 );
@@ -460,7 +460,7 @@ pub async fn prompt_interactive_session_selection(
             } else {
                 &s.name
             };
-            let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
+            let truncated_desc = source_links::label(desc, TRUNCATED_DESC_LENGTH);
 
             let display_text = format!("{} - {} ({})", s.updated_at, truncated_desc, s.id);
             (display_text, s.clone())
@@ -526,7 +526,7 @@ pub fn format_resume_session_choice(session: &Session) -> (String, String) {
         "CLI Session".to_string()
     };
 
-    let label = safe_truncate(&raw_label, TRUNCATED_DESC_LENGTH);
+    let label = source_links::label(&raw_label, TRUNCATED_DESC_LENGTH);
     let ts = session_activity_at(session)
         .with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M");

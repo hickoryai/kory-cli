@@ -599,6 +599,19 @@ pub fn render_group_line(kind: GroupKind, items: &[GroupItem], width: Option<usi
     render_group_line_with_intent(kind, items, width, None)
 }
 
+/// `render_group_line` for a message or thought that will not be drawn again, with the address
+/// of each Kory Source item it names where the terminal cannot link the title.
+pub fn render_finished_line(kind: GroupKind, items: &[GroupItem], width: Option<usize>) -> String {
+    let line = render_group_line(kind, items, width);
+    match items
+        .first()
+        .and_then(|item| one_line_preview(&item.detail, usize::MAX))
+    {
+        Some(text) => source_links::with_addresses(line, &text, width),
+        None => line,
+    }
+}
+
 /// `render_group_line`, headlining a command group with the assistant's stated intent when no
 /// command says what it is for.
 pub fn render_group_line_with_intent(

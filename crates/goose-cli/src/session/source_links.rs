@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use goose::utils::safe_truncate;
 use kory_router::agent_network::{remote_source, Source};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -126,6 +127,7 @@ enum Form {
     /// The title and its address, for a view that wraps text itself.
     Plain,
     /// A row that is cut to fit: a labeled link or the title alone, never part of an address.
+    /// `with_addresses` adds the whole address once the row is final.
     Row,
 }
 
@@ -190,37 +192,33 @@ fn hyperlink(url: &str, text: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Reference {
     id: String,
-    /// The address as written and its site, for a reference that is an address.
-    address: Option<(String, String)>,
-    /// Written as a labeled link rather than bare text.
-    labeled: bool,
+    /// The site of the address as written, for a reference that is an address.
+    site: Option<String>,
 }
 
 impl Reference {
-    fn from_address(address: &str, labeled: bool) -> Option<Self> {
+    fn from_address(address: &str) -> Option<Self> {
         let parts = ADDRESS.captures(address)?;
         let id = parts.name("decision").or_else(|| parts.name("work"))?;
         Some(Self {
             id: id.as_str().to_string(),
-            address: Some((address.to_string(), parts["site"].to_string())),
-            labeled,
+            site: Some(parts["site"].to_string()),
         })
     }
 
     fn from_link(label: &str, dest: &str) -> Option<Self> {
         let label = label.trim_matches(['`', ' ']);
-        Self::from_address(dest, true).or_else(|| {
+        Self::from_address(dest).or_else(|| {
             DECISION_ID.is_match(label).then(|| Self {
                 id: label.to_string(),
-                address: None,
-                labeled: true,
+                site: None,
             })
         })
     }
 
     /// `eng-42` may be ordinary text, so it changes only once Kory Source knows it.
     fn is_candidate(&self) -> bool {
-        self.address.is_none() && WORK_ID.is_match(&self.id)
+        self.site.is_none() && WORK_ID.is_match(&self.id)
     }
 }
 
@@ -238,14 +236,13 @@ fn references(text: &str) -> Vec<(Range<usize>, Reference)> {
             let address = url.as_str().trim_end_matches([
                 '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '`', '*', '_',
             ]);
-            if let Some(reference) = Reference::from_address(address, false) {
+            if let Some(reference) = Reference::from_address(address) {
                 found.push((url.start()..url.start() + address.len(), reference));
             }
         } else if let Some(id) = captures.name("id") {
             let reference = Reference {
                 id: id.as_str().to_string(),
-                address: None,
-                labeled: false,
+                site: None,
             };
             if !reference.is_candidate() || stands_alone(text, id.range()) {
                 found.push((id.range(), reference));
@@ -380,15 +377,15 @@ impl Links {
             underline: self.underline,
         };
         let unverified = Author::Other.icon();
-        if let Some((address, written)) = &reference.address {
+        if let Some(written) = &reference.site {
             match site {
                 Some(site) if site != written => return None,
                 Some(_) => {}
-                // Nothing vouches for the address: it stays in plain sight.
-                None if reference.labeled => {
-                    return Some(shown(unverified, ITEM, Some(address.clone()), false))
-                }
-                None => return None,
+                // Nothing vouches for the address, so neither it nor its label is shown as
+                // Kory Source's. A `/work/` address is common elsewhere, so one Kory Source
+                // does not know stays the ordinary link it may be.
+                None if item.is_none() && WORK_ID.is_match(&reference.id) => return None,
+                None => return Some(shown(unverified, ITEM, None, false)),
             }
         }
         match item {
@@ -478,6 +475,97 @@ pub fn row(text: &str, wait: bool) -> String {
     draw(text, Form::Row, wait)
 }
 
+/// `text` cut to `max` characters for a list label, with each reference whole.
+pub fn label(text: &str, max: usize) -> String {
+    settle(text);
+    let pieces = pieces(text);
+    if pieces.iter().all(|(_, shown)| shown.is_none()) {
+        return safe_truncate(text, max);
+    }
+    let mut label = String::new();
+    let mut left = max;
+    for (raw, shown) in pieces {
+        let size = match &shown {
+            Some(shown) => shown.text.chars().count(),
+            None => raw.chars().count(),
+        };
+        match shown {
+            Some(shown) => label.push_str(&shown.draw(Form::Full)),
+            None => label.push_str(&safe_truncate(&raw, left.max(3))),
+        }
+        left = left.saturating_sub(size);
+        if left == 0 {
+            break;
+        }
+    }
+    label
+}
+
+/// A finished `row` of `text` with the address of each title it shows, where titles cannot be
+/// links: in the row when everything fits, else each on a line below it, never cut.
+#[allow(clippy::string_slice)]
+pub fn with_addresses(row: String, text: &str, width: Option<usize>) -> String {
+    let shown: Vec<Shown> = references_shown(text);
+    if !shown.iter().any(|shown| shown.address().is_some()) {
+        return row;
+    }
+    let mut inline = String::new();
+    let mut rest = row.as_str();
+    let mut below = Vec::new();
+    let mut whole = true;
+    for shown in shown {
+        let Some(at) = rest.find(&shown.text) else {
+            whole = false;
+            // The row was cut inside this title, or before it.
+            let icon = shown.text.split(' ').next().unwrap_or_default();
+            if rest.contains(icon) {
+                below.push(shown);
+            }
+            break;
+        };
+        let end = at + shown.text.len();
+        inline.push_str(&rest[..end]);
+        if let Some(address) = shown.address() {
+            inline.push_str(&format!(" ({address})"));
+        }
+        rest = &rest[end..];
+        below.push(shown);
+    }
+    inline.push_str(rest);
+    if whole && width.is_none_or(|width| console::measure_text_width(&inline) < width) {
+        return inline;
+    }
+    below.retain(|shown| shown.address().is_some());
+    std::iter::once(row)
+        .chain(listed(below))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The references in `text`, each on a line of its own as a link or a title and its address,
+/// for a view that shows the text itself without links.
+pub fn list(text: &str) -> Vec<String> {
+    let mut shown = references_shown(text);
+    shown.retain(|shown| shown.url.is_some());
+    listed(shown)
+}
+
+fn listed(mut shown: Vec<Shown>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    shown.retain(|shown| seen.insert(shown.url.clone()));
+    shown
+        .iter()
+        .map(|shown| format!("   ↳ {}", shown.draw(Form::Full)))
+        .collect()
+}
+
+fn references_shown(text: &str) -> Vec<Shown> {
+    pieces(text)
+        .into_iter()
+        .filter_map(|(_, shown)| shown)
+        .collect()
+}
+
 fn draw(text: &str, form: Form, wait: bool) -> String {
     match current() {
         Some(links) => links.replace(text, form, wait),
@@ -512,12 +600,7 @@ pub fn link(raw: &str, dest: &str) -> Option<Shown> {
         .captures(raw)
         .and_then(|captures| captures.name("label"))
         .map_or("", |label| label.as_str());
-    let labeled = !raw.starts_with('<');
-    let reference = if labeled {
-        Reference::from_link(label, dest)?
-    } else {
-        Reference::from_address(dest, false)?
-    };
+    let reference = Reference::from_link(label, dest)?;
     links.settle(vec![reference.id.clone()], true);
     links.shown(&reference)
 }

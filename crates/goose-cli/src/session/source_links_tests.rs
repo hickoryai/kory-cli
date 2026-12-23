@@ -1,5 +1,7 @@
 use super::*;
-use crate::session::history_groups::{render_group_line, GroupItem, GroupKind};
+use crate::session::history_groups::{
+    render_finished_line, render_group_line, GroupItem, GroupKind,
+};
 use crate::session::markdown::render_markdown;
 use crate::session::output::{self, Theme};
 use crate::session::tool_calls::CallStatus;
@@ -128,7 +130,7 @@ fn surfaces(content: &str) -> Vec<(&'static str, String)> {
             description: None,
             status: CallStatus::Done,
         }];
-        render_group_line(kind, &items, Some(160))
+        render_finished_line(kind, &items, Some(160))
     };
     vec![
         ("reply", markdown(content)),
@@ -189,13 +191,8 @@ fn every_surface_names_the_item(labeled: bool) {
                 "{surface}: {read:?}"
             );
             let address = format!("{SITE}/decisions/{PERSON}");
-            let one_row = matches!(surface, "thinking" | "external message");
             let plain = !labeled || matches!(surface, "raw markdown" | "detail view");
-            assert_eq!(
-                read.contains(&address),
-                plain && !one_row,
-                "{surface}: {read:?}"
-            );
+            assert_eq!(read.contains(&address), plain, "{surface}: {read:?}");
             assert_eq!(
                 shown.contains(&format!("\x1b]8;;{address}\x1b\\")),
                 labeled && !matches!(surface, "raw markdown" | "detail view"),
@@ -277,13 +274,156 @@ fn a_reference_with_no_record_is_neutral_and_a_legacy_one_is_not_linked() {
 fn without_an_address_from_kory_source_nothing_is_linked() {
     with_source(Fake::NoSite, true, |_| {
         assert_eq!(text(PERSON), "⚖️ Keep the review");
-        let authored = format!("[Hidden](https://made-up.example/decisions/{PERSON})");
-        let shown = text(&authored);
-        assert!(!shown.contains("\x1b]8;"), "{shown:?}");
+        for written in [
+            format!("[Hidden](https://made-up.example/decisions/{PERSON})"),
+            format!("https://made-up.example/decisions/{PERSON}"),
+            "[Hidden](https://made-up.example/work/eng-42)".to_string(),
+        ] {
+            for shown in [text(&written), markdown(&written), plain_text(&written)] {
+                assert_eq!(visible(&shown).trim(), "🌿 Kory Source item", "{written}");
+                assert!(!shown.contains("made-up"), "{shown:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn an_unverified_address_never_reads_as_kory_source_and_other_links_stay() {
+    let ordinary = "[Ticket](https://tracker.example/work/abc-12) https://tracker.example/work/abc-12 [Docs](https://example.org/a)\n";
+    let before = (markdown(ordinary), text(ordinary));
+    for mode in [Fake::NoSite, Fake::Fails, Fake::Silent] {
+        for labeled in [true, false] {
+            with_source(
+                match mode {
+                    Fake::NoSite => Fake::NoSite,
+                    Fake::Fails => Fake::Fails,
+                    _ => Fake::Silent,
+                },
+                labeled,
+                |_| {
+                    let shown = text(&format!(
+                        "[Hidden](https://made-up.example/decisions/{HIDDEN})"
+                    ));
+                    assert_eq!(shown, "🌿 Kory Source item");
+                    assert_eq!((markdown(ordinary), text(ordinary)), before);
+                },
+            );
+        }
+    }
+}
+
+fn finished(kind: GroupKind, detail: &str, width: usize) -> String {
+    let items = [GroupItem {
+        id: "agent".into(),
+        detail: detail.into(),
+        description: None,
+        status: CallStatus::Done,
+    }];
+    visible(&render_finished_line(kind, &items, Some(width)))
+}
+
+#[test]
+fn a_finished_row_keeps_every_shown_items_whole_address() {
+    let person = format!("⚖️ Keep the review ({SITE}/decisions/{PERSON})");
+    let agent = format!("🤖 Verify the build ({SITE}/decisions/{AGENT})");
+    let detail = format!("Read {PERSON} then {AGENT}");
+    with_source(Fake::Answers, false, |_| {
+        for kind in [GroupKind::Thinking, GroupKind::ExternalMessage] {
+            let wide = finished(kind, &detail, 200);
+            assert!(
+                wide.contains(&format!("Read {person} then {agent}")),
+                "{wide}"
+            );
+            assert_eq!(wide.lines().count(), 1);
+
+            for width in 10..160 {
+                let shown = finished(kind, &detail, width);
+                assert_no_raw_id(&shown);
+                let mut lines = shown.lines();
+                let row = lines.next().unwrap();
+                let below: Vec<&str> = lines.collect();
+                assert!(console::measure_text_width(row) <= width, "{width}: {row}");
+                if below.is_empty() {
+                    assert_eq!(row.contains("⚖️"), row.contains(&person), "{width}: {row}");
+                    continue;
+                }
+                assert_eq!(below[0], format!("   ↳ {person}"), "{width}");
+                assert_eq!(
+                    below.get(1).copied(),
+                    row.rsplit("⚖️")
+                        .next()
+                        .unwrap()
+                        .contains("🤖")
+                        .then(|| format!("   ↳ {agent}"))
+                        .as_deref(),
+                    "{width}: {row}"
+                );
+            }
+        }
+        let twice = finished(GroupKind::Thinking, &format!("{PERSON} and {PERSON}"), 60);
+        assert_eq!(twice.matches(SITE).count(), 1, "{twice}");
+    });
+    with_source(Fake::Answers, true, |_| {
         assert_eq!(
-            shown,
-            format!("🌿 Kory Source item (https://made-up.example/decisions/{PERSON})")
+            finished(GroupKind::Thinking, &detail, 40).lines().count(),
+            1
         );
+    });
+}
+
+#[test]
+fn router_notices_and_handoffs_open_their_items() {
+    use crate::session::streaming_buffer::MarkdownBuffer;
+    let quoted = |line: &str| {
+        let message = Message::assistant().with_text(format!("> {line}\n\n"));
+        output::capture_output(|| {
+            let mut buffer = MarkdownBuffer::new();
+            let mut thinking = output::ThinkingBlock::default();
+            output::render_message_streaming(&message, &mut buffer, &mut thinking, false);
+            output::flush_markdown_buffer_current_theme(&mut buffer);
+        })
+    };
+    let address = format!("{SITE}/decisions/{PERSON}");
+    for line in [
+        format!("kory · parent context refreshed for {PERSON}"),
+        format!("kory · checking {PERSON}"),
+    ] {
+        with_source(Fake::Answers, false, |_| {
+            let shown = quoted(&line);
+            assert_no_raw_id(&shown);
+            assert!(
+                visible(&shown).contains(&format!("⚖️ Keep the review ({address})")),
+                "{shown}"
+            );
+        });
+        with_source(Fake::Answers, true, |_| {
+            let shown = quoted(&line);
+            assert_no_raw_id(&shown);
+            assert!(
+                shown.contains(&format!("\x1b]8;;{address}\x1b\\")),
+                "{shown:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_list_label_is_cut_around_whole_references() {
+    let long = format!("Look at {PERSON} {}", "and more ".repeat(20));
+    let cut = label("plain words that are much too long", 12);
+    assert_eq!(cut, "plain wor...");
+    with_source(Fake::Answers, false, |_| {
+        let shown = label(&long, 40);
+        assert!(
+            shown.starts_with(&format!(
+                "Look at ⚖️ Keep the review ({SITE}/decisions/{PERSON}) and"
+            )),
+            "{shown}"
+        );
+        assert!(shown.ends_with("..."), "{shown}");
+        for max in 1..40 {
+            assert_no_raw_id(&label(&long, max));
+        }
     });
 }
 

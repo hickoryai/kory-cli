@@ -659,14 +659,7 @@ pub fn detail_lines(call: &ToolCall) -> Vec<String> {
         for block in &call.output {
             lines.extend(block.lines().map(str::to_string));
         }
-        let sanitized: Vec<String> = lines
-            .iter()
-            .map(|line| sanitize_terminal_line(line))
-            .collect();
-        return super::source_links::plain_text(&sanitized.join("\n"))
-            .split('\n')
-            .map(str::to_string)
-            .collect();
+        return linked_lines(&lines);
     }
 
     if call.children.len() > 1 {
@@ -707,15 +700,24 @@ pub fn detail_lines(call: &ToolCall) -> Vec<String> {
                 .flat_map(|text| text.lines())
                 .map(str::to_string),
         );
-        return lines
-            .into_iter()
-            .map(|line| sanitize_terminal_line(&line))
-            .collect();
+        return linked_lines(&lines);
     }
     append_single_tool_lines(&mut lines, call);
     lines
         .into_iter()
         .map(|line| sanitize_terminal_line(&line))
+        .collect()
+}
+
+/// `lines` with Kory Source references as titles and addresses.
+fn linked_lines(lines: &[String]) -> Vec<String> {
+    let sanitized: Vec<String> = lines
+        .iter()
+        .map(|line| sanitize_terminal_line(line))
+        .collect();
+    super::source_links::plain_text(&sanitized.join("\n"))
+        .split('\n')
+        .map(str::to_string)
         .collect()
 }
 
