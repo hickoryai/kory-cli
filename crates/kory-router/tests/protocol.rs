@@ -7883,6 +7883,12 @@ case $(cat '{at}/grant') in
   failed) answer true claim-1 "$sid" ""; exit 7 ;;
   hung) sleep 60 ;;
   slow) sleep 1; answer true claim-1 "$sid" "" ;;
+  slow-continuation-only)
+    sleep 1
+    case $request in
+      *'"step":"continuation"'*) answer true claim-1 "$sid" "" ;;
+      *) answer false claim-1 "$sid" revoked ;;
+    esac ;;
 esac
 "#
             ),
@@ -7963,9 +7969,17 @@ async fn new_claimed_session(
     cx: &ConnectionTo<AgentPeer>,
     router: serde_json::Value,
 ) -> Result<String, AcpError> {
+    new_claimed_session_at(cx, &std::env::temp_dir(), router).await
+}
+
+async fn new_claimed_session_at(
+    cx: &ConnectionTo<AgentPeer>,
+    checkout: &Path,
+    router: serde_json::Value,
+) -> Result<String, AcpError> {
     let meta: agent_client_protocol::schema::v1::Meta =
         serde_json::from_value(serde_json::json!({ "router_acp": router })).unwrap();
-    cx.send_request(NewSessionRequest::new(std::env::temp_dir()).meta(meta))
+    cx.send_request(NewSessionRequest::new(checkout.to_path_buf()).meta(meta))
         .block_task()
         .await
         .map(|response| response.session_id.0.to_string())
@@ -8253,6 +8267,118 @@ async fn dispatch_authorization_holds_a_planner_parents_queue_and_wakes() {
         wait_for_mock_prompt(&log, "PLANNER-RECOVERY-MESSAGE").await;
         wait_for_mock_prompt(&log, WAKE_MARKER).await;
         assert!(host.steps().contains(&"continuation".to_owned()));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_authorization_for_a_wake_never_delivers_a_message_queued_meanwhile() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-step");
+    let repo = planner_wire_repository();
+    let checkout = repo.path().join("repo");
+    let yaml = format!(
+        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{}/host.sh'] }}\n{}",
+        host.dir.path().display(),
+        planner_gate_yaml(&host.dir.path().join("state.db"), &log, "")
+    );
+    host.set("granted");
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_claimed_session_at(
+            &cx,
+            &checkout,
+            serde_json::json!({"dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"}),
+        )
+        .await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "/implement prepare the assignment").await?;
+        host.set("slow-continuation-only");
+        let asked = host.requests().len();
+        insert_wake(&shared, &sid, "audit:first");
+        host.wait_for_step(asked + 1).await;
+        assert_eq!(host.steps()[asked], "continuation");
+        kory_router::planner_input::send(
+            &shared.state.lock().unwrap(),
+            &sid,
+            &checkout,
+            "late",
+            "LATE-AGENT-MESSAGE",
+        )
+        .unwrap();
+        host.wait_for_step(asked + 2).await;
+        assert_eq!(
+            host.steps()[asked + 1],
+            "message",
+            "asked again for the message"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(mock_prompts(&log, "LATE-AGENT-MESSAGE").is_empty());
+        let run = kory_router::planner_workflow::load(&shared, &sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.wakes["input:late"].deliveries, 0, "never claimed");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_authorization_pending_during_a_stop_dispatches_nothing() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-stop");
+    host.set("granted");
+    host.run(&log, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        host.set("slow");
+        queue_input(&shared, &sid, "wake-1", "message under check");
+        host.wait_for_step(2).await;
+        // The host has read `slow` and will still say yes to this check.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        host.set("revoked");
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        host.wait_for_step(3).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(mock_prompts(&log, "message under check").is_empty());
+        assert!(!input_delivered(&shared, &sid, "wake-1"));
+        assert_eq!(host.last_check(&sid)["reason"], "revoked");
+        Ok(())
+    })
+    .await;
+}
+
+/// The check covers what starts a turn. An action inside a running turn is not
+/// asked about: that needs a boundary at the action itself.
+#[tokio::test]
+async fn dispatch_authorization_does_not_cover_actions_inside_a_running_turn() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-in-turn");
+    let gate = host.dir.path().join("continue");
+    host.set("granted");
+    host.run(&log, async |cx, observed, _shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        let kickoff = format!("WAIT_FILE:{}\nPERM", gate.display());
+        let turn = {
+            let (cx, sid) = (cx.clone(), sid.clone());
+            tokio::spawn(
+                async move { prompt_with_input_id(&cx, &sid, "kickoff-1", &kickoff).await },
+            )
+        };
+        wait_for_mock_prompt(&log, "WAIT_FILE").await;
+        host.set("revoked");
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(turn.await.unwrap()?.stop_reason, StopReason::EndTurn);
+        assert_eq!(observed.lock().unwrap().permission_session_ids.len(), 1);
+        assert_eq!(host.steps(), ["kickoff"], "the action asked nobody");
         Ok(())
     })
     .await;

@@ -751,6 +751,11 @@ messages, prompts marked `agent_origin`), and a turn the router starts itself
 (goal and managed-background continuations, planner wakes, the shutdown note).
 Human prompts and Stop are never gated, and a running turn is not cancelled.
 
+**This authorizes starting a turn, not the actions inside it.** Commands, file
+edits, pushes, merges and MCP calls an agent makes during a running turn are
+not checked here, so a passing check does not show that a revoked claim can no
+longer act. A host that needs that must check the claim where each action runs.
+
 `session/new` must then carry `_meta.router_acp.dispatch_claim_id`, a
 non-secret ID in the same format as `dispatch_input_id`, for the assignment
 the session runs. It is saved with the session across load, resume and
@@ -765,7 +770,10 @@ The step proceeds only when `authorized` is `true` and the claim and session
 are the ones asked about. A denial may add `reason`, a code of lowercase
 letters, digits and `-`. A denial, another claim or session, a malformed
 answer, a failed or slow command and a session without a claim all refuse. The
-answer covers one step and is never cached.
+answer covers the one step it was asked about and is never cached. If the
+pending work changes to another step while the command runs, the router asks
+again. A Stop voids an answer that was still pending; input that stays queued
+needs a new check.
 
 A refused kickoff leaves its receipt unused, so the same session and input ID
 can be tried again. A refused message or wake stays pending and is asked about

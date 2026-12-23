@@ -439,6 +439,9 @@ fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorize
         }
         return;
     };
+    if !authorized.covers(shared, sid, Step::Message) {
+        return;
+    }
     let Some(activity) = crate::planner_wake::PromptActivity::idle(shared, sid) else {
         // Busy: deliver the oldest input that is due. A declined input is tried
         // again on the next model or after `STEER_RETRY_SECS`, and is

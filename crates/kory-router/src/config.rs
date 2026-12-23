@@ -1950,20 +1950,10 @@ pub struct DecisionEvidenceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketDispatchConfig {
-    pub authorization: TicketAuthorizationHost,
-}
-
-/// The grant owner's command. It reads one JSON request on stdin and prints
-/// `{authorized, claim_id, session, reason?}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TicketAuthorizationHost {
-    /// Absolute, so neither `PATH` nor a checkout can stand in for it.
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default = "default_lifecycle_hook_timeout_ms")]
-    pub timeout_ms: u64,
+    /// Reads one JSON request on stdin and prints
+    /// `{authorized, claim_id, session, reason?}`. Its command must be
+    /// absolute, so neither `PATH` nor a checkout can stand in for it.
+    pub authorization: PlannerHostConfig,
 }
 
 /// One Kory Source instance's agent network. A session joins the first

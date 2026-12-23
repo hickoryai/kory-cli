@@ -19,7 +19,7 @@ use crate::state::{LogEntry, StateStore};
 const LOG_KIND: &str = "dispatch_authorization";
 const MAX_REASON: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Kickoff,
     Message,
@@ -37,16 +37,56 @@ impl Step {
 }
 
 /// Proof that one router-started step may proceed. Each step consumes its own.
-pub(crate) struct Authorized(());
+pub(crate) struct Authorized(Basis);
+
+enum Basis {
+    Exempt,
+    Human,
+    /// The host's yes, for this step only, voided by a later client cancel.
+    Checked {
+        step: Step,
+        cancels: u64,
+    },
+}
+
+fn cancels(shared: &Shared, sid: &str) -> Option<u64> {
+    shared.with_session(sid, |s| s.cancels)
+}
 
 impl Authorized {
+    /// Whether this may start `step` now. The pending work can change while
+    /// the host answers, so callers ask again for what they actually send.
+    pub(crate) fn covers(&self, shared: &Shared, sid: &str, step: Step) -> bool {
+        match self.0 {
+            Basis::Exempt => true,
+            Basis::Human => false,
+            Basis::Checked { step: checked, .. } => checked == step && self.current(shared, sid),
+        }
+    }
+
+    /// Whether no Stop arrived since the host was asked.
+    pub(crate) fn current(&self, shared: &Shared, sid: &str) -> bool {
+        match self.0 {
+            Basis::Exempt | Basis::Human => true,
+            Basis::Checked {
+                cancels: before, ..
+            } => cancels(shared, sid) == Some(before),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checked(shared: &Shared, sid: &str, step: Step) -> Self {
+        let cancels = cancels(shared, sid).unwrap();
+        Self(Basis::Checked { step, cancels })
+    }
+
     /// Sessions without a workstation ticket, or a router without a grant host.
     pub(crate) fn exempt(shared: &Shared, sid: &str) -> Option<Self> {
-        (!required(shared, sid)).then_some(Self(()))
+        (!required(shared, sid)).then_some(Self(Basis::Exempt))
     }
 
     pub(crate) fn human(request: &PromptRequest) -> Option<Self> {
-        crate::planner_workflow::human_prompt(request).then_some(Self(()))
+        crate::planner_workflow::human_prompt(request).then_some(Self(Basis::Human))
     }
 }
 
@@ -189,6 +229,7 @@ pub(crate) async fn check(shared: &Shared, sid: &str, step: Step) -> Result<Auth
     if let Some(exempt) = Authorized::exempt(shared, sid) {
         return Ok(exempt);
     }
+    let cancels = cancels(shared, sid).ok_or_else(|| Refusal::new("session-missing"))?;
     let answer = ask(shared, sid, step).await;
     let (outcome, reason) = match &answer {
         Ok(()) => ("authorized", None),
@@ -207,7 +248,7 @@ pub(crate) async fn check(shared: &Shared, sid: &str, step: Step) -> Result<Auth
     if let Err(error) = recorded {
         tracing::warn!(session = sid, %error, "ticket authorization outcome not recorded");
     }
-    answer.map(|()| Authorized(()))
+    answer.map(|()| Authorized(Basis::Checked { step, cancels }))
 }
 
 /// Check outside the wake loop, then `resume` the step at once with the
@@ -217,7 +258,7 @@ pub(crate) fn defer(
     shared: &Arc<Shared>,
     sid: &str,
     step: Step,
-    resume: impl FnOnce(&Arc<Shared>, &str, Authorized) + Send + 'static,
+    resume: fn(&Arc<Shared>, &str, Authorized),
 ) {
     let now = chrono::Utc::now().timestamp();
     let claimed = shared.with_session(sid, |s| {

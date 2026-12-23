@@ -8036,8 +8036,11 @@ pub(crate) async fn run_primary_turn(
     shared: Arc<Shared>,
     router_sid: String,
     req: PromptRequest,
-    _authorized: crate::dispatch_authorization::Authorized,
+    authorized: crate::dispatch_authorization::Authorized,
 ) -> Result<PromptResponse, AcpError> {
+    if !authorized.current(&shared, &router_sid) {
+        return Ok(PromptResponse::new(StopReason::Cancelled));
+    }
     run_primary_turn_with_kickoff(shared, router_sid, req, None, None).await
 }
 
@@ -8132,16 +8135,21 @@ async fn may_continue(
 ) -> bool {
     if crate::dispatch_authorization::required(shared, router_sid) {
         let step = crate::dispatch_authorization::Step::Continuation;
-        if let Err(refusal) = crate::dispatch_authorization::check(shared, router_sid, step).await {
-            notify_user(
-                shared,
-                router_sid,
-                format!("kory · {refusal}; not continuing"),
-            );
-            flush_pending_disclosure(shared, router_sid);
-            return false;
-        }
-        return !turn_stopped(shared, router_sid, cancellation);
+        return match crate::dispatch_authorization::check(shared, router_sid, step).await {
+            Ok(authorized) => {
+                authorized.current(shared, router_sid)
+                    && !turn_stopped(shared, router_sid, cancellation)
+            }
+            Err(refusal) => {
+                notify_user(
+                    shared,
+                    router_sid,
+                    format!("kory · {refusal}; not continuing"),
+                );
+                flush_pending_disclosure(shared, router_sid);
+                false
+            }
+        };
     }
     true
 }
@@ -13051,16 +13059,15 @@ fn on_prompt(
     {
         return admit_prompt(shared, router_sid, req, responder, cx);
     }
-    let cancels = |shared: &Shared, sid: &str| shared.with_session(sid, |s| s.cancels);
-    let before = cancels(&shared, &router_sid);
     let task_cx = cx.clone();
     cx.spawn(async move {
         let step = crate::dispatch_authorization::Step::Message;
-        if let Err(refusal) = crate::dispatch_authorization::check(&shared, &router_sid, step).await
-        {
-            return responder.respond_with_error(refusal.into());
-        }
-        if responder.cancellation().is_cancelled() || cancels(&shared, &router_sid) != before {
+        let authorized =
+            match crate::dispatch_authorization::check(&shared, &router_sid, step).await {
+                Ok(authorized) => authorized,
+                Err(refusal) => return responder.respond_with_error(refusal.into()),
+            };
+        if responder.cancellation().is_cancelled() || !authorized.current(&shared, &router_sid) {
             return responder.respond(PromptResponse::new(StopReason::Cancelled));
         }
         admit_prompt(shared, router_sid, req, responder, task_cx)

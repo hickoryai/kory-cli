@@ -302,8 +302,9 @@ fn dispatch_pending(
     let idle = shared.with_session(sid, |s| {
         s.prompt_activity == 0 && s.pin.is_some() && !s.pinning
     });
-    if authorized.is_none() && !human_input && idle == Some(true) {
-        ask_first(shared, sid, run);
+    let step = pending_step(run, now);
+    if !human_input && idle == Some(true) && !covers(&authorized, shared, sid, step) {
+        ask_first(shared, sid, step);
         return;
     }
     let activity = match PromptActivity::try_idle(shared, sid) {
@@ -344,12 +345,34 @@ fn dispatch_pending(
     });
 }
 
-fn ask_first(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::PlannerRun) {
-    let step = if run.parent_queue.is_empty() {
-        Step::Continuation
-    } else {
+/// A wake that carries a stored input delivers a message.
+fn wake_step(id: &str) -> Step {
+    if id.starts_with("input:") {
         Step::Message
-    };
+    } else {
+        Step::Continuation
+    }
+}
+
+fn pending_step(run: &planner_workflow::PlannerRun, now: i64) -> Step {
+    let message = !run.parent_queue.is_empty()
+        || run
+            .pending_wakes()
+            .any(|(id, wake)| wake_step(id) == Step::Message && due(wake, id, now));
+    if message {
+        Step::Message
+    } else {
+        Step::Continuation
+    }
+}
+
+fn covers(authorized: &Option<Authorized>, shared: &Shared, sid: &str, step: Step) -> bool {
+    authorized
+        .as_ref()
+        .is_some_and(|authorized| authorized.covers(shared, sid, step))
+}
+
+fn ask_first(shared: &Arc<Shared>, sid: &str, step: Step) {
     crate::dispatch_authorization::defer(shared, sid, step, |shared, sid, ok| {
         if let Ok(Some(run)) = planner_workflow::load(shared, sid)
             && !run.stopped_by_client()
@@ -562,7 +585,8 @@ fn steer_pending(
         observe_delivery(shared, sid, "active-turn-boundary", Some(&key));
         return;
     }
-    if authorized.is_none() {
+    let step = wake_step(&key);
+    if !covers(&authorized, shared, sid, step) {
         let ready = crate::planner_guard::with_runtime(shared, sid, |rt| {
             (interrupt && !rt.steering) || steer_ready(rt, std::time::Instant::now())
         });
@@ -570,7 +594,7 @@ fn steer_pending(
             observe_delivery(shared, sid, "steer-in-flight-or-backoff", Some(&key));
             return;
         }
-        ask_first(shared, sid, run);
+        ask_first(shared, sid, step);
         return;
     }
     let release_audit = key.starts_with("audit:release:");
@@ -1519,7 +1543,9 @@ async fn deliver(
             // Actual operator turns stay protected; monitor input does not.
             crate::planner_preempt::end_router_turn(shared, sid);
         }
-        let Some(authorized) = Authorized::human(&input.request).or(authorized) else {
+        let authorized = Authorized::human(&input.request)
+            .or(authorized.filter(|a| a.covers(shared, sid, Step::Message)));
+        let Some(authorized) = authorized else {
             return Ok(());
         };
         return deliver_queued_input(shared, sid, input.clone(), authorized).await;
@@ -1551,7 +1577,7 @@ async fn deliver(
         });
         for id in ordered {
             let wake = run.wakes.get_mut(&id).expect("listed above");
-            if !due(wake, &id, now) {
+            if !due(wake, &id, now) || !authorized.covers(shared, sid, wake_step(&id)) {
                 continue;
             }
             wake.claim_pid = pid;
@@ -1866,6 +1892,18 @@ mod steer_tests {
             .unwrap()
             .parent_queue[0]
             .clone();
+        // An authorization for a continuation, or one a Stop outdated, never
+        // claims the message that arrived while the host was answering.
+        let queued = planner_workflow::load(&shared, sid).unwrap().unwrap();
+        assert_eq!(pending_step(&queued, i64::MAX), Step::Message);
+        let continuation = Authorized::checked(&shared, sid, Step::Continuation);
+        assert!(continuation.covers(&shared, sid, Step::Continuation));
+        deliver(&shared, sid, Some(continuation)).await.unwrap();
+        let stopped = Authorized::checked(&shared, sid, Step::Message);
+        shared.with_session(sid, |s| s.cancels += 1);
+        deliver(&shared, sid, Some(stopped)).await.unwrap();
+        let after = planner_workflow::load(&shared, sid).unwrap().unwrap();
+        assert_eq!(after.revision, queued.revision, "nothing was claimed");
         for state in [
             RunStatus::Draining,
             RunStatus::Paused,
