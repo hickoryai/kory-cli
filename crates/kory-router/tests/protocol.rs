@@ -23800,6 +23800,248 @@ models:
     catalog
 }
 
+const UNSCORED_NOTICE: &str = "Claude Sonnet 5.6 has no benchmark results yet. The router scores it from Claude Sonnet 5.5 until kory-cli learns its own.";
+const DISCOVERED_NOTICE: &str = "Claude Sonnet 5.6 is new. The router uses Claude Sonnet 5.5's settings until kory-cli learns its own.";
+const REVIEW_JSON: &str = r#"{"verdict":"approve","findings":[]}"#;
+
+/// A router whose `claude` agent serves Sonnet 5.5 and a provisional Sonnet 5.6 that is either
+/// catalogued without scores or, when `discovered`, absent until the provider offers it.
+fn provisional_sonnet_yaml(
+    disclosure: &str,
+    discovered: bool,
+    reply: &str,
+) -> (String, tempfile::NamedTempFile) {
+    let old = "{ id: claude-sonnet-5-5, family: sonnet, version: 5.5, display_name: Claude Sonnet 5.5, cost_rank: 2 }";
+    let new = "{ id: claude-sonnet-5-6, family: sonnet, version: 5.6, display_name: Claude Sonnet 5.6, cost_rank: 2 }";
+    let mut catalog = format!(
+        "provider: claude\nmodels:\n  sonnet:\n    - {}\n",
+        old.replace(" }", ", default_quality: 1.3 }")
+    );
+    let mut models = format!("      - {old}\n");
+    if !discovered {
+        catalog.push_str(&format!("    - {new}\n"));
+        models.push_str(&format!("      - {new}\n"));
+    }
+    let table = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(table.path(), catalog).unwrap();
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndisclosure: {disclosure}\ndelegation: {{ enabled: false }}\n\
+         auto_upgrade: {{ enabled: false }}\nagents:\n{}",
+        temp_state_file("provisional-notice").display(),
+        table.path().display(),
+        agent_yaml_models(
+            "claude",
+            &["claude-sonnet-5-5", "claude-sonnet-5-6"],
+            &[
+                ("ANTHROPIC_API_KEY", "synthetic-key"),
+                ("MOCK_REPLY_TEXT", reply),
+            ],
+            &models,
+        ),
+    );
+    (yaml, table)
+}
+
+fn offer_sonnet_56(shared: &Arc<kory_router::session::Shared>, discovered: bool) {
+    if discovered {
+        kory_router::model_discovery::observe(shared, "claude", &["claude-sonnet-5-6".into()]);
+    }
+}
+
+fn provisional_notice(discovered: bool) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "provisional_model",
+        "reason": if discovered { "discovered" } else { "unscored" },
+        "model": "claude-sonnet-5-6",
+        "inherited_from": "claude-sonnet-5-5",
+        "headline": if discovered { DISCOVERED_NOTICE } else { UNSCORED_NOTICE },
+    })
+}
+
+#[tokio::test]
+async fn meta_disclosure_keeps_the_provisional_notice_out_of_the_reply() {
+    for discovered in [false, true] {
+        let (yaml, _table) = provisional_sonnet_yaml("meta", discovered, REVIEW_JSON);
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            offer_sonnet_56(&shared, discovered);
+            let first = new_session(&cx).await?.session_id.0.to_string();
+            cx.send_request(SetSessionConfigOptionRequest::new(
+                first.clone(),
+                "router.candidate",
+                SessionConfigOptionValue::value_id("claude/claude-sonnet-5-6"),
+            ))
+            .block_task()
+            .await?;
+            prompt_text(&cx, &first, "review this").await?;
+            assert_eq!(agent_text(&observed, &first), REVIEW_JSON);
+            assert_eq!(
+                notices_for(&observed, &first),
+                [provisional_notice(discovered)]
+            );
+            let routing = routing_meta_for(&observed, &first).unwrap();
+            assert_eq!(routing["candidate"], "claude/claude-sonnet-5-6");
+            assert_eq!(routing["user_pick"], true);
+            assert_eq!(
+                routing["notices"],
+                serde_json::json!([provisional_notice(discovered)]),
+                "the notice shares the update that carries the routing details"
+            );
+
+            prompt_text(&cx, &first, "review it again").await?;
+            assert_eq!(agent_text(&observed, &first), REVIEW_JSON.repeat(2));
+            assert_eq!(notices_for(&observed, &first).len(), 1);
+
+            let second = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &second,
+                "[router: candidate=claude/claude-sonnet-5-6]\nreview this",
+            )
+            .await?;
+            assert_eq!(agent_text(&observed, &second), REVIEW_JSON);
+            assert!(notices_for(&observed, &second).is_empty());
+            assert_eq!(
+                routing_meta_for(&observed, &second).unwrap()["candidate"],
+                "claude/claude-sonnet-5-6"
+            );
+
+            observed.lock().unwrap().updates.clear();
+            cx.send_request(CloseSessionRequest::new(first.clone()))
+                .block_task()
+                .await?;
+            cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+                first.clone(),
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await?;
+            assert_eq!(agent_text(&observed, &first), REVIEW_JSON.repeat(2));
+            assert_eq!(
+                notices_for(&observed, &first),
+                [provisional_notice(discovered)],
+                "session/load replays the typed notice"
+            );
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn meta_disclosure_leaves_model_text_that_quotes_the_notice_alone() {
+    let reply = format!("> {UNSCORED_NOTICE}\n\n{REVIEW_JSON}");
+    let (yaml, _table) = provisional_sonnet_yaml("meta", false, &reply);
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: candidate=claude/claude-sonnet-5-6]\nreview this",
+        )
+        .await?;
+        assert_eq!(agent_text(&observed, &sid), reply);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn meta_disclosure_delivers_the_provisional_notice_without_opening_prose() {
+    for (directive, text) in [("TOOL:edit", REVIEW_JSON), ("NO_REPLY", "")] {
+        let (yaml, _table) = provisional_sonnet_yaml("meta", false, REVIEW_JSON);
+        run_test(yaml, async |cx, observed| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                &format!("[router: candidate=claude/claude-sonnet-5-6]\n{directive}"),
+            )
+            .await?;
+            assert_eq!(agent_text(&observed, &sid), text, "{directive}");
+            assert_eq!(
+                notices_for(&observed, &sid),
+                [provisional_notice(false)],
+                "{directive}"
+            );
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn meta_disclosure_keeps_the_notice_out_of_a_mid_session_switch() {
+    let (yaml, _table) = provisional_sonnet_yaml("meta", false, REVIEW_JSON);
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: candidate=claude/claude-sonnet-5-5]\nreview this",
+        )
+        .await?;
+        assert_eq!(agent_text(&observed, &sid), REVIEW_JSON);
+        assert!(notices_for(&observed, &sid).is_empty());
+
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: switch=claude/claude-sonnet-5-6]\nreview it again",
+        )
+        .await?;
+        assert_eq!(pinned_id(&shared, &sid), "claude/claude-sonnet-5-6");
+        let text = agent_text(&observed, &sid);
+        assert!(!text.contains(UNSCORED_NOTICE), "{text}");
+        let notices = notices_for(&observed, &sid);
+        let provisional: Vec<_> = notices
+            .iter()
+            .filter(|n| n["kind"] == "provisional_model")
+            .collect();
+        assert_eq!(provisional, [&provisional_notice(false)]);
+        assert!(
+            notices
+                .iter()
+                .all(|n| !n.to_string().contains(UNSCORED_NOTICE)
+                    || n["kind"] == "provisional_model"),
+            "no other notice absorbs the sentence: {notices:?}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn chunk_disclosure_shows_the_provisional_notice_with_a_typed_copy() {
+    for discovered in [false, true] {
+        let (yaml, _table) = provisional_sonnet_yaml("chunk", discovered, REVIEW_JSON);
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            offer_sonnet_56(&shared, discovered);
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                "[router: candidate=claude/claude-sonnet-5-6]\nreview this",
+            )
+            .await?;
+            let expected = provisional_notice(discovered);
+            let text = agent_text(&observed, &sid);
+            assert!(
+                text.contains(&format!("> {}\n", expected["headline"].as_str().unwrap())),
+                "{text}"
+            );
+            assert!(text.ends_with(REVIEW_JSON), "{text}");
+            assert_eq!(notices_for(&observed, &sid), [expected]);
+            Ok(())
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn router_candidate_model_name_agrees_with_options_and_turn_after_discovery() {
     let state = temp_state_file("router-candidate-model-name");

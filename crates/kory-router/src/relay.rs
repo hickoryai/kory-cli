@@ -122,6 +122,19 @@ pub fn with_router_meta(msg: &UntypedMessage, details: Value) -> Result<UntypedM
     UntypedMessage::new(msg.method(), params)
 }
 
+/// Append `notices` to the `notices[]` of a `_meta.router_acp` object.
+pub fn add_notices(router: &mut serde_json::Map<String, Value>, notices: &[Value]) {
+    if notices.is_empty() {
+        return;
+    }
+    if let Value::Array(all) = router
+        .entry("notices")
+        .or_insert_with(|| Value::Array(Vec::new()))
+    {
+        all.extend_from_slice(notices);
+    }
+}
+
 /// Return a copy of `msg` with `notices` added under
 /// `_meta.router_acp.notices`, keeping any routing details already there.
 pub fn with_router_notices(
@@ -141,7 +154,7 @@ pub fn with_router_notices(
                 .entry("router_acp".to_string())
                 .or_insert_with(|| Value::Object(Default::default()));
             if let Value::Object(router_map) = router {
-                router_map.insert("notices".to_string(), Value::Array(notices.to_vec()));
+                add_notices(router_map, notices);
             }
         }
     }

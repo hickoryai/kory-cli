@@ -262,6 +262,8 @@ pub struct RouterSession {
     /// Typed notices (`notice::Notice::to_json`) for the queued lines; they
     /// ride `_meta.router_acp.notices` on the chunk that carries the text.
     pub pending_notices: Vec<serde_json::Value>,
+    /// Typed notices with no text of their own; they ride the routing details.
+    pub pending_meta_notices: Vec<serde_json::Value>,
     codex_diagnostics: crate::codex_diagnostics::Diagnostics,
     /// The last router-owned delivery failure recorded as a `router_notice`
     /// row, so a wake retried every few minutes against the same cause logs
@@ -549,6 +551,7 @@ impl RouterSession {
             pending_meta_disclosure: None,
             pending_disclosure: Vec::new(),
             pending_notices: Vec::new(),
+            pending_meta_notices: Vec::new(),
             codex_diagnostics: Default::default(),
             last_delivery_failure: None,
             pending_switch_notice: None,
@@ -668,6 +671,7 @@ impl RouterSession {
             pending_meta_disclosure: None,
             pending_disclosure: Vec::new(),
             pending_notices: Vec::new(),
+            pending_meta_notices: Vec::new(),
             codex_diagnostics: Default::default(),
             last_delivery_failure: None,
             pending_switch_notice: None,
@@ -1589,12 +1593,32 @@ impl Shared {
         active.pricing(provider, &wire, local, original)
     }
 
+    /// Take the routing details and metadata-only notices for delivery. The
+    /// notices are logged as a textless `router_notice` row so `session/load`
+    /// replays them.
     pub fn take_meta_disclosure(&self, router_sid: &str) -> Option<serde_json::Value> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get_mut(router_sid)
-            .and_then(|s| s.pending_meta_disclosure.take())
+        let (details, notices) = self.with_session(router_sid, |s| {
+            (
+                s.pending_meta_disclosure.take(),
+                std::mem::take(&mut s.pending_meta_notices),
+            )
+        })?;
+        if notices.is_empty() {
+            return details;
+        }
+        let logged = json!({ "notices": notices });
+        let mut details = details.unwrap_or_else(|| json!({}));
+        details["notices"] = logged["notices"].clone();
+        self.state.lock().unwrap().log_buffered(
+            router_sid,
+            crate::state::LogEntry {
+                kind: "router_notice".into(),
+                role: "router".into(),
+                detail: Some(logged),
+                ..Default::default()
+            },
+        );
+        Some(details)
     }
 
     // ------------------------------------------------------------------
@@ -4961,9 +4985,10 @@ fn client_title(shared: &Arc<Shared>, router_sid: &str) -> Option<String> {
 }
 
 /// The first pin of a provisional model in this process says whose numbers it runs on.
+/// Under `disclosure: meta` it says so in metadata only: the reply may be parsed as JSON.
 fn disclose_provisional_pin(shared: &Arc<Shared>, router_sid: &str, candidate: &CandidateId) {
     let cfg = shared.runtime_config();
-    let Some(text) = cfg
+    let Some(notice) = cfg
         .model_config(candidate)
         .and_then(crate::model_discovery::pin_notice)
     else {
@@ -4975,7 +5000,14 @@ fn disclose_provisional_pin(shared: &Arc<Shared>, router_sid: &str, candidate: &
         .unwrap()
         .insert(candidate.model.clone())
     {
-        notify_user(shared, router_sid, text);
+        let typed = notice.to_json();
+        shared.with_session(router_sid, |s| match shared.cfg.disclosure {
+            DisclosureMode::Chunk => {
+                s.pending_disclosure.push(notice.headline);
+                s.pending_notices.push(typed);
+            }
+            DisclosureMode::Meta => s.pending_meta_notices.push(typed),
+        });
     }
 }
 
@@ -5247,9 +5279,7 @@ pub fn flush_pending_disclosure(shared: &Arc<Shared>, router_sid: &str) {
         Some(serde_json::Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     };
-    if !notices.is_empty() {
-        router.insert("notices".into(), serde_json::Value::Array(notices));
-    }
+    relay::add_notices(&mut router, &notices);
     if let Some(upstream) = shared.upstream() {
         let mut notif = SessionNotification::new(
             router_sid.to_string(),
