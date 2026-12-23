@@ -38,6 +38,12 @@ fn restore(
     {
         return Err(AcpError::invalid_request().data(crate::dispatch_authorization::UNCONFIGURED));
     }
+    // The grant and every launch name the checkout this ticket was claimed for.
+    let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    if session.dispatch_claim_id.is_some() && real(&cwd) != real(&persisted.cwd) {
+        return Err(AcpError::invalid_request()
+            .data("a ticket session can only be restored in its own checkout"));
+    }
     if let Some(input_id) = &session.dispatch_input_id {
         let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
         session.dispatch_input_sent = crate::dispatch_receipt::released(&shard, sid, input_id);

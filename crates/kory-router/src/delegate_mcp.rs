@@ -198,6 +198,10 @@ pub struct DelegateTaskArgs {
     /// Router-owned continuation across account changes; never model input.
     #[serde(skip)]
     pub resume: DelegateResume,
+    /// A person caused it, or the owner's grant was already checked for it.
+    /// Never tool input: what an agent asks for is checked.
+    #[serde(skip)]
+    pub admitted: bool,
     pub task: String,
     /// Optional durable planner assignment. Omitted keeps legacy lightweight
     /// delegation semantics and its shared read-only context.
@@ -275,6 +279,10 @@ pub struct DelegateAwaitArgs {
 /// `delegate_followup` tool input.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DelegateFollowupArgs {
+    /// A person caused it, or the owner's grant was already checked for it.
+    /// Never tool input: what an agent asks for is checked.
+    #[serde(skip)]
+    pub admitted: bool,
     pub delegate_id: String,
     pub message: String,
     #[serde(default)]
@@ -2090,6 +2098,10 @@ async fn run_delegate_task_inner(
             worker_token = Some(token);
         }
         let worker_token = worker_token;
+        // Last before the launch: the slot wait above can outlive a grant.
+        if !args.admitted {
+            crate::dispatch_authorization::check_delegate(shared, router_sid).await?;
+        }
         let opening = if let Some(identity) = &args.planner_identity {
             crate::planner_client::open_child(
                 shared,
@@ -3727,6 +3739,9 @@ pub async fn run_delegate_followup(
     router_sid: &str,
     args: DelegateFollowupArgs,
 ) -> Result<String, String> {
+    if !args.admitted {
+        crate::dispatch_authorization::check_delegate(shared, router_sid).await?;
+    }
     if args.delivery_only {
         if args.background || !args.message.trim().is_empty() || args.input_ids.is_empty() {
             return Err("delivery-only follow-up requires explicit input_ids, empty message and no background".into());

@@ -551,10 +551,18 @@ pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, St
         None
     };
     if let Some(delegate_id) = live_id {
-        let args = serde_json::from_value(json!({"delegate_id":delegate_id,"message":"Reconcile the original client input receipt.","input_ids":[input_id]})).map_err(|e| e.to_string())?;
+        let args: crate::delegate_mcp::DelegateFollowupArgs = serde_json::from_value(json!({"delegate_id":delegate_id,"message":"Reconcile the original client input receipt.","input_ids":[input_id]})).map_err(|e| e.to_string())?;
+        let args = crate::delegate_mcp::DelegateFollowupArgs {
+            admitted: human,
+            ..args
+        };
         crate::delegate_mcp::run_delegate_followup(shared, sid, args).await?;
     } else {
-        let args = serde_json::from_value(json!({"work_id":work_id,"task":"Resume the same durable assignment and reconcile original input.","input_ids":[input_id],"keep_open":true})).map_err(|e| e.to_string())?;
+        let args: crate::delegate_mcp::DelegateTaskArgs = serde_json::from_value(json!({"work_id":work_id,"task":"Resume the same durable assignment and reconcile original input.","input_ids":[input_id],"keep_open":true})).map_err(|e| e.to_string())?;
+        let args = crate::delegate_mcp::DelegateTaskArgs {
+            admitted: human,
+            ..args
+        };
         crate::delegate_mcp::run_delegate_task(shared, sid, args).await?;
     }
     Ok(json!({"stopReason":"end_turn","input_id":input_id}))

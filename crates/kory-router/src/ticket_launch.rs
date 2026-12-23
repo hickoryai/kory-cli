@@ -48,7 +48,7 @@ pub(crate) fn required(
                 json!({"claim_id": s.dispatch_claim_id, "session": owner, "checkout": s.cwd, "cwd": cwd})
             })
         })
-        .ok_or_else(|| AcpError::invalid_request().data(CLOSED))?;
+        .ok_or_else(closed)?;
     let Some(binding) = binding else {
         return Ok(None);
     };
@@ -58,6 +58,10 @@ pub(crate) fn required(
         launcher: launcher.clone(),
         binding,
     }))
+}
+
+pub(crate) fn closed() -> AcpError {
+    AcpError::invalid_request().data(CLOSED)
 }
 
 /// A fixed text without outage or limit wording: a launcher failure must not

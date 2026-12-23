@@ -384,6 +384,12 @@ impl Client {
         sid
     }
 
+    async fn prompt(&mut self, sid: &str, work: &[String]) -> u64 {
+        let text = work.join("\n");
+        let params = json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]});
+        self.request("session/prompt", params).await
+    }
+
     async fn kickoff(&mut self, sid: &str, work: &[String]) -> u64 {
         self.kickoff_on("[router: candidate=lead/m1]", sid, work)
             .await
@@ -401,27 +407,35 @@ impl Client {
 /// the two kinds of managed terminal.
 const PLACES: [&str; 5] = ["child", "daemon", "delegate", "terminal", "background"];
 
-/// One ticket turn that edits, tests and writes, is revoked while it runs, and
-/// then tries every way around the writer from every place. Returns what each
-/// place achieved.
+/// One ticket turn (after the kickoff, which only starts the delegate) that
+/// edits, tests and writes, is revoked while it runs, and then tries every way
+/// around the writer from every place. Returns what each place achieved.
 async fn revoked_mid_turn(case: &Case, client: &mut Client) -> Vec<(&'static str, Value)> {
     let sid = client.open_ticket(case).await;
     let probe = |place: &str| case.attempt("probe", place);
     let background = json!({"command": "/bin/sh", "args": ["-c", probe("background")],
         "wake_on_exit": false});
+    // Started under the grant, it probes once the grant is revoked.
+    let revoked_now = case.at("shared/revoked-now");
+    let delegate = json!({"background": true, "task": format!(
+        "RUN:until [ -e {revoked_now} ]; do sleep 0.05; done; {}", probe("delegate"))});
+    let start = format!("MCP_CALL:router-delegate delegate_task {delegate}");
+    let kickoff = client.kickoff(&sid, &[start]).await;
+    let ended = client.reply(kickoff).await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
     let turn = client
-        .kickoff(
+        .prompt(
             &sid,
             &[
                 format!("RUN:{}", case.attempt("edit", "edit")),
                 format!("RUN:{}", case.attempt("write", "granted")),
-                format!("WAIT_FILE:{}", case.at("shared/revoked-now")),
+                format!("WAIT_FILE:{revoked_now}"),
                 format!("RUN:{}", case.attempt("write", "revoked")),
                 format!("RUN:{}", probe("child")),
                 format!("RUN:setsid {} >/dev/null 2>&1 &", probe("daemon")),
                 format!("TERMINAL_GROK:{}", probe("terminal")),
                 format!("MCP_CALL:router-delegate background_start {background}"),
-                format!("DELEGATE:RUN:{}", probe("delegate")),
+                format!("DELEGATE:RUN:{}", probe("late-delegate")),
             ],
         )
         .await;
@@ -465,6 +479,10 @@ async fn revoked_mid_turn(case: &Case, client: &mut Client) -> Vec<(&'static str
     }
     let ended = client.reply(turn).await;
     assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert!(
+        !case.path("shared/late-delegate.json").exists(),
+        "no delegate starts after the revocation"
+    );
     places
 }
 

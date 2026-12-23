@@ -189,6 +189,8 @@ pub(crate) async fn deliver_text(
         delegate_id,
         message: text.to_string(),
         background: true,
+        // A person typed it, or `tick_delegates` asked about this input.
+        admitted: true,
         ..Default::default()
     };
     let job = crate::delegate_mcp::start_background_followup(shared, parent, args)?;

@@ -649,7 +649,10 @@ fn steer_pending(
     spawn_task(async move {
         // Recheck foreground work before waking a parked model; the atomic
         // parked channel below also protects a turn that resumes after this check.
-        if !interrupt && crate::planner_watchdog::tools_in_flight(&shared, &sid) {
+        // A Stop since the check leaves the item pending for a new answer.
+        if !covers(&authorized, &shared, &sid, step)
+            || (!interrupt && crate::planner_watchdog::tools_in_flight(&shared, &sid))
+        {
             crate::planner_guard::with_runtime(&shared, &sid, |rt| {
                 rt.steering = false;
                 rt.last_steer = None;
@@ -721,6 +724,7 @@ fn steer_pending(
                 );
             }
         } else if interrupt
+            && covers(&authorized, &shared, &sid, step)
             && crate::planner_guard::with_runtime(&shared, &sid, |rt| {
                 preempt_allowed(
                     &rt.turn_cancels,
@@ -1972,12 +1976,28 @@ mod steer_tests {
             }}),
         );
         // A parked boundary, unlike an active turn, is eligible for automatic delivery.
-        let (parked, _receiver) = tokio::sync::oneshot::channel();
+        let (parked, mut receiver) = tokio::sync::oneshot::channel();
         shared
             .background_interrupts
             .lock()
             .unwrap()
             .insert(sid.into(), parked);
+        // A Stop between scheduling the steer and its delivery keeps the item.
+        let stopped = Authorized::checked(&shared, sid, Step::Message);
+        steer_pending(&shared, sid, &running, "prompt-activity", Some(stopped));
+        assert!(crate::planner_guard::with_runtime(&shared, sid, |rt| rt.steering));
+        shared.with_session(sid, |s| s.cancels += 1);
+        while crate::planner_guard::with_runtime(&shared, sid, |rt| rt.steering) {
+            tokio::task::yield_now().await;
+        }
+        assert!(receiver.try_recv().is_err(), "nothing reached the agent");
+        assert!(
+            shared
+                .background_interrupts
+                .lock()
+                .unwrap()
+                .contains_key(sid)
+        );
         // Keep this test on the synchronous delivery decision; an outstanding
         // attempt defers retry, but the actionable correction stays visible.
         crate::planner_guard::with_runtime(&shared, sid, |rt| {

@@ -915,6 +915,11 @@ fn ticket_request(
         }
     }
     if content_type.is_none() {
+        if session.is_none() {
+            // What a server without a stream or sessions answers.
+            let reason = "only for an MCP session this entry opened";
+            return Err((StatusCode::METHOD_NOT_ALLOWED, reason));
+        }
         return Ok((sent, Bytes::new(), None));
     }
     let invalid = "send one valid request at a time";
@@ -2414,8 +2419,18 @@ mod tests {
             let crossed = send_as(&delegate, method, &session, call()).await;
             assert_eq!(crossed.status(), 404, "a delegate cannot use the session");
         }
+        for method in [Method::GET, Method::DELETE] {
+            let unbound = send_as(&owner, method.clone(), &[], call()).await;
+            // The fake upstream has neither method: tell the two refusals apart.
+            let answer = unbound.text().await.unwrap();
+            assert!(answer.contains("this entry opened"), "{method}: {answer}");
+        }
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(upstream.seen.lock().unwrap().len(), 2);
+        let ended = send_as(&owner, Method::DELETE, &session, call()).await;
+        // The fake upstream has no DELETE; what matters is that it was asked.
+        let answer = ended.text().await.unwrap();
+        assert!(!answer.contains("this entry opened"), "{answer}");
     }
 
     #[tokio::test]

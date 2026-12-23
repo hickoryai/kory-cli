@@ -516,11 +516,14 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
             }
             std::future::pending::<()>().await
         };
+        tokio::pin!(stderr_task);
 
         if let Some(launch) = &self.launch {
-            launch
-                .confirm(&self.command, &self.args, &mut stdin, &mut stdout)
-                .await?;
+            // Drained meanwhile: a full stderr pipe would block the launcher.
+            tokio::select! {
+                confirmed = launch.confirm(&self.command, &self.args, &mut stdin, &mut stdout) => confirmed?,
+                () = &mut stderr_task => {}
+            }
         }
         let protocol = process_lines::<R>(stdin, stdout, client);
         tokio::pin!(protocol);
@@ -544,7 +547,7 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
                     .await
                     .unwrap_or(result)
             },
-            () = stderr_task => Ok(()),
+            () = &mut stderr_task => Ok(()),
         }
     }
 }

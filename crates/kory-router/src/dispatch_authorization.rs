@@ -46,15 +46,20 @@ pub(crate) struct Authorized(Basis);
 enum Basis {
     Exempt,
     Human,
-    /// The host's yes, for this step only, voided by a later client cancel.
+    /// The host's yes, for this step of this attachment only, voided by a later
+    /// client cancel.
     Checked {
         step: Step,
-        cancels: u64,
+        asked: Asked,
     },
 }
 
-fn cancels(shared: &Shared, sid: &str) -> Option<u64> {
-    shared.with_session(sid, |s| s.cancels)
+/// The attachment and its cancel count when the host was asked. A session that
+/// was closed and resumed has the same ID but is another attachment.
+type Asked = (u64, u64);
+
+fn asked(session: &RouterSession) -> Asked {
+    (session.instance, session.cancels)
 }
 
 impl Authorized {
@@ -68,20 +73,26 @@ impl Authorized {
         }
     }
 
-    /// Whether no Stop arrived since the host was asked.
+    /// Whether no Stop, close or resume happened since the host was asked.
     pub(crate) fn current(&self, shared: &Shared, sid: &str) -> bool {
         match self.0 {
             Basis::Exempt | Basis::Human => true,
-            Basis::Checked {
-                cancels: before, ..
-            } => cancels(shared, sid) == Some(before),
+            Basis::Checked { .. } => shared.with_session(sid, |s| self.stands(s)) == Some(true),
+        }
+    }
+
+    /// `current`, for a caller that already holds the session.
+    pub(crate) fn stands(&self, session: &RouterSession) -> bool {
+        match self.0 {
+            Basis::Exempt | Basis::Human => true,
+            Basis::Checked { asked: before, .. } => asked(session) == before,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn checked(shared: &Shared, sid: &str, step: Step) -> Self {
-        let cancels = cancels(shared, sid).unwrap();
-        Self(Basis::Checked { step, cancels })
+        let asked = shared.with_session(sid, |s| asked(s)).unwrap();
+        Self(Basis::Checked { step, asked })
     }
 
     /// Sessions without a workstation ticket, or without a claim on a router
@@ -159,26 +170,32 @@ pub(crate) fn hosts(shared: &Shared) -> Option<(&PlannerHostConfig, &PlannerHost
     Some((&dispatch.authorization, dispatch.launcher.as_ref()?))
 }
 
+/// Typed, so an answer that repeats a field with another value is malformed
+/// instead of read as its last value.
+#[derive(serde::Deserialize)]
+struct Answer {
+    authorized: bool,
+    claim_id: String,
+    session: String,
+    action_id: Option<String>,
+    reason: Option<String>,
+}
+
 fn judge(stdout: &[u8], claim: &str, sid: &str, action: Option<&str>) -> Result<(), Refusal> {
-    let answer: Value =
-        serde_json::from_slice(stdout).map_err(|_| Refusal::new("malformed-answer"))?;
-    let text = |key: &str| answer[key].as_str();
-    let (Some(authorized), Some(answered_claim), Some(session)) = (
-        answer["authorized"].as_bool(),
-        text("claim_id"),
-        text("session"),
-    ) else {
-        return Err(Refusal::new("malformed-answer"));
-    };
-    if answered_claim != claim {
+    let answer: Answer = Some(stdout)
+        // serde also reads a struct from an array.
+        .filter(|stdout| stdout.trim_ascii_start().starts_with(b"{"))
+        .and_then(|stdout| serde_json::from_slice(stdout).ok())
+        .ok_or_else(|| Refusal::new("malformed-answer"))?;
+    if answer.claim_id != claim {
         return Err(Refusal::new("claim-mismatch"));
     }
-    if session != sid {
+    if answer.session != sid {
         return Err(Refusal::new("session-mismatch"));
     }
-    if authorized {
+    if answer.authorized {
         // A host that knows only claims cannot approve an action by accident.
-        if action.is_some() && text("action_id") != action {
+        if action.is_some() && answer.action_id.as_deref() != action {
             return Err(Refusal::new("action-mismatch"));
         }
         return Ok(());
@@ -186,7 +203,7 @@ fn judge(stdout: &[u8], claim: &str, sid: &str, action: Option<&str>) -> Result<
     Err(Refusal {
         outcome: "denied",
         // A code, never free text: the reason reaches logs and the client.
-        reason: text("reason").map(String::from).filter(|reason| {
+        reason: answer.reason.filter(|reason| {
             !reason.is_empty()
                 && reason.len() <= MAX_REASON
                 && reason
@@ -266,7 +283,9 @@ async fn ask_and_record(
     step: Step,
     action: Option<Action>,
 ) -> Result<Authorized, Refusal> {
-    let cancels = cancels(shared, sid).ok_or_else(|| Refusal::new("session-missing"))?;
+    let asked = shared
+        .with_session(sid, |s| asked(s))
+        .ok_or_else(|| Refusal::new("session-missing"))?;
     // Which tool, never its arguments: they may hold private content.
     let mut detail = json!({"step": step.name()});
     if let Some(action) = &action {
@@ -294,7 +313,17 @@ async fn ask_and_record(
     if let Err(error) = recorded {
         tracing::warn!(session = sid, %error, "ticket authorization outcome not recorded");
     }
-    answer.map(|()| Authorized(Basis::Checked { step, cancels }))
+    answer.map(|()| Authorized(Basis::Checked { step, asked }))
+}
+
+/// Ask before the router starts a delegate of `sid` or hands one an agent's
+/// message: a delegate acts for the ticket session under the same claim.
+pub(crate) async fn check_delegate(shared: &Shared, sid: &str) -> Result<(), String> {
+    match check(shared, sid, Step::Message).await {
+        Ok(authorized) if authorized.current(shared, sid) => Ok(()),
+        Ok(_) => Err(Refusal::new("stopped").to_string()),
+        Err(refusal) => Err(refusal.to_string()),
+    }
 }
 
 /// One exact brokered tool call: `mcp_broker::ticket_request` builds it.
@@ -355,20 +384,24 @@ pub(crate) fn defer(
     let claimed = shared.with_session(sid, |s| {
         let deferred = &mut s.dispatch_check;
         if deferred.in_flight || deferred.retry_at > now {
-            return false;
+            return None;
         }
         deferred.in_flight = true;
-        true
+        Some(s.instance)
     });
-    if claimed != Some(true) {
+    let Some(Some(instance)) = claimed else {
         return;
-    }
+    };
     let shared = shared.clone();
     let sid = sid.to_string();
     crate::planner_wake::spawn_task(async move {
         let answer = check(&shared, &sid, step).await;
         let first_refusal = shared
             .with_session(&sid, |s| {
+                // A resumed session has checks and a backoff of its own.
+                if s.instance != instance {
+                    return false;
+                }
                 let deferred = &mut s.dispatch_check;
                 deferred.in_flight = false;
                 if answer.is_ok() {
@@ -444,8 +477,36 @@ mod tests {
             ),
             (outcome(json!({"authorized": true})), "malformed-answer"),
             (judge(b"", "claim-1", "rtr-1", None), "malformed-answer"),
+            (
+                outcome(json!([true, "claim-1", "rtr-1", null, null])),
+                "malformed-answer",
+            ),
         ] {
             assert_eq!(refused, Err(Refusal::new(expected)));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_repeats_a_field_is_malformed() {
+        let action = Some("a-1");
+        let fields = [
+            ("authorized", "true", "false"),
+            ("claim_id", "\"claim-1\"", "\"claim-2\""),
+            ("session", "\"rtr-1\"", "\"rtr-2\""),
+            ("action_id", "\"a-1\"", "\"a-2\""),
+        ];
+        let valid = fields
+            .map(|(key, value, _)| format!("\"{key}\":{value}"))
+            .join(",");
+        let judged = |body: String| judge(body.as_bytes(), "claim-1", "rtr-1", action);
+        assert_eq!(judged(format!("{{{valid}}}")), Ok(()));
+        for (key, _, other) in fields {
+            for body in [
+                format!("{{{valid},\"{key}\":{other}}}"),
+                format!("{{\"{key}\":{other},{valid}}}"),
+            ] {
+                assert_eq!(judged(body), Err(Refusal::new("malformed-answer")), "{key}");
+            }
         }
     }
 

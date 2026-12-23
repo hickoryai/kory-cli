@@ -834,7 +834,9 @@ one.
 `dispatch_claim_id` needs both `ticket_dispatch.authorization` and
 `ticket_dispatch.launcher`. If either is missing, the router refuses to create,
 load or resume it. The saved session and its unused first prompt are not
-changed, so it can be resumed once both are configured. Without
+changed, so it can be resumed once both are configured. Loading or resuming it
+with another checkout is refused too: the grant and every launch name the one
+it was created in. Without
 `ticket_dispatch`, a `dispatch_input_id` alone still only reserves the first
 prompt, and other sessions are not affected.
 
@@ -872,7 +874,7 @@ sent can steer a call without the host seeing it:
 - A call is refused if it has parameters besides `name` and `arguments`, or if
   the server's URL has a query or credentials. So is any answer to a question
   from the server, such as an elicitation, because it could change a call that
-  was already approved.
+  was already approved. Only an empty result, the reply to a `ping`, is sent.
 - Besides `tools/call`, only `initialize`, `ping`, `tools/list`,
   `resources/list`, `resources/templates/list`, `resources/read`,
   `prompts/list`, `prompts/get` and the `initialized` and `cancelled`
@@ -886,8 +888,9 @@ letters, digits and `-`. A denial, another claim or session, a malformed
 answer, a failed or slow command and a session without a claim all refuse. The
 answer covers the one step it was asked about and is never cached. If the
 pending work changes to another step while the command runs, the router asks
-again. A Stop voids an answer that was still pending; input that stays queued
-needs a new check.
+again. A Stop, or closing and resuming the session, voids an answer that was
+still pending or not yet used; input that stays queued needs a new check. An
+answer that repeats a field is malformed.
 
 A refused kickoff leaves its receipt unused, so the same session and input ID
 can be tried again. A refused message or wake stays pending and is asked about
@@ -896,8 +899,13 @@ turn; a finished background result is kept for the next turn.
 
 The command runs in the router process, in the state directory. It must read
 its own credentials: the agent receives no grant, claim or host detail, and
-its stderr is never logged. Not covered: starting delegates of a ticket
-session, and `_session/steering` that the client does not mark
+its stderr is never logged.
+
+Starting a delegate of the ticket session, a follow-up turn the agent asks for,
+and `send-input` to a delegate are asked about as a `message` of the ticket
+session, just before they happen. A message a person types to a delegate is not.
+
+Not covered: `_session/steering` that the client does not mark
 `_meta.router_acp.agent_origin: true` (a marked one is declined, so the client
 resends it as a prompt).
 
