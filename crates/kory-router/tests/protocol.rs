@@ -22931,6 +22931,169 @@ async fn with_pausing_off_an_unroutable_turn_fails_at_once() {
     .await;
 }
 
+const TEAM_LIMIT: &str = "HTTP 403: Your team has either used all available credits or reached \
+                          its monthly spending limit";
+
+fn capped_accounts_yaml(label: &str, failover: &str, capped: &[&str], rest: &str) -> String {
+    let accounts: String = capped
+        .iter()
+        .map(|name| agent_yaml(name, &[("m1", 1)], &[("MOCK_FAIL_PROMPT_MSG", TEAM_LIMIT)]))
+        .collect();
+    format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\n\
+         failover: {failover}\nagents:\n{accounts}{rest}",
+        temp_state_file(label).display(),
+    )
+}
+
+/// Every limited account is tried before the turn gives up, however many there
+/// are: a cordoned seat spends no failover attempt with waiting off either.
+#[tokio::test]
+async fn with_waiting_off_capped_accounts_fail_over_to_the_idle_one() {
+    let yaml = capped_accounts_yaml(
+        "capped-siblings",
+        "{ pause: false, max_wait_secs: 0 }",
+        &["a", "b", "c", "d"],
+        &agent_yaml("e", &[("m2", 9)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            prompt_text(&cx, &sid, "[router: prefer=a/m1]\nreview this"),
+        )
+        .await
+        .expect("the switch does not wait")?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m2:"), "{text}");
+        assert!(text.contains("a/m1 unavailable"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// With waiting off, a turn no account can serve ends at once with a typed
+/// error: the state, the earliest retry and every account's reason. A
+/// signed-out account beside them does not turn it into a sign-in request.
+#[tokio::test]
+async fn with_waiting_off_a_turn_every_account_refuses_returns_seat_exhausted() {
+    let yaml = capped_accounts_yaml(
+        "capped-typed",
+        "{ pause: false, max_wait_secs: 0 }",
+        &["a", "b"],
+        &agent_yaml("out", &[("m2", 2)], &[("MOCK_AUTH_REQUIRED", "1")]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            prompt_text(&cx, &sid, "review this"),
+        )
+        .await
+        .expect("the turn does not wait")
+        .unwrap_err();
+        assert_ne!(error.code, AcpError::auth_required().code, "{error}");
+        assert!(
+            error.message.starts_with("seat exhausted: "),
+            "{}",
+            error.message
+        );
+        let data = error.data.clone().expect("typed data");
+        assert_eq!(data["state"], "seat_exhausted", "{data}");
+        let accounts = data["accounts"].as_array().unwrap();
+        let named = |name: &str| {
+            accounts
+                .iter()
+                .find(|row| row["account"] == name)
+                .unwrap_or_else(|| panic!("{name} missing: {data}"))
+        };
+        let mut resets: Vec<&str> = Vec::new();
+        for name in ["a", "b"] {
+            let row = named(name);
+            assert!(row["reason"].as_str().unwrap().contains("limit"), "{data}");
+            assert_eq!(row["models"], serde_json::json!(["m1"]));
+            resets.push(row["retry_at"].as_str().expect("a reset time"));
+        }
+        assert_eq!(data["retry_at"].as_str(), resets.iter().min().copied());
+        assert_eq!(named("out")["reason"], "signed out");
+        assert!(named("out")["retry_at"].is_null());
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("no fallback candidate available"), "{text}");
+        assert!(!text.contains("Authentication required"), "{text}");
+        assert!(!text.contains("paused:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// The same holds before the first pin, for a `router.candidate` pin.
+#[tokio::test]
+async fn with_waiting_off_a_capped_config_pin_returns_seat_exhausted() {
+    let yaml = capped_accounts_yaml(
+        "capped-config-pin",
+        "{ pause: false, max_wait_secs: 0 }",
+        &["a"],
+        &agent_yaml("b", &[("m2", 2)], &[]),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("a/m1"),
+        ))
+        .block_task()
+        .await?;
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("a", "m1"), far_cordon())].into());
+        let error = prompt_text(&cx, &sid, "review this").await.unwrap_err();
+        let data = error.data.clone().expect("typed data");
+        assert_eq!(data["state"], "seat_exhausted", "{data}");
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 1, "{data}");
+        assert!(error.message.contains("a/m1"), "{}", error.message);
+        assert!(!agent_text(&observed, &sid).contains("echo:m2:"));
+        Ok(())
+    })
+    .await;
+}
+
+/// An interactive session keeps its wait: the default configuration holds the
+/// turn open where a caller with waiting off gets the typed error.
+#[tokio::test]
+async fn an_interactive_turn_every_account_refuses_still_waits() {
+    let yaml = capped_accounts_yaml("capped-interactive", "{}", &["a", "b"], "");
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let turn = prompt_text(&cx, &sid, "keep going");
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("the turn ended instead of waiting: {early:?}"),
+            _ = until("the wait is announced", || {
+                agent_text(&observed, &sid).contains("no other model can serve")
+            }) => {}
+        }
+        tokio::select! {
+            early = &mut turn => panic!("the wait ended by itself: {early:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        let result = tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("cancel ends the wait")?;
+        assert_eq!(result.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_request_the_network_refuses_is_held_and_sent_again() {
     use axum::{Router, http::StatusCode, routing::any};
