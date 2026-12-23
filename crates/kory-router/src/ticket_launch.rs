@@ -33,25 +33,37 @@ pub struct TicketLaunch {
 }
 
 /// The launch a downstream session of `owner` needs: none for an ordinary
-/// session, an error for a ticket session when no launcher is configured.
+/// session, an error for a ticket session that cannot be protected.
 pub(crate) fn required(
     shared: &Shared,
     owner: &str,
     cwd: &Path,
 ) -> Result<Option<TicketLaunch>, AcpError> {
     if !crate::dispatch_authorization::required(shared, owner) {
-        return Ok(None);
+        // Closed while this open was under way: only its saved state still
+        // says that it is a ticket.
+        let saved = shared.with_session(owner, |_| ()).is_none()
+            && shared.state.lock().unwrap().get(owner).is_some_and(|s| {
+                s.session_config
+                    .is_some_and(|config| config["dispatch_claim_id"].is_string())
+            });
+        return if saved {
+            Err(refused("the session is closed"))
+        } else {
+            Ok(None)
+        };
     }
-    let launcher = shared
-        .cfg
-        .ticket_dispatch
-        .as_ref()
-        .and_then(|ticket| ticket.launcher.clone())
-        .ok_or_else(|| refused("no launcher is configured"))?;
-    let binding = shared.with_session(owner, |s| {
-        json!({"claim_id": s.dispatch_claim_id, "session": owner, "checkout": s.cwd, "cwd": cwd})
-    });
-    Ok(binding.map(|binding| TicketLaunch { launcher, binding }))
+    let (_, launcher) = crate::dispatch_authorization::hosts(shared)
+        .ok_or_else(|| refused("no grant command and launcher are configured"))?;
+    let binding = shared
+        .with_session(owner, |s| {
+            json!({"claim_id": s.dispatch_claim_id, "session": owner, "checkout": s.cwd, "cwd": cwd})
+        })
+        .ok_or_else(|| refused("the session is closed"))?;
+    Ok(Some(TicketLaunch {
+        launcher: launcher.clone(),
+        binding,
+    }))
 }
 
 /// A fixed text without outage or limit wording: a launcher failure must not

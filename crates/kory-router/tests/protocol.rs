@@ -9206,30 +9206,124 @@ async fn a_ticket_starts_only_in_a_process_its_launcher_confirmed() {
 }
 
 #[tokio::test]
-async fn a_ticket_without_a_launcher_starts_nothing() {
-    for missing in [false, true] {
-        let host = GrantHost::new();
-        let log = temp_log("ticket-no-launcher");
-        host.set("granted");
-        let yaml: String = with_helper(&host, &log)
-            .lines()
-            .filter(|line| missing || !line.starts_with("  launcher:"))
-            .map(|line| line.replace("/usr/bin/python3", "/nonexistent/launcher") + "\n")
-            .collect();
+async fn a_ticket_whose_launcher_cannot_run_starts_nothing() {
+    let host = GrantHost::new();
+    let log = temp_log("ticket-no-launcher");
+    host.set("granted");
+    let yaml = with_helper(&host, &log).replace("/usr/bin/python3", "/nonexistent/launcher");
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work")
+            .await
+            .expect_err("no protected launcher");
+        assert_eq!(mock_processes(&log), 2, "only the ordinary adapters ran");
+        assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
+        let ordinary = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &ordinary, "ordinary").await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// `yaml` without `ticket_dispatch`, or only without its launcher.
+fn unprotected(yaml: &str) -> [String; 2] {
+    let without = |skipped: &[&str]| {
+        yaml.lines()
+            .filter(|line| !skipped.iter().any(|start| line.starts_with(start)))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+    [
+        without(&["ticket_dispatch:", "  authorization:", "  launcher:"]),
+        without(&["  launcher:"]),
+    ]
+}
+
+#[tokio::test]
+async fn a_claimed_ticket_is_not_created_without_its_grant_and_launcher() {
+    let host = GrantHost::new();
+    host.set("granted");
+    let log = temp_log("ticket-unconfigured");
+    for (yaml, legacy) in unprotected(&host.yaml(&log)).into_iter().zip([true, false]) {
         run_test_shared(yaml, async |cx, _, _| {
             init(&cx).await?;
-            let sid = new_ticket(&cx).await?;
-            prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work")
-                .await
-                .expect_err("no protected launcher");
-            assert_eq!(mock_processes(&log), 2, "only the ordinary adapters ran");
+            let refused = new_ticket(&cx).await.unwrap_err().to_string();
+            assert!(refused.contains("needs ticket_dispatch"), "{refused}");
             assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
-            let ordinary = new_session(&cx).await?.session_id.0.to_string();
+
+            let ordinary = new_session(&cx).await?.session_id.to_string();
             prompt_text(&cx, &ordinary, "ordinary").await?;
+            // Without a claim an input ID only reserves the first prompt.
+            if legacy {
+                let sid = new_dispatch_session(&cx, "kickoff-1").await?;
+                prompt_with_input_id(&cx, &sid, "kickoff-1", "reserved work").await?;
+                assert_eq!(mock_prompts(&log, "reserved work").len(), 1);
+            }
+            Ok(())
+        })
+        .await;
+        std::fs::remove_file(&log).unwrap();
+    }
+    assert!(host.requests().is_empty() && host.launches().is_empty());
+}
+
+#[tokio::test]
+async fn a_claimed_ticket_is_held_on_restore_until_its_grant_and_launcher_are_back() {
+    use agent_client_protocol::schema::v1::{LoadSessionRequest, ResumeSessionRequest};
+    let host = GrantHost::new();
+    host.set("granted");
+    let log = temp_log("ticket-restore-unconfigured");
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let created = saved.clone();
+    host.run(&log, async |cx, _, _| {
+        init(&cx).await?;
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        *created.lock().unwrap() = vec![new_ticket(&cx).await?, ordinary];
+        Ok(())
+    })
+    .await;
+    let [sid, ordinary] = saved.lock().unwrap().clone().try_into().unwrap();
+    let cwd = std::env::temp_dir();
+
+    for yaml in unprotected(&host.yaml(&log)) {
+        run_test_shared(yaml, async |cx, _, _| {
+            init(&cx).await?;
+            let resume = ResumeSessionRequest::new(sid.clone(), cwd.clone());
+            let load = LoadSessionRequest::new(sid.clone(), cwd.clone());
+            for refused in [
+                cx.send_request(resume).block_task().await.map(|_| ()),
+                cx.send_request(load).block_task().await.map(|_| ()),
+            ] {
+                let refused = refused.unwrap_err().to_string();
+                assert!(refused.contains("needs ticket_dispatch"), "{refused}");
+            }
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                .await
+                .expect_err("the ticket is held");
+            prompt_text(&cx, &sid, "a person's prompt")
+                .await
+                .expect_err("the ticket is held");
+            assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
+
+            let resume = ResumeSessionRequest::new(ordinary.clone(), cwd.clone());
+            cx.send_request(resume).block_task().await?;
             Ok(())
         })
         .await;
     }
+    assert!(host.requests().is_empty() && host.launches().is_empty());
+
+    host.run(&log, async |cx, _, _| {
+        init(&cx).await?;
+        let resume = ResumeSessionRequest::new(sid.clone(), cwd.clone());
+        cx.send_request(resume).block_task().await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        assert_eq!(mock_prompts(&log, "assigned work").len(), 1);
+        assert_eq!(host.launches().len(), 1);
+        Ok(())
+    })
+    .await;
 }
 
 /// Everything else a ticket session opens takes the same way in, and its

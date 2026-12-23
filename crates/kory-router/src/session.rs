@@ -660,7 +660,7 @@ impl RouterSession {
         }
     }
 
-    fn new(cfg: &Config, req: &NewSessionRequest) -> Self {
+    pub(crate) fn new(cfg: &Config, req: &NewSessionRequest) -> Self {
         Self {
             cwd: req.cwd.clone(),
             additional_directories: req.additional_directories.clone(),
@@ -12664,6 +12664,9 @@ fn dispatch_ids(
     }
     if input.is_some() && claim.is_none() && shared.cfg.ticket_dispatch.is_some() {
         return Err("this router requires dispatch_claim_id on a ticket session".into());
+    }
+    if claim.is_some() && crate::dispatch_authorization::hosts(shared).is_none() {
+        return Err(crate::dispatch_authorization::UNCONFIGURED.into());
     }
     Ok((input, claim))
 }

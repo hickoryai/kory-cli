@@ -33,6 +33,11 @@ fn restore(
     let persisted = lookup_persisted(shared, sid)?;
     let mut session = RouterSession::rehydrated(&shared.cfg, &persisted, mcp_servers.clone());
     crate::restoration::restore_config(&mut session, &persisted)?;
+    // Before anything is saved, so the session restores once this is fixed.
+    if session.dispatch_claim_id.is_some() && crate::dispatch_authorization::hosts(shared).is_none()
+    {
+        return Err(AcpError::invalid_request().data(crate::dispatch_authorization::UNCONFIGURED));
+    }
     if let Some(input_id) = &session.dispatch_input_id {
         let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
         session.dispatch_input_sent = crate::dispatch_receipt::released(&shard, sid, input_id);

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::v1::{Error as AcpError, PromptRequest};
 use serde_json::{Value, json};
 
+use crate::config::PlannerHostConfig;
 use crate::session::Shared;
 use crate::state::{LogEntry, StateStore};
 
@@ -83,7 +84,8 @@ impl Authorized {
         Self(Basis::Checked { step, cancels })
     }
 
-    /// Sessions without a workstation ticket, or a router without a grant host.
+    /// Sessions without a workstation ticket, or without a claim on a router
+    /// that has no `ticket_dispatch`.
     pub(crate) fn exempt(shared: &Shared, sid: &str) -> Option<Self> {
         (!required(shared, sid)).then_some(Self(Basis::Exempt))
     }
@@ -133,11 +135,24 @@ pub(crate) struct Deferred {
     retry_at: i64,
 }
 
+/// A claim is protected whatever this router's configuration says, so a missing
+/// one holds the session. An input ID alone only reserves the first prompt.
 pub(crate) fn required(shared: &Shared, sid: &str) -> bool {
-    shared.cfg.ticket_dispatch.is_some()
-        && shared
-            .with_session(sid, |s| s.dispatch_input_id.is_some())
-            .unwrap_or(false)
+    shared
+        .with_session(sid, |s| {
+            s.dispatch_claim_id.is_some()
+                || (s.dispatch_input_id.is_some() && shared.cfg.ticket_dispatch.is_some())
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) const UNCONFIGURED: &str = "a session with dispatch_claim_id needs \
+     ticket_dispatch.authorization and ticket_dispatch.launcher on this router";
+
+/// The grant command and the launcher. A ticket session needs both.
+pub(crate) fn hosts(shared: &Shared) -> Option<(&PlannerHostConfig, &PlannerHostConfig)> {
+    let dispatch = shared.cfg.ticket_dispatch.as_ref()?;
+    Some((&dispatch.authorization, dispatch.launcher.as_ref()?))
 }
 
 fn judge(stdout: &[u8], claim: &str, sid: &str, action: Option<&str>) -> Result<(), Refusal> {
@@ -183,14 +198,7 @@ async fn ask(
     step: Step,
     action: Option<Action>,
 ) -> Result<(), Refusal> {
-    let Some(host) = shared
-        .cfg
-        .ticket_dispatch
-        .as_ref()
-        .map(|dispatch| &dispatch.authorization)
-    else {
-        return Ok(());
-    };
+    let (host, _) = hosts(shared).ok_or_else(|| Refusal::new("not-configured"))?;
     let (input_id, claim, checkout) = shared
         .with_session(sid, |s| {
             (
@@ -427,6 +435,61 @@ mod tests {
             (judge(b"", "claim-1", "rtr-1", None), "malformed-answer"),
         ] {
             assert_eq!(refused, Err(Refusal::new(expected)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_stays_protected_without_configuration_or_after_a_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "state_file: {}/state.db\nagents:\n  - name: a\n    \
+             command: {{ type: stdio, command: /bin/true }}\n    \
+             model_selection: {{ type: config-option }}\n    \
+             models: [{{ id: m, cost_rank: 1 }}]\n",
+            dir.path().display()
+        );
+        let cfg = crate::config::Config::from_yaml(&yaml).unwrap();
+        let shared = Shared::new(cfg).unwrap();
+        let launch = |sid: &str| crate::ticket_launch::required(&shared, sid, Path::new("/"));
+        for (input, claim, protected) in [
+            (None, None, false),
+            (Some("kickoff-1"), None, false),
+            (Some("kickoff-1"), Some("claim-1"), true),
+        ] {
+            let request = agent_client_protocol::schema::v1::NewSessionRequest::new(dir.path());
+            let sid = shared
+                .state
+                .lock()
+                .unwrap()
+                .new_session_id(dir.path())
+                .unwrap();
+            let mut session = crate::session::RouterSession::new(&shared.cfg, &request);
+            session.dispatch_input_id = input.map(String::from);
+            session.dispatch_claim_id = claim.map(String::from);
+            let config = crate::restoration::SessionConfig::capture(&shared, &session);
+            let saved = crate::state::PersistedSession {
+                cwd: dir.path().into(),
+                session_config: Some(serde_json::to_value(config).unwrap()),
+                ..Default::default()
+            };
+            let stored = shared
+                .state
+                .lock()
+                .unwrap()
+                .upsert_checked(sid.clone(), saved);
+            stored.unwrap();
+            shared.sessions.lock().unwrap().insert(sid.clone(), session);
+
+            let answer = check(&shared, &sid, Step::Continuation).await.err();
+            assert_eq!(
+                answer,
+                protected.then(|| Refusal::new("not-configured")),
+                "{claim:?}"
+            );
+            assert_eq!(tool_gate(&shared, &sid).is_some(), protected);
+            assert_eq!(launch(&sid).is_err(), protected);
+            shared.sessions.lock().unwrap().remove(&sid);
+            assert_eq!(launch(&sid).is_err(), protected, "closed: {claim:?}");
         }
     }
 
