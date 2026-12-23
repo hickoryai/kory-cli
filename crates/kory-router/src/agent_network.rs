@@ -39,6 +39,19 @@
 //!   --interrupt` does. The input id is the Source message id, so a message
 //!   Source delivers again after a reconnect is applied once. Only after the
 //!   input is durable is the message acknowledged.
+//! - **Session messaging grants.** On a shared workstation many people's
+//!   sessions run under one account, so no sign-in there may speak for all of
+//!   them. A session the host opened with `_meta.router_acp.messaging_grant`,
+//!   on a network with `messaging_credential_command` and in a project that
+//!   chose no `mcp_accounts` account, uses only tokens that command issues for
+//!   the grant (`credentials`): never the router's sign-in or the ordinary
+//!   credential helper, not even when the command declines. A delegate uses
+//!   its parent's grant under its own delegate id. The path is fixed when
+//!   the link starts, and its addresses are saved apart. Source refuses the
+//!   association and launch fields there, so they are never sent. These
+//!   sessions send through router tools on their own connection
+//!   (`send_from_session`); `send-input --to-agent`, whose caller names the
+//!   sender, is refused for them.
 //! - **Shutdown.** A session that closes, or a router that exits, closes its
 //!   registration.
 //!
@@ -63,7 +76,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 
 use crate::config::{AgentNetworkConfig, Config, TicketRule};
-use crate::mcp_broker::Broker;
+use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
 use crate::session::Shared;
 use crate::state::StateStore;
@@ -319,8 +332,24 @@ fn hostname() -> String {
 static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, (String, String)>>> =
     std::sync::LazyLock::new(Mutex::default);
 
+pub(crate) mod credentials;
+use credentials::{Purpose, SessionCredentials};
 mod registration;
 pub(crate) use registration::query as query_registration;
+
+fn digest_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The address-book key of sessions that use a messaging grant. Source
+/// answers "may only act for its own session" to an address another identity
+/// registered, which ends a link, so the two paths never share a saved one.
+fn granted_key(store_key: &str) -> String {
+    format!("{store_key}-granted")
+}
 
 /// The address each router session holds on one network, beside the state
 /// file. Keyed by the server's sign-in key, so two networks never share one.
@@ -346,9 +375,7 @@ impl AddressBook {
         if sid.chars().all(safe) {
             return self.dir.join(sid);
         }
-        let digest = Sha256::digest(sid.as_bytes());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        self.dir.join(format!("={hex}"))
+        self.dir.join(format!("={}", digest_hex(sid)))
     }
 
     /// The address of a lease a link in this process holds now, saved or
@@ -503,6 +530,8 @@ pub struct Source {
     configured_gateway: bool,
     stream_url: Option<String>,
     token_tool: Option<String>,
+    /// The one session this source speaks for, and its only credentials.
+    session: Option<SessionCredentials>,
 }
 
 enum StreamError {
@@ -525,26 +554,45 @@ impl Source {
             configured_gateway: network.gateway_url.is_some(),
             stream_url,
             token_tool: network.stream_token_tool.clone(),
+            session: None,
         }
+    }
+
+    /// Speak only with `credentials`: no sign-in, ordinary helper or token tool.
+    fn for_session(mut self, credentials: SessionCredentials) -> Self {
+        self.session = Some(credentials);
+        self
     }
 
     /// The key that isolates this network's addresses.
     pub fn key(&self) -> String {
-        self.server.store_key()
+        let key = self.server.store_key();
+        match self.session {
+            Some(_) => granted_key(&key),
+            None => key,
+        }
     }
 
-    pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, SourceError> {
-        match self
-            .broker
+    async fn call_tool(&self, tool: &str, arguments: &Value) -> Result<ToolCall, CallFailure> {
+        if let Some(credentials) = &self.session {
+            return self
+                .broker
+                .call_as_session(&self.server, credentials, tool, arguments, CALL_TIMEOUT)
+                .await;
+        }
+        self.broker
             .call_server(
                 &self.server,
                 self.configured_gateway,
                 tool,
-                &arguments,
+                arguments,
                 CALL_TIMEOUT,
             )
             .await
-        {
+    }
+
+    pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, SourceError> {
+        match self.call_tool(tool, &arguments).await {
             Ok(call) if call.is_error => Err(classify(&tool_text(&call.result))),
             Ok(call) => tool_payload(&call.result)
                 .ok_or_else(|| SourceError::InvalidPayload(format!("{tool} answered no payload"))),
@@ -558,7 +606,7 @@ impl Source {
         &self,
         rejected: Option<&str>,
     ) -> Result<(String, String), StreamError> {
-        if let Some(tool) = &self.token_tool {
+        if let Some(tool) = self.token_tool.as_ref().filter(|_| self.session.is_none()) {
             let answer = self.call(tool, json!({})).await.map_err(|e| match e {
                 SourceError::Unavailable(_) | SourceError::InvalidPayload(_) => {
                     StreamError::Unavailable
@@ -581,6 +629,13 @@ impl Source {
             .clone()
             .filter(|url| same_origin(url, &self.server.url))
             .ok_or(StreamError::Refused { token: None })?;
+        if let Some(credentials) = &self.session {
+            let token = credentials
+                .token(Purpose::Stream, rejected)
+                .await
+                .map_err(|_| StreamError::Unavailable)?;
+            return Ok((url, token));
+        }
         let token = self
             .broker
             .bearer_for(&self.server, self.configured_gateway, rejected)
@@ -707,9 +762,18 @@ fn sender_label(message: &Value) -> String {
     }
 }
 
+/// How the receiving agent answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    /// `kory send-input --to-agent`.
+    Command,
+    /// The session's own router tool (sessions with a messaging grant).
+    Tool,
+}
+
 /// The text the session's agent receives: who sent it, how to answer, then
 /// the body.
-fn agent_text(message: &Value, sid: &str, body: &str) -> String {
+fn agent_text(message: &Value, sid: &str, body: &str, reply: Reply) -> String {
     let sender = &message["sender"];
     let field = |k: &str| {
         sender
@@ -734,10 +798,15 @@ fn agent_text(message: &Value, sid: &str, body: &str) -> String {
     }
     head.push('.');
     if let Some(session) = field("session") {
-        head.push_str(&format!(
-            " Reply with `kory send-input --session {sid} --to-agent {session} --cwd <checkout> \
-             --id <new id> --message-file -`."
-        ));
+        head.push_str(&match reply {
+            Reply::Command => format!(
+                " Reply with `kory send-input --session {sid} --to-agent {session} --cwd <checkout> \
+                 --id <new id> --message-file -`."
+            ),
+            Reply::Tool => format!(
+                " Reply with the router's `{SEND_TOOL_NAME}` tool, `to`: `{session}`."
+            ),
+        });
     }
     format!("{head}\n\n{body}")
 }
@@ -745,7 +814,12 @@ fn agent_text(message: &Value, sid: &str, body: &str) -> String {
 /// Queue a received message as `send-input` for `sid`. The input id is the
 /// message id, so a redelivery (another connection, a poll, a restarted
 /// router) is a no-op: an interrupt is applied once.
-pub fn queue_message(store: &StateStore, sid: &str, message: &Value) -> Result<(), Refusal> {
+pub fn queue_message(
+    store: &StateStore,
+    sid: &str,
+    message: &Value,
+    reply: Reply,
+) -> Result<(), Refusal> {
     let id = message
         .get("id")
         .and_then(Value::as_str)
@@ -760,7 +834,7 @@ pub fn queue_message(store: &StateStore, sid: &str, message: &Value) -> Result<(
     let session = store
         .get(sid)
         .ok_or_else(|| Refusal::Later("the router session has no state".into()))?;
-    let text = agent_text(message, sid, body);
+    let text = agent_text(message, sid, body, reply);
     let sender = sender_label(message);
     let planner = crate::session_input::planner_session(store, sid).map_err(Refusal::Later)?;
     let queued = if planner {
@@ -924,6 +998,14 @@ impl<I: Inbox> Link<I> {
         }
     }
 
+    /// What to attest now. Source refuses both fields with a messaging grant.
+    fn attestation(&self) -> Attestation {
+        match self.source.session {
+            Some(_) => Attestation::default(),
+            None => self.inbox.attestation(),
+        }
+    }
+
     /// A start request Source has not taken yet, worth a renewal now: a
     /// verified lease takes it alone, an unverified one only with a token.
     fn launch_pending(&self) -> Option<String> {
@@ -938,7 +1020,7 @@ impl<I: Inbox> Link<I> {
     /// sent; a start request Source has not taken. Omitted fields keep the
     /// association, so a late start request never replaces it.
     fn catch_up(&self) -> Option<Attestation> {
-        let attestation = self.inbox.attestation();
+        let attestation = self.attestation();
         let verification = self.verification.lock().unwrap();
         let association = attestation
             .association
@@ -959,6 +1041,7 @@ impl<I: Inbox> Link<I> {
             &self.sid,
             &self.source.server.name,
             self.registration_cwd.as_deref(),
+            self.source.session.is_some(),
         ) {
             Ok(registration) => Some(registration),
             Err(error) => {
@@ -967,7 +1050,7 @@ impl<I: Inbox> Link<I> {
             }
         };
         let checked_at = registration::checked_at();
-        let attestation = self.inbox.attestation();
+        let attestation = self.attestation();
         let mut args = Self::metadata_args(meta);
         attestation.add_to(&mut args);
         let held = self.book.get(&self.sid);
@@ -985,6 +1068,14 @@ impl<I: Inbox> Link<I> {
                 attestation.add_to(&mut args);
                 self.source
                     .call("register_agent_session", args.into())
+                    .await?
+            }
+            // The grant now names another identity than the saved address:
+            // Source derives the address, so ask for this identity's own.
+            Err(SourceError::Replaced) if held.is_some() && self.source.session.is_some() => {
+                self.book.forget(&self.sid);
+                self.source
+                    .call("register_agent_session", Self::metadata_args(meta).into())
                     .await?
             }
             other => other?,
@@ -1235,9 +1326,11 @@ impl<I: Inbox> Link<I> {
                     }
                     let now = Instant::now();
                     // Stream heartbeats keep the lease alive. A renewal also
-                    // confirms the lease's current workstation association.
-                    let verified = self.verification.lock().unwrap().verified;
-                    if (stream.is_none() || verified) && now >= renew_due {
+                    // confirms the lease's current workstation association, or
+                    // the registration of a session with a messaging grant.
+                    let confirms = self.source.session.is_some()
+                        || self.verification.lock().unwrap().verified;
+                    if (stream.is_none() || confirms) && now >= renew_due {
                         renew_due = now + t.renew_every;
                         match self.renew(lease, meta, None).await {
                             Err(SourceError::Replaced) => return Exit::Obsolete,
@@ -1355,6 +1448,7 @@ struct SessionInbox {
     workstation: String,
     pr: PrLookup,
     association_file: Option<PathBuf>,
+    reply: Reply,
 }
 
 /// The pull request of a checkout's branch: looked up again when the branch
@@ -1462,7 +1556,12 @@ impl Inbox for SessionInbox {
     }
 
     fn accept(&self, message: &Value) -> Result<(), Refusal> {
-        queue_message(&self.shared.state.lock().unwrap(), &self.sid, message)
+        queue_message(
+            &self.shared.state.lock().unwrap(),
+            &self.sid,
+            message,
+            self.reply,
+        )
     }
 
     fn attestation(&self) -> Attestation {
@@ -1504,7 +1603,28 @@ enum Joined {
     Running {
         stop: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
+        source: Arc<Source>,
     },
+}
+
+/// A checkout's network, and whether a messaging grant would be used there.
+struct Route {
+    network: AgentNetworkConfig,
+    server: RemoteServer,
+    repo: String,
+    takes_grant: bool,
+}
+
+fn route(networks: &[AgentNetworkConfig], cwd: &Path) -> Option<Route> {
+    let (network, server, repo) = resolve(networks, cwd)?;
+    let takes_grant = network.messaging_credential_command.is_some()
+        && !crate::mcp_oauth::account_chosen(cwd, &server);
+    Some(Route {
+        network,
+        server,
+        repo,
+        takes_grant,
+    })
 }
 
 /// The links of this router's sessions, by router session id.
@@ -1516,14 +1636,32 @@ pub struct Links {
     /// The start request each session was launched for, held in memory
     /// only: sent on that session's registration, never another's.
     launch_requests: Mutex<HashMap<String, String>>,
+    /// The messaging grant of each session, held in memory only. A session
+    /// keeps the one its link started with.
+    grants: Mutex<HashMap<String, Arc<str>>>,
 }
 
-/// Hold `_meta.router_acp.launch_request` of a session/new, load or resume
-/// for that session's registration. Call under the `sessions` lock that
+impl Links {
+    /// Whether the session's running link uses a grant; none without a link.
+    fn granted(&self, sid: &str) -> Option<bool> {
+        match self.joined.lock().unwrap().get(sid) {
+            Some(Joined::Running { source, .. }) => Some(source.session.is_some()),
+            _ => None,
+        }
+    }
+
+    fn grant(&self, sid: &str) -> Option<Arc<str>> {
+        self.grants.lock().unwrap().get(sid).cloned()
+    }
+}
+
+/// Hold the host's `_meta.router_acp` messaging grant and start request of a
+/// session/new, load or resume for that session's registration. Call under the `sessions` lock that
 /// makes the session visible, so its first registration already carries
-/// it and the supervisor's cleanup never drops it; a lease that registered
-/// earlier takes it on its next renewal.
-pub fn note_launch_request(
+/// both and the supervisor's cleanup never drops them. A lease that registered
+/// earlier takes the start request on its next renewal; a grant that arrives
+/// after the session's link started is ignored, so its path never changes.
+pub fn note_host_meta(
     shared: &Shared,
     sid: &str,
     meta: Option<&agent_client_protocol::schema::v1::Meta>,
@@ -1531,36 +1669,66 @@ pub fn note_launch_request(
     if shared.cfg.agent_networks.is_empty() {
         return;
     }
-    let Some(request) = meta
-        .and_then(|m| m.get("router_acp"))
-        .and_then(|r| r.get("launch_request"))
-        .and_then(Value::as_str)
-        .filter(|r| !r.trim().is_empty())
-    else {
-        return;
+    let field = |name: &str| {
+        meta.and_then(|m| m.get("router_acp"))
+            .and_then(|r| r.get(name))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
     };
-    shared
-        .agent_network
-        .launch_requests
-        .lock()
-        .unwrap()
-        .insert(sid.to_string(), request.to_string());
+    let links = &shared.agent_network;
+    if let Some(request) = field("launch_request") {
+        links
+            .launch_requests
+            .lock()
+            .unwrap()
+            .insert(sid.to_string(), request.to_string());
+    }
+    if let Some(grant) = field("messaging_grant") {
+        let joined = links.joined.lock().unwrap();
+        if !joined.contains_key(sid) {
+            links
+                .grants
+                .lock()
+                .unwrap()
+                .insert(sid.to_string(), grant.into());
+        }
+    }
 }
 
 fn start(
     shared: &Arc<Shared>,
     sid: &str,
-    (network, server, repo): (AgentNetworkConfig, RemoteServer, String),
+    Route {
+        network,
+        server,
+        repo,
+        ..
+    }: Route,
+    grant: Option<Arc<str>>,
     parent_joins: bool,
     cwd: PathBuf,
 ) -> Joined {
-    let source = Arc::new(Source::new(shared.mcp_broker.clone(), server, &network));
+    let parent = crate::session_input::delegate_parent(sid);
+    let mut source = Source::new(shared.mcp_broker.clone(), server.clone(), &network);
+    let mut reply = Reply::Command;
+    if let (Some(grant), Some(helper)) = (grant, &network.messaging_credential_command) {
+        // The digest keeps the adapter's own session id out of the request.
+        let delegate = parent.map(|_| digest_hex(sid));
+        source = source.for_session(SessionCredentials::new(
+            helper.clone(),
+            server,
+            grant,
+            delegate,
+        ));
+        reply = Reply::Tool;
+    }
+    let source = Arc::new(source);
     let state_file = shared.state.lock().unwrap().path().to_path_buf();
     let book = AddressBook::new(&state_file, &source.key());
     let inbox = SessionInbox {
         shared: shared.clone(),
         sid: sid.to_string(),
-        parent: crate::session_input::delegate_parent(sid).map(str::to_string),
+        parent: parent.map(str::to_string),
         book: AddressBook::new(&state_file, &source.key()),
         parent_joins,
         parent_address: ParentAddress::default(),
@@ -1568,13 +1736,15 @@ fn start(
         workstation: network.workstation.clone().unwrap_or_else(hostname),
         pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
         association_file: network.workstation_association_file.clone(),
+        reply,
     };
     let (stop, stopped) = watch::channel(false);
-    let mut link = Link::new(source, book, sid.to_string(), inbox);
+    let mut link = Link::new(source.clone(), book, sid.to_string(), inbox);
     link.registration_cwd = Some(cwd);
     Joined::Running {
         stop,
         task: tokio::spawn(link.run(stopped)),
+        source,
     }
 }
 
@@ -1596,7 +1766,7 @@ async fn reconcile(shared: &Arc<Shared>) {
             if loaded.contains(sid) {
                 return true;
             }
-            if let Joined::Running { stop, task } = std::mem::replace(link, Joined::Skipped) {
+            if let Joined::Running { stop, task, .. } = std::mem::replace(link, Joined::Skipped) {
                 let _ = stop.send(true);
                 closing.push(task);
             }
@@ -1615,28 +1785,37 @@ async fn reconcile(shared: &Arc<Shared>) {
         let Some(cwd) = shared.state.lock().unwrap().get(&sid).map(|s| s.cwd) else {
             continue;
         };
-        let parent_cwd = crate::session_input::delegate_parent(&sid)
+        let parent = crate::session_input::delegate_parent(&sid);
+        let grant = shared.agent_network.grant(parent.unwrap_or(&sid));
+        let parent_granted = parent.and_then(|parent| shared.agent_network.granted(parent));
+        let parent_cwd = parent
             .and_then(|parent| shared.state.lock().unwrap().get(parent))
             .map(|s| s.cwd);
         let networks = shared.cfg.agent_networks.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            let own = resolve(&networks, &cwd)?;
+            let own = route(&networks, &cwd)?;
+            let has_grant = grant.is_some();
+            let grant = grant.filter(|_| own.takes_grant);
             let parent_joins = parent_cwd
-                .and_then(|cwd| resolve(&networks, &cwd))
-                .is_some_and(|(_, server, _)| server.store_key() == own.1.store_key());
-            Some((own, parent_joins, cwd))
+                .and_then(|cwd| route(&networks, &cwd))
+                .is_some_and(|parent| {
+                    parent.server.store_key() == own.server.store_key()
+                        && parent_granted.unwrap_or(has_grant && parent.takes_grant)
+                            == grant.is_some()
+                });
+            Some((own, grant, parent_joins, cwd))
         })
         .await
         .ok()
         .flatten();
-        if let Some((resolved, parent_joins, cwd)) = resolved {
-            let link = start(shared, &sid, resolved, parent_joins, cwd);
+        if let Some((resolved, grant, parent_joins, cwd)) = resolved {
+            let link = start(shared, &sid, resolved, grant, parent_joins, cwd);
             let mut joined = shared.agent_network.joined.lock().unwrap();
             match joined.get_mut(&sid) {
                 Some(slot) => *slot = link,
                 // The session closed while its network was resolved.
                 None => {
-                    if let Joined::Running { stop, task } = link {
+                    if let Joined::Running { stop, task, .. } = link {
                         let _ = stop.send(true);
                         shared.agent_network.closing.lock().unwrap().push(task);
                     }
@@ -1653,6 +1832,13 @@ async fn reconcile(shared: &Arc<Shared>) {
         .lock()
         .unwrap()
         .retain(|sid, _| sessions.contains_key(sid));
+    let joined = shared.agent_network.joined.lock().unwrap();
+    shared
+        .agent_network
+        .grants
+        .lock()
+        .unwrap()
+        .retain(|sid, _| sessions.contains_key(sid) || joined.contains_key(sid));
 }
 
 /// The supervisor `serve` runs: each loaded session gets its link, each
@@ -1680,7 +1866,7 @@ pub async fn shutdown(shared: &Shared, within: Duration) {
         .drain(..)
         .collect();
     for (_, link) in shared.agent_network.joined.lock().unwrap().drain() {
-        if let Joined::Running { stop, task } = link {
+        if let Joined::Running { stop, task, .. } = link {
             let _ = stop.send(true);
             tasks.push(task);
         }
@@ -1705,8 +1891,130 @@ pub fn joined_sessions(shared: &Shared) -> Vec<String> {
 }
 
 // ----------------------------------------------------------------------
+// Sending with a messaging grant (router tools)
+// ----------------------------------------------------------------------
+
+pub const SEND_TOOL_NAME: &str = "agent_message_send";
+pub const STATUS_TOOL_NAME: &str = "agent_message_status";
+
+/// Whether `sid`, or a delegate of it, messages with a grant when it works in
+/// `cwd`: its router connection then carries the tools.
+pub(crate) fn sends_with_grant(shared: &Shared, sid: &str, cwd: &Path) -> bool {
+    shared.agent_network.grant(sid).is_some()
+        && route(&shared.cfg.agent_networks, cwd).is_some_and(|route| route.takes_grant)
+}
+
+pub(crate) fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": SEND_TOOL_NAME,
+            "description": "Send a message to another agent on the agent network, from this \
+                 session. The recipient sees this session's address and can answer; the answer \
+                 arrives as a message here. Returns a message_id for agent_message_status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "The recipient's agent-network address."
+                    },
+                    "message": { "type": "string" },
+                    "id": {
+                        "type": "string",
+                        "description": "A new id you choose for this message. Repeating the call \
+                             with the same id never sends it twice."
+                    },
+                    "interrupt": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Interrupt the recipient's running turn instead of \
+                             waiting until it is idle."
+                    }
+                },
+                "required": ["to", "message", "id"]
+            }
+        }),
+        json!({
+            "name": STATUS_TOOL_NAME,
+            "description": "The delivery status of a message this session sent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "description": "The message_id agent_message_send returned."
+                    }
+                },
+                "required": ["message_id"]
+            }
+        }),
+    ]
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendArgs {
+    to: String,
+    message: String,
+    id: String,
+    #[serde(default)]
+    interrupt: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusArgs {
+    message_id: String,
+}
+
+/// Run one of `tool_definitions` as `sid`, which the caller took from the
+/// connection and never from the arguments.
+pub(crate) async fn call_session_tool(
+    shared: &Shared,
+    sid: &str,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let source = match shared.agent_network.joined.lock().unwrap().get(sid) {
+        Some(Joined::Running { source, .. }) if source.session.is_some() => source.clone(),
+        _ => return Err("this session is not on the agent network yet; try again shortly".into()),
+    };
+    let invalid = |error: serde_json::Error| format!("invalid {tool} arguments: {error}");
+    if tool == STATUS_TOOL_NAME {
+        let args: StatusArgs = serde_json::from_value(arguments).map_err(invalid)?;
+        return status_via(&source, "", &args.message_id).await;
+    }
+    let args: SendArgs = serde_json::from_value(arguments).map_err(invalid)?;
+    let state_file = shared.state.lock().unwrap().path().to_path_buf();
+    let from = AddressBook::new(&state_file, &source.key())
+        .live(sid)
+        .ok_or("this session is not registered on the agent network yet; try again shortly")?;
+    send_via(
+        &source,
+        Some(&from),
+        &args.to,
+        &args.id,
+        &args.message,
+        args.interrupt,
+    )
+    .await
+}
+
+// ----------------------------------------------------------------------
 // Sending (`send-input --to-agent`)
 // ----------------------------------------------------------------------
+
+/// This command's caller names the sender, so it never speaks for a session
+/// whose identity comes from a messaging grant.
+fn refuse_granted_sender(state_file: &Path, sid: &str) -> Result<(), String> {
+    if registration::granted(state_file, sid) {
+        return Err(format!(
+            "session {sid} sends agent messages only through its own router tools \
+             `{SEND_TOOL_NAME}` and `{STATUS_TOOL_NAME}`"
+        ));
+    }
+    Ok(())
+}
 
 fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
     let (network, server, _) = resolve(&cfg.agent_networks, cwd)
@@ -1745,6 +2053,7 @@ pub async fn send_remote(
     message: &str,
     interrupt: bool,
 ) -> Result<Value, String> {
+    refuse_granted_sender(state_file, sid)?;
     let source = remote_source(cfg, cwd)?;
     let from = AddressBook::new(state_file, &source.key()).get(sid);
     send_via(&source, from.as_deref(), to, id, message, interrupt).await
@@ -1778,10 +2087,13 @@ pub async fn send_via(
 /// `send_remote` reported it).
 pub async fn remote_status(
     cfg: &Config,
+    state_file: &Path,
+    sid: &str,
     cwd: &Path,
     to: &str,
     message_id: &str,
 ) -> Result<Value, String> {
+    refuse_granted_sender(state_file, sid)?;
     status_via(&remote_source(cfg, cwd)?, to, message_id).await
 }
 

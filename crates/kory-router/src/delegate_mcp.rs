@@ -63,6 +63,9 @@ pub struct DelegateBinding {
     /// A prewarmed parent may list tools but cannot call them before cutover.
     pub active: bool,
     pub delegation_enabled: bool,
+    /// The session messages with a host grant: serve the agent-message tools.
+    /// Frozen at injection, like `delegation_enabled`.
+    pub messaging: bool,
     /// Set for a `router-worker` connection: the delegate it serves.
     pub worker: Option<WorkerBinding>,
 }
@@ -550,6 +553,7 @@ fn close_tool_definition() -> Value {
 fn listed_tools(
     delegation_enabled: bool,
     terminal_enabled: bool,
+    messaging: bool,
     catalogs: &[crate::config::McpCatalogConfig],
 ) -> Vec<Value> {
     let mut tools = Vec::new();
@@ -565,6 +569,9 @@ fn listed_tools(
     }
     if terminal_enabled {
         tools.push(background_start_tool_definition());
+    }
+    if messaging {
+        tools.extend(crate::agent_network::tool_definitions());
     }
     tools
 }
@@ -644,8 +651,9 @@ pub fn delegation_available(shared: &Arc<Shared>, candidate: &CandidateId) -> bo
 }
 
 /// Build the router-owned MCP server entry for a pinned session. The server is
-/// useful when either delegation is available or the upstream ACP client owns
-/// managed terminals; `tools/list` exposes only the applicable tools.
+/// useful when delegation is available, the upstream ACP client owns managed
+/// terminals, or the session messages with a host grant; `tools/list` exposes
+/// only the applicable tools.
 pub fn delegate_server_entry(
     shared: &Arc<Shared>,
     router_sid: &str,
@@ -671,8 +679,12 @@ fn parent_server_entry(
     let planner_session = shared
         .with_session(router_sid, |s| s.strategy == StrategyKind::Planner)
         .unwrap_or(false);
+    let messaging = shared
+        .with_session(router_sid, |s| s.cwd.clone())
+        .is_some_and(|cwd| crate::agent_network::sends_with_grant(shared, router_sid, &cwd));
     if !delegation_available(shared, candidate)
         && !planner_session
+        && !messaging
         && !shared.upstream_client_capabilities().terminal
     {
         return None;
@@ -699,6 +711,7 @@ fn parent_server_entry(
             router_sid: router_sid.to_string(),
             active,
             delegation_enabled,
+            messaging,
             worker: None,
         },
     );
@@ -823,6 +836,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
         .insert(token.to_string());
     let router_sid = binding.router_sid;
     let delegation_enabled = binding.delegation_enabled;
+    let messaging = binding.messaging;
     // A `router-worker` connection serves only the worker's own tools.
     let worker = binding.worker;
     let worker_connection = worker.is_some();
@@ -834,6 +848,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
     let call_token = token.to_string();
     let call_sid = router_sid.clone();
     let call_worker = worker.clone();
+    let host_directed = worker.as_ref().is_some_and(|w| w.host_directed);
     let planner_worker = worker.as_ref().is_some_and(|w| w.planner.is_some());
     let terminal_enabled = shared.upstream_client_capabilities().terminal;
     let catalogs = shared.cfg.delegation.mcp_catalogs.clone();
@@ -868,11 +883,12 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
                   responder: Responder<McpToolsListResult>,
                   _cx| {
                 let tools = if worker_connection {
-                        let mut tools = worker_tools();
+                        let mut tools = if host_directed { worker_tools() } else { Vec::new() };
                         if planner_worker { tools.push(crate::planner_workflow::tool_definition()); }
+                        if messaging { tools.extend(crate::agent_network::tool_definitions()); }
                         tools
                     } else {
-                        listed_tools(delegation_enabled, terminal_enabled, &catalogs)
+                        listed_tools(delegation_enabled, terminal_enabled, messaging, &catalogs)
                     };
                 async move { responder.respond(McpToolsListResult { tools }) }
             },
@@ -919,6 +935,30 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
                         return cx.spawn(async move {
                             let result = crate::planner_workflow::operate(&shared, &router_sid, actor.as_ref(), operation).await;
                             let _ = responder.respond(match result { Ok(text) => text_result(text, false), Err(err) => text_result(err, true) });
+                            Ok(())
+                        });
+                    }
+                    if messaging
+                        && [crate::agent_network::SEND_TOOL_NAME, crate::agent_network::STATUS_TOOL_NAME]
+                            .contains(&req.name.as_str())
+                    {
+                        // The sender is this connection's own session.
+                        let sender = match &worker {
+                            None => Some(router_sid),
+                            Some(_) => shared.delegate_tokens.lock().unwrap().get(&token)
+                                .and_then(|b| b.worker.as_ref()?.sub_sid.clone()),
+                        };
+                        return cx.spawn(async move {
+                            let result = match sender {
+                                Some(sid) => crate::agent_network::call_session_tool(
+                                    &shared, &sid, &req.name, req.arguments,
+                                ).await,
+                                None => Err("this delegate is still starting; try again shortly".into()),
+                            };
+                            let _ = responder.respond(match result {
+                                Ok(report) => text_result(report.to_string(), false),
+                                Err(why) => text_result(why, true),
+                            });
                             Ok(())
                         });
                     }
@@ -2024,7 +2064,9 @@ async fn run_delegate_task_inner(
         // attempts, so tearing this delegate down revokes this token only, never
         // the token a newer attempt of the same child is still connecting with.
         let mut worker_token: Option<String> = None;
-        if (lifecycle_hook.is_some() || args.planner_identity.is_some())
+        let host_directed = lifecycle_hook.is_some() || args.planner_identity.is_some();
+        let messaging = crate::agent_network::sends_with_grant(shared, router_sid, &cwd);
+        if (host_directed || messaging)
             && let Some((entry, token)) = worker_server_entry(
                 shared,
                 router_sid,
@@ -2033,7 +2075,10 @@ async fn run_delegate_task_inner(
                     candidate: candidate.to_string(),
                     parent_downstream_sid: pin.downstream_sid.clone(),
                     planner: args.planner_identity.clone(),
+                    host_directed,
+                    sub_sid: None,
                 },
+                messaging,
             )
         {
             session_mcp.push(entry);
@@ -2096,6 +2141,16 @@ async fn run_delegate_task_inner(
                 }
                 let effective_effort = resolution.as_ref().and_then(|r| r.resolved);
                 let sub_sid = format!("{router_sid}::delegate-{}", opened.downstream_sid);
+                if let Some(token) = &worker_token
+                    && let Some(worker) = shared
+                        .delegate_tokens
+                        .lock()
+                        .unwrap()
+                        .get_mut(token)
+                        .and_then(|binding| binding.worker.as_mut())
+                {
+                    worker.sub_sid = Some(sub_sid.clone());
+                }
                 let mut task_summary = args.task.replace('\n', " ");
                 if task_summary.len() > 60 {
                     task_summary.truncate(57);
@@ -3254,15 +3309,21 @@ pub struct WorkerBinding {
     pub candidate: String,
     pub parent_downstream_sid: String,
     pub planner: Option<crate::planner_workflow::WorkerIdentity>,
+    /// Serves the identity and handoff tools.
+    pub host_directed: bool,
+    /// The delegate's own session id, known once its session opened.
+    pub sub_sid: Option<String>,
 }
 
-/// The `router-worker` MCP server for one host-directed delegate: its
-/// identity and structured-handoff tools, over the same socket as the parent's
-/// delegate tools but bound to the worker by its own token.
+/// The `router-worker` MCP server for one delegate: a host-directed one's
+/// identity and structured-handoff tools and a granted one's agent messages,
+/// over the same socket as the parent's delegate tools but bound to the worker
+/// by its own token.
 fn worker_server_entry(
     shared: &Arc<Shared>,
     router_sid: &str,
     worker: WorkerBinding,
+    messaging: bool,
 ) -> Option<(McpServer, String)> {
     let socket = shared.delegate_socket.get()?.clone();
     let exe = std::env::var("KORY_HELPER_EXE")
@@ -3277,6 +3338,7 @@ fn worker_server_entry(
             router_sid: router_sid.to_string(),
             delegation_enabled: false,
             active: true,
+            messaging,
             worker: Some(worker),
         },
     );
@@ -4175,7 +4237,7 @@ mod tests {
 
     #[test]
     fn unconfigured_catalogs_do_not_advertise_arbitrary_capability_requests() {
-        let tools = listed_tools(true, true, &[]);
+        let tools = listed_tools(true, true, false, &[]);
         let delegate = tools
             .iter()
             .find(|tool| tool["name"] == DELEGATE_TOOL_NAME)
@@ -4198,7 +4260,7 @@ mod tests {
                 capabilities: vec!["metrics".into()],
             },
         ];
-        let tools = listed_tools(true, true, &catalogs);
+        let tools = listed_tools(true, true, false, &catalogs);
         let delegate = tools
             .iter()
             .find(|tool| tool["name"] == DELEGATE_TOOL_NAME)
@@ -4227,7 +4289,7 @@ mod tests {
                 .filter_map(|tool| tool["name"].as_str().map(str::to_string))
                 .collect()
         };
-        let both = names(&listed_tools(true, true, &[]));
+        let both = names(&listed_tools(true, true, false, &[]));
         for required in [
             DELEGATE_TOOL_NAME,
             DELEGATE_AWAIT_TOOL_NAME,
@@ -4241,7 +4303,7 @@ mod tests {
             );
         }
         assert_eq!(
-            names(&listed_tools(true, false, &[])),
+            names(&listed_tools(true, false, false, &[])),
             [
                 DELEGATE_TOOL_NAME,
                 DELEGATE_AWAIT_TOOL_NAME,
@@ -4252,8 +4314,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(&listed_tools(false, true, &[])),
+            names(&listed_tools(false, true, false, &[])),
             [BACKGROUND_START_TOOL_NAME]
+        );
+        assert_eq!(
+            names(&listed_tools(false, false, true, &[])),
+            [
+                crate::agent_network::SEND_TOOL_NAME,
+                crate::agent_network::STATUS_TOOL_NAME
+            ]
         );
     }
 

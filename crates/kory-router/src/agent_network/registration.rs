@@ -18,6 +18,9 @@ struct Record {
     network: String,
     network_key: String,
     cwd: Option<PathBuf>,
+    /// The session's identity comes from a messaging grant.
+    #[serde(default)]
+    granted: bool,
     proof: Option<Proof>,
 }
 
@@ -74,6 +77,7 @@ impl Registration {
         sid: &str,
         network: &str,
         cwd: Option<&Path>,
+        granted: bool,
     ) -> io::Result<Self> {
         let proof_book = proof_book(book);
         std::fs::create_dir_all(&proof_book.dir)?;
@@ -93,6 +97,7 @@ impl Registration {
             network: network.to_owned(),
             network_key: book.dir.file_name().unwrap().to_string_lossy().into_owned(),
             cwd: cwd.map(Path::to_path_buf),
+            granted,
             proof: None,
         };
         save(&path, &record)?;
@@ -116,7 +121,10 @@ impl Registration {
             let epoch = epoch.filter(|epoch| Some(*epoch) == self.epoch)?;
             let address =
                 field(reply, "session_id").filter(|address| *address == lease.session_id)?;
-            let workstation_id = field(reply, "workstation_id")?;
+            let workstation_id = match self.record.granted {
+                true => "",
+                false => field(reply, "workstation_id")?,
+            };
             let expires_at = reply
                 .get("expires_at")?
                 .as_f64()?
@@ -197,22 +205,35 @@ pub(super) fn has_proof(book: &AddressBook, sid: &str, network: &str) -> bool {
     lookup(&proof_book(book), sid, network).is_some()
 }
 
+/// Whether the session's latest link used a messaging grant.
+pub(super) fn granted(state_file: &Path, sid: &str) -> bool {
+    let book = AddressBook::new(state_file, "registration-proofs");
+    read(&path_for(&book, sid)).is_some_and(|record| record.granted)
+}
+
 pub(crate) fn query(cfg: &Config, sid: &str, network: &str) -> Value {
     let proof = (|| {
         let book = AddressBook::new(&cfg.state_file, "registration-proofs");
         let record = read(&path_for(&book, sid))?;
         let (selected, server, _) = super::resolve(&cfg.agent_networks, record.cwd.as_deref()?)?;
         let current = lookup(&book, sid, network)?;
-        if selected.server != network
-            || current.cwd != record.cwd
-            || server.store_key() != current.network_key
-        {
+        let key = server.store_key();
+        let key = match current.granted {
+            true => super::granted_key(&key),
+            false => key,
+        };
+        if selected.server != network || current.cwd != record.cwd || key != current.network_key {
             return None;
         }
-        current.proof
+        Some((current.granted, current.proof?))
     })();
     match proof {
-        Some(proof) => json!({
+        // Source verified no workstation here, so the answer names none.
+        Some((true, proof)) => json!({
+            "status": "registered",
+            "source_session_id": proof.address,
+        }),
+        Some((false, proof)) => json!({
             "status": "verified",
             "source_session_id": proof.address,
             "workstation_id": proof.workstation_id,
@@ -230,7 +251,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let book = AddressBook::new(&dir.path().join("state.db"), "source-key");
         let proofs = proof_book(&book);
-        let mut old = Registration::begin(&book, "sid", "source", None).unwrap();
+        let mut old = Registration::begin(&book, "sid", "source", None, false).unwrap();
         let lease = Lease {
             session_id: "source-address".into(),
             lease: "secret-lease".into(),
@@ -249,7 +270,7 @@ mod tests {
         let persisted = std::fs::read_to_string(path_for(&proofs, "sid")).unwrap();
         assert!(!persisted.contains("secret"));
 
-        let mut newer = Registration::begin(&book, "sid", "source", None).unwrap();
+        let mut newer = Registration::begin(&book, "sid", "source", None, false).unwrap();
         old.observe(&lease, &reply, now(), false);
         assert!(
             proof().is_none(),
@@ -311,7 +332,7 @@ mod tests {
         .unwrap();
         let (_, server, _) = super::super::resolve(&cfg.agent_networks, &cwd).unwrap();
         let book = AddressBook::new(&cfg.state_file, &server.store_key());
-        let mut binding = Registration::begin(&book, "sid", "source", Some(&cwd)).unwrap();
+        let mut binding = Registration::begin(&book, "sid", "source", Some(&cwd), false).unwrap();
         let lease = Lease {
             session_id: "registered-address".into(),
             lease: "secret".into(),

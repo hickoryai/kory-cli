@@ -51,6 +51,7 @@ use axum::routing::any;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::agent_network::credentials::{Purpose, SessionCredentials};
 use crate::decision_evidence;
 use crate::downstream::ProcessKey;
 use crate::mcp_oauth::{AccessError, RemoteServer, StatusState, TokenSource};
@@ -298,6 +299,48 @@ impl Broker {
             Ok(outcome) => outcome,
             Err(_) => Err(CallFailure::Transient("timed out".into())),
         }
+    }
+
+    /// One router-owned `tools/call` with the session's own messaging
+    /// credential and no other. A refused token is replaced once.
+    pub(crate) async fn call_as_session(
+        &self,
+        server: &RemoteServer,
+        credentials: &SessionCredentials,
+        tool: &str,
+        arguments: &Value,
+        timeout: Duration,
+    ) -> Result<ToolCall, CallFailure> {
+        let call = async |rejected: Option<&str>| {
+            let token = credentials
+                .token(Purpose::Tools, rejected)
+                .await
+                .map_err(CallFailure::Transient)?;
+            match call_once(
+                &self.gateway_http,
+                &server.url,
+                &token,
+                tool,
+                arguments,
+                timeout,
+            )
+            .await
+            {
+                Err(RpcError::Refused) => Ok(Err(token)),
+                outcome => outcome.map(Ok).map_err(rpc_failure),
+            }
+        };
+        let both = async {
+            match call(None).await? {
+                Ok(answered) => Ok(answered),
+                Err(refused) => call(Some(&refused))
+                    .await?
+                    .map_err(|_| rpc_failure(RpcError::Refused)),
+            }
+        };
+        tokio::time::timeout(timeout, both)
+            .await
+            .unwrap_or_else(|_| Err(CallFailure::Transient("timed out".into())))
     }
 
     /// The current bearer for `server`. With `rejected`, the upstream refused

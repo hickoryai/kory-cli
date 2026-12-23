@@ -7740,7 +7740,7 @@ async fn dispatch_receipt_reservation_survives_router_restart() {
                 assert!(matches!(
                     kory_router::agent_network::queue_message(&store, &sid, &serde_json::json!({
                         "id": "remote", "body": "agent input after restart", "mode": "interrupt",
-                    })),
+                    }), kory_router::agent_network::Reply::Command),
                     Err(kory_router::agent_network::Refusal::Later(_))
                 ));
                 assert!(kory_router::session_input::list(&store, &sid).unwrap().is_empty());
@@ -23174,6 +23174,8 @@ struct FakeAgentNetwork {
     messages: Arc<Mutex<Vec<FakeAgentMessage>>>,
     /// Addresses Source verified with the association `t-assoc`.
     verified: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The bearer of each call, by tool.
+    bearers: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// (id, to, body, mode, status)
@@ -23184,6 +23186,7 @@ impl FakeAgentNetwork {
         use axum::extract::State;
         async fn mcp(
             State(fake): State<FakeAgentNetwork>,
+            headers: axum::http::HeaderMap,
             body: String,
         ) -> axum::response::Response {
             use axum::response::IntoResponse;
@@ -23199,6 +23202,14 @@ impl FakeAgentNetwork {
                 "tools/call" => {
                     let name = message["params"]["name"].as_str().unwrap_or_default();
                     let args = message["params"]["arguments"].clone();
+                    let bearer = headers["authorization"].to_str().unwrap().to_string();
+                    fake.bearers
+                        .lock()
+                        .unwrap()
+                        .push((name.to_string(), bearer.clone()));
+                    let pinned = bearer
+                        .strip_prefix("Bearer agent-messaging|")
+                        .map(|identity| format!("s-workstation-{identity}"));
                     fake.calls
                         .lock()
                         .unwrap()
@@ -23213,9 +23224,10 @@ impl FakeAgentNetwork {
                     let mut messages = fake.messages.lock().unwrap();
                     match name {
                         "register_agent_session" => {
-                            let address = match args["session_id"].as_str() {
-                                Some(held) => held.to_string(),
-                                None => format!("s-{registered}"),
+                            let address = match (pinned, args["session_id"].as_str()) {
+                                (Some(pinned), _) => pinned,
+                                (None, Some(held)) => held.to_string(),
+                                (None, None) => format!("s-{registered}"),
                             };
                             let mut verified = fake.verified.lock().unwrap();
                             match args["workstation_association"] == "t-assoc" {
@@ -23253,6 +23265,10 @@ impl FakeAgentNetwork {
                             }
                             ok(serde_json::json!({}))
                         }
+                        "send_agent_message" => ok(serde_json::json!({"id": "m-sent",
+                            "to": args["to"], "mode": args["mode"], "status": "queued"})),
+                        "get_agent_message_status" => ok(serde_json::json!({"items":
+                            [{"id": args["message_ids"][0], "status": "accepted"}]})),
                         _ => ok(serde_json::json!({})),
                     }
                 }
@@ -23513,6 +23529,246 @@ async fn a_launched_session_registers_its_start_request_and_workstation_associat
         Ok(())
     })
     .await;
+}
+
+/// Sessions of different people in one checkout on a shared workstation. Each
+/// message leaves under the identity of the connection it was sent on, whatever
+/// the agent asks for, and a session without a grant keeps the ordinary path.
+#[tokio::test]
+async fn sessions_with_messaging_grants_send_only_as_themselves() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-grants");
+    let log = temp_log("agent-network-grants");
+    let helpers = tempfile::tempdir().unwrap();
+    let ordinary = serde_json::to_string(&[
+        "-c",
+        "cat >> \"$1/ordinary\"; printf '{\"token\":\"t-1\"}'",
+        "ordinary",
+        helpers.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let script = r#"request=$(cat)
+        field() { printf '%s' "$request" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+        delegate=$(field delegate); grant=$(field grant)
+        printf '%s\n' "$request" >> "$1/granted"
+        printf '{"token":"%s|%s%s","purpose":"%s","expiresAt":%s000}' "$(field purpose)" \
+            "${grant#secret-}" "${delegate:+-$delegate}" "$(field purpose)" \
+            "$(( $(date +%s) + 200 ))""#;
+    let messaging =
+        serde_json::to_string(&["-c", script, "granted", helpers.path().to_str().unwrap()])
+            .unwrap();
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {ordinary}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\n    \
+         messaging_credential_command: {{ command: /bin/sh, args: {messaging} }}\n\
+         agents:\n{}{}",
+        state.display(),
+        agent_yaml(
+            "parent",
+            &[("opus", 4)],
+            &[("MOCK_LOG", log.to_str().unwrap())]
+        ),
+        agent_yaml("a", &[("haiku", 1)], &[]),
+    );
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let observer = fake.clone();
+    let adapter_log = log.clone();
+    let secrets = helpers.path().to_path_buf();
+    run_test_shared(yaml, async move |cx, observed, shared| {
+        init(&cx).await?;
+        let open = async |grant: Option<&str>| {
+            let mut request = NewSessionRequest::new(joined.path().to_path_buf());
+            if let Some(grant) = grant {
+                let mut meta = agent_client_protocol::schema::v1::Meta::new();
+                meta.insert(
+                    "router_acp".to_string(),
+                    serde_json::json!({"messaging_grant": grant, "launch_request": "lr-1"}),
+                );
+                request = request.meta(meta);
+            }
+            let sid = cx
+                .send_request(request)
+                .block_task()
+                .await?
+                .session_id
+                .0
+                .to_string();
+            prompt_text(
+                &cx,
+                &sid,
+                "[router: candidate=parent/opus]\nMCP_LIST:router-delegate",
+            )
+            .await?;
+            Ok::<_, AcpError>(sid)
+        };
+        let ada = open(Some("secret-grant-ada")).await?;
+        let bob = open(Some("secret-grant-bob")).await?;
+        let plain = open(None).await?;
+        for sid in [&ada, &bob] {
+            assert!(agent_text(&observed, sid).contains("agent_message_send,agent_message_status"));
+        }
+        assert!(!agent_text(&observed, &plain).contains("agent_message_send"));
+        let registered = async |count: usize| {
+            for _ in 0..300 {
+                if observer.calls("receive_agent_messages").len() >= count
+                    && observer.calls("register_agent_session").len() >= count
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(observer.calls("register_agent_session").len(), count);
+        };
+        registered(3).await;
+        let bearers = || observer.bearers.lock().unwrap().clone();
+        let mut registrations: Vec<String> = bearers()
+            .into_iter()
+            .filter(|(tool, _)| tool == "register_agent_session")
+            .map(|(_, bearer)| bearer)
+            .collect();
+        registrations.sort();
+        assert_eq!(
+            registrations,
+            [
+                "Bearer agent-messaging|grant-ada",
+                "Bearer agent-messaging|grant-bob",
+                "Bearer t-1"
+            ]
+        );
+        for call in observer.calls("register_agent_session") {
+            assert!(call.get("launch_request").is_none(), "{call}");
+        }
+
+        prompt_text(
+            &cx,
+            &ada,
+            "MCP_CALL:router-delegate agent_message_send {\"to\":\"s-workstation-grant-bob\",\"message\":\"hi\",\"id\":\"n-1\"}\n\
+             MCP_CALL:router-delegate agent_message_status {\"message_id\":\"m-sent\"}",
+        )
+        .await?;
+        let sent = observer.calls("send_agent_message");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["from_session"], "s-workstation-grant-ada");
+        assert_eq!(sent[0]["message_id"], "n-1");
+        // Naming the other live session as the sender is refused, not obeyed.
+        for field in ["from_session", "session"] {
+            prompt_text(
+                &cx,
+                &ada,
+                &format!(
+                    "MCP_CALL:router-delegate agent_message_send {{\"to\":\"s-peer\",\"message\":\"hi\",\"id\":\"n-2\",\"{field}\":\"{bob}\"}}"
+                ),
+            )
+            .await?;
+        }
+        prompt_text(
+            &cx,
+            &plain,
+            "MCP_CALL:router-delegate agent_message_send {\"to\":\"s-peer\",\"message\":\"hi\",\"id\":\"n-3\"}",
+        )
+        .await?;
+        assert_eq!(observer.calls("send_agent_message").len(), 1);
+        let cfg = shared.cfg.clone();
+        for sid in [&ada, &bob] {
+            let refused = kory_router::agent_network::send_remote(
+                &cfg,
+                &cfg.state_file,
+                sid,
+                joined.path(),
+                "s-peer",
+                "n-4",
+                "hi",
+                false,
+            )
+            .await;
+            assert!(refused.unwrap_err().contains("router tools"));
+        }
+
+        observer.messages.lock().unwrap().push((
+            "m-1".into(),
+            "s-workstation-grant-bob".into(),
+            "TEXT:for-bob".into(),
+            "queue".into(),
+            "queued".into(),
+        ));
+        let events = wait_for_mock_prompt(&log, "for-bob").await;
+        let text = events
+            .iter()
+            .filter_map(|e| e["text"].as_str())
+            .find(|text| text.contains("for-bob"))
+            .unwrap();
+        assert!(text.contains("`agent_message_send` tool, `to`: `s-peer`"), "{text}");
+        assert!(!text.contains("--to-agent"), "{text}");
+
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "MCP_LIST:router-worker", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        let listed = run_delegate_task(&shared, &ada, args).await.unwrap();
+        assert!(
+            listed.contains("mcp-list:router-worker:agent_message_send,agent_message_status"),
+            "{listed}"
+        );
+        registered(4).await;
+        let child = observer.calls("register_agent_session")[3].clone();
+        assert_eq!(child["parent_session"], "s-workstation-grant-ada");
+        let delegate_id = shared
+            .live_delegates
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let followup = serde_json::from_value::<DelegateFollowupArgs>(serde_json::json!({
+            "delegate_id": delegate_id,
+            "message": "MCP_CALL:router-worker agent_message_send {\"to\":\"s-peer\",\"message\":\"hi\",\"id\":\"n-5\"}",
+        }))
+        .unwrap();
+        run_delegate_followup(&shared, &ada, followup).await.unwrap();
+        let sent = observer.calls("send_agent_message");
+        assert_eq!(sent.len(), 2);
+        let from = sent[1]["from_session"].as_str().unwrap();
+        let digest = from.strip_prefix("s-workstation-grant-ada-").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            bearers()
+                .iter()
+                .rfind(|(tool, _)| tool == "send_agent_message")
+                .unwrap()
+                .1,
+            format!("Bearer agent-messaging|grant-ada-{digest}")
+        );
+        Ok(())
+    })
+    .await;
+    let requests = std::fs::read_to_string(secrets.join("granted")).unwrap();
+    assert!(requests.contains("secret-grant-ada") && requests.contains("secret-grant-bob"));
+    let ordinary = std::fs::read_to_string(secrets.join("ordinary")).unwrap();
+    assert!(!ordinary.contains("secret-grant"));
+    let mut dirs = vec![state.parent().unwrap().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains("secret-grant"), "{}", path.display());
+                assert!(!text.contains("agent-messaging|"), "{}", path.display());
+            }
+        }
+    }
+    let adapter = String::from_utf8_lossy(&std::fs::read(&adapter_log).unwrap()).into_owned();
+    assert!(!adapter.contains("secret-grant") && !adapter.contains("agent-messaging|"));
 }
 
 /// A session already registered and verified without a start request takes

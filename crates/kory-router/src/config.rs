@@ -1980,6 +1980,11 @@ pub struct AgentNetworkConfig {
     /// missing, unreadable or expired, sessions register unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstation_association_file: Option<PathBuf>,
+    /// Exchanges a session's host-issued messaging grant for short-lived
+    /// agent-network tokens (`agent_network`, "Session messaging grants").
+    /// Sessions without a grant never run it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messaging_credential_command: Option<McpCredentialCommand>,
 }
 
 fn valid_agent_network_gateway(url: &str) -> bool {
@@ -2321,6 +2326,11 @@ impl Config {
         cfg.state_file = expand_tilde(&cfg.state_file);
         if let Some(helper) = &mut cfg.mcp_credential_command {
             helper.command = expand_tilde_str(&helper.command);
+        }
+        for network in &mut cfg.agent_networks {
+            if let Some(helper) = &mut network.messaging_credential_command {
+                helper.command = expand_tilde_str(&helper.command);
+            }
         }
         if let Some(p) = &cfg.delegation.socket_path {
             cfg.delegation.socket_path = Some(expand_tilde(p));
@@ -3113,6 +3123,15 @@ impl Config {
                     "agent_networks: gateway_url must be an absolute HTTPS URL with a host and without credentials, query or fragment".into(),
                 ));
             }
+            if let Some(helper) = &network.messaging_credential_command
+                && (helper.command.trim().is_empty()
+                    || helper.timeout_ms == 0
+                    || !helper.servers.is_empty())
+            {
+                return Err(ConfigError(
+                    "agent_networks: messaging_credential_command needs a command and a positive timeout_ms, and takes no servers".into(),
+                ));
+            }
             if let Some(url) = &network.stream_url
                 && !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ws" | "wss"))
             {
@@ -3749,7 +3768,24 @@ routers:
             cfg.agent_networks[0].workstation_association_file,
             Some(PathBuf::from("/run/kory/association.json"))
         );
+        assert!(cfg.agent_networks[0].messaging_credential_command.is_none());
+        let cfg = Config::from_yaml(&with(
+            "  - server: source\n    repositories: [example/*]\n    \
+             messaging_credential_command: { command: ~/bin/messaging }\n",
+        ))
+        .unwrap();
+        let helper = cfg.agent_networks[0]
+            .messaging_credential_command
+            .as_ref()
+            .unwrap();
+        assert!(!helper.command.starts_with('~'), "tilde expands");
         for bad in [
+            "  - server: source\n    repositories: [example/*]\n    \
+             messaging_credential_command: { command: ' ' }\n",
+            "  - server: source\n    repositories: [example/*]\n    \
+             messaging_credential_command: { command: x, timeout_ms: 0 }\n",
+            "  - server: source\n    repositories: [example/*]\n    \
+             messaging_credential_command: { command: x, servers: [source] }\n",
             "  - server: ''\n    repositories: [example/*]\n",
             "  - server: source\n    repositories: []\n",
             "  - server: source\n    repositories: [example]\n",
