@@ -740,24 +740,29 @@ eligible, and replaying an admitted ID preserves its `accepted` receipt.
 
 A kickoff that fails before the router starts handing it to a provider is not
 used up. The error reads `first ticket prompt did not start: <code>; retry
-with the same input ID`, and the same session, claim and input ID can be sent
-again. The router records that offer just after returning the error; a
-restarted router accepts the retry only if it was recorded. Each retry asks
-for ticket authorization afresh. The codes are `no-provider-available`,
+with the same input ID`. The codes are `no-provider-available`,
 `provider-unavailable`, `sign-in-required`, `request-refused` and
-`setup-failed`; the cause goes to the router's log. The input stays used, and
-the error does not offer a retry, when handoff may have begun, when a routing
-classifier may have read the prompt (a pre-classifier evaluator was asked, or
-a `local-model` classifier is configured), after a Stop at any point before
-the error is returned, when the receipt could not be reset, and when the
-router died during the launch. The receipt reads `unknown` in all of these
-cases, including after a retryable failure: only the error to the launch
-request offers a retry.
+`setup-failed`; the cause goes to the router's log.
+
+`retryable` means that error was sent and its offer is stored: the input
+reached no provider, and this router or a restarted one accepts the same
+session, claim and input ID in an ordinary `session/prompt`. It is an answer
+about the past, not a reservation. The launch itself claims the input in one
+transaction, so of two launches one is refused, and asks for ticket
+authorization afresh. The receipt leaves `retryable` as soon as a launch
+claims it.
+
+The input stays used and reads `unknown` when handoff may have begun, when a
+routing classifier may have read the prompt (a pre-classifier evaluator was
+asked, or a `local-model` classifier is configured), when the receipt could
+not be reset, and when the router died during the launch or before it stored
+the offer. A Stop during the launch or after its error does the same; it
+withdraws an offer already stored. An unused reservation also reads `unknown`.
 
 An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
-on hold when evidence is uncertain. These lookups provide no permission to
-retry or submit another prompt.
+on hold when evidence is uncertain. Only `retryable` permits launching the same
+input again; no answer permits submitting another prompt.
 
 #### Ticket authorization
 

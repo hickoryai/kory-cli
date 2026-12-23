@@ -8158,6 +8158,7 @@ async fn dispatch_kickoff_that_reached_no_provider_runs_once_after_repair() {
             "dispatch_input_id": kickoff, "dispatch_claim_id": "claim-1"
         });
         sid = new_claimed_session(&cx, ids).await?;
+        assert_eq!(dispatch_input_status(&config, &sid, kickoff), "unknown");
         wait_for_provider_exit(&shared).await;
         for attempt in 1..=2 {
             let error = prompt_with_input_id(&cx, &sid, kickoff, "assigned work")
@@ -8173,8 +8174,10 @@ async fn dispatch_kickoff_that_reached_no_provider_runs_once_after_repair() {
             }
             assert_eq!(host.steps(), vec!["kickoff"; attempt]);
         }
-        wait_for_receipt(&shared, &sid, "fresh").await;
-        assert_eq!(dispatch_input_status(&config, &sid, kickoff), "unknown");
+        // From here on the test reads only the query, as after a lost reply.
+        wait_for_receipt(&shared, &sid, "retryable").await;
+        assert_eq!(dispatch_input_status(&config, &sid, kickoff), "retryable");
+        assert_eq!(dispatch_input_status(&config, &sid, "other"), "unknown");
         assert!(prompt_text(&cx, &sid, "competing").await.is_err());
         Ok(())
     })
@@ -8199,6 +8202,8 @@ async fn dispatch_kickoff_that_reached_no_provider_runs_once_after_repair() {
                 .contains("denied")
         );
         assert_eq!(prompts_logged(&log), 0);
+        // A refused grant leaves the offer standing.
+        assert_eq!(dispatch_input_status(&config, &sid, kickoff), "retryable");
 
         host.set("granted");
         let (first, second) = tokio::join!(
@@ -8293,7 +8298,7 @@ async fn dispatch_kickoff_retry_keeps_the_provider_already_chosen() {
              retry with the same input ID"
         );
         assert!(shared.pinned_route(&sid).is_some());
-        wait_for_receipt(&shared, &sid, "fresh").await;
+        wait_for_receipt(&shared, &sid, "retryable").await;
         assert_eq!(prompts_logged(&log), 0);
 
         prompt_with_input_id(&cx, &sid, "kickoff-1", prompt).await?;
@@ -8399,6 +8404,68 @@ async fn dispatch_kickoff_settlement_waits_without_blocking_and_yields_to_a_stop
     }
 }
 
+/// A Stop after the failed launch's reply withdraws the stored offer, both in
+/// the running router and after a restart, even while the receipt is busy.
+#[tokio::test]
+async fn dispatch_kickoff_retry_offer_is_withdrawn_by_a_later_stop() {
+    let host = GrantHost::new();
+    host.set("granted");
+    let log = temp_log("kickoff-withdrawn");
+    let yaml = broken_provider_yaml(&host, &log, "MOCK_EXIT_AFTER_INIT", "");
+    let config = host.dir.path().join("router.yaml");
+    std::fs::write(&config, &yaml).unwrap();
+    let mut sid = String::new();
+    run_test_shared(yaml.clone(), async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        sid = new_claimed_session(&cx, ids).await?;
+        wait_for_provider_exit(&shared).await;
+        assert!(
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                .await
+                .is_err()
+        );
+        wait_for_receipt(&shared, &sid, "retryable").await;
+        std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+        let owner = rusqlite::Connection::open(dispatch_receipt_path(&shared, &sid)).unwrap();
+        owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        while !shared.with_session(&sid, |s| s.cancelled).unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        owner.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                .await
+                .is_err()
+        );
+        wait_for_receipt(&shared, &sid, "pending").await;
+        assert_eq!(dispatch_input_status(&config, &sid, "kickoff-1"), "unknown");
+        Ok(())
+    })
+    .await;
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+            sid.clone(),
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
+        assert!(
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                .await
+                .is_err()
+        );
+        assert_eq!(dispatch_input_status(&config, &sid, "kickoff-1"), "unknown");
+        assert_eq!(prompts_logged(&log), 0);
+        Ok(())
+    })
+    .await;
+}
+
 /// The receipt is already marked unsent when a Stop arrives, or when the router
 /// dies before it can store the retry it offered. A restart must refuse both.
 #[tokio::test]
@@ -8422,6 +8489,8 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
                 slow.display()
             ),
         );
+        let config = host.dir.path().join("router.yaml");
+        std::fs::write(&config, &yaml).unwrap();
         let text = "assigned work ABC-123";
         let mut sid = String::new();
         run_test_shared(yaml.clone(), async |cx, _, shared| {
@@ -8433,9 +8502,8 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
             wait_for_provider_exit(&shared).await;
             let receipts = dispatch_receipt_path(&shared, &sid);
             let started = host.dir.path().join("slow.sh.started");
-            let (result, ()) = tokio::join!(
-                prompt_with_input_id(&cx, &sid, "kickoff-1", text),
-                async {
+            let (result, ()) =
+                tokio::join!(prompt_with_input_id(&cx, &sid, "kickoff-1", text), async {
                     while !started.exists() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -8444,7 +8512,7 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
                     reader
                         .execute_batch(
                             "CREATE TRIGGER frozen BEFORE UPDATE ON first_prompts
-                             WHEN OLD.status = 'fresh' OR (NEW.status = 'fresh' AND OLD.status LIKE 'unsent:%')
+                             WHEN OLD.status = 'fresh' OR (NEW.status = 'retryable')
                              BEGIN SELECT RAISE(ABORT, 'frozen'); END;
                              BEGIN; SELECT count(*) FROM first_prompts;",
                         )
@@ -8472,8 +8540,7 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
                         }
                     }
                     reader.execute_batch("COMMIT").unwrap();
-                }
-            );
+                });
             if stop {
                 assert_eq!(result?.stop_reason, StopReason::Cancelled);
             } else {
@@ -8509,7 +8576,8 @@ async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
                     .await
                     .is_err()
             );
-            assert!(stored_receipt(&shared, &sid).starts_with("unsent:"));
+            assert_ne!(stored_receipt(&shared, &sid), "retryable");
+            assert_eq!(dispatch_input_status(&config, &sid, "kickoff-1"), "unknown");
             assert_eq!(prompts_logged(&log), 0);
             Ok(())
         })

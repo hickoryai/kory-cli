@@ -41,12 +41,14 @@ pub(crate) fn track(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result
     Ok(())
 }
 
+/// `retry` is the offer this process may accept, or `None` after a Stop, which
+/// leaves only an input that no launch has claimed.
 pub(crate) fn begin(
     shard: &Path,
     sid: &str,
     input_id: &str,
     eligible: bool,
-    offer: Option<&str>,
+    retry: Option<&str>,
 ) -> rusqlite::Result<bool> {
     let mut conn = open(
         shard,
@@ -58,8 +60,8 @@ pub(crate) fn begin(
         && tx.execute(
             "UPDATE first_prompts SET status = 'pending'
          WHERE session_id = ?1 AND input_id = ?2
-           AND (status = 'fresh' OR status = ?3)",
-            params![sid, input_id, offer],
+           AND (status = 'fresh' OR (?3 IS NOT NULL AND status IN ('retryable', ?3)))",
+            params![sid, input_id, retry],
         )? == 1;
     if !first {
         tx.execute(
@@ -112,12 +114,13 @@ pub(crate) fn mark_unsent(
          WHERE router_session_id = ?1 AND kind = 'user_prompt'",
         [sid],
     )?;
-    transition_unless(shard, sid, input_id, "pending", offer, stopped)
+    transition_unless(shard, sid, input_id, "pending", offer, &stopped)
 }
 
-/// Let the input be launched again after a router restart too. Only once the
-/// reply offering the retry has been sent: until then a restart must find the
-/// input held. A late call finds another status once a newer attempt began.
+/// Publish the offer: `status` reports it and a restarted router accepts it.
+/// Only once the reply offering the retry has been sent: until then a restart
+/// must find the input held. A late call finds another status once a newer
+/// attempt began.
 pub(crate) fn offer_retry(
     shard: &Path,
     sid: &str,
@@ -125,7 +128,18 @@ pub(crate) fn offer_retry(
     offer: &str,
     stopped: impl Fn() -> bool,
 ) -> rusqlite::Result<bool> {
-    transition_unless(shard, sid, input_id, offer, "fresh", stopped)
+    transition_unless(shard, sid, input_id, offer, "retryable", &stopped)
+}
+
+/// A Stop after a failed launch takes its offer back, published or not.
+pub(crate) fn withdraw_retry(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+    let conn = open(shard, OpenFlags::SQLITE_OPEN_READ_WRITE, SETTLE_BUSY_WAIT)?;
+    Ok(conn.execute(
+        "UPDATE first_prompts SET status = 'pending'
+         WHERE session_id = ?1 AND input_id = ?2
+           AND (status = 'retryable' OR status LIKE 'unsent:%')",
+        params![sid, input_id],
+    )? == 1)
 }
 
 fn transition_unless(
@@ -134,7 +148,7 @@ fn transition_unless(
     input_id: &str,
     from: &str,
     to: &str,
-    stopped: impl Fn() -> bool,
+    stopped: &dyn Fn() -> bool,
 ) -> rusqlite::Result<bool> {
     let mut conn = open(shard, OpenFlags::SQLITE_OPEN_READ_WRITE, SETTLE_BUSY_WAIT)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -233,6 +247,7 @@ pub(crate) fn status(path: &Path, sid: &str, input_id: &str) -> &'static str {
         // Older builds wrote `accepted` on local enqueue alone.
         Ok("delivered") => "accepted",
         Ok("proven_unsent") => "proven_unsent",
+        Ok("retryable") => "retryable",
         _ => "unknown",
     }
 }
@@ -251,6 +266,13 @@ pub(crate) fn remove(shard: &Path, sid: &str) {
 mod tests {
     use super::*;
 
+    /// A restarted router holds no offer of its own.
+    const RESTARTED: Option<&str> = Some("");
+
+    fn conn_status(shard: &Path) -> String {
+        read_status(shard, "s", "kick", Duration::ZERO).unwrap()
+    }
+
     /// Attempt A's reply is out, but its write is late: attempt B has already
     /// used the offer, failed, and either been stopped or not replied yet.
     #[test]
@@ -262,23 +284,25 @@ mod tests {
                 .unwrap()
                 .execute_batch("CREATE TABLE session_log (router_session_id TEXT, kind TEXT)")
                 .unwrap();
-            let start = |offer| begin(&shard, "s", "kick", true, offer).unwrap();
+            let start = |retry| begin(&shard, "s", "kick", true, retry).unwrap();
             let fail = |offer, stopped| mark_unsent(&shard, "s", "kick", offer, || stopped);
             let publish = |offer| offer_retry(&shard, "s", "kick", offer, || false).unwrap();
             track(&shard, "s", "kick").unwrap();
 
-            assert!(start(None));
+            assert!(start(RESTARTED));
             assert!(fail("unsent:a", false).unwrap());
             assert!(start(Some("unsent:a")));
             assert_eq!(fail("unsent:b", b_stopped).unwrap(), !b_stopped);
 
             assert!(!publish("unsent:a"), "the older offer is void");
-            assert!(!start(None), "a restarted router refuses the input");
+            assert!(!start(RESTARTED), "a restarted router refuses the input");
             assert!(!start(Some("unsent:a")), "the older offer admits nothing");
 
             // B's own offer still works once B has replied.
             assert_eq!(publish("unsent:b"), !b_stopped);
-            assert_eq!(start(None), !b_stopped);
+            let published = conn_status(&shard);
+            assert_eq!(published == "retryable", !b_stopped, "{published}");
+            assert_eq!(start(RESTARTED), !b_stopped);
         }
     }
 }

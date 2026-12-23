@@ -12716,7 +12716,7 @@ fn on_session_new(
             let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&sid);
             // Return the persisted session ID even if receipt storage fails so
             // the host can keep the original assignment and session on hold.
-            if let Err(error) = run_receipt_io(move || crate::dispatch_receipt::track(&shard, &sid, &input_id)).await {
+            if let Err(error) = run_receipt_io(move || crate::dispatch_receipt::track(&shard, &sid, &input_id).map(|()| true)).await {
                 tracing::warn!(session = router_sid, %error, "cannot track the first ticket prompt");
             }
         }
@@ -13430,9 +13430,12 @@ fn continue_prompt(
     })
 }
 
-async fn run_receipt_io<T: Send + 'static>(
-    action: impl FnOnce() -> rusqlite::Result<T> + Send + 'static,
-) -> Result<T, AcpError> {
+type ReceiptIo = Box<dyn FnOnce() -> rusqlite::Result<bool> + Send>;
+
+async fn run_receipt_io(
+    action: impl FnOnce() -> rusqlite::Result<bool> + Send + 'static,
+) -> Result<bool, AcpError> {
+    let action: ReceiptIo = Box::new(action);
     let error = |message| {
         AcpError::internal_error().data(format!(
             "first ticket prompt receipt unavailable: {message}"
@@ -13510,12 +13513,14 @@ async fn handle_dispatch_input(
         crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&router_sid);
     let sid = router_sid.clone();
     let begin_shard = shard.clone();
-    let offer = shared
-        .with_session(&router_sid, |s| s.kickoff.offer.clone())
+    let retry = shared
+        .with_session(&router_sid, |s| {
+            (!s.kickoff.stopped).then(|| s.kickoff.offer.clone().unwrap_or_default())
+        })
         .flatten();
     let begin_input = input_id.clone();
     let begun = run_receipt_io(move || {
-        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible, offer.as_deref())
+        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible, retry.as_deref())
     })
     .await;
     match begun {
@@ -13632,6 +13637,8 @@ pub(crate) struct KickoffProgress {
     /// The receipt status under which this attempt's reply offers a retry, so
     /// this process may accept one.
     offer: Option<String>,
+    /// A Stop came after this attempt; no retry until a restart rereads the receipt.
+    stopped: bool,
     stage: &'static str,
 }
 
@@ -15127,6 +15134,20 @@ fn apply_skill_route(
     Ok(())
 }
 
+/// The receipt may be busy, so the write leaves the message loop. Until it
+/// lands, `KickoffProgress::stopped` refuses a retry in this process.
+fn withdraw_kickoff_retry(shared: &Shared, sid: &str, input_id: Option<String>) {
+    let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
+    let sid = sid.to_owned();
+    let withdraw: ReceiptIo = Box::new(move || {
+        let input_id = input_id.unwrap_or_default();
+        crate::dispatch_receipt::withdraw_retry(&shard, &sid, &input_id).inspect_err(
+            |error| tracing::error!(%error, "cannot withdraw the stopped kickoff's retry"),
+        )
+    });
+    tokio::task::spawn_blocking(withdraw);
+}
+
 fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpError> {
     let router_sid = sid_str(&notif.session_id);
     crate::accounts::cancel_login(&shared, &router_sid);
@@ -15188,6 +15209,10 @@ fn on_cancel(shared: Arc<Shared>, notif: CancelNotification) -> Result<(), AcpEr
         .with_session(&router_sid, |s| {
             s.cancelled = true;
             s.cancels += 1;
+            if human_stop && s.dispatch_reserved() {
+                s.kickoff.stopped = true;
+                withdraw_kickoff_retry(&shared, &router_sid, s.dispatch_input_id.clone());
+            }
             (s.pin.clone(), s.delegates.clone())
         })
         .unwrap_or((None, Vec::new()));
