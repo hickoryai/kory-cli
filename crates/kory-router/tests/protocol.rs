@@ -23064,6 +23064,34 @@ async fn with_waiting_off_a_capped_config_pin_returns_seat_exhausted() {
     .await;
 }
 
+/// An explicit effort the limited account supports is not the reason the turn
+/// fails, so the error names the limit.
+#[tokio::test]
+async fn with_waiting_off_an_explicit_effort_still_names_the_limit() {
+    let yaml = capped_accounts_yaml(
+        "capped-effort",
+        "{ pause: false, max_wait_secs: 0 }",
+        &[],
+        &agent_yaml("claude", &[("sonnet", 1)], &[]),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("claude", "sonnet"), far_cordon())].into());
+        let error = prompt_text(&cx, &sid, "[router: effort=high] review this")
+            .await
+            .unwrap_err();
+        let data = error.data.clone().expect("typed data");
+        assert_eq!(data["state"], "seat_exhausted", "{error}");
+        Ok(())
+    })
+    .await;
+}
+
 /// An interactive session keeps its wait: the default configuration holds the
 /// turn open where a caller with waiting off gets the typed error.
 #[tokio::test]

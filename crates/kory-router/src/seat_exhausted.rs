@@ -27,18 +27,12 @@ pub(crate) fn error(
     headline: &str,
     admits: impl Fn(&CandidateRuntime) -> bool,
 ) -> Option<AcpError> {
-    let candidates: Vec<CandidateRuntime> = shared
-        .candidates
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|candidate| admits(candidate))
-        .cloned()
-        .collect();
+    // Copied first: `admits` takes other `Shared` locks.
+    let candidates = shared.candidates.lock().unwrap().clone();
     let mut capped = false;
     let mut accounts: BTreeMap<(String, String), (Vec<CandidateId>, Option<SystemTime>)> =
         BTreeMap::new();
-    for candidate in candidates {
+    for candidate in candidates.into_iter().filter(admits) {
         let id = candidate.id;
         // Never "not signed in": callers read that phrase as an auth failure.
         let reason = match candidate_unavailable_reason(shared, &id, false) {
