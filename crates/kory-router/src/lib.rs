@@ -59,6 +59,7 @@ pub mod relay;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod resource_guard;
 pub mod restoration;
+pub mod seat_exhausted;
 pub mod session;
 pub mod session_input;
 pub mod state;
