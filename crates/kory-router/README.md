@@ -786,6 +786,15 @@ gives no reliable way to tell a write apart, and the router does not guess.
 signed in, or sent by the client) and the router's own tools can still act
 after a revocation. A host that needs those covered must isolate the agent.
 
+The router can start an agent through a sandbox launcher set as its `command`,
+but it does not know or check that one is there. Every agent a ticket session
+can reach must have it, delegates included, because automatic routing may move
+a kickoff to another agent. One adapter process serves all sessions of its
+agent, so the launcher is not told the session, claim or checkout, and Stop does
+not end what an agent detached. The client runs managed terminals and must
+sandbox them itself. `tests/process_isolation.rs` shows this with a test-only
+launcher; no isolation backend is provided.
+
 `session/new` must then carry `_meta.router_acp.dispatch_claim_id`, a
 non-secret ID in the same format as `dispatch_input_id`, for the assignment
 the session runs. It is saved with the session across load, resume and

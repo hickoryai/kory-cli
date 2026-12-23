@@ -56,6 +56,8 @@
 //!   creating the file
 //! - `TEXT:<message>` — stream text before the remaining directives
 //! - `HANG_IGNORING_CANCEL` — go silent forever and ignore `session/cancel`
+//! - `RUN:<shell>` — run `/bin/sh -c <shell>` as this process's child and wait
+//!   for it to exit
 //! - `RUN_SILENT:<secs>` — open an execute tool call, run `/bin/sleep <secs>`
 //!   as this process's child with no frames until it exits, then complete
 //!   the call and reply `ran-silent` (Antigravity's `run_command`)
@@ -693,6 +695,18 @@ async fn run_prompt(
                 "update": {"sessionUpdate":"usage_update", "used":used.parse::<u64>().unwrap(), "size":size.parse::<u64>().unwrap()}}),
             )?;
             cx.send_notification(frame)?;
+        } else if let Some(shell) = line.strip_prefix("RUN:") {
+            let output = tokio::process::Command::new("/bin/sh")
+                .args(["-c", shell])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .expect("run the shell command");
+            reply.push(format!(
+                "ran:{}:{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
         } else if let Some(secs) = line.strip_prefix("RUN_SILENT:") {
             // Antigravity's run_command: an open execute call whose shell
             // command runs as this adapter's child and streams nothing until
