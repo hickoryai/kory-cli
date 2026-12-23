@@ -202,3 +202,12 @@ routers:
 #     # workstation. A host passes _meta.router_acp.launch_request on
 #     # session/new|load|resume for a session it started for a start request.
 #     # workstation_association_file: /run/kory/workstation-association.json
+
+# Ask the owner-grant host before each router-started step on a workstation
+# ticket session (kickoff, agent-origin messages, continuations). Any answer
+# but an exact yes refuses. See README.md, "Ticket authorization".
+# ticket_dispatch:
+#   authorization:
+#     command: /opt/host/bin/ticket-grant   # absolute path
+#     args: [check]
+#     timeout_ms: 30000

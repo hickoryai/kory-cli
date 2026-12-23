@@ -20,6 +20,7 @@ use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, StopReason}
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::dispatch_authorization::{Authorized, Step};
 use crate::planner_workflow::{self, Attempt, InputWithdrawal};
 use crate::session::Shared;
 use crate::state::StateStore;
@@ -395,6 +396,10 @@ fn steer_due(input: &SessionInput, candidate: Option<&str>, now: i64) -> bool {
 /// oldest pending input when the session is idle, or wake its parked model.
 /// Only `--interrupt` may steer an active adapter or cancel its running turn.
 pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
+    tick_authorized(shared, sid, Authorized::exempt(shared, sid));
+}
+
+fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorized>) {
     if shared.dispatch_reserved(sid) {
         return;
     }
@@ -417,6 +422,23 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
     if pending.is_empty() {
         return;
     }
+    let Some(authorized) = authorized else {
+        // Ask only when an answer can be used now.
+        let usable = shared.with_session(sid, |s| {
+            let candidate = s.pin.as_ref().map(|pin| pin.candidate.to_string());
+            candidate.is_some()
+                && (s.prompt_activity == 0
+                    || pending
+                        .iter()
+                        .any(|(_, input)| steer_due(input, candidate.as_deref(), now)))
+        });
+        if usable == Some(true) {
+            crate::dispatch_authorization::defer(shared, sid, Step::Message, |shared, sid, ok| {
+                tick_authorized(shared, sid, Some(ok));
+            });
+        }
+        return;
+    };
     let Some(activity) = crate::planner_wake::PromptActivity::idle(shared, sid) else {
         // Busy: deliver the oldest input that is due. A declined input is tried
         // again on the next model or after `STEER_RETRY_SECS`, and is
@@ -530,7 +552,7 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
     let sid = sid.to_string();
     tokio::spawn(async move {
         let _activity = activity;
-        let result = deliver(&shared, &sid, &id, &input).await;
+        let result = deliver(&shared, &sid, &id, &input, authorized).await;
         crate::planner_preempt::end_router_turn(&shared, &sid);
         match result {
             Ok(()) => crate::session::clear_delivery_failure(&shared, &sid),
@@ -547,6 +569,7 @@ async fn deliver(
     sid: &str,
     id: &str,
     input: &SessionInput,
+    authorized: Authorized,
 ) -> Result<(), String> {
     let prompt = PromptRequest::new(sid.to_string(), prompt_blocks(id, input)).meta(
         serde_json::from_value::<agent_client_protocol::schema::v1::Meta>(
@@ -573,7 +596,7 @@ async fn deliver(
     }
     announce(shared, sid, id, "turn");
     let result =
-        crate::session::run_primary_turn(shared.clone(), sid.to_string(), prompt, None).await;
+        crate::session::run_primary_turn(shared.clone(), sid.to_string(), prompt, authorized).await;
     let completed = result
         .as_ref()
         .is_ok_and(|reply| reply.stop_reason != StopReason::Cancelled);

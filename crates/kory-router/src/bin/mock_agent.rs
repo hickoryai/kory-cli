@@ -23,6 +23,7 @@
 //!   option `<id>` instead of `reasoning_effort` (Antigravity's is `thought_level`)
 //! - `MOCK_LOG`: append JSONL events (initialize/authenticate/new/
 //!   set_config/prompt/cancel) for test assertions
+//! - `MOCK_LOG_ENV=1`: `session_new` events log the process environment.
 //! - `MOCK_MCP_HTTP=1`: advertise HTTP MCP support; `session_new` events log
 //!   every HTTP server (`mcpHttp`) and the process's `CLAUDE_CONFIG_DIR`
 //! - `MOCK_LIST_DELEGATE_TOOLS=1`: during `session/new`, call `tools/list` on
@@ -1617,6 +1618,9 @@ async fn main() {
                                     _ => None,
                                 }).collect::<Vec<_>>(),
                                 "configDir": std::env::var("CLAUDE_CONFIG_DIR").ok(),
+                                "meta": req.meta,
+                                "env": std::env::var("MOCK_LOG_ENV").is_ok().then(||
+                                    std::env::vars().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()),
                             }));
                             if mock.list_delegate_tools {
                                 match list_router_delegate_tools(&req.mcp_servers).await {

@@ -703,6 +703,7 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-opera
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-census --session rtr-… --offset 0
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 registration --session rtr-… --network source
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 input-receipt --session rtr-… --input-id launch-…
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 dispatch-authorization --session rtr-…
 ```
 
 `registration` takes the configured `agent_networks[].server` name. A
@@ -740,6 +741,47 @@ An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
 on hold when evidence is uncertain. These lookups provide no permission to
 retry or submit another prompt.
+
+#### Ticket authorization
+
+With `ticket_dispatch.authorization` set, the router asks the host that owns
+the owner's grant before each step it takes on a workstation ticket session
+without a person: the kickoff, an agent-origin message (`send-input`, Agents
+messages, prompts marked `agent_origin`), and a turn the router starts itself
+(goal and managed-background continuations, planner wakes, the shutdown note).
+Human prompts and Stop are never gated, and a running turn is not cancelled.
+
+`session/new` must then carry `_meta.router_acp.dispatch_claim_id`, a
+non-secret ID in the same format as `dispatch_input_id`, for the assignment
+the session runs. It is saved with the session across load, resume and
+restart. The command reads one JSON object on stdin:
+
+```json
+{"event":"ticket_dispatch_authorization","claim_id":"…","session":"rtr-…","input_id":"…","checkout":"/…","step":"kickoff|message|continuation"}
+```
+
+It exits 0 and prints `{"authorized":true,"claim_id":"…","session":"rtr-…"}`.
+The step proceeds only when `authorized` is `true` and the claim and session
+are the ones asked about. A denial may add `reason`, a code of lowercase
+letters, digits and `-`. A denial, another claim or session, a malformed
+answer, a failed or slow command and a session without a claim all refuse. The
+answer covers one step and is never cached.
+
+A refused kickoff leaves its receipt unused, so the same session and input ID
+can be tried again. A refused message or wake stays pending and is asked about
+again after 30 seconds, then 2 and 5 minutes. A refused continuation ends the
+turn; a finished background result is kept for the next turn.
+
+The command runs in the router process, in the state directory. It must read
+its own credentials: the agent receives no grant, claim or host detail, and
+its stderr is never logged. Not covered: delegates of a ticket session, and
+`_session/steering` that the client does not mark
+`_meta.router_acp.agent_origin: true` (a marked one is declined, so the client
+resends it as a prompt).
+
+`dispatch-authorization` returns the last check as `status: checked` with
+`claim_id`, `step`, `outcome`, `reason` and `checked_at`, or `status: unknown`.
+It is evidence of a past answer and authorizes nothing.
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live
@@ -1503,6 +1545,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `probe_timeout_ms` | `120000` | Timeout for downstream initialize/probe/session-open calls. |
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
+| `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset checks nothing. See [Ticket authorization](#ticket-authorization). |
 | `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name) and `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |

@@ -18,6 +18,7 @@ pub mod decision_evidence;
 pub mod delegate_hook;
 pub mod delegate_mcp;
 pub mod delegate_message;
+mod dispatch_authorization;
 mod dispatch_receipt;
 pub mod downstream;
 pub mod external_message;

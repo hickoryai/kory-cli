@@ -22,7 +22,7 @@ activities:
   - Validate ACP thinking-effort discovery, forwarding, and provider switching
   - Validate native ACP steering and non-cancelling queued follow-ups
   - Validate agent-network registration and credential isolation without project MCP configuration
-  - Validate workstation dispatch registration proofs and kickoff reservations
+  - Validate workstation dispatch registration proofs, kickoff reservations and owner-grant checks
   - Validate coordinator isolation from incidental skill routing
   - Validate GDK observability hook lifecycle events and payload opt-in
   - Validate capped and uncapped auto-compaction thresholds and Desktop editing
@@ -101,6 +101,7 @@ instructions: |
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --lib agent_network -- --test-threads=4`
   and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol an_idle_session_receives_a_message_from_another_workstation`,
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_receipt_`,
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_authorization_`,
   and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test state_query_cli dispatch_proof_queries`
   from the checkout after sourcing bin/activate-hermit and setting OPENSSL_ROOT_DIR
   on macOS. Run the tests with a temporary XDG_STATE_HOME and a clean
@@ -109,8 +110,8 @@ instructions: |
   resolution with and without project MCP, the exact credential helper request,
   no provider MCP gateway, one persisted registration address, idle delivery,
   a second delivery after forced reconnect, the verified workstation binding,
-  durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, and read-only behavior. Report exit statuses and test
-  counts. Run all four commands sequentially in one shell invocation, printing each
+  durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, refusal of a missing, revoked or mismatched owner grant without exposing it to the agent, and read-only behavior. Report exit statuses and test
+  counts. Run all five commands sequentially in one shell invocation, printing each
   command's exit status before starting the next. Use the local fixtures only.
   Do not delegate or run other phases.
 

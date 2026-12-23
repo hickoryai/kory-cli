@@ -7852,6 +7852,480 @@ async fn dispatch_receipt_stays_unconfirmed_when_transport_drops_the_admitted_ki
     assert!(!events.contains("\"event\":\"prompt\""), "{events}");
 }
 
+const GRANT_SECRET: &str = "synthetic-grant-secret";
+
+/// A stand-in for the grant's owner: it answers from `grant`, a file the test
+/// rewrites to grant, revoke or break the authorization.
+struct GrantHost {
+    dir: tempfile::TempDir,
+}
+
+impl GrantHost {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Self { dir };
+        let at = host.dir.path().display();
+        std::fs::write(
+            host.dir.path().join("host.sh"),
+            format!(
+                r#"request=$(cat)
+printf '%s\n' "$request" >> '{at}/requests.jsonl'
+sid=$(printf '%s' "$request" | sed 's/.*"session":"\([^"]*\)".*/\1/')
+echo '{GRANT_SECRET}' >&2
+answer() {{ printf '{{"authorized":%s,"claim_id":"%s","session":"%s","reason":"%s"}}' "$1" "$2" "$3" "$4"; }}
+case $(cat '{at}/grant') in
+  granted) answer true claim-1 "$sid" "" ;;
+  revoked) answer false claim-1 "$sid" revoked ;;
+  leaky) answer false claim-1 "$sid" 'Bearer {GRANT_SECRET}' ;;
+  other-claim) answer true claim-2 "$sid" "" ;;
+  other-session) answer true claim-1 rtr-other "" ;;
+  malformed) echo yes ;;
+  failed) answer true claim-1 "$sid" ""; exit 7 ;;
+  hung) sleep 60 ;;
+  slow) sleep 1; answer true claim-1 "$sid" "" ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        host.set("missing");
+        host
+    }
+
+    fn set(&self, grant: &str) {
+        std::fs::write(self.dir.path().join("grant"), grant).unwrap();
+    }
+
+    fn yaml(&self, log: &Path) -> String {
+        format!(
+            "state_file: {0}/state.db\ndelegation: {{ enabled: false }}\n\
+             auto_upgrade: {{ enabled: false }}\n\
+             ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'], \
+             timeout_ms: 2000 }}\nagents:\n{1}",
+            self.dir.path().display(),
+            agent_yaml(
+                "mock",
+                &[("m1", 1)],
+                &[("MOCK_LOG", log.to_str().unwrap()), ("MOCK_LOG_ENV", "1")]
+            )
+        )
+    }
+
+    fn requests(&self) -> Vec<serde_json::Value> {
+        read_log(&self.dir.path().join("requests.jsonl"))
+    }
+
+    fn steps(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .map(|request| request["step"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn last_check(&self, sid: &str) -> serde_json::Value {
+        let output = std::process::Command::new(router_exe())
+            .args(["state-query", "--config"])
+            .arg(self.dir.path().join("router.yaml"))
+            .args(["v1", "dispatch-authorization", "--session", sid])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["command"], "dispatch_authorization");
+        envelope["data"].clone()
+    }
+
+    async fn wait_for_step(&self, count: usize) {
+        for _ in 0..150 {
+            if self.requests().len() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("grant host was asked {:?}", self.steps());
+    }
+
+    async fn run<F>(&self, log: &Path, test: F)
+    where
+        F: AsyncFnOnce(
+            ConnectionTo<AgentPeer>,
+            ObservedHandle,
+            Arc<Shared>,
+        ) -> Result<(), AcpError>,
+    {
+        let yaml = self.yaml(log);
+        std::fs::write(self.dir.path().join("router.yaml"), &yaml).unwrap();
+        run_test_shared(yaml, test).await;
+    }
+}
+
+async fn new_claimed_session(
+    cx: &ConnectionTo<AgentPeer>,
+    router: serde_json::Value,
+) -> Result<String, AcpError> {
+    let meta: agent_client_protocol::schema::v1::Meta =
+        serde_json::from_value(serde_json::json!({ "router_acp": router })).unwrap();
+    cx.send_request(NewSessionRequest::new(std::env::temp_dir()).meta(meta))
+        .block_task()
+        .await
+        .map(|response| response.session_id.0.to_string())
+}
+
+fn queue_input(shared: &Shared, sid: &str, id: &str, text: &str) {
+    kory_router::session_input::send(
+        &shared.state.lock().unwrap(),
+        sid,
+        &std::env::temp_dir(),
+        id,
+        text,
+    )
+    .unwrap();
+}
+
+fn input_delivered(shared: &Shared, sid: &str, id: &str) -> bool {
+    kory_router::session_input::status(&shared.state.lock().unwrap(), sid, id)
+        .unwrap()
+        .delivered
+}
+
+#[tokio::test]
+async fn dispatch_authorization_holds_a_kickoff_until_the_exact_grant_exists() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-kickoff");
+    host.run(&log, async |cx, _observed, _shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        assert_eq!(host.last_check(&sid)["status"], "unknown");
+        for (grant, outcome) in [
+            ("missing", "malformed-answer"),
+            ("revoked", "denied"),
+            ("leaky", "denied"),
+            ("other-claim", "claim-mismatch"),
+            ("other-session", "session-mismatch"),
+            ("malformed", "malformed-answer"),
+            ("failed", "host-failed"),
+            ("hung", "host-unavailable"),
+        ] {
+            host.set(grant);
+            let error = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(outcome), "{grant}: {error}");
+            assert!(!error.contains(GRANT_SECRET), "{error}");
+            let last = host.last_check(&sid);
+            assert_eq!(last["outcome"], outcome, "{grant}");
+            assert_eq!(last["claim_id"], "claim-1");
+            assert_eq!(last["step"], "kickoff");
+        }
+        assert_eq!(
+            prompts_logged(&log),
+            0,
+            "no refused kickoff reached the agent"
+        );
+
+        // A Stop during the check wins over a late yes.
+        host.set("slow");
+        let asked = host.requests().len();
+        let (stopped, sent) = tokio::join!(
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work"),
+            async {
+                host.wait_for_step(asked + 1).await;
+                cx.send_notification(CancelNotification::new(sid.clone()))
+            }
+        );
+        sent?;
+        assert_eq!(stopped?.stop_reason, StopReason::Cancelled);
+        assert_eq!(prompts_logged(&log), 0);
+
+        // None of that used the kickoff: the same session and ID proceed.
+        host.set("granted");
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        assert_eq!(mock_prompts(&log, "assigned work").len(), 1);
+        assert_eq!(host.last_check(&sid)["outcome"], "authorized");
+        let config = host.dir.path().join("router.yaml");
+        assert_eq!(
+            dispatch_input_status(&config, &sid, "kickoff-1"),
+            "accepted"
+        );
+        for request in host.requests() {
+            assert_eq!(request["claim_id"], "claim-1");
+            assert_eq!(request["session"], sid);
+            assert_eq!(request["input_id"], "kickoff-1");
+            assert_eq!(request["checkout"], std::env::temp_dir().to_str().unwrap());
+        }
+
+        // Nothing the agent received names the grant, its host or the claim.
+        let seen = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            seen.contains("MOCK_LOG_ENV=1"),
+            "the environment was logged"
+        );
+        for private in [GRANT_SECRET, "claim-1", "host.sh"] {
+            assert!(!seen.contains(private), "{private} reached the agent");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_authorization_revoked_after_kickoff_holds_agent_input_but_not_people() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-revoked");
+    host.set("granted");
+    host.run(&log, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+
+        queue_input(&shared, &sid, "wake-1", "first recovery wake");
+        wait_for_mock_prompt(&log, "first recovery wake").await;
+        assert_eq!(host.steps(), ["kickoff", "message"]);
+
+        host.set("revoked");
+        for _ in 0..100 {
+            if shared.with_session(&sid, |s| s.prompt_activity) == Some(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        queue_input(&shared, &sid, "wake-2", "second recovery wake");
+        host.wait_for_step(3).await;
+        let marked = |method: &str| {
+            agent_client_protocol::UntypedMessage::new(
+                method,
+                serde_json::json!({
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": "client agent message"}],
+                    "_meta": {"router_acp": {"agent_origin": true}}
+                }),
+            )
+        };
+        let refused = cx
+            .send_request(marked("session/prompt")?)
+            .block_task()
+            .await;
+        assert!(refused.unwrap_err().to_string().contains("revoked"));
+        let steer = cx
+            .send_request(marked("_session/steering")?)
+            .block_task()
+            .await?;
+        assert_eq!(steer["outcome"], "declined");
+        assert_eq!(host.steps(), ["kickoff", "message", "message", "message"]);
+
+        // A person's turn neither asks the host nor releases the held message.
+        prompt_text(&cx, &sid, "a person continues").await?;
+        assert_eq!(mock_prompts(&log, "a person continues").len(), 1);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            host.requests().len(),
+            4,
+            "a refusal is not repeated at once"
+        );
+        assert!(mock_prompts(&log, "second recovery wake").is_empty());
+        assert!(mock_prompts(&log, "client agent message").is_empty());
+        assert!(
+            !input_delivered(&shared, &sid, "wake-2"),
+            "it stays pending"
+        );
+        let last = host.last_check(&sid);
+        assert_eq!(
+            (&last["outcome"], &last["reason"]),
+            (&"denied".into(), &"revoked".into())
+        );
+
+        // Granted again, the held message goes out on the retry backoff.
+        host.set("granted");
+        for _ in 0..400 {
+            if input_delivered(&shared, &sid, "wake-2") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        wait_for_mock_prompt(&log, "second recovery wake").await;
+        assert_eq!(mock_prompts(&log, "second recovery wake").len(), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_authorization_revoked_mid_turn_stops_router_continuations() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-continuation");
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    host.set("granted");
+    host.run(&log, async |cx, observed, shared| {
+        init_with_terminals(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        host.set("revoked");
+
+        let turn = prompt_text(&cx, &sid, "BACKGROUND_START:echo managed").await?;
+        assert_eq!(turn.stop_reason, StopReason::EndTurn);
+        assert_eq!(host.steps(), ["kickoff", "continuation"]);
+        assert!(mock_prompts(&log, "managed background completed").is_empty());
+        assert!(agent_text(&observed, &sid).contains("not continuing"));
+        // The result is kept for the next turn that may run.
+        prompt_text(&cx, &sid, "a person continues").await?;
+        assert_eq!(mock_prompts(&log, "managed background completed").len(), 1);
+
+        let goal = kory_router::goals::Goal {
+            kickoff: false,
+            ..kory_router::goals::Goal::new("finish the work")
+        };
+        shared.with_session(&sid, |s| s.goal = Some(goal));
+        let before = prompts_logged(&log);
+        prompt_text(&cx, &sid, "work on the goal").await?;
+        assert_eq!(prompts_logged(&log), before + 1, "no goal continuation");
+        assert_eq!(host.steps(), ["kickoff", "continuation", "continuation"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_authorization_holds_a_planner_parents_queue_and_wakes() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-planner");
+    let repo = planner_wire_repository();
+    let checkout = repo.path().join("repo");
+    let yaml = format!(
+        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{}/host.sh'] }}\n{}",
+        host.dir.path().display(),
+        planner_gate_yaml(&host.dir.path().join("state.db"), &log, "")
+    );
+    host.set("granted");
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let meta: agent_client_protocol::schema::v1::Meta =
+            serde_json::from_value(serde_json::json!({"router_acp": {
+                "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+            }}))
+            .unwrap();
+        let sid = cx
+            .send_request(NewSessionRequest::new(checkout.clone()).meta(meta))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "/implement prepare the assignment").await?;
+        host.set("revoked");
+        let asked = host.requests().len();
+        kory_router::planner_input::send(
+            &shared.state.lock().unwrap(),
+            &sid,
+            &checkout,
+            "wake-1",
+            "PLANNER-RECOVERY-MESSAGE",
+        )
+        .unwrap();
+        insert_wake(&shared, &sid, "audit:held");
+        host.wait_for_step(asked + 1).await;
+        prompt_text(&cx, &sid, "a person continues").await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(mock_prompts(&log, "PLANNER-RECOVERY-MESSAGE").is_empty());
+        assert!(mock_prompts(&log, WAKE_MARKER).is_empty());
+        let run = kory_router::planner_workflow::load(&shared, &sid)
+            .unwrap()
+            .unwrap();
+        assert!(!run.wakes["audit:held"].acknowledged);
+        assert_eq!(run.wakes["input:wake-1"].deliveries, 0, "never claimed");
+
+        host.set("granted");
+        for _ in 0..400 {
+            if !mock_prompts(&log, "PLANNER-RECOVERY-MESSAGE").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        wait_for_mock_prompt(&log, "PLANNER-RECOVERY-MESSAGE").await;
+        wait_for_mock_prompt(&log, WAKE_MARKER).await;
+        assert!(host.steps().contains(&"continuation".to_owned()));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_authorization_survives_restart_and_leaves_other_sessions_alone() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-restart");
+    host.set("revoked");
+    let saved = Arc::new(Mutex::new(String::new()));
+    let created = saved.clone();
+    host.run(&log, async |cx, _observed, shared| {
+        init(&cx).await?;
+        for (ids, message) in [
+            (
+                serde_json::json!({"dispatch_input_id": "kickoff-1"}),
+                "requires dispatch_claim_id",
+            ),
+            (
+                serde_json::json!({"dispatch_claim_id": "claim-1"}),
+                "requires dispatch_input_id",
+            ),
+            (
+                serde_json::json!({"dispatch_input_id": "kickoff-1", "dispatch_claim_id": 7}),
+                "must be a valid input ID",
+            ),
+        ] {
+            let error = new_claimed_session(&cx, ids).await.unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        prompt_text(&cx, &ordinary, "ordinary work").await?;
+        queue_input(&shared, &ordinary, "note-1", "ordinary agent message");
+        wait_for_mock_prompt(&log, "ordinary agent message").await;
+        assert!(host.requests().is_empty(), "no ticket, no grant check");
+
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        *created.lock().unwrap() = new_claimed_session(&cx, ids).await?;
+        Ok(())
+    })
+    .await;
+
+    let sid = saved.lock().unwrap().clone();
+    host.run(&log, async |cx, _observed, _shared| {
+        init(&cx).await?;
+        cx.send_request(
+            agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+                sid.clone(),
+                std::env::temp_dir(),
+            ),
+        )
+        .block_task()
+        .await?;
+        let refused = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await;
+        assert!(refused.unwrap_err().to_string().contains("revoked"));
+        host.set("granted");
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        assert_eq!(mock_prompts(&log, "assigned work").len(), 1);
+        for request in host.requests() {
+            assert_eq!(
+                (&request["claim_id"], &request["session"]),
+                (&"claim-1".into(), &sid.clone().into())
+            );
+        }
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_folded_dispatch_kickoff_leaves_background_and_goal_continuations_on_hold() {
     let dir = tempfile::tempdir().unwrap();

@@ -500,6 +500,15 @@ async fn prompt_parent_once(
         saved,
         workers,
     );
+    let step = crate::dispatch_authorization::Step::Continuation;
+    let authorized = match crate::dispatch_authorization::check(shared, sid, step).await {
+        Ok(authorized) => authorized,
+        Err(refusal) => {
+            return format!(
+                "the parent was not prompted: {refusal}; the saved resume state stands"
+            );
+        }
+    };
     let prompt = PromptRequest::new(
         sid.to_string(),
         vec![ContentBlock::from(parent_prompt(
@@ -516,7 +525,7 @@ async fn prompt_parent_once(
     let task_sid = sid.to_string();
     let mut turn = tokio::spawn(async move {
         let _activity = activity;
-        crate::session::run_primary_turn(task_shared, task_sid, prompt, None).await
+        crate::session::run_primary_turn(task_shared, task_sid, prompt, authorized).await
     });
     let remaining = PARENT_TURN_LIMIT.saturating_sub(started.elapsed());
     match tokio::time::timeout(remaining, &mut turn).await {
