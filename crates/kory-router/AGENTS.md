@@ -479,6 +479,12 @@ SDK traps below, which were all discovered the hard way.
   without inventing a reset timestamp. The normal session strategy resumes;
   a configured static strategy still obeys its own `allow_fallback` policy.
   Protocol regression: `explicit_pin_to_spent_account_fails_over_to_available_sibling`.
+- **Reply text under `disclosure: meta`** — callers parse the reply as strict
+  JSON, so an informational notice must not use `notify_user` there. Queue it on
+  `pending_meta_notices`; `take_meta_disclosure` puts it in `notices[]` on the
+  update that carries the routing details, before the model starts.
+  `disclose_provisional_pin` does this. Regressions: `meta_disclosure_*` in
+  `tests/protocol.rs`.
 - **`model:` shorthand** — a prompt beginning (after any `<turn-context>`
   preamble) with `<ref>:` is sugar for `switch=`/`candidate=`.
   `split_model_shorthand` extracts the leading token; `resolve_candidate_ref`
