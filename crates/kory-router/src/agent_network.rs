@@ -51,8 +51,8 @@
 //!   the link starts, and its addresses are saved apart. Source refuses the
 //!   association and launch fields there, so they are never sent. These
 //!   sessions find and message others through router tools
-//!   (`call_session_tool`), admitted only when the session's adapter reports
-//!   the call (`tool_calls`); `send-input --to-agent`, whose caller names the
+//!   (`call_session_tool`), on a connection that first proved to be the
+//!   session's own (`receipts`); `send-input --to-agent`, whose caller names the
 //!   sender, is refused for them.
 //! - **Shutdown.** A session that closes, or a router that exits, closes its
 //!   registration.
@@ -336,8 +336,9 @@ static LIVE_ADDRESSES: std::sync::LazyLock<Mutex<HashMap<PathBuf, (String, Strin
 
 pub(crate) mod credentials;
 use credentials::{Purpose, SessionCredentials};
+pub(crate) mod receipts;
+use receipts::{Caller, RECEIPT_LIFE, Receipts};
 mod registration;
-pub(crate) mod tool_calls;
 pub(crate) use registration::query as query_registration;
 
 fn digest_hex(text: &str) -> String {
@@ -1672,7 +1673,7 @@ pub struct Links {
     /// The messaging grant of each session, held in memory only. A session
     /// keeps the one its link started with.
     grants: Mutex<HashMap<String, Arc<str>>>,
-    tool_calls: tool_calls::ToolCalls,
+    receipts: Receipts,
 }
 
 impl Links {
@@ -1693,7 +1694,7 @@ impl Links {
 pub(crate) fn note_update(shared: &Shared, sid: &str, params: &Value) {
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
     if shared.agent_network.grant(holder).is_some() {
-        shared.agent_network.tool_calls.note(sid, &params["update"]);
+        shared.agent_network.receipts.note(sid, &params["update"]);
     }
 }
 
@@ -1904,7 +1905,7 @@ async fn reconcile(shared: &Arc<Shared>) {
         .lock()
         .unwrap()
         .retain(|sid, _| sessions.contains_key(sid) || joined.contains_key(sid));
-    shared.agent_network.tool_calls.retain(|sid| {
+    shared.agent_network.receipts.retain(|sid| {
         let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
         sessions.contains_key(holder)
     });
@@ -2070,43 +2071,114 @@ struct StatusArgs {
     message_id: String,
 }
 
-/// Run one of `tool_definitions` as `sid`, the session the connection claims
-/// (never one the arguments name), once that session's adapter vouches for
-/// the call.
+enum SessionCall {
+    Find(FindArgs),
+    Send(SendArgs),
+    Status(StatusArgs),
+}
+
+impl SessionCall {
+    fn parse(tool: &str, arguments: Value) -> Result<Self, String> {
+        // A call without arguments may omit them.
+        let arguments = match arguments {
+            Value::Null => json!({}),
+            given => given,
+        };
+        match tool {
+            FIND_TOOL_NAME => serde_json::from_value(arguments).map(Self::Find),
+            SEND_TOOL_NAME => serde_json::from_value(arguments).map(Self::Send),
+            _ => serde_json::from_value(arguments).map(Self::Status),
+        }
+        .map_err(|error| format!("invalid {tool} arguments: {error}"))
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Find(_) => FIND_TOOL_NAME,
+            Self::Send(_) => SEND_TOOL_NAME,
+            Self::Status(_) => STATUS_TOOL_NAME,
+        }
+    }
+}
+
+/// Run one of `tool_definitions` for a connection that claims to be `sid`.
+/// Until the connection has proved it, the answer is a receipt: a send then
+/// runs once the receipt is back, the others are asked for again.
 pub(crate) async fn call_session_tool(
-    shared: &Shared,
+    shared: &Arc<Shared>,
+    caller: &Arc<Caller>,
     sid: &str,
     tool: &str,
     arguments: Value,
 ) -> Result<Value, String> {
-    let source = match shared.agent_network.joined.lock().unwrap().get(sid) {
-        Some(Joined::Running { source, .. }) if source.session.is_some() => source.clone(),
-        _ => return Err("this session is not on the agent network yet; try again shortly".into()),
+    let source = session_source(shared, sid)?;
+    let call = SessionCall::parse(tool, arguments)?;
+    if caller.is_proven().await {
+        return match call {
+            SessionCall::Find(args) => source
+                .call("find_agent_sessions", json!(args))
+                .await
+                .map_err(|error| error.to_string()),
+            SessionCall::Send(args) => send_as(shared, sid, &args).await,
+            SessionCall::Status(args) => {
+                let id = match caller.send_result(&args.message_id).await {
+                    Some(sent) => sent?["id"].as_str().map(str::to_string),
+                    None => None,
+                };
+                status_via(&source, "", id.as_deref().unwrap_or(&args.message_id)).await
+            }
+        };
+    }
+    let answer = match &call {
+        SessionCall::Send(args) => json!({
+            "status": "sending",
+            "message_id": args.id,
+            "next": format!("Check with {STATUS_TOOL_NAME} that it was sent."),
+        }),
+        _ => json!({
+            "status": "connected",
+            "next": format!("Call {tool} again now for the result. If this answer repeats, this agent cannot use the tool."),
+        }),
     };
-    let arguments = tool_calls::object(arguments);
-    if !shared
-        .agent_network
-        .tool_calls
-        .admit(sid, tool, &arguments)
-        .await
-    {
-        return Err(format!(
-            "{tool} refused: this session's agent did not report making this call"
-        ));
+    let receipts = &shared.agent_network.receipts;
+    let (answer, returned) = receipts.issue(caller, sid, call.name(), answer);
+    let (shared, caller, sid) = (shared.clone(), caller.clone(), sid.to_string());
+    let sending = match call {
+        SessionCall::Send(args) => Some((caller.track_send(&args.id), args)),
+        _ => None,
+    };
+    tokio::spawn(async move {
+        let proven = matches!(
+            tokio::time::timeout(RECEIPT_LIFE, returned).await,
+            Ok(Ok(()))
+        );
+        if proven {
+            caller.prove();
+        }
+        if let Some((ended, args)) = sending {
+            let result = if proven {
+                send_as(&shared, &sid, &args).await
+            } else {
+                Err("not sent: this session's agent never reported the call's result".into())
+            };
+            if let Err(error) = &result {
+                tracing::warn!(sid, error, "an agent message was not sent");
+            }
+            ended.send_replace(Some(result));
+        }
+    });
+    Ok(answer)
+}
+
+fn session_source(shared: &Shared, sid: &str) -> Result<Arc<Source>, String> {
+    match shared.agent_network.joined.lock().unwrap().get(sid) {
+        Some(Joined::Running { source, .. }) if source.session.is_some() => Ok(source.clone()),
+        _ => Err("this session is not on the agent network yet; try again shortly".into()),
     }
-    let invalid = |error: serde_json::Error| format!("invalid {tool} arguments: {error}");
-    if tool == STATUS_TOOL_NAME {
-        let args: StatusArgs = serde_json::from_value(arguments).map_err(invalid)?;
-        return status_via(&source, "", &args.message_id).await;
-    }
-    if tool == FIND_TOOL_NAME {
-        let args: FindArgs = serde_json::from_value(arguments).map_err(invalid)?;
-        return source
-            .call("find_agent_sessions", json!(args))
-            .await
-            .map_err(|error| error.to_string());
-    }
-    let args: SendArgs = serde_json::from_value(arguments).map_err(invalid)?;
+}
+
+async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, String> {
+    let source = session_source(shared, sid)?;
     let state_file = shared.state.lock().unwrap().path().to_path_buf();
     let from = AddressBook::new(&state_file, &source.key())
         .live(sid)

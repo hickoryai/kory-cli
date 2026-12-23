@@ -1564,14 +1564,29 @@ does, is refused for these sessions.
 
 **Who is calling.** Other processes of the same user can read a tool
 connection's token in the helper's arguments, and one adapter process can serve
-several sessions. So the token only says which session a call claims to come
-from. The router runs a call only while that session's own adapter reports the
-same open tool call, with the same arguments, over its ACP connection, and each
-report admits one call. An adapter that reports no arguments cannot use these
-tools. The host must keep agent tools away from the memory and open files
-(`/proc/<pid>/mem`, `/proc/<pid>/fd`) of the router and its adapters, for
-example with a separate user or PID namespace: a process that can write to an
-adapter's pipe can report calls as its sessions.
+several sessions, so the token is only a claim. A connection proves itself with
+its first messaging call. The router answers that call with a one-time receipt
+and sends nothing. Only the session's own agent can bring the receipt back: it
+gets a result only after the call was allowed to run, and its adapter then
+reports that result over the session's ACP connection. The router accepts the
+exact receipt only there, as the completed result of its own tool. A pending,
+denied, cancelled or forged call therefore sends nothing. A first
+`agent_message_send` answers `sending` and goes out when the receipt is back,
+normally at once; `agent_message_status` reports the outcome. A first
+`agent_message_find` or `agent_message_status` asks to be called again. A
+receipt expires after 60 seconds. Later calls on a proven connection run
+directly.
+
+This needs an adapter that reports MCP tool calls with their server, tool and
+result as `claude-agent-acp` and `codex-acp` do. Other adapters receive messages
+but send none.
+
+The host must keep agent tools and other users' processes from tampering with
+the router, its adapters, their model CLIs and the `mcp-delegate` helpers:
+no access to their memory, open files or pipes (`ptrace`, `/proc/<pid>/mem`,
+`/proc/<pid>/fd`), and no write access to the `kory` binary or the router's
+socket. A separate user, or a PID and mount namespace, does this. A process
+with that access is indistinguishable from the agent itself.
 
 Source refuses `workstation_association` and `launch_request` with these
 tokens, so neither is sent, and the session is not listed under a verified

@@ -837,6 +837,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
     let router_sid = binding.router_sid;
     let delegation_enabled = binding.delegation_enabled;
     let messaging = binding.messaging;
+    let caller = Arc::new(crate::agent_network::receipts::Caller::default());
     // A `router-worker` connection serves only the worker's own tools.
     let worker = binding.worker;
     let worker_connection = worker.is_some();
@@ -902,6 +903,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
                 let router_sid = call_sid.clone();
                 let worker = call_worker.clone();
                 let token = call_token.clone();
+                let caller = caller.clone();
                 let authorized = shared.delegate_tokens.lock().unwrap()
                     .get(&call_token).is_some_and(|b| b.active);
                 async move {
@@ -941,8 +943,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
                     if messaging
                         && crate::agent_network::SESSION_TOOLS.contains(&req.name.as_str())
                     {
-                        // The session this connection claims. The token alone
-                        // proves nothing: its adapter must report the call.
+                        // Only a claim: the token is in the helper's arguments.
                         let sender = match &worker {
                             None => Some(router_sid),
                             Some(_) => shared.delegate_tokens.lock().unwrap().get(&token)
@@ -951,7 +952,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
                         return cx.spawn(async move {
                             let result = match sender {
                                 Some(sid) => crate::agent_network::call_session_tool(
-                                    &shared, &sid, &req.name, req.arguments,
+                                    &shared, &caller, &sid, &req.name, req.arguments,
                                 ).await,
                                 None => Err("this delegate is still starting; try again shortly".into()),
                             };
