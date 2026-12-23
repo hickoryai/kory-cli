@@ -915,20 +915,48 @@ pub fn spawn_anthropic_read(shared: &Arc<Shared>, agent_name: &str) {
     });
 }
 
+/// The notice that a pinned model runs on an older version's numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinNotice {
+    pub model: String,
+    pub inherited_from: String,
+    pub discovered: bool,
+    pub headline: String,
+}
+
+impl PinNotice {
+    /// Its `_meta.router_acp.notices[]` entry.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "provisional_model",
+            "reason": if self.discovered { "discovered" } else { "unscored" },
+            "model": self.model,
+            "inherited_from": self.inherited_from,
+            "headline": self.headline,
+        })
+    }
+}
+
 /// The disclosure for the first pin of a provisional model in this router process.
-pub fn pin_notice(model: &ModelConfig) -> Option<String> {
+pub fn pin_notice(model: &ModelConfig) -> Option<PinNotice> {
     let provisional = model.provisional.as_ref()?;
     let name = model
         .display_name
         .clone()
         .unwrap_or_else(|| model.id.clone());
     let from = &provisional.inherited_name;
-    Some(if provisional.discovered {
+    let headline = if provisional.discovered {
         format!("{name} is new. The router uses {from}'s settings until kory-cli learns its own.")
     } else {
         format!(
             "{name} has no benchmark results yet. The router scores it from {from} until kory-cli learns its own."
         )
+    };
+    Some(PinNotice {
+        model: model.id.clone(),
+        inherited_from: provisional.inherited_from.clone(),
+        discovered: provisional.discovered,
+        headline,
     })
 }
 
@@ -1260,11 +1288,15 @@ mod tests {
         let model = cfg.model_config(&new).unwrap();
         assert_eq!(model.display_name.as_deref(), Some("GPT-6.3 Sol"));
         assert_eq!(
-            pin_notice(model).as_deref(),
-            Some(
-                "GPT-6.3 Sol is new. The router uses GPT-6.2 Sol's settings until kory-cli learns its own."
-            )
+            pin_notice(model),
+            Some(PinNotice {
+                model: "gpt-6.3-sol".into(),
+                inherited_from: "gpt-6.2-sol".into(),
+                discovered: true,
+                headline: "GPT-6.3 Sol is new. The router uses GPT-6.2 Sol's settings until kory-cli learns its own.".into(),
+            })
         );
+        assert_eq!(pin_notice(cfg.model_config(&old).unwrap()), None);
 
         let pinned = codex_cfg(
             dir.path(),

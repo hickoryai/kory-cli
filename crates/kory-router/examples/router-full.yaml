@@ -202,3 +202,7 @@ routers:
 #     # workstation. A host passes _meta.router_acp.launch_request on
 #     # session/new|load|resume for a session it started for a start request.
 #     # workstation_association_file: /run/kory/workstation-association.json
+#     # Shared workstation: exchanges the host's per-session
+#     # _meta.router_acp.messaging_grant for short-lived messaging tokens
+#     # (README, "Session messaging grants"). Needs gateway_url.
+#     # messaging_credential_command: { command: ~/bin/messaging-credential }

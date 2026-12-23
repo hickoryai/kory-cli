@@ -23,6 +23,7 @@ activities:
   - Validate ACP thinking-effort discovery, forwarding, and provider switching
   - Validate native ACP steering and non-cancelling queued follow-ups
   - Validate agent-network registration and credential isolation without project MCP configuration
+  - Validate per-session messaging grants on shared workstations
   - Validate workstation dispatch registration proofs and kickoff reservations
   - Validate coordinator isolation from incidental skill routing
   - Validate GDK observability hook lifecycle events and payload opt-in
@@ -101,6 +102,7 @@ instructions: |
   When test_phases is agent-network, run only
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --lib agent_network -- --test-threads=4`
   and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol an_idle_session_receives_a_message_from_another_workstation`,
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol sessions_with_messaging_grants`,
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_receipt_`,
   and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test state_query_cli dispatch_proof_queries`
   from the checkout after sourcing bin/activate-hermit and setting OPENSSL_ROOT_DIR
@@ -109,9 +111,10 @@ instructions: |
   the native build-tool settings Cargo needs. Verify eligible checkout
   resolution with and without project MCP, the exact credential helper request,
   no provider MCP gateway, one persisted registration address, idle delivery,
-  a second delivery after forced reconnect, the verified workstation binding,
+  a second delivery after forced reconnect, that a session with a messaging
+  grant sends only as itself, that another process with its connection token cannot, the verified workstation binding,
   durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, and read-only behavior. Report exit statuses and test
-  counts. Run all four commands sequentially in one shell invocation, printing each
+  counts. Run all five commands sequentially in one shell invocation, printing each
   command's exit status before starting the next. Use the local fixtures only.
   Do not delegate or run other phases.
 

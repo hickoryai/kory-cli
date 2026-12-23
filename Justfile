@@ -181,6 +181,10 @@ build-lean:
 # Kory's session router is linked into every binary, the lean one included. It
 # added about 6 MiB on Linux (28435760 bytes measured in CI). The macOS number
 # grew by the same allowance and has not been measured.
+#
+# The Linux budget went from 29 to 30 MiB with session messaging grants: main
+# measured 30387760 bytes in CI, 21 KB under the old budget, and the router code
+# for per-session credentials and proven callers brought it to 30458544.
 
 # Enforce the lean binary's size budget (override with GOOSE_LEAN_MAX_BYTES)
 check-lean-size: build-lean
@@ -188,7 +192,7 @@ check-lean-size: build-lean
     set -euo pipefail
     case "$(uname -s)" in
       Darwin) default_max_bytes=25165824 ;;
-      *) default_max_bytes=30408704 ;;
+      *) default_max_bytes=31457280 ;;
     esac
     max_bytes="${GOOSE_LEAN_MAX_BYTES:-$default_max_bytes}"
 

@@ -223,7 +223,8 @@ offers it (`src/model_discovery.rs`, decision `dec_ea74fc44fd3e`):
   records that the provider offered the model.
 - **Disclosure.** The first pin of a provisional model in a router process
   adds a notice ("GPT-6.3 Sol is new. The router uses GPT-6.2 Sol's settings
-  until kory-cli learns its own."), `/model` marks it `(provisional)`,
+  until kory-cli learns its own."), which under `disclosure: meta` is metadata
+  only (`_meta.router_acp.notices[]`), `/model` marks it `(provisional)`,
   `check-config` names what it inherits, and `account-status` lists every
   provisional model under `provisionalModels`.
 

@@ -328,6 +328,15 @@ pub(crate) fn apply_project_account(cwd: &Path, server: &mut RemoteServer) -> Re
     Ok(())
 }
 
+/// Whether the project names an identity for `server`, the shared system
+/// login included. An unreadable selection counts as one.
+pub(crate) fn account_chosen(cwd: &Path, server: &RemoteServer) -> bool {
+    server.account.is_some()
+        || project_accounts(cwd).map_or(true, |overrides| {
+            account_override(&overrides, &server.name, Some(&server.url)).is_some()
+        })
+}
+
 fn project_accounts(cwd: &Path) -> Result<ProjectAccounts, String> {
     // MCP belongs to the session's project, including when the process was
     // launched with an explicit router strategy file for a planner worker.
@@ -1258,6 +1267,44 @@ const SUPPLIED_TTL_MS: i64 = 5 * 60_000;
 /// A decline (or a failed helper) is asked again after this long.
 const DECLINE_TTL_MS: i64 = 60_000;
 
+/// Ask a credential helper one JSON question on stdin; its JSON answer, or
+/// None when it declines, fails or times out.
+pub(crate) async fn run_credential_helper(
+    helper: &crate::config::McpCredentialCommand,
+    request: &Value,
+) -> Option<Value> {
+    use tokio::io::AsyncWriteExt;
+    let name = request["name"].as_str().unwrap_or_default();
+    let mut child = tokio::process::Command::new(&helper.command)
+        .args(&helper.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| tracing::warn!(server = name, "MCP credential helper did not start: {e}"))
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(request.to_string().as_bytes()).await;
+    }
+    let timeout = Duration::from_millis(helper.timeout_ms);
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            tracing::warn!(server = name, "MCP credential helper failed: {e}");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(server = name, "MCP credential helper timed out");
+            return None;
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
 impl Supplier {
     /// The helper for `server`, or None when its `servers` list leaves it out.
     pub fn for_server(
@@ -1320,39 +1367,7 @@ impl Supplier {
     }
 
     async fn run(&self) -> Option<(Supplied, Option<i64>)> {
-        use tokio::io::AsyncWriteExt;
-        let name = self.request["name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let mut child = tokio::process::Command::new(&self.helper.command)
-            .args(&self.helper.args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| tracing::warn!(server = name, "MCP credential helper did not start: {e}"))
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(self.request.to_string().as_bytes()).await;
-        }
-        let timeout = Duration::from_millis(self.helper.timeout_ms);
-        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => {
-                tracing::warn!(server = name, "MCP credential helper failed: {e}");
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(server = name, "MCP credential helper timed out");
-                return None;
-            }
-        };
-        if !output.status.success() {
-            return None;
-        }
-        let answer: Value = serde_json::from_slice(&output.stdout).ok()?;
+        let answer = run_credential_helper(&self.helper, &self.request).await?;
         let token = answer.get("token")?.as_str()?.trim();
         if token.is_empty() {
             return None;

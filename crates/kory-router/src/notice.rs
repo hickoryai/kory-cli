@@ -5,7 +5,8 @@
 //! blockquote a plain ACP client prints. The structured copy rides
 //! `_meta.router_acp.notices[]` on the chunk that carries that text, and the
 //! delivered block is logged as a `router_notice` row so `session/load`
-//! replays both.
+//! replays both. `external_message` and `model_discovery::PinNotice` add their
+//! own kinds; under `disclosure: meta` the latter has no text at all.
 
 use serde_json::{Value, json};
 
