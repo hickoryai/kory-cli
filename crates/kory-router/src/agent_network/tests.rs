@@ -41,6 +41,8 @@ struct FakeState {
     registration_payload: Option<Value>,
     messages: Vec<FakeMessage>,
     calls: Vec<(String, Value)>,
+    /// The whole `params` of each `tools/call`, as received.
+    params: Vec<Value>,
     counter: usize,
     stream_opens: usize,
     /// The Authorization header of each stream handshake.
@@ -306,6 +308,7 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
                 .collect();
             tool_ok(json!({"items": items}))
         }
+        "get_live_decisions" => tool_ok(json!({"scoped_by": "ids", "groups": [], "history": []})),
         _ => tool_error("unknown tool"),
     }
 }
@@ -321,6 +324,7 @@ async fn mcp(State(fake): State<Fake>, body: String) -> Response {
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
             let mut state = fake.state.lock().unwrap();
+            state.params.push(message["params"].clone());
             let mut result = call(&mut state, name, &message["params"]["arguments"]);
             if state.gateway_replies && result["isError"] == false {
                 // FastMCP 3.4.10 serializes the gateway's string-returning tools this way.
@@ -1199,6 +1203,22 @@ async fn two_sources_stay_isolated() {
     stop_b.send(true).unwrap();
     task_a.await.unwrap();
     task_b.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_record_read_sends_only_the_tool_and_its_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let asked = json!({"ids": ["dec_0123456789ab"]});
+    let answer = source
+        .call("get_live_decisions", asked.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer["scoped_by"], "ids");
+    assert_eq!(
+        fake.state.lock().unwrap().params,
+        [json!({"name": "get_live_decisions", "arguments": asked})]
+    );
 }
 
 #[tokio::test]

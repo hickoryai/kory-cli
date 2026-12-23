@@ -659,9 +659,13 @@ pub fn detail_lines(call: &ToolCall) -> Vec<String> {
         for block in &call.output {
             lines.extend(block.lines().map(str::to_string));
         }
-        return lines
-            .into_iter()
-            .map(|line| sanitize_terminal_line(&line))
+        let sanitized: Vec<String> = lines
+            .iter()
+            .map(|line| sanitize_terminal_line(line))
+            .collect();
+        return super::source_links::plain_text(&sanitized.join("\n"))
+            .split('\n')
+            .map(str::to_string)
             .collect();
     }
 

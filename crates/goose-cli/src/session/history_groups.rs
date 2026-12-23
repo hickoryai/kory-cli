@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use super::output::{kory_red, kory_yellow, sanitize_terminal_line};
+use super::source_links;
 use super::tool_calls::CallStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,24 @@ pub fn one_line_preview(text: &str, max_chars: usize) -> Option<String> {
         let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
         Some(format!("{head}…"))
     }
+}
+
+/// `one_line_preview` with Kory Source references as titles, cut only after they are drawn.
+/// Text still arriving neither waits for titles nor shows a partial reference.
+fn linked_preview(text: &str, max_chars: usize, finished: bool) -> Option<String> {
+    let whole = one_line_preview(text, usize::MAX)?;
+    let end = if finished {
+        whole.len()
+    } else {
+        source_links::unfinished(&whole)
+    };
+    let settled = whole.get(..end).unwrap_or(&whole);
+    let shown = source_links::row(settled, finished);
+    if shown == whole {
+        return one_line_preview(text, max_chars);
+    }
+    Some(console::truncate_str(shown.trim_end(), max_chars, "…").into_owned())
+        .filter(|line| !line.is_empty())
 }
 
 pub fn classify_tool_call(
@@ -364,7 +383,7 @@ pub fn format_group_parts(
             // The emoji already says it is thinking, so the thought itself is the headline.
             let headline = items
                 .first()
-                .and_then(|i| one_line_preview(&i.detail, 140))
+                .and_then(|i| linked_preview(&i.detail, 140, !running))
                 .unwrap_or_else(|| "Thinking…".to_string());
             (emoji, headline, None, status)
         }
@@ -418,11 +437,15 @@ pub fn format_group_parts(
                 .map(|i| i.id.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("agent");
-            let preview = items.first().and_then(|i| one_line_preview(&i.detail, 120));
+            let preview = items
+                .first()
+                .and_then(|i| linked_preview(&i.detail, 120, true));
             (emoji, format!("Message from {sender}"), preview, status)
         }
         GroupKind::Reply => {
-            let preview = items.first().and_then(|i| one_line_preview(&i.detail, 120));
+            let preview = items
+                .first()
+                .and_then(|i| linked_preview(&i.detail, 120, true));
             (emoji, "Assistant response".to_string(), preview, status)
         }
         GroupKind::Other => {

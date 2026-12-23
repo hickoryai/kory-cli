@@ -840,6 +840,75 @@ struct Sink {
     pending_raw: Option<((usize, usize), String)>,
     /// Completed raw markdown spans since the view last took them.
     raw_spans: Vec<RawSpan>,
+    /// A labeled link whose text is being written: its address and where it began.
+    open_link: Option<((usize, usize), String)>,
+    /// Labeled links written since the view last took them, one entry for each row.
+    links: Vec<LinkCells>,
+}
+
+/// The part of a labeled link on one transcript row. The emulator keeps no link with its
+/// cells, so the frame puts it back around them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkCells {
+    row: usize,
+    first: usize,
+    width: usize,
+    /// What the cells held, so a row that was redrawn or trimmed away never keeps the link.
+    text: String,
+    url: String,
+}
+
+/// Where the cursor is in the transcript: its row, scrollback included, and its column. After
+/// a character in the last column the emulator still reports that column.
+fn transcript_position(screen: &mut vt100::Screen) -> (usize, usize) {
+    screen.set_scrollback(usize::MAX);
+    let scrollback = screen.scrollback();
+    screen.set_scrollback(0);
+    let (row, col) = screen.cursor_position();
+    let mut col = usize::from(col);
+    if col + 1 == usize::from(screen.size().1)
+        && screen
+            .cell(row, col as u16)
+            .is_some_and(vt100::Cell::has_contents)
+    {
+        col += 1;
+    }
+    (scrollback + usize::from(row), col)
+}
+
+impl Sink {
+    fn close_link(&mut self, screen: &mut vt100::Screen) {
+        let Some((start, url)) = self.open_link.take() else {
+            return;
+        };
+        let end = transcript_position(screen);
+        let cols = usize::from(screen.size().1);
+        screen.set_scrollback(usize::MAX);
+        let scrollback = screen.scrollback();
+        for row in start.0..=end.0 {
+            let first = if row == start.0 { start.1 } else { 0 };
+            let past = if row == end.0 { end.1 } else { cols };
+            if past <= first {
+                continue;
+            }
+            let offset = scrollback.saturating_sub(row);
+            screen.set_scrollback(offset);
+            let text = screen
+                .rows(first as u16, (past - first) as u16)
+                .nth(row - (scrollback - offset))
+                .unwrap_or_default();
+            if !text.trim().is_empty() {
+                self.links.push(LinkCells {
+                    row,
+                    first,
+                    width: past - first,
+                    text,
+                    url: url.clone(),
+                });
+            }
+        }
+        screen.set_scrollback(0);
+    }
 }
 
 impl vt100::Callbacks for Sink {
@@ -958,6 +1027,17 @@ impl vt100::Callbacks for Sink {
                 }
             }
             [MARKER, ..] => {}
+            // Forwarded, a labeled link would reach the terminal without its text.
+            [b"8", _, url @ ..] => {
+                self.close_link(screen);
+                let url: String = String::from_utf8_lossy(&url.join(&b';'))
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                if !url.is_empty() && !screen.alternate_screen() {
+                    self.open_link = Some((transcript_position(screen), url));
+                }
+            }
             // Progress (OSC 9;4), notifications and the like are the real terminal's.
             params => {
                 self.forward.extend_from_slice(b"\x1b]");
@@ -966,6 +1046,53 @@ impl vt100::Callbacks for Sink {
             }
         }
     }
+}
+
+/// Screen row `row` with its links around their cells; `None` when no link still holds.
+fn linked_row(
+    screen: &vt100::Screen,
+    row: usize,
+    cols: u16,
+    links: &[LinkCells],
+) -> Option<Vec<u8>> {
+    let cells = |first: usize, width: usize| -> Vec<u8> {
+        screen
+            .rows_formatted(first as u16, width as u16)
+            .nth(row)
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    for link in links {
+        let held = link.first + link.width <= usize::from(cols)
+            && screen
+                .rows(link.first as u16, link.width as u16)
+                .nth(row)
+                .is_some_and(|text| text == link.text);
+        if !held {
+            continue;
+        }
+        if link.first > at {
+            out.extend(cells(at, link.first - at));
+            let written = screen
+                .cell(row as u16, link.first as u16 - 1)
+                .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation());
+            if !written {
+                out.extend(format!("\x1b[{}G", link.first + 1).into_bytes());
+            }
+        }
+        out.extend(format!("\x1b[0m\x1b]8;;{}\x1b\\", link.url).into_bytes());
+        out.extend(cells(link.first, link.width));
+        out.extend_from_slice(b"\x1b]8;;\x1b\\\x1b[0m");
+        at = link.first + link.width;
+    }
+    if at == 0 {
+        return None;
+    }
+    if at < usize::from(cols) {
+        out.extend(cells(at, usize::from(cols) - at));
+    }
+    Some(out)
 }
 
 /// What typed input meant: bytes for the session, whether Ctrl-C was pressed, and whether the
@@ -1043,6 +1170,8 @@ struct View {
     tool_rows: std::collections::HashMap<usize, String>,
     /// Raw markdown spans mapped to rendered transcript coordinates, sorted by `start`.
     raw_spans: Vec<RawSpan>,
+    /// Labeled links by transcript row.
+    links: std::collections::HashMap<usize, Vec<LinkCells>>,
     /// A tool-call row highlighted in green via Shift+Up / Up / Down: (transcript row, call id).
     selected_tool: Option<(usize, String)>,
     /// A click on a target, waiting for `input` to report it.
@@ -1091,6 +1220,7 @@ impl View {
             log: Vec::new(),
             tool_rows: Default::default(),
             raw_spans: Vec::new(),
+            links: Default::default(),
             selected_tool: None,
             clicked: None,
         }
@@ -1102,6 +1232,19 @@ impl View {
         self.tool_rows.extend(marks);
         let spans = std::mem::take(&mut self.parser.callbacks_mut().raw_spans);
         self.raw_spans.extend(spans);
+        let links = std::mem::take(&mut self.parser.callbacks_mut().links);
+        self.add_links(links);
+    }
+
+    fn add_links(&mut self, links: Vec<LinkCells>) {
+        for link in links {
+            let row = self.links.entry(link.row).or_default();
+            row.retain(|old| {
+                old.first + old.width <= link.first || link.first + link.width <= old.first
+            });
+            row.push(link);
+            row.sort_by_key(|link| link.first);
+        }
     }
 
     fn size(&self) -> (usize, usize) {
@@ -1250,12 +1393,19 @@ impl View {
         // The tool-call lines and raw markdown spans sit on other rows at the new width.
         let tools = std::mem::take(&mut parser.callbacks_mut().tools);
         let raw_spans = std::mem::take(&mut parser.callbacks_mut().raw_spans);
+        let links = std::mem::take(&mut parser.callbacks_mut().links);
+        let open_link = parser.callbacks_mut().open_link.take();
         // What replaying asked of the real terminal was done the first time.
-        *parser.callbacks_mut() = Sink::default();
+        *parser.callbacks_mut() = Sink {
+            open_link,
+            ..Sink::default()
+        };
         let prev_selected = self.selected_tool.as_ref().map(|(_, id)| id.clone());
         self.parser = parser;
         self.tool_rows = tools.into_iter().collect();
         self.raw_spans = raw_spans;
+        self.links.clear();
+        self.add_links(links);
         self.selection = None;
         self.last_end = self.end();
         if let Some(id) = prev_selected {
@@ -1780,7 +1930,18 @@ impl View {
             // With the view `offset` rows up, screen row 0 is transcript row scrollback - offset.
             let first = at - (scrollback - offset);
             let take = (end - at).min(rows as usize - first);
-            out.extend(screen.rows_formatted(0, cols).skip(first).take(take));
+            let formatted: Vec<_> = screen
+                .rows_formatted(0, cols)
+                .skip(first)
+                .take(take)
+                .collect();
+            for (index, row) in formatted.into_iter().enumerate() {
+                let linked = self
+                    .links
+                    .get(&(at + index))
+                    .and_then(|links| linked_row(screen, first + index, cols, links));
+                out.push(linked.unwrap_or(row));
+            }
             at += take;
             screen.set_scrollback(0);
             if take == 0 {
@@ -2830,5 +2991,68 @@ mod tests {
             head: (end_row, 79),
         });
         assert_eq!(copied, raw.trim_end());
+    }
+
+    const LINK: &str = "\x1b]8;;https://source.example/decisions/dec_0123456789ab\x1b\\";
+    const LINK_END: &str = "\x1b]8;;\x1b\\";
+
+    /// The text each drawn link holds, in order.
+    fn drawn_links(frame: &[u8]) -> Vec<String> {
+        let frame = String::from_utf8_lossy(frame).into_owned();
+        frame
+            .split(LINK)
+            .skip(1)
+            .map(|rest| plain(rest.split(LINK_END).next().unwrap().as_bytes()))
+            .collect()
+    }
+
+    #[test]
+    fn a_labeled_link_keeps_its_text_through_scroll_resize_and_exit() {
+        let mut view = View::new(40, 8);
+        view.output(format!("See {LINK}⚖️ Keep the review{LINK_END} today\r\n").as_bytes());
+        assert_eq!(drawn_links(&view.frame(&pane())), ["⚖️ Keep the review"]);
+        assert!(
+            !String::from_utf8_lossy(&view.forwarded()).contains("]8;"),
+            "a link never reaches the terminal apart from its text"
+        );
+        let shown = screen(&view.frame(&pane()), 40, 8);
+        assert!(shown[0].contains("Keep the review today"), "{shown:?}");
+
+        view.output(&b"more\r\n".repeat(30));
+        assert!(drawn_links(&view.frame(&pane())).is_empty());
+        view.scroll(1000);
+        assert_eq!(drawn_links(&view.frame(&pane())), ["⚖️ Keep the review"]);
+
+        view.resize((14, 8));
+        let transcript = view.transcript();
+        let parts = drawn_links(&transcript);
+        assert!(parts.len() > 1, "{parts:?}");
+        assert_eq!(parts.concat(), "⚖️ Keep the review");
+        view.resize((60, 8));
+        assert_eq!(drawn_links(&view.transcript()), ["⚖️ Keep the review"]);
+    }
+
+    #[test]
+    fn a_redrawn_row_drops_the_link_it_no_longer_shows() {
+        let mut view = View::new(40, 8);
+        view.output(format!("{LINK}Keep the review{LINK_END}\r\n").as_bytes());
+        view.output(b"\x1b[1A\r\x1b[2KSomething else here\r\n");
+        assert!(drawn_links(&view.frame(&pane())).is_empty());
+        view.output(
+            format!("\x1b[1A\r\x1b[2Kx {LINK}Build it{LINK_END} {LINK}Ship{LINK_END}\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(drawn_links(&view.frame(&pane())), ["Build it", "Ship"]);
+    }
+
+    #[test]
+    fn a_link_split_between_reads_and_one_on_a_full_screen_program() {
+        let mut view = View::new(40, 8);
+        view.output(format!("{LINK}Keep the").as_bytes());
+        view.output(format!(" review{LINK_END}\r\n").as_bytes());
+        assert_eq!(drawn_links(&view.frame(&pane())), ["Keep the review"]);
+        view.output(format!("\x1b[?1049h{LINK}inside{LINK_END}").as_bytes());
+        view.output(b"\x1b[?1049l");
+        assert_eq!(drawn_links(&view.frame(&pane())), ["Keep the review"]);
     }
 }

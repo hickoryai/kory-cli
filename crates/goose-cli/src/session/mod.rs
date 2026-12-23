@@ -13,6 +13,7 @@ mod paste;
 mod program_status;
 mod router_notices;
 mod shutdown;
+pub(crate) mod source_links;
 pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;
@@ -1728,6 +1729,7 @@ impl CliSession {
         let _drop_handle = AbortOnDropHandle::new(handle);
 
         program_status::report(ProgramStatus::Working, None);
+        source_links::begin_turn();
         let mut stream = self
             .agent
             .reply(

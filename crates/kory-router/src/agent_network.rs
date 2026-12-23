@@ -1708,7 +1708,9 @@ pub fn joined_sessions(shared: &Shared) -> Vec<String> {
 // Sending (`send-input --to-agent`)
 // ----------------------------------------------------------------------
 
-fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
+/// The Source a checkout's agent network names, reached with the sign-in the
+/// router already holds. No decision evidence travels on this path.
+pub fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
     let (network, server, _) = resolve(&cfg.agent_networks, cwd)
         .ok_or("this checkout joins no agent network under the router's `agent_networks` policy")?;
     let broker = Broker::new(

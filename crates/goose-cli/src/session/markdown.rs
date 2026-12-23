@@ -9,6 +9,7 @@
 
 use super::child_sessions::relay::{md_span_begin_osc, md_span_end_osc};
 use super::output::Theme;
+use super::source_links;
 use bat::WrappingMode;
 use comfy_table::{presets, Cell, CellAlignment, ContentArrangement, Table};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -19,6 +20,17 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 /// - `emit_raw_marks`: bracket transformed spans with private relay OSC markers
 ///   so copying from the TUI transcript recovers raw markdown.
 pub fn render_markdown(content: &str, theme: Theme, colored: bool, emit_raw_marks: bool) -> String {
+    source_links::settle(content);
+    render(content, theme, colored, emit_raw_marks, false)
+}
+
+fn render(
+    content: &str,
+    theme: Theme,
+    colored: bool,
+    emit_raw_marks: bool,
+    in_cell: bool,
+) -> String {
     if content.is_empty() || content.trim().is_empty() {
         return content.to_string();
     }
@@ -51,6 +63,7 @@ pub fn render_markdown(content: &str, theme: Theme, colored: bool, emit_raw_mark
         theme,
         colored,
         emit_raw_marks,
+        in_cell,
         out: String::with_capacity(content.len() + 64),
         style: StyleState::default(),
         raw_depth: 0,
@@ -78,7 +91,16 @@ pub fn render_markdown(content: &str, theme: Theme, colored: bool, emit_raw_mark
     let mut iter = Parser::new_ext(content, options)
         .into_offset_iter()
         .peekable();
-    while let Some((event, range)) = iter.next() {
+    while let Some((mut event, mut range)) = iter.next() {
+        // The parser splits text at every possible delimiter, such as the `_` in an id.
+        if let Event::Text(text) = &mut event {
+            while let Some((Event::Text(more), more_range)) =
+                iter.next_if(|(next, _)| matches!(next, Event::Text(_)))
+            {
+                *text = format!("{text}{more}").into();
+                range.end = more_range.end;
+            }
+        }
         renderer.handle_event(event, range, &mut iter);
     }
 
@@ -190,6 +212,8 @@ struct Renderer<'a> {
     theme: Theme,
     colored: bool,
     emit_raw_marks: bool,
+    /// A table cell, whose lines the table breaks at spaces.
+    in_cell: bool,
     out: String,
     style: StyleState,
     raw_depth: usize,
@@ -269,11 +293,56 @@ impl<'a> Renderer<'a> {
         if self.at_line_start && self.blockquote_depth > 0 {
             self.ensure_blockquote_prefix();
         }
-        self.out.push_str(text);
+        self.push_pieces(text);
         if !text.is_empty() {
             self.has_output = true;
             self.at_line_start = text.ends_with('\n');
         }
+    }
+
+    /// Text with its Kory Source references drawn as titles.
+    fn push_pieces(&mut self, text: &str) {
+        for (raw, shown) in source_links::pieces(text) {
+            match shown {
+                Some(shown) => self.push_reference(&shown, &raw),
+                None => self.out.push_str(&raw),
+            }
+        }
+    }
+
+    fn push_reference(&mut self, shown: &source_links::Shown, raw: &str) {
+        let owns_raw = self.raw_depth == 0;
+        if owns_raw {
+            self.begin_raw(raw);
+        }
+        let underline = usize::from(shown.is_link());
+        self.style.underline += underline;
+        self.style.fg_stack.push(36);
+        self.apply_style();
+        self.out.push_str(&if self.in_cell {
+            shown.title_words()
+        } else {
+            shown.title()
+        });
+        self.style.underline -= underline;
+        self.style.fg_stack.pop();
+        self.apply_style();
+        if let Some(address) = shown.address() {
+            self.push_address(address);
+        }
+        if owns_raw {
+            self.end_raw();
+        }
+        self.has_output = true;
+        self.at_line_start = false;
+    }
+
+    fn push_address(&mut self, address: &str) {
+        if self.colored {
+            self.out.push_str("\x1b[2m");
+        }
+        self.out.push_str(&format!(" ({address})"));
+        self.apply_style();
     }
 
     fn handle_event<'b, I>(
@@ -287,6 +356,24 @@ impl<'a> Renderer<'a> {
         if self.table.is_some() {
             self.handle_table_event(event, range);
             return;
+        }
+
+        if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = &event {
+            let raw = self.src.get(range.clone()).unwrap_or_default();
+            if let Some(shown) = source_links::link(raw, dest_url) {
+                let mut depth = 1;
+                while depth > 0 {
+                    match iter.next() {
+                        Some((Event::Start(_), _)) => depth += 1,
+                        Some((Event::End(_), _)) => depth -= 1,
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                self.ensure_blockquote_prefix();
+                self.push_reference(&shown, raw);
+                return;
+            }
         }
 
         match event {
@@ -308,7 +395,7 @@ impl<'a> Renderer<'a> {
                 }
                 self.style.fg_stack.push(36);
                 self.apply_style();
-                self.out.push_str(&code);
+                self.push_pieces(&code);
                 self.style.fg_stack.pop();
                 self.apply_style();
                 if owns_raw {
@@ -827,7 +914,7 @@ impl<'a> Renderer<'a> {
             Event::Start(Tag::TableCell) => {
                 if let Some(table) = self.table.as_mut() {
                     let raw_cell = self.src.get(range).unwrap_or("").trim();
-                    let rendered = render_markdown(raw_cell, self.theme, self.colored, false);
+                    let rendered = render(raw_cell, self.theme, self.colored, false, true);
                     table.current_row.push(rendered);
                 }
             }

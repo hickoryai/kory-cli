@@ -6,6 +6,7 @@ use url::Url;
 use super::client::{ApiError, Finding, Job, TOKEN_KEY, URL_KEY};
 use super::target::Target;
 use super::Outcome;
+use crate::session::source_links;
 
 fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
@@ -181,7 +182,11 @@ fn finished(job: &Job, out: &mut dyn Write) {
             );
             findings(job.findings.as_deref().unwrap_or_default(), out);
             if let Some(summary) = job.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = writeln!(out, "\nSummary\n  {}", summary.trim().replace('\n', "\n  "));
+                let _ = writeln!(
+                    out,
+                    "\nSummary\n  {}",
+                    source_links::text(summary.trim()).replace('\n', "\n  ")
+                );
             }
             if let Some(coverage) = &job.coverage {
                 let _ = writeln!(
@@ -249,12 +254,13 @@ fn findings(findings: &[Finding], out: &mut dyn Write) {
             out,
             "  [{}] {location} — {}{category}",
             style(&finding.severity).bold(),
-            finding.title,
+            source_links::text(&finding.title),
         );
         if !finding.registry_ids.is_empty() {
-            let _ = writeln!(out, "    registry: {}", finding.registry_ids.join(", "));
+            let ids = source_links::text(&finding.registry_ids.join(", "));
+            let _ = writeln!(out, "    registry: {ids}");
         }
-        for line in finding.body.trim().lines() {
+        for line in source_links::text(finding.body.trim()).lines() {
             let _ = writeln!(out, "    {line}");
         }
         if let Some(suggestion) = finding.suggestion.as_deref().filter(|s| !s.is_empty()) {
@@ -280,5 +286,36 @@ fn job_footer(job: &Job, out: &mut dyn Write) {
     );
     if let Some(url) = &job.report_url {
         let _ = writeln!(out, "Report: {url}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::source_links::testing::{assert_no_raw_id, with_records, PERSON};
+
+    #[test]
+    fn a_reviews_registry_ids_read_as_titles() {
+        let finding = Finding {
+            title: format!("Conflicts with {PERSON}"),
+            body: format!("Read {PERSON} first.\nThen fix it."),
+            registry_ids: vec![PERSON.to_string()],
+            ..Finding::default()
+        };
+        let job = Job {
+            state: "succeeded".into(),
+            summary: Some(format!("Checked {PERSON}")),
+            findings: Some(vec![finding]),
+            ..Job::default()
+        };
+        for labeled in [true, false] {
+            with_records(labeled, || {
+                let mut out = Vec::new();
+                render_outcome(&Outcome::Finished(job.clone()), &mut out);
+                let shown = String::from_utf8(out).unwrap();
+                assert_no_raw_id(&shown);
+                assert_eq!(shown.matches("Keep the review").count(), 4, "{shown}");
+            });
+        }
     }
 }

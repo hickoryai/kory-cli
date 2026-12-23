@@ -1,0 +1,793 @@
+//! Kory Source references shown to a person as the item's title, linked to its page.
+//!
+//! A decision id (`dec_…`, legacy `reg_…`), a work id (`eng-42`) or a Kory Source address in
+//! human-visible text becomes an author icon and the verified title. Authored labels are never
+//! trusted. Only what is drawn changes: messages, history, answers and piped or JSON output
+//! keep the original text.
+//!
+//! Titles come from the Kory Source server of the checkout's agent network
+//! (`agent_networks` in the router configuration), over the sign-in the router already holds.
+//! The page address comes from the `url` Kory Source puts on its own search rows, so no
+//! address is compiled in. A checkout without that server is shown as before.
+
+use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
+use std::ops::Range;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use kory_router::agent_network::{remote_source, Source};
+use regex::Regex;
+use serde_json::{json, Value};
+
+const ITEM: &str = "Kory Source item";
+/// Printed terminal text cannot be corrected later, so a reference waits this long for its title.
+const WAIT: Duration = Duration::from_secs(4);
+const IDS_PER_CALL: usize = 50;
+
+const DECISION: &str = "(?:dec|reg)_[a-f0-9]{12}";
+const WORK: &str = r"[a-z][a-z0-9]*-\d+";
+
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?P<link>!?\[(?P<label>[^\]\n]*)\]\((?P<dest>[^)\s]*)[^)\n]*\))|(?P<url>https?://[^\s<>]+)|\b(?P<id>{DECISION}|{WORK})\b"
+    ))
+    .expect("reference pattern")
+});
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^(?P<site>https?://[^\s<>?#]+)/(?:decisions/(?P<decision>{DECISION})|work/(?P<work>{WORK}))/?(?:[?#]\S*)?$"
+    ))
+    .expect("address pattern")
+});
+static DECISION_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{DECISION}$")).expect("decision pattern"));
+static WORK_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{WORK}$")).expect("work pattern"));
+static RAW_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:dec|reg)_[a-f0-9]{12}\b").expect("id pattern"));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Author {
+    Person,
+    Agent,
+    Other,
+}
+
+impl Author {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Person => "⚖️",
+            Self::Agent => "🤖",
+            Self::Other => "🌿",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Item {
+    /// Kory Source's current id, which a legacy id resolves to.
+    id: String,
+    title: String,
+    author: Author,
+}
+
+enum Answer {
+    /// What each asked id resolved to; an id missing here is one the reader cannot see.
+    Items {
+        asked: Vec<String>,
+        found: HashMap<String, Item>,
+    },
+    /// The part of a record's address before `/decisions/`, when Kory Source reports one.
+    Site(Option<String>),
+    Failed {
+        asked: Vec<String>,
+    },
+}
+
+trait Lookup: Send + Sync {
+    /// Starts reading `ids` (and the site); the answers arrive through `Links::arrived`.
+    fn start(&self, links: &Arc<Links>, ids: Vec<String>, site: bool);
+}
+
+#[derive(Default)]
+struct State {
+    items: HashMap<String, Option<Item>>,
+    /// `Some(None)` once Kory Source answered without an address.
+    site: Option<Option<String>>,
+    asked: HashSet<String>,
+    asked_site: bool,
+    /// A lookup failed or ran out of time, so the rest of the turn does not wait.
+    failed: bool,
+}
+
+struct Links {
+    lookup: Box<dyn Lookup>,
+    labeled: bool,
+    underline: bool,
+    wait: Duration,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// A reference ready to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    text: String,
+    url: Option<String>,
+    labeled: bool,
+    underline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// A labeled link, or the title and its address where the terminal has none.
+    Full,
+    /// The title and its address, for a view that wraps text itself.
+    Plain,
+    /// A row that is cut to fit: a labeled link or the title alone, never part of an address.
+    Row,
+}
+
+impl Shown {
+    fn hyperlink(&self) -> Option<&str> {
+        self.url.as_deref().filter(|_| self.labeled)
+    }
+
+    /// Whether the title itself opens the page.
+    pub fn is_link(&self) -> bool {
+        self.hyperlink().is_some()
+    }
+
+    /// The title, as a labeled link where the terminal has them.
+    pub fn title(&self) -> String {
+        match self.hyperlink() {
+            Some(url) => hyperlink(url, &self.text),
+            None => self.text.clone(),
+        }
+    }
+
+    /// `title` for a view that breaks lines at spaces: each word is a whole link, so a break
+    /// never leaves one open.
+    pub fn title_words(&self) -> String {
+        match self.hyperlink() {
+            Some(url) => self
+                .text
+                .split(' ')
+                .map(|word| hyperlink(url, word))
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => self.text.clone(),
+        }
+    }
+
+    /// The address to print after the title when the title itself cannot be a link.
+    pub fn address(&self) -> Option<&str> {
+        self.url.as_deref().filter(|_| !self.labeled)
+    }
+
+    fn draw(&self, form: Form) -> String {
+        let shown = Self {
+            labeled: self.labeled && form != Form::Plain,
+            ..self.clone()
+        };
+        let mut title = shown.title();
+        // 4/24 leaves the color and weight of the line around it alone.
+        if self.underline && form != Form::Plain && shown.hyperlink().is_some() {
+            title = format!("\x1b[4m{title}\x1b[24m");
+        }
+        match shown.address().filter(|_| form != Form::Row) {
+            Some(address) => format!("{title} ({address})"),
+            None => title,
+        }
+    }
+}
+
+fn hyperlink(url: &str, text: &str) -> String {
+    format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reference {
+    id: String,
+    /// The address as written and its site, for a reference that is an address.
+    address: Option<(String, String)>,
+    /// Written as a labeled link rather than bare text.
+    labeled: bool,
+}
+
+impl Reference {
+    fn from_address(address: &str, labeled: bool) -> Option<Self> {
+        let parts = ADDRESS.captures(address)?;
+        let id = parts.name("decision").or_else(|| parts.name("work"))?;
+        Some(Self {
+            id: id.as_str().to_string(),
+            address: Some((address.to_string(), parts["site"].to_string())),
+            labeled,
+        })
+    }
+
+    fn from_link(label: &str, dest: &str) -> Option<Self> {
+        let label = label.trim_matches(['`', ' ']);
+        Self::from_address(dest, true).or_else(|| {
+            DECISION_ID.is_match(label).then(|| Self {
+                id: label.to_string(),
+                address: None,
+                labeled: true,
+            })
+        })
+    }
+
+    /// `eng-42` may be ordinary text, so it changes only once Kory Source knows it.
+    fn is_candidate(&self) -> bool {
+        self.address.is_none() && WORK_ID.is_match(&self.id)
+    }
+}
+
+/// The references in one run of text, in order.
+#[allow(clippy::string_slice)]
+fn references(text: &str) -> Vec<(Range<usize>, Reference)> {
+    let mut found = Vec::new();
+    for captures in REFERENCE.captures_iter(text) {
+        let whole = captures.get(0).expect("whole match");
+        if captures.name("link").is_some() {
+            if let Some(reference) = Reference::from_link(&captures["label"], &captures["dest"]) {
+                found.push((whole.range(), reference));
+            }
+        } else if let Some(url) = captures.name("url") {
+            let address = url.as_str().trim_end_matches([
+                '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '`', '*', '_',
+            ]);
+            if let Some(reference) = Reference::from_address(address, false) {
+                found.push((url.start()..url.start() + address.len(), reference));
+            }
+        } else if let Some(id) = captures.name("id") {
+            let reference = Reference {
+                id: id.as_str().to_string(),
+                address: None,
+                labeled: false,
+            };
+            if !reference.is_candidate() || stands_alone(text, id.range()) {
+                found.push((id.range(), reference));
+            }
+        }
+    }
+    found
+}
+
+/// Whether a work id is its own word, not part of a path, a branch or a file name.
+#[allow(clippy::string_slice)]
+fn stands_alone(text: &str, range: Range<usize>) -> bool {
+    let before = text[..range.start].chars().next_back();
+    let mut after = text[range.end..].chars();
+    let joins = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '#' | '@');
+    !before.is_some_and(|c| joins(c) || c == '.')
+        && match after.next() {
+            Some('.') => !after.next().is_some_and(char::is_alphanumeric),
+            Some(c) => !joins(c),
+            None => true,
+        }
+}
+
+/// `text` with every line outside a Markdown fence given to `line`.
+fn outside_fences(text: &str, mut line: impl FnMut(&str) -> Option<String>) -> String {
+    let mut fence: Option<(char, usize)> = None;
+    text.split_inclusive('\n')
+        .map(|raw| {
+            let trimmed = raw.trim_start();
+            let mark = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+            let run = mark.map_or(0, |mark| trimmed.chars().take_while(|c| *c == mark).count());
+            match (fence, mark) {
+                (None, Some(mark)) if run >= 3 => fence = Some((mark, run)),
+                (Some((open, len)), Some(mark))
+                    if mark == open && run >= len && trimmed.trim_end().chars().count() == run =>
+                {
+                    fence = None;
+                }
+                (None, _) => return line(raw).unwrap_or_else(|| raw.to_string()),
+                _ => {}
+            }
+            raw.to_string()
+        })
+        .collect()
+}
+
+impl Links {
+    fn new(lookup: Box<dyn Lookup>, labeled: bool, underline: bool, wait: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            lookup,
+            labeled,
+            underline,
+            wait,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn arrived(&self, answer: Answer) {
+        let mut state = self.state.lock().unwrap();
+        match answer {
+            Answer::Items { asked, mut found } => {
+                for id in asked {
+                    state.asked.remove(&id);
+                    let item = found.remove(&id);
+                    state.items.insert(id, item);
+                }
+            }
+            Answer::Site(site) => state.site = Some(site),
+            Answer::Failed { asked } => {
+                if asked.is_empty() {
+                    state.asked_site = false;
+                }
+                for id in asked {
+                    state.asked.remove(&id);
+                }
+                state.failed = true;
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// Looks up what `ids` still need and, when `wait`, gives the answers time to arrive.
+    fn settle(self: &Arc<Self>, ids: Vec<String>, wait: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let (missing, site) = {
+            let mut state = self.state.lock().unwrap();
+            if state.failed {
+                return;
+            }
+            let mut missing = Vec::new();
+            for id in &ids {
+                if !state.items.contains_key(id) && state.asked.insert(id.clone()) {
+                    missing.push(id.clone());
+                }
+            }
+            let site = state.site.is_none() && !state.asked_site;
+            state.asked_site |= site;
+            (missing, site)
+        };
+        if site || !missing.is_empty() {
+            self.lookup.start(self, missing, site);
+        }
+        if !wait {
+            return;
+        }
+        let deadline = Instant::now() + self.wait;
+        let mut state = self.state.lock().unwrap();
+        while !state.failed
+            && (state.site.is_none() || ids.iter().any(|id| !state.items.contains_key(id)))
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                state.failed = true;
+                break;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
+    /// How `reference` reads now, or `None` when its text stays as written.
+    fn shown(&self, reference: &Reference) -> Option<Shown> {
+        let state = self.state.lock().unwrap();
+        let item = state.items.get(&reference.id).and_then(Option::as_ref);
+        let site = state.site.as_ref().and_then(Option::as_deref);
+        let shown = |icon: &str, title: &str, url: Option<String>, labeled: bool| Shown {
+            text: format!("{icon} {title}"),
+            url,
+            labeled,
+            underline: self.underline,
+        };
+        let unverified = Author::Other.icon();
+        if let Some((address, written)) = &reference.address {
+            match site {
+                Some(site) if site != written => return None,
+                Some(_) => {}
+                // Nothing vouches for the address: it stays in plain sight.
+                None if reference.labeled => {
+                    return Some(shown(unverified, ITEM, Some(address.clone()), false))
+                }
+                None => return None,
+            }
+        }
+        match item {
+            Some(item) => Some(shown(
+                item.author.icon(),
+                &item.title,
+                site.map(|site| page(site, &item.id)),
+                self.labeled,
+            )),
+            None if reference.is_candidate() => None,
+            None => {
+                // A legacy id's page is known only once Kory Source resolves it.
+                let url = site
+                    .filter(|_| !reference.id.starts_with("reg_"))
+                    .map(|site| page(site, &reference.id));
+                Some(shown(unverified, ITEM, url, self.labeled))
+            }
+        }
+    }
+
+    fn replace(self: &Arc<Self>, text: &str, form: Form, wait: bool) -> String {
+        let mut ids = Vec::new();
+        outside_fences(text, |line| {
+            ids.extend(references(line).into_iter().map(|(_, found)| found.id));
+            None
+        });
+        if ids.is_empty() {
+            return text.to_string();
+        }
+        self.settle(ids, wait);
+        outside_fences(text, |line| {
+            Some(
+                self.pieces(line)
+                    .into_iter()
+                    .map(|(raw, shown)| shown.map_or(raw, |shown| shown.draw(form)))
+                    .collect(),
+            )
+        })
+    }
+
+    #[allow(clippy::string_slice)]
+    fn pieces(&self, text: &str) -> Vec<(String, Option<Shown>)> {
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for (range, reference) in references(text) {
+            let Some(shown) = self.shown(&reference) else {
+                continue;
+            };
+            if range.start > at {
+                pieces.push((text[at..range.start].to_string(), None));
+            }
+            pieces.push((text[range.clone()].to_string(), Some(shown)));
+            at = range.end;
+        }
+        if at < text.len() {
+            pieces.push((text[at..].to_string(), None));
+        }
+        pieces
+    }
+}
+
+fn page(site: &str, id: &str) -> String {
+    let kind = if WORK_ID.is_match(id) {
+        "work"
+    } else {
+        "decisions"
+    };
+    format!("{site}/{kind}/{id}")
+}
+
+// ----------------------------------------------------------------------
+// What the session's output calls
+// ----------------------------------------------------------------------
+
+/// `text` as a person reads it. Fenced code is untouched.
+pub fn text(text: &str) -> String {
+    draw(text, Form::Full, true)
+}
+
+/// `text` for a view that wraps lines itself.
+pub fn plain_text(text: &str) -> String {
+    draw(text, Form::Plain, true)
+}
+
+/// `text` for a row that is cut to fit. A row still being repainted does not wait for titles.
+pub fn row(text: &str, wait: bool) -> String {
+    draw(text, Form::Row, wait)
+}
+
+fn draw(text: &str, form: Form, wait: bool) -> String {
+    match current() {
+        Some(links) => links.replace(text, form, wait),
+        None => text.to_string(),
+    }
+}
+
+/// Looks up the references in `content` together, before it is drawn piece by piece.
+pub fn settle(content: &str) {
+    if let Some(links) = current() {
+        let mut ids = Vec::new();
+        outside_fences(content, |line| {
+            ids.extend(references(line).into_iter().map(|(_, found)| found.id));
+            None
+        });
+        links.settle(ids, true);
+    }
+}
+
+/// `text` split into plain runs and references, each with its original text.
+pub fn pieces(text: &str) -> Vec<(String, Option<Shown>)> {
+    match current() {
+        Some(links) => links.pieces(text),
+        None => vec![(text.to_string(), None)],
+    }
+}
+
+/// A Markdown link whose target, or whole label, is a Kory Source item.
+pub fn link(raw: &str, dest: &str) -> Option<Shown> {
+    let links = current()?;
+    let label = REFERENCE
+        .captures(raw)
+        .and_then(|captures| captures.name("label"))
+        .map_or("", |label| label.as_str());
+    let labeled = !raw.starts_with('<');
+    let reference = if labeled {
+        Reference::from_link(label, dest)?
+    } else {
+        Reference::from_address(dest, false)?
+    };
+    links.settle(vec![reference.id.clone()], true);
+    links.shown(&reference)
+}
+
+/// Where the last word of streamed `text` starts when more of a reference may follow it.
+pub fn unfinished(text: &str) -> usize {
+    if current().is_none() {
+        return text.len();
+    }
+    unfinished_word(text)
+}
+
+#[allow(clippy::string_slice)]
+fn unfinished_word(text: &str) -> usize {
+    let start = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    let word = &text[start..];
+    let open = word.contains("://")
+        || word
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-' | '#' | ':'));
+    if open {
+        start
+    } else {
+        text.len()
+    }
+}
+
+/// A new turn waits for titles again after an earlier one gave up on them.
+pub fn begin_turn() {
+    if let Some(links) = current() {
+        links.state.lock().unwrap().failed = false;
+    }
+}
+
+fn current() -> Option<Arc<Links>> {
+    #[cfg(test)]
+    {
+        testing::LINKS.with(|links| links.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        static LINKS: std::sync::OnceLock<Option<Arc<Links>>> = std::sync::OnceLock::new();
+        LINKS.get_or_init(connect).clone()
+    }
+}
+
+// ----------------------------------------------------------------------
+// The terminal
+// ----------------------------------------------------------------------
+
+/// Whether the terminal is known to draw labeled links (OSC 8). A multiplexer may drop them,
+/// so inside one, as in an unknown terminal, the address is printed.
+fn labels_links(env: impl Fn(&str) -> Option<String>) -> bool {
+    let var = |name: &str| env(name).filter(|value| !value.is_empty());
+    let term = var("TERM").unwrap_or_default();
+    if let Some(forced) = var("FORCE_HYPERLINK") {
+        return forced != "0";
+    }
+    if var("TMUX").is_some()
+        || var("STY").is_some()
+        || term.starts_with("tmux")
+        || term.starts_with("screen")
+        || term == "dumb"
+    {
+        return false;
+    }
+    let version = |name: &str| -> Vec<u32> {
+        var(name)
+            .unwrap_or_default()
+            .split('.')
+            .map_while(|part| part.parse().ok())
+            .collect()
+    };
+    match var("TERM_PROGRAM").as_deref() {
+        Some("WezTerm" | "ghostty") => return true,
+        Some("iTerm.app") => return version("TERM_PROGRAM_VERSION") >= vec![3, 1],
+        Some("vscode") => return version("TERM_PROGRAM_VERSION") >= vec![1, 72],
+        _ => {}
+    }
+    var("WT_SESSION").is_some()
+        || var("VTE_VERSION")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v > 5000)
+        || var("KONSOLE_VERSION")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 201_200)
+        || matches!(
+            term.as_str(),
+            "xterm-kitty" | "xterm-ghostty" | "wezterm" | "alacritty" | "alacritty-direct"
+        )
+        || term.starts_with("foot")
+}
+
+// ----------------------------------------------------------------------
+// Kory Source
+// ----------------------------------------------------------------------
+
+#[cfg_attr(test, allow(dead_code))]
+fn connect() -> Option<Arc<Links>> {
+    use goose::providers::router_acp::{load_router_config, resolve_router_config};
+
+    let stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let (path, explicit) = resolve_router_config(goose::config::Config::global(), &cwd).ok()?;
+    let config = load_router_config(&path, explicit).ok()?;
+    let source = remote_source(&config, &cwd).ok()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("kory-source-links")
+        .enable_all()
+        .build()
+        .ok()?;
+    // With color off the output layer removes every escape sequence, links included.
+    let escapes = anstream::AutoStream::choice(&stdout) != anstream::ColorChoice::Never;
+    Some(Links::new(
+        Box::new(Remote {
+            source: Arc::new(source),
+            runtime,
+        }),
+        escapes && labels_links(|name| std::env::var(name).ok()),
+        escapes,
+        WAIT,
+    ))
+}
+
+struct Remote {
+    source: Arc<Source>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Lookup for Remote {
+    fn start(&self, links: &Arc<Links>, ids: Vec<String>, site: bool) {
+        // A legacy id answers as its current record, so each is asked alone to tell which.
+        let (legacy, current): (Vec<_>, Vec<_>) =
+            ids.into_iter().partition(|id| id.starts_with("reg_"));
+        let batches = current
+            .chunks(IDS_PER_CALL)
+            .map(<[String]>::to_vec)
+            .chain(legacy.into_iter().map(|id| vec![id]));
+        for asked in batches {
+            let (source, links) = (self.source.clone(), links.clone());
+            self.runtime.spawn(async move {
+                let answer = source
+                    .call("get_live_decisions", json!({ "ids": asked }))
+                    .await
+                    .ok()
+                    .and_then(|payload| found_items(&payload, &asked));
+                links.arrived(match answer {
+                    Some(found) => Answer::Items { asked, found },
+                    None => Answer::Failed { asked },
+                });
+            });
+        }
+        if site {
+            let (source, links) = (self.source.clone(), links.clone());
+            self.runtime.spawn(async move {
+                let answer = source
+                    .call("search_decisions", json!({"query": "decision", "limit": 1}))
+                    .await;
+                links.arrived(match answer {
+                    Ok(payload) => Answer::Site(site_of(&payload)),
+                    Err(_) => Answer::Failed { asked: Vec::new() },
+                });
+            });
+        }
+    }
+}
+
+/// The records an exact read returned, by the id each was asked for.
+fn found_items(payload: &Value, asked: &[String]) -> Option<HashMap<String, Item>> {
+    if payload.get("scoped_by").and_then(Value::as_str) != Some("ids") {
+        return None;
+    }
+    let list = |value: &Value, key: &str| -> Vec<Value> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut items = Vec::new();
+    for group in list(payload, "groups") {
+        let Some(representative) = group.get("representative") else {
+            continue;
+        };
+        items.extend(item(representative, representative));
+        // Records with the same text share one representative; each keeps its own author.
+        items.extend(
+            list(&group, "members")
+                .iter()
+                .filter_map(|member| item(representative, member)),
+        );
+    }
+    items.extend(
+        list(payload, "history")
+            .iter()
+            .filter_map(|row| item(row, row)),
+    );
+
+    if let [legacy] = asked {
+        if legacy.starts_with("reg_") {
+            items.dedup();
+            return Some(match <[Item; 1]>::try_from(items) {
+                Ok([item]) => HashMap::from([(legacy.clone(), item)]),
+                Err(_) => HashMap::new(),
+            });
+        }
+    }
+    Some(
+        items
+            .into_iter()
+            .filter(|item| asked.contains(&item.id))
+            .map(|item| (item.id.clone(), item))
+            .collect(),
+    )
+}
+
+/// `text` supplies the kind and title, `row` the identity and author.
+fn item(text: &Value, row: &Value) -> Option<Item> {
+    let field = |value: &Value, key: &str| -> Option<String> {
+        // Line breaks become spaces before the control characters go.
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = super::output::sanitize_terminal_line(&words(value.get(key)?.as_str()?));
+        let line = line
+            .chars()
+            .filter(|c| !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            .collect::<String>();
+        let line = words(&line);
+        (!line.is_empty()).then_some(line)
+    };
+    let id = field(row, "id")?;
+    let author = match field(text, "kind")?.as_str() {
+        "work" if WORK_ID.is_match(&id) => Author::Other,
+        "decision" if DECISION_ID.is_match(&id) => match field(row, "author_kind").as_deref() {
+            Some("human") => Author::Person,
+            Some("agent") => Author::Agent,
+            _ => Author::Other,
+        },
+        _ => return None,
+    };
+    let title = field(text, "plain_title").or_else(|| field(text, "title"))?;
+    (!RAW_ID.is_match(&title)).then_some(Item { id, title, author })
+}
+
+/// The site of Kory Source's own page address, taken only from a row whose address names it.
+fn site_of(payload: &Value) -> Option<String> {
+    let row = payload.get("items")?.as_array()?.first()?;
+    let site = row
+        .get("url")?
+        .as_str()?
+        .strip_suffix(row.get("id")?.as_str()?)?
+        .strip_suffix("/decisions/")?;
+    let parsed = url::Url::parse(site).ok()?;
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let safe = site
+        .chars()
+        .all(|c| c.is_ascii_graphic() && !matches!(c, ';' | '<' | '>' | '(' | ')' | '?' | '#'));
+    let trusted = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+    (safe && trusted && parsed.username().is_empty() && parsed.password().is_none())
+        .then(|| site.to_string())
+}
+
+#[cfg(test)]
+#[path = "source_links_tests.rs"]
+pub(crate) mod testing;
