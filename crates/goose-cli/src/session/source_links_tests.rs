@@ -23,6 +23,10 @@ const HIDDEN_LEGACY: &str = "reg_ffffffffffff";
 enum Fake {
     Answers,
     NoSite,
+    /// The records cannot be read, but the site can.
+    ItemsFail,
+    /// The records can be read, but the site cannot.
+    SiteFails,
     Fails,
     Silent,
 }
@@ -63,15 +67,23 @@ impl Lookup for FakeSource {
         self.calls.lock().unwrap().push((ids.clone(), site));
         match self.mode {
             Fake::Silent => return,
-            Fake::Fails => return links.arrived(Answer::Failed { asked: ids }),
-            Fake::Answers | Fake::NoSite => {}
+            Fake::Fails => {
+                links.arrived(Answer::Failed { asked: ids });
+                if site {
+                    links.arrived(Answer::Failed { asked: Vec::new() });
+                }
+                return;
+            }
+            Fake::ItemsFail => links.arrived(Answer::Failed { asked: ids }),
+            Fake::Answers | Fake::NoSite | Fake::SiteFails => links.arrived(Answer::Items {
+                asked: ids,
+                found: known(),
+            }),
         }
-        links.arrived(Answer::Items {
-            asked: ids,
-            found: known(),
-        });
-        if site {
-            let site = matches!(self.mode, Fake::Answers).then(|| SITE.to_string());
+        if site && matches!(self.mode, Fake::SiteFails) {
+            links.arrived(Answer::Failed { asked: Vec::new() });
+        } else if site {
+            let site = (!matches!(self.mode, Fake::NoSite)).then(|| SITE.to_string());
             links.arrived(Answer::Site(site));
         }
     }
@@ -261,13 +273,70 @@ fn ordinary_text_code_and_links_are_untouched() {
 }
 
 #[test]
-fn a_reference_with_no_record_is_neutral_and_a_legacy_one_is_not_linked() {
-    with_source(Fake::Answers, false, |_| {
-        assert_eq!(
-            text(&format!("{HIDDEN} {HIDDEN_LEGACY} eng-99")),
-            format!("🌿 Kory Source item ({SITE}/decisions/{HIDDEN}) 🌿 Kory Source item eng-99")
-        );
-    });
+fn a_reference_with_no_record_is_neutral_and_promises_no_page() {
+    let ordinary = format!(
+        "[Ticket](https://tracker.example/work/abc-12) https://tracker.example/work/abc-12 https://other.example/decisions/{PERSON}"
+    );
+    let before = (text(&ordinary), markdown(&ordinary));
+    // Each reference Kory Source did not confirm, by what it did answer.
+    let missing = [
+        HIDDEN,
+        HIDDEN_LEGACY,
+        "SITE/decisions/HIDDEN",
+        "[Mine](SITE/decisions/HIDDEN)",
+        "SITE/work/eng-99",
+        "[Mine](SITE/work/eng-99)",
+    ];
+    let unread = [
+        PERSON,
+        "SITE/decisions/PERSON",
+        "SITE/work/eng-42",
+        "[Mine](SITE/work/eng-42)",
+        "[eng-42](SITE/work/eng-42)",
+    ];
+    for labeled in [true, false] {
+        for (mode, written) in [
+            (Fake::Answers, &missing[..]),
+            (Fake::ItemsFail, &unread[..]),
+        ] {
+            with_source(mode, labeled, |_| {
+                for written in written {
+                    let written = written
+                        .replace("SITE", SITE)
+                        .replace("HIDDEN", HIDDEN)
+                        .replace("PERSON", PERSON);
+                    let row = with_addresses(row(&written, true), &written, Some(20));
+                    for shown in [
+                        text(&written),
+                        markdown(&written),
+                        plain_text(&written),
+                        row,
+                    ] {
+                        assert_eq!(visible(&shown).trim(), "🌿 Kory Source item", "{written}");
+                        assert!(!shown.contains("http"), "{written}: {shown:?}");
+                    }
+                    assert!(list(&written).is_empty(), "{written}");
+                }
+                assert_eq!((text(&ordinary), markdown(&ordinary)), before);
+                assert_eq!(text("eng-99 utf-8"), "eng-99 utf-8");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_record_whose_site_cannot_be_confirmed_is_named_without_a_page() {
+    for labeled in [true, false] {
+        with_source(Fake::SiteFails, labeled, |_| {
+            assert_eq!(text(PERSON), "⚖️ Keep the review");
+            for written in [
+                format!("{SITE}/work/eng-42"),
+                format!("[Mine]({SITE}/work/eng-42)"),
+            ] {
+                assert_eq!(text(&written), "🌿 Kory Source item");
+            }
+        });
+    }
 }
 
 #[test]

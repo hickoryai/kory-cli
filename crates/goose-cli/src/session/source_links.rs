@@ -100,6 +100,8 @@ struct State {
     asked_site: bool,
     /// A lookup failed or ran out of time, so the rest of the turn does not wait.
     failed: bool,
+    /// The site could not be read, so the rest of the turn does without it.
+    site_failed: bool,
 }
 
 struct Links {
@@ -315,11 +317,13 @@ impl Links {
             Answer::Failed { asked } => {
                 if asked.is_empty() {
                     state.asked_site = false;
+                    state.site_failed = true;
+                } else {
+                    state.failed = true;
                 }
                 for id in asked {
                     state.asked.remove(&id);
                 }
-                state.failed = true;
             }
         }
         self.changed.notify_all();
@@ -341,7 +345,7 @@ impl Links {
                     missing.push(id.clone());
                 }
             }
-            let site = state.site.is_none() && !state.asked_site;
+            let site = state.site.is_none() && !state.asked_site && !state.site_failed;
             state.asked_site |= site;
             (missing, site)
         };
@@ -353,8 +357,9 @@ impl Links {
         }
         let deadline = Instant::now() + self.wait;
         let mut state = self.state.lock().unwrap();
-        while !state.failed
-            && (state.site.is_none() || ids.iter().any(|id| !state.items.contains_key(id)))
+        // One failed read does not cut the other short: either answer still helps.
+        while (state.site.is_none() && state.asked_site)
+            || ids.iter().any(|id| state.asked.contains(id))
         {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -376,16 +381,17 @@ impl Links {
             labeled,
             underline: self.underline,
         };
-        let unverified = Author::Other.icon();
+        // Without a record there is no page to promise, even where the address could be guessed.
+        let unverified = || shown(Author::Other.icon(), ITEM, None, false);
         if let Some(written) = &reference.site {
             match site {
                 Some(site) if site != written => return None,
                 Some(_) => {}
                 // Nothing vouches for the address, so neither it nor its label is shown as
-                // Kory Source's. A `/work/` address is common elsewhere, so one Kory Source
-                // does not know stays the ordinary link it may be.
+                // Kory Source's. A `/work/` address is common elsewhere, so with neither its
+                // site nor its item known it stays the ordinary link it may be.
                 None if item.is_none() && WORK_ID.is_match(&reference.id) => return None,
-                None => return Some(shown(unverified, ITEM, None, false)),
+                None => return Some(unverified()),
             }
         }
         match item {
@@ -396,13 +402,7 @@ impl Links {
                 self.labeled,
             )),
             None if reference.is_candidate() => None,
-            None => {
-                // A legacy id's page is known only once Kory Source resolves it.
-                let url = site
-                    .filter(|_| !reference.id.starts_with("reg_"))
-                    .map(|site| page(site, &reference.id));
-                Some(shown(unverified, ITEM, url, self.labeled))
-            }
+            None => Some(unverified()),
         }
     }
 
@@ -636,7 +636,9 @@ fn unfinished_word(text: &str) -> usize {
 /// A new turn waits for titles again after an earlier one gave up on them.
 pub fn begin_turn() {
     if let Some(links) = current() {
-        links.state.lock().unwrap().failed = false;
+        let mut state = links.state.lock().unwrap();
+        state.failed = false;
+        state.site_failed = false;
     }
 }
 
