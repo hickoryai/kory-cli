@@ -1,0 +1,46 @@
+"""Synthetic `ticket_dispatch.launcher`. It isolates nothing.
+
+usage: ticket_launcher.py DIR   DIR/launcher holds the behaviour (default
+                                `ok`); each handoff is appended to DIR/launches
+"""
+
+import json
+import os
+import sys
+import time
+
+directory = sys.argv[1]
+try:
+    with open(directory + "/launcher") as f:
+        mode = f.read().strip()
+except FileNotFoundError:
+    mode = "ok"
+
+# Unbuffered: everything after the first line belongs to the adapter.
+line = b""
+while not line.endswith(b"\n"):
+    line += os.read(0, 1)
+request = json.loads(line)
+earlier = os.path.exists(directory + "/launches")
+with open(directory + "/launches", "a") as f:
+    f.write(json.dumps({"mode": mode, **request}) + "\n")
+
+answer = {"isolated": True}
+for name in ("launch_id", "claim_id", "session", "checkout", "cwd"):
+    answer[name] = request[name]
+if mode == "not-isolated":
+    answer["isolated"] = False
+elif mode.startswith("other-"):
+    answer[mode[len("other-") :]] = "another"
+elif mode == "missing-id":
+    del answer["launch_id"]
+elif mode == "exits" or (mode == "once" and earlier):
+    sys.exit(3)
+elif mode == "silent":
+    time.sleep(60)
+if mode == "garbage":
+    print("isolated", flush=True)
+elif mode != "no-confirmation":
+    print(json.dumps(answer), flush=True)
+# A broken launcher that starts the adapter anyway is still never prompted.
+os.execv(request["command"], [request["command"], *request["args"]])

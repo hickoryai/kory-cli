@@ -382,7 +382,7 @@ pub(crate) async fn save_checkpoint(
         .ok_or("the parent session is not loaded")?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let input = json!({"event":event,"session_id":sid,"cwd":cwd,"run_status":prior,
-        "run_revision":run.revision,"native_state":run,
+        "run_revision":run.revision,"native_state":run.document()?,
         "continuation": continuation,
         "works":planner_guard::works_json(run),"holds":planner_guard::active_holds(run, now_ms)});
     let out = planner_guard::run_host(

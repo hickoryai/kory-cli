@@ -123,8 +123,7 @@ impl RunStore for crate::state::StateStore {
             .transpose()
     }
     fn save(&self, sid: &str, run: &mut PlannerRun) -> Result<(), String> {
-        let document = serde_json::to_value(&*run).map_err(|e| e.to_string())?;
-        run.revision = self.save_planner_run_with_wakes(sid, run.revision, &document, &[])?;
+        run.revision = self.save_planner_run_with_wakes(sid, run.revision, run, &[])?;
         Ok(())
     }
     fn last_activity(&self, sid: &str) -> Option<i64> {

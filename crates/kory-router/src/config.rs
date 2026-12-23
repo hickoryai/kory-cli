@@ -1954,6 +1954,10 @@ pub struct TicketDispatchConfig {
     /// `{authorized, claim_id, session, reason?}`. Its command must be
     /// absolute, so neither `PATH` nor a checkout can stand in for it.
     pub authorization: PlannerHostConfig,
+    /// Starts every adapter of a ticket session in isolation
+    /// (`crate::ticket_launch`). Without it no ticket session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<PlannerHostConfig>,
 }
 
 /// One Kory Source instance's agent network. A session joins the first
@@ -3104,16 +3108,26 @@ impl Config {
                 ));
             }
         }
-        if let Some(TicketDispatchConfig { authorization }) = &self.ticket_dispatch {
-            if !std::path::Path::new(&authorization.command).is_absolute() {
-                return Err(ConfigError(
-                    "ticket_dispatch.authorization: command must be an absolute path".into(),
-                ));
-            }
-            if authorization.timeout_ms == 0 {
-                return Err(ConfigError(
-                    "ticket_dispatch.authorization: timeout_ms must be positive".into(),
-                ));
+        if let Some(TicketDispatchConfig {
+            authorization,
+            launcher,
+        }) = &self.ticket_dispatch
+        {
+            for (name, host) in [
+                ("authorization", Some(authorization)),
+                ("launcher", launcher.as_ref()),
+            ] {
+                let Some(host) = host else { continue };
+                if !std::path::Path::new(&host.command).is_absolute() {
+                    return Err(ConfigError(format!(
+                        "ticket_dispatch.{name}: command must be an absolute path"
+                    )));
+                }
+                if host.timeout_ms == 0 {
+                    return Err(ConfigError(format!(
+                        "ticket_dispatch.{name}: timeout_ms must be positive"
+                    )));
+                }
             }
         }
         for network in &self.agent_networks {
@@ -3778,6 +3792,8 @@ routers:
             "{}",
         ] {
             assert!(with(bad).is_err(), "{bad}");
+            let launcher = with(&format!("{{ command: /opt/grant }}\n  launcher: {bad}"));
+            assert!(launcher.is_err(), "{bad}");
         }
     }
 

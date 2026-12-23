@@ -655,6 +655,7 @@ async fn prepare_parent(shared: &Arc<Shared>, sid: &str) -> Result<Prepared, Str
         dirs,
         servers,
         DownstreamRoute::PreClass {
+            router_sid: sid.to_string(),
             capture: Arc::new(Mutex::new(String::new())),
             violation: Arc::new(AtomicBool::new(false)),
         },
@@ -769,7 +770,7 @@ pub(crate) fn native_checkpoint(
     if !previous.is_empty() && !previous.starts_with(MARKER) {
         atomic_write(&notes, previous.as_bytes())?;
     }
-    let snapshot = json!({"event":event,"session_id":sid,"run_revision":run.revision,"saved_at":chrono::Utc::now().to_rfc3339(),"native_state":run});
+    let snapshot = json!({"event":event,"session_id":sid,"run_revision":run.revision,"saved_at":chrono::Utc::now().to_rfc3339(),"native_state":run.document()?});
     atomic_write(
         &raw,
         &serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?,

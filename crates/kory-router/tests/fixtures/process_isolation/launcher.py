@@ -1,9 +1,11 @@
-"""Test-only sandbox launcher, used as an agent's `command` in the router config.
+"""Test-only sandbox launcher, used as `ticket_dispatch.launcher`.
 
 Not a production isolation backend. Every failure exits before the command
 starts, so there is no unsandboxed fallback.
 
-usage: launcher.py POLICY.json -- COMMAND...
+usage: launcher.py POLICY.json                 the router's launch: reads the
+           handoff on stdin, confirms it from inside the finished sandbox
+       launcher.py POLICY.json -- COMMAND...   a managed terminal, run by the client
 """
 
 import ctypes
@@ -37,9 +39,28 @@ def mount(*args):
     subprocess.run(["mount", *args], check=True, capture_output=True, text=True)
 
 
+def read_handoff():
+    # Unbuffered: everything after the first line belongs to the adapter.
+    line = b""
+    while not line.endswith(b"\n"):
+        byte = os.read(0, 1)
+        if not byte:
+            die("no handoff")
+        line += byte
+    return json.loads(line)
+
+
 def outside(policy_path, command):
     with open(policy_path) as f:
         policy = json.load(f)
+    if not command:
+        handoff = read_handoff()
+        # The policy, not the request, decides what the sandbox may hold.
+        if {handoff["checkout"], handoff["cwd"]} != {policy["checkout"]}:
+            die("the launch is for another checkout")
+        command = [handoff["command"], *handoff["args"]]
+        names = ("launch_id", "claim_id", "session", "checkout", "cwd")
+        policy["confirm"] = {"isolated": True, **{name: handoff[name] for name in names}}
     # No agent may exist without its writer.
     try:
         with socket.socket(socket.AF_UNIX) as s:
@@ -133,6 +154,8 @@ def enter(policy, command):
     if os.path.exists(policy["private"]):
         die("self-test: credentials visible")
     os.chdir(policy["checkout"])
+    if "confirm" in policy:
+        os.write(1, json.dumps(policy["confirm"]).encode() + b"\n")
     os.execvp(command[0], command)
 
 
@@ -144,6 +167,6 @@ if __name__ == "__main__":
         elif args[0] == "--enter":
             enter(json.loads(args[1]), args[2:])
         else:
-            outside(args[0], args[args.index("--") + 1 :])
+            outside(args[0], args[2:])
     except Exception as error:
         die(f"{error} {(getattr(error, 'stderr', None) or '').strip()}")

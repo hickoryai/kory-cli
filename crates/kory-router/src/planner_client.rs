@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::candidate::CandidateId;
 use crate::downstream::ProcessKey;
 use crate::planner_workflow::{self, WorkerIdentity};
-use crate::session::{DownstreamRoute, OpenedSession, Shared, TargetRuntime};
+use crate::session::{DownstreamRoute, OpenedSession, Shared};
 
 #[derive(Clone)]
 pub struct ChildRoute {
@@ -97,36 +97,7 @@ pub(crate) async fn open_child(
             spec.env.push((name.clone(), value.clone()));
         }
     }
-    if let Some(agent) = shared
-        .agent_configs()
-        .iter()
-        .find(|a| a.name == candidate.agent)
-    {
-        shared
-            .llm_proxy
-            .register_agent(agent, std::slice::from_ref(&spec));
-    }
-    shared
-        .planner_child_targets
-        .lock()
-        .unwrap()
-        .insert(key.clone());
-    shared.targets.lock().unwrap().insert(
-        key.clone(),
-        TargetRuntime {
-            spec,
-            conn: None,
-            init: None,
-            model_config_id: None,
-            auth_pending: false,
-            credential_generation: None,
-            dead: None,
-            last_respawn: None,
-            start_gate: Arc::default(),
-            stop: Default::default(),
-            stopped: Arc::default(),
-        },
-    );
+    crate::ticket_launch::dedicate(shared, spec);
     let result = crate::session::open_downstream_session_at(
         shared,
         candidate,
@@ -343,7 +314,7 @@ pub fn session_state(
 /// Sessions of other parents, operators or routers are never listed.
 pub fn session_census(shared: &Shared, sid: &str) -> Vec<SessionCensusEntry> {
     let run = planner_workflow::load(shared, sid).ok().flatten();
-    let dedicated = shared.planner_child_targets.lock().unwrap().clone();
+    let dedicated = shared.dedicated_targets.lock().unwrap().clone();
     let identities = shared.process_identities.lock().unwrap().clone();
     let mut entries = shared
         .live_delegates

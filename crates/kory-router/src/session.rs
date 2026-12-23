@@ -111,9 +111,22 @@ pub enum DownstreamRoute {
     /// A tool-free pre-classification session. Any attempted tool use or
     /// downstream callback is a safety violation, never a parent callback.
     PreClass {
+        router_sid: String,
         capture: Arc<Mutex<String>>,
         violation: Arc<AtomicBool>,
     },
+}
+
+impl DownstreamRoute {
+    /// The router session this downstream session works for.
+    fn owner(&self) -> &str {
+        match self {
+            Self::Primary { router_sid } | Self::PreClass { router_sid, .. } => router_sid,
+            Self::Delegate {
+                parent_router_sid, ..
+            } => parent_router_sid,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -842,7 +855,7 @@ pub struct Shared {
     pub turn_progress: Mutex<HashMap<String, crate::planner_watchdog::TurnProgress>>,
     pub planner_child_routes:
         Mutex<HashMap<(ProcessKey, String), crate::planner_client::ChildRoute>>,
-    pub planner_child_targets: Mutex<HashSet<ProcessKey>>,
+    pub dedicated_targets: Mutex<HashSet<ProcessKey>>,
     /// Delegate turns in flight, by the delegate's state-session id
     /// (`<parent>::delegate-<downstream>`). `send-input` to a delegate steers
     /// a running child and delivers to an idle one (`crate::session_input`).
@@ -1048,7 +1061,7 @@ impl Shared {
             pause: crate::pause::PauseState::default(),
             turn_progress: Mutex::default(),
             planner_child_routes: Mutex::default(),
-            planner_child_targets: Mutex::default(),
+            dedicated_targets: Mutex::default(),
             delegate_turns: Mutex::default(),
             delegate_quota_notices: Mutex::default(),
             delegate_inputs_in_flight: Mutex::default(),
@@ -3911,7 +3924,9 @@ pub fn handle_downstream_dispatch(
             }
             Dispatch::Response(..) => unreachable!("responses handled above"),
         },
-        DownstreamRoute::PreClass { capture, violation } => match message {
+        DownstreamRoute::PreClass {
+            capture, violation, ..
+        } => match message {
             Dispatch::Notification(msg) => {
                 if msg.method() == "session/update" {
                     if let Some(text) = agent_chunk_text(msg.params()) {
@@ -4151,7 +4166,46 @@ pub(crate) async fn open_downstream_session_once(
     .await
 }
 
+/// The only way to a downstream session. A ticket session's opens go to an
+/// adapter process of their own, which only the protected launcher can start.
 pub(crate) async fn open_downstream_session_at(
+    shared: &Arc<Shared>,
+    candidate: &CandidateId,
+    mut key: ProcessKey,
+    cwd: PathBuf,
+    additional_directories: Vec<PathBuf>,
+    mcp_servers: Vec<McpServer>,
+    route: DownstreamRoute,
+) -> Result<OpenedSession, AcpError> {
+    let mut opening = None;
+    if let Some(launch) = crate::ticket_launch::required(shared, route.owner(), &cwd)? {
+        let ticket = crate::ticket_launch::Opening::new(shared, key, launch)?;
+        key = ticket.key.clone();
+        opening = Some(ticket);
+    }
+    let result = open_on_target(
+        shared,
+        candidate,
+        key,
+        cwd,
+        additional_directories,
+        mcp_servers,
+        route,
+    )
+    .await;
+    match (&mut opening, result) {
+        (Some(ticket), Ok(opened)) => {
+            ticket.opened = true;
+            Ok(opened)
+        }
+        (Some(_), Err(error)) if !is_auth_required(&error) => {
+            Err(crate::ticket_launch::refused(error))
+        }
+        (_, result) => result,
+    }
+}
+
+async fn open_on_target(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
     key: ProcessKey,
@@ -4330,6 +4384,7 @@ fn cleanup_failed_session(
         conn.send_request(CloseSessionRequest::new(downstream_sid.to_string()))
             .detach();
     }
+    crate::ticket_launch::retire(shared, key);
 }
 
 /// Best-effort close of a downstream session.
@@ -4353,11 +4408,7 @@ pub fn close_downstream_session(shared: &Arc<Shared>, key: &ProcessKey, downstre
                 .detach();
         }
     }
-    if shared.planner_child_targets.lock().unwrap().remove(key)
-        && let Some(target) = shared.targets.lock().unwrap().remove(key)
-    {
-        target.stop.cancel();
-    }
+    crate::ticket_launch::retire(shared, key);
 }
 
 /// Best-effort `(branch, sha)` for a working directory that is a git repo.
@@ -5455,7 +5506,8 @@ async fn revive_dead_targets(shared: &Arc<Shared>) {
         let mut targets = shared.targets.lock().unwrap();
         targets
             .iter_mut()
-            .filter(|(_, t)| t.conn.is_none() && t.dead.is_some())
+            // A ticket's next session gets a new process, never this one.
+            .filter(|(_, t)| t.conn.is_none() && t.dead.is_some() && t.spec.launch.is_none())
             .filter(|(_, t)| {
                 t.last_respawn
                     .map(|at| now.duration_since(at) >= cooldown)
@@ -6637,6 +6689,7 @@ async fn pin_ranked(
                 disclose_provisional_pin(shared, router_sid, &candidate);
                 // A failover re-pin moved the parent to a new provider session.
                 if let Some(previous) = previous_pin {
+                    crate::ticket_launch::retire(shared, &previous.process_key);
                     // Remember where it came from, once, so the turn-end failback
                     // can return when that candidate recovers; landing back on it
                     // clears the record.
@@ -8660,10 +8713,6 @@ async fn run_primary_turn_inner(
             .unwrap()
             .record_prompt(&candidate.agent);
         let fwd = PromptRequest::new(down_sid.clone(), effective_prompt).meta(req.meta.clone());
-        let process_key = shared
-            .candidate_runtime(&candidate)
-            .map(|runtime| runtime.process_key)
-            .unwrap_or_else(|| ProcessKey(candidate.agent.clone()));
         let class = shared
             .with_session(&router_sid, |session| session.task_class)
             .flatten()

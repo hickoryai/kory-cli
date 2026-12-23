@@ -7854,6 +7854,11 @@ async fn dispatch_receipt_stays_unconfirmed_when_transport_drops_the_admitted_ki
 
 const GRANT_SECRET: &str = "synthetic-grant-secret";
 
+const TICKET_LAUNCHER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/ticket_launcher.py"
+);
+
 /// A stand-in for the grant's owner: it answers from `grant`, a file the test
 /// rewrites to grant, revoke or break the authorization.
 struct GrantHost {
@@ -7914,14 +7919,25 @@ esac
             "state_file: {0}/state.db\ndelegation: {{ enabled: false }}\n\
              auto_upgrade: {{ enabled: false }}\n\
              ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'], \
-             timeout_ms: 2000 }}\nagents:\n{1}",
+             timeout_ms: 2000 }}\n  launcher: {{ command: /usr/bin/python3, args: ['{2}', '{0}'], \
+             timeout_ms: 3000 }}\nagents:\n{1}",
             self.dir.path().display(),
             agent_yaml(
                 "mock",
                 &[("m1", 1)],
                 &[("MOCK_LOG", log.to_str().unwrap()), ("MOCK_LOG_ENV", "1")]
-            )
+            ),
+            TICKET_LAUNCHER
         )
+    }
+
+    /// How the synthetic launcher answers from now on.
+    fn launcher(&self, mode: &str) {
+        std::fs::write(self.dir.path().join("launcher"), mode).unwrap();
+    }
+
+    fn launches(&self) -> Vec<serde_json::Value> {
+        read_log(&self.dir.path().join("launches"))
     }
 
     fn requests(&self) -> Vec<serde_json::Value> {
@@ -7977,6 +7993,13 @@ async fn new_claimed_session(
     router: serde_json::Value,
 ) -> Result<String, AcpError> {
     new_claimed_session_at(cx, &std::env::temp_dir(), router).await
+}
+
+async fn new_ticket(cx: &ConnectionTo<AgentPeer>) -> Result<String, AcpError> {
+    let ids = serde_json::json!({
+        "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+    });
+    new_claimed_session(cx, ids).await
 }
 
 async fn new_claimed_session_at(
@@ -8743,16 +8766,13 @@ async fn dispatch_kickoff_is_never_reopened_after_a_possible_handoff_or_a_stop()
     })
     .await;
 
-    // The evaluator reads the prompt, then dies, so no provider can run it.
+    // The evaluator reads the prompt, then no provider can be started to run it.
     let host = GrantHost::new();
     host.set("granted");
+    host.launcher("once");
     let log = temp_log("kickoff-evaluated");
-    let yaml = broken_provider_yaml(
-        &host,
-        &log,
-        "MOCK_EXIT_ON_PROMPT",
-        "pre_classifier: { enabled: true, evaluator: ['*'] }\n",
-    );
+    let yaml =
+        "pre_classifier: { enabled: true, evaluator: ['*'] }\n".to_string() + &host.yaml(&log);
     run_test_shared(yaml, async |cx, _, shared| {
         init(&cx).await?;
         let sid = new_claimed_session(&cx, ids()).await?;
@@ -8942,8 +8962,10 @@ async fn dispatch_authorization_holds_a_planner_parents_queue_and_wakes() {
     let repo = planner_wire_repository();
     let checkout = repo.path().join("repo");
     let yaml = format!(
-        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{}/host.sh'] }}\n{}",
+        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'] }}\n  \
+         launcher: {{ command: /usr/bin/python3, args: ['{1}', '{0}'] }}\n{2}",
         host.dir.path().display(),
+        TICKET_LAUNCHER,
         planner_gate_yaml(&host.dir.path().join("state.db"), &log, "")
     );
     host.set("granted");
@@ -9006,8 +9028,10 @@ async fn dispatch_authorization_for_a_wake_never_delivers_a_message_queued_meanw
     let repo = planner_wire_repository();
     let checkout = repo.path().join("repo");
     let yaml = format!(
-        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{}/host.sh'] }}\n{}",
+        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'] }}\n  \
+         launcher: {{ command: /usr/bin/python3, args: ['{1}', '{0}'] }}\n{2}",
         host.dir.path().display(),
+        TICKET_LAUNCHER,
         planner_gate_yaml(&host.dir.path().join("state.db"), &log, "")
     );
     host.set("granted");
@@ -9074,6 +9098,216 @@ async fn dispatch_authorization_pending_during_a_stop_dispatches_nothing() {
         assert!(mock_prompts(&log, "message under check").is_empty());
         assert!(!input_delivered(&shared, &sid, "wake-1"));
         assert_eq!(host.last_check(&sid)["reason"], "revoked");
+        Ok(())
+    })
+    .await;
+}
+
+fn mock_processes(log: &PathBuf) -> usize {
+    read_log(log)
+        .iter()
+        .filter(|event| event["event"] == "initialize")
+        .count()
+}
+
+/// A second, cheaper agent: the failover and delegate target.
+fn with_helper(host: &GrantHost, log: &Path) -> String {
+    host.yaml(log)
+        .replace("cost_rank: 1", "cost_rank: 3")
+        .replace(
+            "delegation: { enabled: false }",
+            "delegation: { enabled: true }",
+        )
+        + &agent_yaml(
+            "helper",
+            &[("m2", 1)],
+            &[("MOCK_LOG", log.to_str().unwrap())],
+        )
+}
+
+#[tokio::test]
+async fn a_ticket_starts_only_in_a_process_its_launcher_confirmed() {
+    let host = GrantHost::new();
+    let log = temp_log("ticket-launch");
+    host.set("granted");
+    run_test_shared(with_helper(&host, &log), async |cx, _, _| {
+        init(&cx).await?;
+        let ordinary = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &ordinary, "ordinary before").await?;
+        assert!(
+            host.launches().is_empty(),
+            "ordinary work needs no launcher"
+        );
+
+        let sid = new_ticket(&cx).await?;
+        for mode in [
+            "not-isolated",
+            "missing-id",
+            "other-launch_id",
+            "other-claim_id",
+            "other-session",
+            "other-checkout",
+            "other-cwd",
+            "garbage",
+            "exits",
+            "silent",
+        ] {
+            host.launcher(mode);
+            let tried = host.launches().len();
+            let refused = prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await;
+            let error = refused.expect_err(mode).to_string();
+            assert!(error.contains("no-provider-available"), "{mode}: {error}");
+            assert_eq!(
+                host.launches().len() - tried,
+                2,
+                "{mode}: both agents failed closed"
+            );
+        }
+        let prompts = || {
+            read_log(&log)
+                .into_iter()
+                .filter(|e| e["event"] == "prompt")
+                .filter(|e| e["text"].as_str().unwrap().contains("ticket work"))
+                .collect::<Vec<_>>()
+        };
+        assert!(prompts().is_empty(), "no adapter received the kickoff");
+        assert_eq!(mock_processes(&log), 2, "only the ordinary adapters ran");
+
+        // A refused launch says nothing about the model for anyone else.
+        prompt_text(&cx, &ordinary, "ordinary after").await?;
+
+        host.launcher("ok");
+        let tried = host.launches().len();
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await?;
+        assert_eq!(prompts().len(), 1);
+        let launches = host.launches();
+        let [launch] = &launches[tried..] else {
+            panic!("one launch: {launches:?}");
+        };
+        let checkout = std::env::temp_dir().display().to_string();
+        for (field, value) in [
+            ("event", "ticket_launch"),
+            ("claim_id", "claim-1"),
+            ("session", &sid),
+            ("checkout", &checkout),
+            ("cwd", &checkout),
+            ("command", mock_agent_exe()),
+        ] {
+            assert_eq!(launch[field], value, "{field}");
+        }
+        let ids: std::collections::HashSet<_> = launches
+            .iter()
+            .map(|l| l["launch_id"].to_string())
+            .collect();
+        assert_eq!(ids.len(), launches.len(), "every launch has its own ID");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_ticket_without_a_launcher_starts_nothing() {
+    for missing in [false, true] {
+        let host = GrantHost::new();
+        let log = temp_log("ticket-no-launcher");
+        host.set("granted");
+        let yaml: String = with_helper(&host, &log)
+            .lines()
+            .filter(|line| missing || !line.starts_with("  launcher:"))
+            .map(|line| line.replace("/usr/bin/python3", "/nonexistent/launcher") + "\n")
+            .collect();
+        run_test_shared(yaml, async |cx, _, _| {
+            init(&cx).await?;
+            let sid = new_ticket(&cx).await?;
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work")
+                .await
+                .expect_err("no protected launcher");
+            assert_eq!(mock_processes(&log), 2, "only the ordinary adapters ran");
+            assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
+            let ordinary = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &ordinary, "ordinary").await?;
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// Everything else a ticket session opens takes the same way in, and its
+/// processes end with it.
+#[tokio::test]
+async fn a_tickets_delegate_and_failover_never_reach_an_ordinary_adapter() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("ticket-delegate-launch");
+    let gate = host.dir.path().join("continue");
+    host.set("granted");
+    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        let turn = {
+            let (cx, sid, gate) = (cx.clone(), sid.clone(), gate.display().to_string());
+            tokio::spawn(async move {
+                let text = format!(
+                    "[router: candidate=mock/m1] ticket work\nWAIT_FILE:{gate}\nDELEGATE:child work"
+                );
+                prompt_with_input_id(&cx, &sid, "kickoff-1", &text).await
+            })
+        };
+        wait_for_mock_prompt(&log, "WAIT_FILE").await;
+        host.launcher("not-isolated");
+        std::fs::write(&gate, "").unwrap();
+        turn.await.unwrap()?;
+        let child = |log: &PathBuf| {
+            read_log(log)
+                .into_iter()
+                .filter(|e| e["event"] == "prompt")
+                .filter(|e| {
+                    let text = e["text"].as_str().unwrap();
+                    text.contains("child work") && !text.contains("DELEGATE:")
+                })
+                .count()
+        };
+        assert_eq!(child(&log), 0, "the delegate was not started");
+        let refused = host.launches().last().unwrap().clone();
+        assert_eq!(
+            (&refused["mode"], &refused["session"], &refused["claim_id"]),
+            (
+                &"not-isolated".into(),
+                &sid.clone().into(),
+                &"claim-1".into()
+            )
+        );
+
+        host.launcher("ok");
+        prompt_text(&cx, &sid, "DELEGATE:child work").await?;
+        assert_eq!(child(&log), 1);
+        assert_eq!(host.launches().last().unwrap()["mode"], "ok");
+        assert_eq!(shared.dedicated_targets.lock().unwrap().len(), 1, "the pin");
+
+        // The pinned process dies: its replacement is confirmed or not started.
+        let before = host.launches().len();
+        host.launcher("not-isolated");
+        let _ = prompt_text(&cx, &sid, "EXIT_NOW:m1\nafter the crash").await;
+        let prompted: Vec<_> = read_log(&log)
+            .into_iter()
+            .filter(|e| e["event"] == "prompt")
+            .filter(|e| e["text"].as_str().unwrap().contains("after the crash"))
+            .collect();
+        assert_eq!(
+            prompted.len(),
+            1,
+            "only the confirmed process: {prompted:?}"
+        );
+        assert!(host.launches().len() > before);
+
+        host.launcher("ok");
+        prompt_text(&cx, &sid, "recovered").await?;
+        cx.send_request(agent_client_protocol::schema::v1::CloseSessionRequest::new(
+            sid,
+        ))
+        .block_task()
+        .await?;
+        assert!(shared.dedicated_targets.lock().unwrap().is_empty());
         Ok(())
     })
     .await;
@@ -9226,13 +9460,19 @@ async fn dispatch_authorization_covers_brokered_writes_inside_a_running_turn() {
         };
         let given = |marker: &str| {
             let events = read_log(&log);
-            let prompt = events
+            let at = events
                 .iter()
-                .find(|e| e["event"] == "prompt" && e["text"].as_str().unwrap().contains(marker))
+                .position(|e| {
+                    e["event"] == "prompt" && e["text"].as_str().unwrap().contains(marker)
+                })
                 .unwrap();
-            events
+            // Each process numbers its sessions from one: the latest is its own.
+            events[..at]
                 .iter()
-                .filter(|e| e["event"] == "session_new" && e["sessionId"] == prompt["sessionId"])
+                .rev()
+                .filter(|e| {
+                    e["event"] == "session_new" && e["sessionId"] == events[at]["sessionId"]
+                })
                 .flat_map(broker_entries)
                 .find(|entry| entry["name"] == "fake")
                 .unwrap()
@@ -18213,7 +18453,7 @@ async fn planner_durable_child_uses_account_qualified_runtime_and_generation() {
         assert_eq!(persisted.agent, "claude@implementation");
         assert_eq!(persisted.model, "sol");
         assert_eq!(persisted.parent_session_id.as_deref(), Some(sid.as_str()));
-        let key = shared.planner_child_targets.lock().unwrap().iter().next().cloned().unwrap();
+        let key = shared.dedicated_targets.lock().unwrap().iter().next().cloned().unwrap();
         let targets = shared.targets.lock().unwrap();
         let target = &targets[&key];
         assert_eq!(target.spec.agent_name, "claude@implementation");
@@ -19174,7 +19414,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
             ))
             .block_task();
         wait_for_mock_prompt(&log, &format!("\nWAIT_FILE:{}", release.display())).await;
-        assert!(!shared.planner_child_targets.lock().unwrap().is_empty());
+        assert!(!shared.dedicated_targets.lock().unwrap().is_empty());
         let attempt = kory_router::planner_workflow::load(&shared, &sid)
             .unwrap()
             .unwrap()
@@ -19188,7 +19428,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         cx.send_notification(coordinator_cancel(&sid, "human_stop", false))?;
         tokio::time::sleep(Duration::from_millis(750)).await;
         assert!(!shared.planner_child_routes.lock().unwrap().is_empty());
-        assert!(!shared.planner_child_targets.lock().unwrap().is_empty());
+        assert!(!shared.dedicated_targets.lock().unwrap().is_empty());
         let run = kory_router::planner_workflow::load(&shared, &sid)
             .unwrap()
             .unwrap();

@@ -1297,7 +1297,11 @@ async fn open_evaluator_session(
         cwd,
         dirs,
         Vec::<McpServer>::new(), // tool-less
-        DownstreamRoute::PreClass { capture, violation },
+        DownstreamRoute::PreClass {
+            router_sid: router_sid.to_string(),
+            capture,
+            violation,
+        },
     )
     .await?;
 
@@ -1403,6 +1407,7 @@ pub(crate) async fn receive_originals(
             Vec::new(),
             Vec::new(),
             DownstreamRoute::PreClass {
+                router_sid: sid.to_string(),
                 capture: capture.clone(),
                 violation: violation.clone(),
             },

@@ -786,14 +786,42 @@ gives no reliable way to tell a write apart, and the router does not guess.
 signed in, or sent by the client) and the router's own tools can still act
 after a revocation. A host that needs those covered must isolate the agent.
 
-The router can start an agent through a sandbox launcher set as its `command`,
-but it does not know or check that one is there. Every agent a ticket session
-can reach must have it, delegates included, because automatic routing may move
-a kickoff to another agent. One adapter process serves all sessions of its
-agent, so the launcher is not told the session, claim or checkout, and Stop does
-not end what an agent detached. The client runs managed terminals and must
-sandbox them itself. `tests/process_isolation.rs` shows this with a test-only
-launcher; no isolation backend is provided.
+**A ticket session starts only through `ticket_dispatch.launcher`.** Without
+one, or without its exact confirmation, no agent starts for the ticket and none
+receives its prompt. This covers the first agent, failover, delegates, planner
+children, routing evaluators and titles. There is no fallback to an agent's
+ordinary process, and nothing the agent, its `command` or the session request
+says counts as isolation. Each of these provider sessions gets a process of its
+own, which ends with it.
+
+The router runs the launcher with the agent's environment and writes one line:
+
+```json
+{"event":"ticket_launch","launch_id":"…","claim_id":"…","session":"rtr-…","checkout":"/…","cwd":"/…","command":"…","args":[]}
+```
+
+Once isolated, and before running `command`, the launcher prints one line with
+the same values, then runs `command` on the same stdin and stdout:
+
+```json
+{"isolated":true,"launch_id":"…","claim_id":"…","session":"rtr-…","checkout":"/…","cwd":"/…"}
+```
+
+Any other first line, a missing or extra field, an exit or a timeout refuses the
+launch and kills the launcher's process group. The cause goes to the router's
+log. What this does not do:
+
+- The router believes the launcher. It cannot tell a false confirmation from a
+  true one, so the launcher must be a program that agents cannot change.
+- Ordinary agent processes still start with the router, to list their models.
+  They never receive ticket content.
+- The client runs managed terminals and file callbacks outside the sandbox and
+  must isolate them itself.
+- Stop ends the turn, not the process. What an agent detached runs until its
+  session closes.
+
+No isolation backend is provided. `tests/process_isolation.rs` uses a test-only
+one.
 
 `session/new` must then carry `_meta.router_acp.dispatch_claim_id`, a
 non-secret ID in the same format as `dispatch_input_id`, for the assignment
@@ -1624,6 +1652,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
 | `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset checks nothing. See [Ticket authorization](#ticket-authorization). |
+| `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch. Unset refuses every ticket launch; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
 | `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name) and `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |

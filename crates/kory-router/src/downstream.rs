@@ -50,6 +50,8 @@ pub struct ProcessTargetSpec {
     /// exactly one for spawn-config).
     pub models: Vec<ModelConfig>,
     pub selection: SelectionKind,
+    /// A workstation ticket's adapter: only this may start it.
+    pub launch: Option<crate::ticket_launch::TicketLaunch>,
 }
 
 /// Claude Code's native self-updating install (`claude install`), when present.
@@ -127,6 +129,7 @@ pub(crate) fn agent_targets(agent: &AgentConfig) -> Vec<ProcessTargetSpec> {
             ),
             models: agent.models.clone(),
             selection: SelectionKind::ConfigOption,
+            launch: None,
         }],
         ModelSelectionConfig::SpawnConfig { process_template } => agent
             .models
@@ -161,6 +164,7 @@ pub(crate) fn agent_targets(agent: &AgentConfig) -> Vec<ProcessTargetSpec> {
                     env,
                     models: vec![model.clone()],
                     selection: SelectionKind::SpawnConfig,
+                    launch: None,
                 }
             })
             .collect(),
@@ -193,6 +197,7 @@ pub fn make_process_transport(shared: &Arc<Shared>, spec: &ProcessTargetSpec) ->
         instance_pids: Some(shared.instance_pids.clone()),
         process_identities: Some(shared.process_identities.clone()),
         scrub_auth_env: false,
+        launch: spec.launch.clone(),
     }
 }
 

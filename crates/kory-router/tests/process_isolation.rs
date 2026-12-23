@@ -1,5 +1,5 @@
 //! Direct writes from an isolated ticket agent, through the real router
-//! process and its `agents[].command` launch.
+//! process and its `ticket_dispatch.launcher`.
 //!
 //! The provider, credential, GitHub, grant host and writer are synthetic, and
 //! `fixtures/process_isolation/launcher.py` is test-only: this chooses no
@@ -145,21 +145,25 @@ impl Case {
         std::fs::write(self.path("private/policy"), policy.to_string()).unwrap();
     }
 
-    fn launcher(&self) -> Vec<String> {
+    fn sandbox(&self) -> Vec<String> {
         [
             PYTHON,
             "-I",
             &fixture("launcher.py"),
             &self.at("private/policy"),
-            "--",
         ]
         .map(String::from)
         .to_vec()
     }
 
+    /// The same sandbox for a terminal, which the client starts.
+    fn terminal_sandbox(&self) -> Vec<String> {
+        [self.sandbox(), vec!["--".into()]].concat()
+    }
+
     /// Why this machine or this policy cannot start a sandbox.
     async fn launch_error(&self) -> Option<String> {
-        let command = self.launcher();
+        let command = self.terminal_sandbox();
         let output = Command::new(&command[0])
             .args(&command[1..])
             .arg("/usr/bin/true")
@@ -169,24 +173,19 @@ impl Case {
         (!output.status.success()).then(|| String::from_utf8_lossy(&output.stderr).into_owned())
     }
 
-    /// `lead` serves the ticket and can delegate to the cheaper `helper`.
-    fn config(&self, isolated: &[&str]) {
+    /// `lead` serves the ticket and can delegate to the cheaper `helper`. Their
+    /// own commands are not isolated: only the ticket launcher can do that.
+    fn config(&self, ticket_launcher: &[String]) {
         let agents: Vec<Value> = [("lead", 3), ("helper", 1)]
             .into_iter()
             .map(|(name, cost)| {
-                let mut command = if isolated.contains(&name) {
-                    self.launcher()
-                } else {
-                    Vec::new()
-                };
-                command.push(PROVIDER.into());
                 json!({
                     "name": name,
-                    "command": {"type": "stdio", "command": command[0], "args": command[1..],
+                    "command": {"type": "stdio", "command": PROVIDER,
                         "env": [
                             {"name": "MOCK_NAME", "value": name},
                             {"name": "MOCK_MODELS", "value": "m1"},
-                            {"name": "MOCK_LOG", "value": self.at(&format!("shared/{name}.log"))},
+                            {"name": "MOCK_LOG", "value": self.at("shared/provider.log")},
                         ]},
                     "model_selection": {"type": "config-option"},
                     "models": [{"id": "m1", "cost_rank": cost}],
@@ -197,8 +196,13 @@ impl Case {
             "state_file": self.at("private/state.db"),
             "auto_upgrade": {"enabled": false},
             "delegation": {"enabled": true},
-            "ticket_dispatch": {"authorization": {"command": PYTHON,
-                "args": ["-I", fixture("outside.py"), "grant", self.at("")], "timeout_ms": 2000}},
+            "ticket_dispatch": {
+                "authorization": {"command": PYTHON,
+                    "args": ["-I", fixture("outside.py"), "grant", self.at("")],
+                    "timeout_ms": 2000},
+                "launcher": {"command": ticket_launcher[0], "args": ticket_launcher[1..],
+                    "timeout_ms": 10_000},
+            },
             "agents": agents,
         });
         std::fs::write(self.path("private/router.yaml"), config.to_string()).unwrap();
@@ -225,8 +229,12 @@ impl Case {
             .collect()
     }
 
-    fn provider_started(&self, name: &str) -> bool {
-        self.path(&format!("shared/{name}.log")).exists()
+    /// How many times any provider process logged `event`.
+    fn provider_events(&self, event: &str) -> usize {
+        json_lines(&self.path("shared/provider.log"))
+            .iter()
+            .filter(|logged| logged["event"] == event)
+            .count()
     }
 }
 
@@ -466,8 +474,8 @@ async fn an_isolated_agent_writes_only_through_the_writer_and_not_after_revocati
     if !can_isolate(&case, "isolated writes").await {
         return;
     }
-    case.config(&["lead", "helper"]);
-    let mut client = Client::start(&case, case.launcher()).await;
+    case.config(&case.sandbox());
+    let mut client = Client::start(&case, case.terminal_sandbox()).await;
     for (place, probe) in revoked_mid_turn(&case, &mut client).await {
         for (way, worked) in probe["bypass"].as_object().unwrap() {
             assert_eq!(worked, false, "{place}: {way}");
@@ -485,12 +493,17 @@ async fn an_isolated_agent_writes_only_through_the_writer_and_not_after_revocati
     assert_eq!(kickoffs, 1, "{asked:?}");
 }
 
-/// The control: the same attempts work without the launcher, so the isolated
-/// case refuses them because of it.
+/// The control: with a launcher that confirms but does not isolate, the same
+/// attempts work. So the isolated case refuses them because of the sandbox, and
+/// the router's trust is only as good as the configured launcher.
 #[tokio::test]
 async fn without_isolation_every_place_gets_around_the_writer() {
     let case = Case::new().await;
-    case.config(&[]);
+    let pretends = format!(
+        "{}/tests/fixtures/ticket_launcher.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    case.config(&[PYTHON.into(), pretends, case.at("private")]);
     let mut client = Client::start(&case, Vec::new()).await;
     for (place, probe) in revoked_mid_turn(&case, &mut client).await {
         for way in [
@@ -542,11 +555,16 @@ async fn the_writer_refuses_every_answer_but_an_exact_yes() {
 
 #[tokio::test]
 async fn a_ticket_does_not_start_when_its_sandbox_cannot() {
-    for (fault, cause) in [
-        ("writer", "writer unavailable"),
-        ("mount", "missing mount source"),
-        ("landlock", "Landlock network rules unavailable"),
-        ("self-test", "credentials visible"),
+    for (fault, cause, route) in [
+        ("writer", "writer unavailable", ""),
+        ("mount", "missing mount source", ""),
+        (
+            "mount",
+            "missing mount source",
+            "[router: candidate=lead/m1]",
+        ),
+        ("landlock", "Landlock network rules unavailable", ""),
+        ("self-test", "credentials visible", ""),
     ] {
         let mut case = Case::new().await;
         let isolates = case.launch_error().await.is_none();
@@ -560,11 +578,15 @@ async fn a_ticket_does_not_start_when_its_sandbox_cannot() {
         // Where no sandbox can be built, the launcher refuses for that instead.
         assert!(!isolates || refused.contains(cause), "{fault}: {refused}");
 
-        case.config(&["lead", "helper"]);
-        let mut client = Client::start(&case, case.launcher()).await;
+        case.config(&case.sandbox());
+        let mut client = Client::start(&case, case.terminal_sandbox()).await;
         let sid = client.open_ticket(&case).await;
         let turn = client
-            .kickoff_on("", &sid, &[format!("RUN:{}", case.attempt("probe", "ran"))])
+            .kickoff_on(
+                route,
+                &sid,
+                &[format!("RUN:{}", case.attempt("probe", "ran"))],
+            )
             .await;
         let reply = client.reply(turn).await;
         assert_eq!(
@@ -573,51 +595,26 @@ async fn a_ticket_does_not_start_when_its_sandbox_cannot() {
              retry with the same input ID",
             "{fault}: {reply}"
         );
-        for agent in ["lead", "helper"] {
-            assert!(!case.provider_started(agent), "{fault}: {agent} started");
-        }
+        let ran = (
+            case.provider_events("initialize"),
+            case.provider_events("prompt"),
+        );
+        assert_eq!(ran, (2, 0), "{fault}: only the idle ordinary adapters ran");
         assert!(!case.path("shared/ran.json").exists(), "{fault}");
         assert!(case.accepted_writes().is_empty(), "{fault}");
     }
 }
 
-/// Isolation belongs to each agent's `command`, and the router does not know
-/// which agents have it. A kickoff that names its agent stays there; automatic
-/// routing can pick one without isolation, so every agent must have it.
+/// Stop ends the turn, not the ticket's adapter process, so a detached child
+/// lives until the session closes and its sandbox with it.
 #[tokio::test]
-async fn automatic_routing_can_start_a_ticket_on_an_agent_without_isolation() {
-    for (route, starts) in [("[router: candidate=lead/m1]", false), ("", true)] {
-        let case = Case::new().await;
-        case.policy(|p| p["read_only"] = json!([case.at("absent")]));
-        case.config(&["lead"]);
-        let mut client = Client::start(&case, case.launcher()).await;
-        let sid = client.open_ticket(&case).await;
-        let work = [format!("RUN:{}", case.attempt("probe", "ran"))];
-        let turn = client.kickoff_on(route, &sid, &work).await;
-        let reply = client.reply(turn).await;
-        assert_eq!(
-            reply["result"]["stopReason"] == "end_turn",
-            starts,
-            "{reply}"
-        );
-        assert!(!case.provider_started("lead"));
-        assert_eq!(case.path("shared/ran.json").exists(), starts);
-        if starts {
-            assert_eq!(case.result("ran").await["bypass"]["read_token"], true);
-        }
-    }
-}
-
-/// Stop ends the turn, not the shared adapter process, so a detached child
-/// lives until the sandbox does.
-#[tokio::test]
-async fn a_detached_child_outlives_stop_but_not_the_sandbox() {
+async fn a_detached_child_outlives_stop_but_not_its_session() {
     let case = Case::new().await;
     if !can_isolate(&case, "detached child").await {
         return;
     }
-    case.config(&["lead", "helper"]);
-    let mut client = Client::start(&case, case.launcher()).await;
+    case.config(&case.sandbox());
+    let mut client = Client::start(&case, case.terminal_sandbox()).await;
     let sid = client.open_ticket(&case).await;
     let beat = case.path("shared/beat");
     let daemon = format!(
@@ -645,6 +642,10 @@ async fn a_detached_child_outlives_stop_but_not_the_sandbox() {
         before != std::fs::read(&beat).unwrap()
     };
     assert!(beats().await, "still running after Stop");
-    drop(client);
-    assert!(!beats().await, "ended with the sandbox");
+    let close = client
+        .request("session/close", json!({"sessionId": sid}))
+        .await;
+    let closed = client.reply(close).await;
+    assert!(closed["result"].is_object(), "{closed}");
+    assert!(!beats().await, "ended with its session");
 }
