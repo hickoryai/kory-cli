@@ -38,7 +38,7 @@ harness host. Account candidate ids are local to each router. On another relay
 host, pass its audited routeable candidates while keeping the same models:
 
 ```bash
-  --reviewer-model grok@<local-account-id>/grok-4.7 \
+  --reviewer-model grok@<local-account-id>/grok \
   --judge-model claude@<local-account-id>/opus
 ```
 
@@ -113,7 +113,9 @@ raise the stored cap; new approval can take effect the following UTC day. There
 is no catch-up burst for missed days. The cap is per invocation day: an attempt
 crossing midnight stays charged to the day on which it started.
 
-The harness reviewer remains pinned to **grok-4.7**, with the pinned Opus judge,
+The harness reviewer is pinned to **Grok** and the judge to **Opus**, each at the
+seat's current version; pass `--reviewer-model` or `--judge-model` with a full
+version (for example `grok@<local-account-id>/grok-4.7`) to hold one. It runs with
 `registry_off`, one run, and concurrency one. Both request `priority=review`.
 The existing loopback relay (`llm-complete.mjs`) pumps interactive requests before
 queued review requests and has separate interactive/review lanes. **Gap:** this

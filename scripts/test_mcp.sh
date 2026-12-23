@@ -14,7 +14,10 @@ SCRIPT_DIR=$(pwd)
 GOOSE_BIN="$SCRIPT_DIR/target/debug/kory"
 
 TEST_PROVIDER=${GOOSE_PROVIDER:-anthropic}
-TEST_MODEL=${GOOSE_MODEL:-claude-haiku-4-5-20251001}
+TEST_MODEL=$GOOSE_MODEL
+if [ -z "$TEST_MODEL" ]; then
+  TEST_MODEL=$(python3 .github/scripts/resolve-model-family.py claude-haiku crates/kory-router/data/providers/claude.yaml)
+fi
 
 RESULTS=()
 

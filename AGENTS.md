@@ -39,6 +39,7 @@ Write issue and pull request comments for humans, not as exhaustive work logs.
 ## Setup
 ```bash
 source bin/activate-hermit
+./scripts/install-git-hooks.sh  # once per clone; blocks commits that default to a model version
 cargo build
 ```
 
@@ -114,6 +115,7 @@ Record the validation performed in the PR. If a required step fails, resolve it 
 - Error: Use anyhow::Result
 - Provider: Implement Provider trait see providers/base.rs
 - MCP: Extensions in crates/goose-mcp/
+- Models: Defaults name a model (`claude/opus`, `*terra*`), never a version (`claude-opus-4-6`); see crates/kory-router/AGENTS.md
 - UI Desktop: Use ACP SDK types or local `src/types/*` types. Do not import generated OpenAPI types/client code from `ui/desktop/src/api`
 
 ## Code Quality

@@ -16,7 +16,7 @@ import sys
 import uuid
 
 HARNESS_SHA = "f29d30d4ea0fb635ae59c85a299b96572635d62a"
-REVIEWER = "grok@59aa6fc18f3f4b929dd9d59a6f3bfc11/grok-4.7"
+REVIEWER = "grok@59aa6fc18f3f4b929dd9d59a6f3bfc11/grok"
 JUDGE = "claude@22e7810507d5403e83727a419617c51a/opus"
 REPO = "hickoryai/hickory-ai"
 # The pinned harness preflight is outside its SeatMeter. Reserve more than its

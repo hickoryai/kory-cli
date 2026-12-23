@@ -120,7 +120,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-model:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/goose') &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
+    permissions:
+      contents: read
+    uses: ./.github/workflows/resolve-model.yml
+    with:
+      family: claude-opus
+
   solve-issue:
+    needs: resolve-model
     if: |
       github.event_name == 'workflow_dispatch' ||
       (!github.event.issue.pull_request &&
@@ -135,7 +148,7 @@ jobs:
       options: --user root
       env:
         GOOSE_PROVIDER: ${{ vars.GOOSE_PROVIDER || 'anthropic' }}
-        GOOSE_MODEL: ${{ vars.GOOSE_MODEL || 'claude-opus-4-5' }}
+        GOOSE_MODEL: ${{ vars.GOOSE_MODEL || needs.resolve-model.outputs.model }}
         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         HOME: /tmp/goose-home
 

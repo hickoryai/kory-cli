@@ -70,8 +70,16 @@ jobs:
           path: /tmp/code-review/
           retention-days: 1
 
+  resolve-model:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/resolve-model.yml
+    with:
+      family: claude-opus
+      model_list: oidc-proxy/anthropic-oidc-proxy.json
+
   review:
-    needs: prepare
+    needs: [prepare, resolve-model]
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 15
@@ -100,7 +108,7 @@ jobs:
       - name: Install custom provider and run kory review
         env:
           GOOSE_PROVIDER: anthropic-oidc-proxy
-          GOOSE_MODEL: ${{ vars.GOOSE_CODE_REVIEW_MODEL || 'claude-opus-4-6' }}
+          GOOSE_MODEL: ${{ vars.GOOSE_CODE_REVIEW_MODEL || needs.resolve-model.outputs.model }}
           OIDC_PROXY_URL: ${{ github.event.inputs.oidc_proxy_url || vars.OIDC_PROXY_URL }}
           REVIEW_INSTRUCTIONS: ${{ github.event.inputs.review_instructions || 'Review the changes for correctness' }}
         run: |
