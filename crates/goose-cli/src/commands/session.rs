@@ -52,6 +52,11 @@ async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session
     Ok(())
 }
 
+/// Looks up the references in every name at once, so a long list waits for one answer.
+fn settle_names(names: impl Iterator<Item = String>) {
+    source_links::settle(&names.collect::<Vec<_>>().join("\n\n"));
+}
+
 fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Session>> {
     if sessions.is_empty() {
         println!("No sessions to delete.");
@@ -62,6 +67,7 @@ fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Sessio
         "Select sessions to delete (use spacebar, Enter to confirm, Ctrl+C to cancel):",
     );
 
+    settle_names(sessions.iter().map(|s| s.name.clone()));
     let display_map: std::collections::HashMap<String, Session> = sessions
         .iter()
         .map(|s| {
@@ -248,6 +254,7 @@ pub async fn handle_session_list(
                 return Ok(());
             }
 
+            settle_names(sessions.iter().map(|s| s.name.clone()));
             for session in sessions {
                 let output = format!(
                     "{} - {} - {} - {}",
@@ -452,6 +459,7 @@ pub async fn prompt_interactive_session_selection(
     let mut selector = select("Select a session");
 
     // Map to display text
+    settle_names(sessions.iter().map(|s| s.name.clone()));
     let display_map: std::collections::HashMap<String, Session> = sessions
         .iter()
         .map(|s| {
@@ -510,8 +518,8 @@ pub async fn recent_sessions_in_dir(
     Ok(sessions)
 }
 
-pub fn format_resume_session_choice(session: &Session) -> (String, String) {
-    let raw_label = if session.user_set_name && !session.name.trim().is_empty() {
+fn resume_session_name(session: &Session) -> String {
+    if session.user_set_name && !session.name.trim().is_empty() {
         session.name.trim().to_string()
     } else if let Some(snippet) = session
         .last_message_snippet
@@ -524,9 +532,11 @@ pub fn format_resume_session_choice(session: &Session) -> (String, String) {
         session.name.trim().to_string()
     } else {
         "CLI Session".to_string()
-    };
+    }
+}
 
-    let label = source_links::label(&raw_label, TRUNCATED_DESC_LENGTH);
+pub fn format_resume_session_choice(session: &Session) -> (String, String) {
+    let label = source_links::label(&resume_session_name(session), TRUNCATED_DESC_LENGTH);
     let ts = session_activity_at(session)
         .with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M");
@@ -541,9 +551,10 @@ pub fn format_resume_session_choice(session: &Session) -> (String, String) {
 
 pub fn prompt_resume_session_in_dir(sessions: &[Session], cwd: &Path) -> Result<String> {
     const MAX_RECENT_SESSIONS: usize = 20;
+    let sessions = &sessions[..sessions.len().min(MAX_RECENT_SESSIONS)];
+    settle_names(sessions.iter().map(resume_session_name));
     let items: Vec<(String, String, String)> = sessions
         .iter()
-        .take(MAX_RECENT_SESSIONS)
         .map(|s| {
             let (label, hint) = format_resume_session_choice(s);
             (s.id.clone(), label, hint)

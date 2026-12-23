@@ -50,19 +50,25 @@ static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("address pattern")
 });
+/// The gap between two words, which may hold one line break of the same paragraph.
+const GAP: &str = r"(?:[ \t]+(?:\n[ \t>]*)?|\n[ \t>]*)";
+const OPENING: &str = r#"[`*"'(\[]*"#;
+const CLOSING: &str = r#"[`*"')\]]*"#;
+
 /// Work ids the text itself calls Kory Source's: "Kory Source item eng-42 and eng-43".
 static NAMED_WORK: LazyLock<Regex> = LazyLock::new(|| {
-    let open = r#"[ \t:`*"'(\[]*"#;
-    let next = r#"[`*"')\]]*(?:, *(?:and |or )?| (?:and|or|&) )[`*"'(\[]*"#;
+    let next = format!("{CLOSING}(?:,{GAP}?(?:(?:and|or){GAP})?|{GAP}(?:and|or|&){GAP}){OPENING}");
     Regex::new(&format!(
-        r"(?i:\bkory source(?: {NOUN})+){open}(?P<ids>{WORK}(?:{next}{WORK})*)"
+        r"(?i:\bkory{GAP}source(?:{GAP}{NOUN})+){CLOSING}:?{CLOSING}{GAP}?{OPENING}(?P<ids>{WORK}(?:{next}{WORK})*)"
     ))
     .expect("named work pattern")
 });
-/// The start of `NAMED_WORK` at the end of streamed text, whose id may still follow.
+/// The start of `NAMED_WORK` at the end of streamed text, whose next id may still follow.
 static NAMED_WORK_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    let next =
+        format!("{CLOSING}(?:,{GAP}?(?:(?:and|or){GAP})?|{GAP}(?:(?:and|or|&){GAP})?){OPENING}");
     Regex::new(&format!(
-        r#"(?i)\bkory(?: source(?: {NOUN})*)?[ \t:`*"'(\[]*(?:{WORK}[`*"')\]]*(?:, *| )(?:(?:and|or|&) )?[`*"'(\[]*)*$"#
+        r"(?i)\bkory(?:{GAP}(?:source(?:{GAP}{NOUN})*{CLOSING}:?{CLOSING}{GAP}?{OPENING}(?:{WORK}{next})*(?:{WORK}{CLOSING}(?:{GAP}&)?)?)?)?$"
     ))
     .expect("open named work pattern")
 });
@@ -301,8 +307,8 @@ fn stands_alone(text: &str, range: Range<usize>) -> bool {
         }
 }
 
-/// `text` with every line outside a Markdown fence given to `line`.
-fn outside_fences(text: &str, mut line: impl FnMut(&str) -> Option<String>) -> String {
+/// The lines of `text`, each with whether a Markdown fence holds it.
+fn fenced_lines(text: &str) -> Vec<(&str, bool)> {
     let mut fence: Option<(char, usize)> = None;
     text.split_inclusive('\n')
         .map(|raw| {
@@ -316,10 +322,10 @@ fn outside_fences(text: &str, mut line: impl FnMut(&str) -> Option<String>) -> S
                 {
                     fence = None;
                 }
-                (None, _) => return line(raw).unwrap_or_else(|| raw.to_string()),
+                (None, _) => return (raw, false),
                 _ => {}
             }
-            raw.to_string()
+            (raw, true)
         })
         .collect()
 }
@@ -372,14 +378,18 @@ impl Links {
     /// The ids `content` refers to, keeping the work ids it calls Kory Source's.
     fn read(&self, content: &str) -> Vec<String> {
         let mut ids = Vec::new();
-        outside_fences(content, |line| {
-            let named = work_named_in(line);
+        for run in fenced_lines(content).chunk_by(|a, b| a.1 == b.1) {
+            if run[0].1 {
+                continue;
+            }
+            let prose: String = run.iter().map(|(line, _)| *line).collect();
+            let found = references(&prose);
+            let named = work_named_in(&prose, &found);
             if !named.is_empty() {
                 self.state.lock().unwrap().marked_work.extend(named);
             }
-            ids.extend(references(line).into_iter().map(|(_, found)| found.id));
-            None
-        });
+            ids.extend(found.into_iter().map(|(_, reference)| reference.id));
+        }
         ids
     }
 
@@ -403,30 +413,16 @@ impl Links {
         let Ok(result) = &response.tool_result else {
             return;
         };
+        if result.is_error == Some(true) {
+            return;
+        }
         for text in result.content.iter().filter_map(|block| block.as_text()) {
-            rows(&Value::String(text.text.clone()), &mut |row| {
-                let is_work = |row: &Value| row.get("kind").and_then(Value::as_str) == Some("work");
-                let site = row_site(row);
-                let mut records = Vec::new();
-                if site.is_some() || is_work(row) {
-                    records.push(row);
-                }
-                // Records with the same text share one representative, which alone has the kind.
-                if row.get("representative").is_some_and(is_work) {
-                    records.extend(
-                        row.get("members")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten(),
-                    );
-                }
-                let ids = records
-                    .iter()
-                    .filter_map(|record| record.get("id")?.as_str());
+            records(&Value::String(text.text.clone()), &mut |record| {
+                let id = record.get("id").and_then(Value::as_str);
                 state
                     .marked_work
-                    .extend(ids.filter(|id| WORK_ID.is_match(id)).map(String::from));
-                state.marked_sites.extend(site);
+                    .extend(id.filter(|id| WORK_ID.is_match(id)).map(String::from));
+                state.marked_sites.extend(row_site(record));
             });
         }
     }
@@ -519,14 +515,18 @@ impl Links {
             return text.to_string();
         }
         self.settle(ids, wait);
-        outside_fences(text, |line| {
-            Some(
+        fenced_lines(text)
+            .into_iter()
+            .map(|(line, fenced)| {
+                if fenced {
+                    return line.to_string();
+                }
                 self.pieces(line)
                     .into_iter()
                     .map(|(raw, shown)| shown.map_or(raw, |shown| shown.draw(form)))
-                    .collect(),
-            )
-        })
+                    .collect()
+            })
+            .collect()
     }
 
     #[allow(clippy::string_slice)]
@@ -550,18 +550,20 @@ impl Links {
     }
 }
 
-#[allow(clippy::string_slice)]
-fn work_named_in(line: &str) -> Vec<String> {
-    let mut named = Vec::new();
-    for captures in NAMED_WORK.captures_iter(line) {
-        let list = captures.name("ids").expect("ids").range();
-        for (range, reference) in references(line) {
-            if list.contains(&range.start) && reference.is_candidate() {
-                named.push(reference.id);
-            }
-        }
-    }
-    named
+/// The work ids among the `found` references of `prose` that it calls Kory Source's.
+fn work_named_in(prose: &str, found: &[(Range<usize>, Reference)]) -> Vec<String> {
+    NAMED_WORK
+        .captures_iter(prose)
+        .flat_map(|captures| {
+            let list = captures.name("ids").expect("ids").range();
+            let first = found.partition_point(|(at, _)| at.start < list.start);
+            found[first..]
+                .iter()
+                .take_while(move |(at, _)| at.start < list.end)
+        })
+        .filter(|(_, reference)| reference.is_candidate())
+        .map(|(_, reference)| reference.id.clone())
+        .collect()
 }
 
 /// Whether an address carries Kory Source's product name, wherever it is deployed.
@@ -572,24 +574,33 @@ fn names_kory_source(site: &str) -> bool {
     })
 }
 
-/// Every object in a tool result, through the JSON text each agent wraps it in.
-fn rows(value: &Value, row: &mut impl FnMut(&Value)) {
+/// Every Kory Source record in a tool result, through the envelopes each agent wraps it in.
+fn records(value: &Value, record: &mut impl FnMut(&Value)) {
+    let listed = |fields: &Value, name: &str| {
+        let rows = fields.get(name).and_then(Value::as_array);
+        rows.cloned().unwrap_or_default()
+    };
     match value {
         Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
             if let Ok(inner) = serde_json::from_str::<Value>(text) {
-                rows(&inner, row);
+                records(&inner, record);
             }
         }
-        Value::Array(items) => items.iter().for_each(|item| rows(item, row)),
-        Value::Object(fields) => {
-            row(value);
-            // A record's own text is not a result, whatever it contains.
-            let record = fields.contains_key("id");
-            fields
-                .values()
-                .filter(|field| !record || !field.is_string())
-                .for_each(|field| rows(field, row));
+        Value::Array(blocks) => blocks.iter().for_each(|block| records(block, record)),
+        Value::Object(fields) if fields.contains_key("items") || fields.contains_key("groups") => {
+            listed(value, "items").iter().for_each(&mut *record);
+            for group in listed(value, "groups") {
+                group
+                    .get("representative")
+                    .into_iter()
+                    .for_each(&mut *record);
+                listed(&group, "members").iter().for_each(&mut *record);
+            }
         }
+        Value::Object(fields) => ["result", "content", "text"]
+            .iter()
+            .filter_map(|envelope| fields.get(*envelope))
+            .for_each(|inner| records(inner, record)),
         _ => {}
     }
 }

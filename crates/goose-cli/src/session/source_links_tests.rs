@@ -474,34 +474,71 @@ fn an_unmarked_id_stays_ordinary_text_in_a_cold_outage() {
     });
 }
 
-#[test]
-fn a_named_id_split_across_chunks_never_shows() {
-    let written = "See Kory Source item eng-42 now. ";
+#[test_case("See Kory Source item eng-42 now. ", "See Kory Source item # now. "; "one id")]
+#[test_case("Kory Source items: **eng-42** and `eng-43`, eng-44 & eng-45 now. ", "Kory Source items: **#** and `#`, # & # now. "; "a formatted list")]
+#[test_case("**Kory Source items:** eng-42,\neng-43 now. ", "**Kory Source items:** #,\n# now. "; "a list over two lines")]
+#[test_case("> Kory Source item:\n> eng-42 now. ", "> Kory Source item:\n> # now. "; "a quoted line break")]
+fn a_named_id_split_across_chunks_never_shows(written: &str, expected: &str) {
+    let expected = expected.replace('#', "🌿 Kory Source item");
     for at in 1..written.len() {
         with_source(Fake::Fails, true, |_| {
             let (first, second) = written.split_at(at);
             let (settled, held) = first.split_at(unfinished_word(first));
             let shown = format!("{}{}", text(settled), text(&format!("{held}{second}")));
-            assert_eq!(
-                shown, "See Kory Source item 🌿 Kory Source item now. ",
-                "{at}"
-            );
+            assert_eq!(shown, expected, "{at}");
         });
     }
 }
 
+#[test]
+fn a_name_reaches_over_a_line_break_but_not_a_paragraph_or_a_fence() {
+    with_source(Fake::Fails, true, |_| {
+        assert_as_written("Kory Source item:\n\neng-42 is ordinary");
+        assert_as_written("Kory Source item:\n```\neng-42\n```\n");
+        assert_no_raw_id(&markdown("Kory Source item:\neng-42 is hidden"));
+    });
+}
+
+#[test]
+fn many_names_on_one_line_are_all_marked() {
+    let written: String = (0..2000)
+        .map(|n| format!("Kory Source item eng-{n}, x-{n} "))
+        .collect();
+    with_source(Fake::Fails, true, |_| {
+        let shown = text(&written.replace(", x-", " x-"));
+        assert!(!shown.contains("eng-") && shown.contains("x-1999"));
+    });
+}
+
+#[test]
+fn names_settled_together_need_one_lookup() {
+    with_source(Fake::Answers, true, |calls| {
+        let names = [
+            format!("Review {PERSON}"),
+            format!("Check {AGENT}"),
+            "Fix eng-42".into(),
+        ];
+        settle(&names.join("\n\n"));
+        for name in &names {
+            assert_no_raw_id(&text(name));
+            assert_no_raw_id(&label(name, 60));
+        }
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    });
+}
+
 /// The agent's own read of Kory Source, as the session receives it.
 fn agent_read(title: &str, output: &Value) {
+    let content = vec![rmcp::model::ContentBlock::text(output.to_string())];
+    agent_result(title, rmcp::model::CallToolResult::success(content));
+}
+
+fn agent_result(title: &str, result: rmcp::model::CallToolResult) {
     let request = Message::assistant().with_tool_request(
         "read",
         Ok(rmcp::model::CallToolRequestParams::new(title.to_string())),
     );
-    let response = Message::user().with_tool_response(
-        "read",
-        Ok(rmcp::model::CallToolResult::success(vec![
-            rmcp::model::ContentBlock::text(output.to_string()),
-        ])),
-    );
+    let response = Message::user().with_tool_response("read", Ok(result));
     for message in [request, response] {
         output::render_message(&message, false);
     }
@@ -544,6 +581,34 @@ fn only_kory_sources_own_reads_mark_anything(title: &str) {
         agent_read(title, &output);
         assert_as_written("eng-42");
         assert_as_written(TRACKER);
+    });
+}
+
+#[test]
+fn only_the_records_of_a_successful_read_mark_anything() {
+    let row = json!({"id": "eng-42", "kind": "work", "url": format!("{SITE}/work/eng-42")});
+    let written = format!("eng-42 {SITE}/work/eng-42");
+    with_source(Fake::Fails, true, |_| {
+        let nested = json!({"items": [{"id": PERSON, "metadata": row}], "note": {"items": [row]}});
+        agent_read("kory: search_decisions", &nested);
+        assert_as_written(&written);
+
+        let failed = json!({"items": [row]}).to_string();
+        let content = vec![rmcp::model::ContentBlock::text(failed)];
+        agent_result(
+            "kory: search_decisions",
+            rmcp::model::CallToolResult::error(content),
+        );
+        assert_as_written(&written);
+    });
+}
+
+#[test]
+fn a_work_record_is_marked_whatever_represents_its_group() {
+    with_source(Fake::Fails, true, |_| {
+        let group = json!({"representative": {"id": PERSON, "kind": "decision"}, "members": [{"id": PERSON}, {"id": "eng-43"}]});
+        agent_read("kory: get_live_decisions", &json!({"groups": [group]}));
+        assert_neutral("eng-43", "🌿 Kory Source item");
     });
 }
 
