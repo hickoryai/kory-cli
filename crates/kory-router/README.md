@@ -796,14 +796,35 @@ restart. The command reads one JSON object on stdin:
 ```
 
 For `tool_call` the request also has `action_id`, new for every question, and
-`action`: `{"server":"…","url":"…","tool":"…","arguments":{…},"omitted":[…]}`.
-The arguments are the exact ones that are sent on. `omitted` names anything
-sent that the host is not shown: `url.query` and `url.credentials`, which may
-hold a secret, and other parameters such as `params._meta`. The host decides
-what the call would change and whether the grant covers it, and should refuse
-when an omitted value could matter. It must return the same `action_id`, or the
-call is refused as `action-mismatch`. The router stores the server and tool
-names, never the arguments.
+`action`:
+
+```json
+{"server":"…","url":"…","tool":"…","arguments":{…},"context":{"session":"…","protocol_version":"…","model":"…","account":"…"},"omitted":[]}
+```
+
+The host decides what the call would change and whether the grant covers it. It
+must return the same `action_id`, or the call is refused as `action-mismatch`.
+The router stores the server and tool names, never the arguments.
+
+The router rebuilds every request of a ticket session, so nothing the agent
+sent can steer a call without the host seeing it:
+
+- `context.session` is the router's own name for the upstream MCP session. Only
+  a session that the same entry opened is accepted, never one from the parent, a
+  delegate or elsewhere. The real session ID is not shown. `null` means none.
+- Redirects are not followed.
+- `_meta`, `Accept`, `Last-Event-ID`, client info and client capabilities from
+  the agent are dropped. `omitted` lists `params._meta` when the router attached
+  its own decision evidence, which is private.
+- A call is refused if it has parameters besides `name` and `arguments`, or if
+  the server's URL has a query or credentials. So is any answer to a question
+  from the server, such as an elicitation, because it could change a call that
+  was already approved.
+- Besides `tools/call`, only `initialize`, `ping`, `tools/list`,
+  `resources/list`, `resources/templates/list`, `resources/read`,
+  `prompts/list`, `prompts/get` and the `initialized` and `cancelled`
+  notifications are sent, plus GET and DELETE for a session the entry opened.
+  The host is **not** asked about these.
 
 It exits 0 and prints `{"authorized":true,"claim_id":"…","session":"rtr-…"}`.
 The step proceeds only when `authorized` is `true` and the claim and session

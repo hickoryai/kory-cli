@@ -12,7 +12,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::{Error as AcpError, PromptRequest};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::session::Shared;
@@ -141,29 +140,26 @@ pub(crate) fn required(shared: &Shared, sid: &str) -> bool {
             .unwrap_or(false)
 }
 
-#[derive(Deserialize)]
-struct Answer {
-    authorized: bool,
-    claim_id: String,
-    session: String,
-    #[serde(default)]
-    action_id: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
 fn judge(stdout: &[u8], claim: &str, sid: &str, action: Option<&str>) -> Result<(), Refusal> {
-    let answer: Answer =
+    let answer: Value =
         serde_json::from_slice(stdout).map_err(|_| Refusal::new("malformed-answer"))?;
-    if answer.claim_id != claim {
+    let text = |key: &str| answer[key].as_str();
+    let (Some(authorized), Some(answered_claim), Some(session)) = (
+        answer["authorized"].as_bool(),
+        text("claim_id"),
+        text("session"),
+    ) else {
+        return Err(Refusal::new("malformed-answer"));
+    };
+    if answered_claim != claim {
         return Err(Refusal::new("claim-mismatch"));
     }
-    if answer.session != sid {
+    if session != sid {
         return Err(Refusal::new("session-mismatch"));
     }
-    if answer.authorized {
+    if authorized {
         // A host that knows only claims cannot approve an action by accident.
-        if action.is_some() && answer.action_id.as_deref() != action {
+        if action.is_some() && text("action_id") != action {
             return Err(Refusal::new("action-mismatch"));
         }
         return Ok(());
@@ -171,7 +167,7 @@ fn judge(stdout: &[u8], claim: &str, sid: &str, action: Option<&str>) -> Result<
     Err(Refusal {
         outcome: "denied",
         // A code, never free text: the reason reaches logs and the client.
-        reason: answer.reason.filter(|reason| {
+        reason: text("reason").map(String::from).filter(|reason| {
             !reason.is_empty()
                 && reason.len() <= MAX_REASON
                 && reason
@@ -289,7 +285,7 @@ async fn ask_and_record(
     answer.map(|()| Authorized(Basis::Checked { step, cancels }))
 }
 
-/// One exact brokered tool call: `{server, url, tool, arguments, omitted}`.
+/// One exact brokered tool call: `mcp_broker::ticket_request` builds it.
 /// The ID is new for every question, so an answer cannot serve a second call.
 struct Action {
     id: String,

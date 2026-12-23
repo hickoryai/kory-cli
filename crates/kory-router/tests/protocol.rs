@@ -9143,8 +9143,32 @@ async fn dispatch_authorization_covers_brokered_writes_of_a_delegate() {
                 .unwrap();
             assert!(reply.contains(status), "{grant}: {reply}");
         }
+        // Not even with a grant: this entry never opened that MCP session.
+        host.set("merge-abc123");
+        let asked = host.requests().len();
+        let foreign = reqwest::Client::new()
+            .post(entry["url"].as_str().unwrap())
+            .header("authorization", entry["headers"][0][1].as_str().unwrap())
+            .header("mcp-session-id", "opened-elsewhere")
+            .json(
+                &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "merge", "arguments": {"sha": "abc123"}}}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), 404);
         assert_eq!(seen.lock().unwrap().len(), 1);
         let requests = host.requests();
+        assert_eq!(requests.len(), asked);
+        let shown = serde_json::to_string(&requests).unwrap();
+        let bearer = entry["headers"][0][1].as_str().unwrap();
+        for secret in [
+            "stored-upstream-token",
+            bearer.trim_start_matches("Bearer "),
+        ] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
         let asked = requests.last().unwrap();
         assert_eq!(
             (&asked["step"], &asked["claim_id"], &asked["session"]),
