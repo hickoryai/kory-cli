@@ -8086,6 +8086,321 @@ async fn dispatch_authorization_holds_a_kickoff_until_the_exact_grant_exists() {
     .await;
 }
 
+/// A ticket router whose only provider starts once, then not again until
+/// `repaired` exists. `first_start` is a mock switch for that one start.
+fn broken_provider_yaml(host: &GrantHost, log: &Path, first_start: &str, extra: &str) -> String {
+    let start = format!("      command: {}\n", mock_agent_exe());
+    let yaml = host.yaml(log);
+    assert!(yaml.contains(&start), "{yaml}");
+    format!(
+        "failover: {{ respawn_cooldown_secs: 0 }}\n{extra}{}",
+        yaml.replace(
+            &start,
+            &format!(
+                "      command: /bin/sh\n      args: ['-c', 'cd \"{}\"; test -e repaired && exec \"{exe}\"; \
+                 mkdir started || exit 1; {first_start}=1 exec \"{exe}\"']\n",
+                host.dir.path().display(),
+                exe = mock_agent_exe()
+            ),
+        )
+    )
+}
+
+async fn wait_for_provider_exit(shared: &Shared) {
+    for _ in 0..200 {
+        if shared
+            .target_keys()
+            .iter()
+            .all(|key| shared.target_conn(key).is_none())
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the provider did not exit");
+}
+
+fn stored_receipt(shared: &Shared, sid: &str) -> String {
+    rusqlite::Connection::open(dispatch_receipt_path(shared, sid))
+        .unwrap()
+        .query_row(
+            "SELECT status FROM first_prompts WHERE session_id = ?1",
+            [sid],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn dispatch_kickoff_that_reached_no_provider_runs_once_after_repair() {
+    let host = GrantHost::new();
+    let log = temp_log("kickoff-repair");
+    let yaml = broken_provider_yaml(&host, &log, "MOCK_EXIT_AFTER_INIT", "");
+    let config = host.dir.path().join("router.yaml");
+    std::fs::write(&config, &yaml).unwrap();
+    host.set("granted");
+    let kickoff = "kickoff-1";
+    let mut sid = String::new();
+    run_test_shared(yaml.clone(), async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": kickoff, "dispatch_claim_id": "claim-1"
+        });
+        sid = new_claimed_session(&cx, ids).await?;
+        wait_for_provider_exit(&shared).await;
+        for attempt in 1..=2 {
+            let error = prompt_with_input_id(&cx, &sid, kickoff, "assigned work")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("no-provider-available; retry with the same input ID"),
+                "{error}"
+            );
+            for private in ["assigned work", "claim-1", "repaired", "/bin/sh"] {
+                assert!(!error.contains(private), "{private}: {error}");
+            }
+            assert_eq!(host.steps(), vec!["kickoff"; attempt]);
+        }
+        assert_eq!(stored_receipt(&shared, &sid), "fresh");
+        assert_eq!(dispatch_input_status(&config, &sid, kickoff), "unknown");
+        assert!(prompt_text(&cx, &sid, "competing").await.is_err());
+        Ok(())
+    })
+    .await;
+
+    // The repair may also need a router restart. The input is still reserved.
+    std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+            sid.clone(),
+            std::env::temp_dir(),
+        ))
+        .block_task()
+        .await?;
+        host.set("revoked");
+        assert!(
+            prompt_with_input_id(&cx, &sid, kickoff, "assigned work")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("denied")
+        );
+        assert_eq!(prompts_logged(&log), 0);
+
+        host.set("granted");
+        let (first, second) = tokio::join!(
+            prompt_with_input_id(&cx, &sid, kickoff, "assigned work"),
+            prompt_with_input_id(&cx, &sid, kickoff, "assigned work"),
+        );
+        assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+        assert_eq!(stored_receipt(&shared, &sid), "delivered");
+        assert_eq!(dispatch_input_status(&config, &sid, kickoff), "accepted");
+        assert!(
+            prompt_with_input_id(&cx, &sid, kickoff, "assigned work")
+                .await
+                .is_err()
+        );
+        assert_eq!(prompts_logged(&log), 1);
+        assert_eq!(mock_prompts(&log, "assigned work").len(), 1);
+        for request in host.requests() {
+            assert_eq!(request["claim_id"], "claim-1");
+            assert_eq!(request["session"], sid);
+            assert_eq!(request["input_id"], kickoff);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// The same running router recovers its provider without a restart.
+#[tokio::test]
+async fn dispatch_kickoff_retry_uses_a_provider_repaired_under_the_running_router() {
+    let host = GrantHost::new();
+    let log = temp_log("kickoff-live-repair");
+    let yaml = broken_provider_yaml(&host, &log, "MOCK_EXIT_AFTER_INIT", "");
+    host.set("granted");
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        wait_for_provider_exit(&shared).await;
+        assert!(
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+                .await
+                .is_err()
+        );
+        std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        assert_eq!(stored_receipt(&shared, &sid), "delivered");
+        assert_eq!(prompts_logged(&log), 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// The launch fails after the session has chosen its provider. The retry keeps
+/// that choice.
+#[tokio::test]
+async fn dispatch_kickoff_retry_keeps_the_provider_already_chosen() {
+    let host = GrantHost::new();
+    let log = temp_log("kickoff-pinned");
+    host.set("granted");
+    let scores = host.dir.path().join("scores.yaml");
+    std::fs::write(
+        &scores,
+        "models:\n  - { id: m1, effort_levels: [low, high] }\n",
+    )
+    .unwrap();
+    // Choosing the provider sets the effort once; starting the turn, again.
+    let yaml = format!(
+        "score_table: {}\n{}",
+        scores.display(),
+        host.yaml(&log).replace(
+            "      env:\n",
+            "      env:\n        - { name: MOCK_NATIVE_EFFORTS, value: \"1\" }\n        \
+             - { name: MOCK_FAIL_EFFORT_AT, value: \"2\" }\n",
+        )
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session(&cx, ids).await?;
+        let prompt = "[router: effort=high] assigned work";
+        let error = prompt_with_input_id(&cx, &sid, "kickoff-1", prompt)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("provider-unavailable; retry with the same input ID"),
+            "{error}"
+        );
+        assert!(!error.contains("effort change failed"), "{error}");
+        assert!(shared.pinned_route(&sid).is_some());
+        assert_eq!(stored_receipt(&shared, &sid), "fresh");
+        assert_eq!(prompts_logged(&log), 0);
+
+        prompt_with_input_id(&cx, &sid, "kickoff-1", prompt).await?;
+        assert_eq!(stored_receipt(&shared, &sid), "delivered");
+        assert_eq!(prompts_logged(&log), 1);
+        assert_eq!(host.steps(), ["kickoff"; 2]);
+        Ok(())
+    })
+    .await;
+}
+
+/// Each of these leaves the input used: a provider may hold it, a classifier
+/// may have read it, or a person stopped the launch.
+#[tokio::test]
+async fn dispatch_kickoff_is_never_reopened_after_a_possible_handoff_or_a_stop() {
+    let refused_replay = async |cx: &ConnectionTo<AgentPeer>, sid: &str| {
+        let error = prompt_with_input_id(cx, sid, "kickoff-1", "assigned work")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("retry with"), "{error}");
+    };
+    let ids = || {
+        serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        })
+    };
+
+    let host = GrantHost::new();
+    host.set("granted");
+    let log = temp_log("kickoff-uncertain");
+    let yaml = host.yaml(&log).replace(
+        "      env:\n",
+        "      env:\n        - { name: MOCK_DROP_PROMPT_TRANSPORT, value: \"1\" }\n",
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_claimed_session(&cx, ids()).await?;
+        refused_replay(&cx, &sid).await;
+        assert_eq!(stored_receipt(&shared, &sid), "admitted");
+        refused_replay(&cx, &sid).await;
+        assert_eq!(stored_receipt(&shared, &sid), "admitted");
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(events.matches("prompt_transport_dropped").count(), 1);
+        Ok(())
+    })
+    .await;
+
+    // The evaluator reads the prompt, then dies, so no provider can run it.
+    let host = GrantHost::new();
+    host.set("granted");
+    let log = temp_log("kickoff-evaluated");
+    let yaml = broken_provider_yaml(
+        &host,
+        &log,
+        "MOCK_EXIT_ON_PROMPT",
+        "pre_classifier: { enabled: true, evaluator: ['*'] }\n",
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_claimed_session(&cx, ids()).await?;
+        let error = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be retried"), "{error}");
+        assert_eq!(stored_receipt(&shared, &sid), "pending");
+        let read = prompts_logged(&log);
+        refused_replay(&cx, &sid).await;
+        assert_eq!(prompts_logged(&log), read);
+        Ok(())
+    })
+    .await;
+
+    // Ticket enrichment holds the launch open long enough to stop it.
+    let host = GrantHost::new();
+    host.set("granted");
+    let log = temp_log("kickoff-stopped");
+    let slow = host.dir.path().join("slow.sh");
+    std::fs::write(&slow, "touch \"$0.started\"; sleep 1; echo ticket\n").unwrap();
+    let yaml = broken_provider_yaml(
+        &host,
+        &log,
+        "MOCK_EXIT_AFTER_INIT",
+        &format!(
+            "ticket_context: [{{ prefix: ABC-, command: [/bin/sh, '{}', $TICKET] }}]\n",
+            slow.display()
+        ),
+    );
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_claimed_session(&cx, ids()).await?;
+        wait_for_provider_exit(&shared).await;
+        let started = host.dir.path().join("slow.sh.started");
+        let (stopped, sent) = tokio::join!(
+            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work ABC-123"),
+            async {
+                for _ in 0..100 {
+                    if started.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(started.exists(), "the launch reached enrichment");
+                cx.send_notification(CancelNotification::new(sid.clone()))
+            }
+        );
+        sent?;
+        assert_eq!(stopped?.stop_reason, StopReason::Cancelled);
+        assert_eq!(stored_receipt(&shared, &sid), "pending");
+        std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+        refused_replay(&cx, &sid).await;
+        assert_eq!(prompts_logged(&log), 0);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn dispatch_authorization_revoked_after_kickoff_holds_agent_input_but_not_people() {
     let host = GrantHost::new();

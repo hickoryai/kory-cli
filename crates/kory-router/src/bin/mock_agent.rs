@@ -11,6 +11,7 @@
 //!   an adapter waiting on an interactive sign-in
 //! - `MOCK_FAIL_NEW_AFTER=<n>`: `session/new` fails after the first n
 //!   successes (probe succeeds, pin-time creation fails)
+//! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
 //! - `MOCK_EXIT_AFTER_INIT=1`: process exits shortly after initialize
@@ -151,6 +152,8 @@ struct Mock {
     auth_hang: bool,
     fail_new_after: Option<u32>,
     ignore_set_config: bool,
+    /// Effort changes left until the one that fails; 0 = none will.
+    fail_effort_in: std::sync::atomic::AtomicU32,
     native_efforts: bool,
     /// `MOCK_EFFORT_OPTION`: the native effort option's id (default
     /// `reasoning_effort`; Antigravity's is `thought_level`).
@@ -198,6 +201,11 @@ impl Mock {
                 .ok()
                 .and_then(|v| v.parse().ok()),
             ignore_set_config: std::env::var("MOCK_IGNORE_SET_CONFIG").is_ok(),
+            fail_effort_in: std::env::var("MOCK_FAIL_EFFORT_AT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+                .into(),
             native_efforts: std::env::var("MOCK_NATIVE_EFFORTS").is_ok(),
             effort_option: std::env::var("MOCK_EFFORT_OPTION")
                 .unwrap_or_else(|_| "reasoning_effort".into()),
@@ -1680,6 +1688,14 @@ async fn main() {
                         "value": value,
                     }));
                     if req.config_id.0.as_ref() == mock.effort_option && mock.native_efforts {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        if mock.fail_effort_in.load(SeqCst) > 0
+                            && mock.fail_effort_in.fetch_sub(1, SeqCst) == 1
+                        {
+                            return responder.respond_with_error(
+                                AcpError::internal_error().data("effort change failed"),
+                            );
+                        }
                         if !["low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
                             return responder.respond_with_error(
                                 AcpError::invalid_params().data("unknown effort"),

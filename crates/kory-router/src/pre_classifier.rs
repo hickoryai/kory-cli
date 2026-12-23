@@ -1108,6 +1108,7 @@ async fn evaluate_on_candidate(
         vec![ContentBlock::from(eval_prompt.to_string())],
     );
     let stall_timeout_ms = cfg.pre_classifier.stall_timeout_ms;
+    shared.with_session(router_sid, |s| s.kickoff.evaluated = true);
     let turn = cancel
         .run_until_cancelled(guard_turn(
             shared,

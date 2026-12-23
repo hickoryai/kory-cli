@@ -215,6 +215,7 @@ pub struct RouterSession {
     pub mcp_servers: Vec<McpServer>,
     pub(crate) dispatch_input_id: Option<String>,
     pub(crate) dispatch_input_sent: bool,
+    pub(crate) kickoff: KickoffProgress,
     /// The assignment the host's owner grant must name (`dispatch_authorization`).
     pub(crate) dispatch_claim_id: Option<String>,
     pub(crate) dispatch_check: crate::dispatch_authorization::Deferred,
@@ -526,6 +527,7 @@ impl RouterSession {
             mcp_servers,
             dispatch_input_id: None,
             dispatch_input_sent: false,
+            kickoff: Default::default(),
             dispatch_claim_id: None,
             dispatch_check: Default::default(),
             cancels: 0,
@@ -652,6 +654,7 @@ impl RouterSession {
             mcp_servers: req.mcp_servers.clone(),
             dispatch_input_id: None,
             dispatch_input_sent: false,
+            kickoff: Default::default(),
             dispatch_claim_id: None,
             dispatch_check: Default::default(),
             cancels: 0,
@@ -8310,6 +8313,7 @@ async fn run_primary_turn_inner(
 ) -> Result<PromptResponse, AcpError> {
     use crate::limits::{FailureClass, classify_failure};
 
+    shared.with_session(&router_sid, |s| s.kickoff.stage = "provider-unavailable");
     let added_caps = RequiredCaps::from_prompt(&req.prompt);
     let changed = shared
         .with_session(&router_sid, |s| {
@@ -8748,7 +8752,7 @@ async fn run_primary_turn_inner(
                 return Ok(PromptResponse::new(StopReason::Cancelled));
             }
             let kickoff = kickoff.take().unwrap();
-            kickoff.accept(&router_sid).await?;
+            kickoff.accept(&shared, &router_sid).await?;
             if cancellation
                 .as_ref()
                 .is_some_and(RequestCancellation::is_cancelled)
@@ -8762,6 +8766,9 @@ async fn run_primary_turn_inner(
         } else {
             None
         };
+        // An unadmitted kickoff must not leave, even if its candidate recovered
+        // since the check above.
+        let conn = conn.filter(|_| kickoff.is_none());
         if let Some(input_id) = crate::planner_workflow::prompt_input_id(&req) {
             crate::planner_workflow::queue_delivery(
                 &shared,
@@ -11977,6 +11984,7 @@ async fn route_and_pin(
 ) -> Result<(), AcpError> {
     let cancellation = responder.cancellation();
     let mut guard = None;
+    shared.with_session(&router_sid, |s| s.kickoff.stage = "no-provider-available");
     let outcome = loop {
         let outcome = pin_session(
             &shared,
@@ -13531,7 +13539,24 @@ async fn handle_dispatch_input(
         }
         Err(error) => return responder.respond_with_error(error),
     }
-    let responder = responder.wrap_params(move |_, result| {
+    shared.with_session(&router_sid, |s| s.kickoff = Default::default());
+    let cancellation = responder.cancellation();
+    let failed = (
+        shared.clone(),
+        router_sid.clone(),
+        shard.clone(),
+        input_id.clone(),
+    );
+    let responder = responder.wrap_params(move |_, result: Result<PromptResponse, AcpError>| {
+        let (shared, sid, shard, input_id) = failed;
+        let result = result.or_else(|error| {
+            if turn_stopped(&shared, &sid, Some(&cancellation)) {
+                return Ok(PromptResponse::new(StopReason::Cancelled));
+            }
+            Err(settle_failed_kickoff(
+                &shared, &sid, &shard, &input_id, error,
+            ))
+        });
         drop(activity);
         result
     });
@@ -13553,13 +13578,15 @@ async fn handle_dispatch_input(
     let (req, explicit_routing, planner_needs_switch) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            if malformed_directive
-                && let Err(receipt_error) = run_receipt_io(move || {
+            if malformed_directive {
+                shared.with_session(&router_sid, |s| s.kickoff.settled = true);
+                if let Err(receipt_error) = run_receipt_io(move || {
                     crate::dispatch_receipt::finish(&shard, &router_sid, &input_id, false)
                 })
                 .await
-            {
-                return responder.respond_with_error(receipt_error);
+                {
+                    return responder.respond_with_error(receipt_error);
+                }
             }
             return responder.respond_with_error(error);
         }
@@ -13576,13 +13603,75 @@ async fn handle_dispatch_input(
     .await
 }
 
+/// How far the current kickoff attempt got, which decides whether a failure
+/// leaves its input free to use again.
+#[derive(Default)]
+pub(crate) struct KickoffProgress {
+    /// Handoff may have begun, or the receipt already holds its final outcome.
+    settled: bool,
+    /// A pre-classifier model may hold the prompt text.
+    pub(crate) evaluated: bool,
+    stage: &'static str,
+}
+
+/// Free the kickoff's receipt when no provider can have received the input.
+/// The relabel comes first: an interruption between the two writes leaves the
+/// receipt held, never reusable.
+fn settle_failed_kickoff(
+    shared: &Shared,
+    sid: &str,
+    shard: &std::path::Path,
+    input_id: &str,
+    error: AcpError,
+) -> AcpError {
+    let Some((false, evaluated, stage)) = shared.with_session(sid, |s| {
+        (s.kickoff.settled, s.kickoff.evaluated, s.kickoff.stage)
+    }) else {
+        return error;
+    };
+    tracing::warn!(session = sid, %error, "ticket kickoff failed before delivery");
+    let code = match error.code {
+        agent_client_protocol::ErrorCode::AuthRequired => "sign-in-required",
+        agent_client_protocol::ErrorCode::InvalidParams
+        | agent_client_protocol::ErrorCode::InvalidRequest => "request-refused",
+        _ if stage.is_empty() => "setup-failed",
+        _ => stage,
+    };
+    // The local classifier is sent the prompt too, and reports no failure.
+    let evaluated = evaluated
+        || (shared.cfg.classifier.backend == crate::config::ClassifierBackend::LocalModel
+            && shared.cfg.classifier.local_model.is_some());
+    let advice = if evaluated {
+        "a routing classifier may have received it, so it cannot be retried"
+    } else {
+        let reopened = shared
+            .state
+            .lock()
+            .unwrap()
+            .relabel_unsent_prompt(sid)
+            .and_then(|()| crate::dispatch_receipt::reopen(shard, sid, input_id));
+        match reopened {
+            Ok(true) => "retry with the same input ID",
+            Ok(false) => "its receipt changed, so it cannot be retried",
+            Err(error) => {
+                tracing::warn!(session = sid, %error, "cannot reopen the kickoff receipt");
+                "its receipt could not be reset, so it cannot be retried"
+            }
+        }
+    };
+    AcpError::new(error.code.into(), error.message).data(format!(
+        "first ticket prompt did not start: {code}; {advice}"
+    ))
+}
+
 pub(crate) struct DispatchKickoff {
     shard: PathBuf,
     input_id: String,
 }
 
 impl DispatchKickoff {
-    async fn accept(&self, sid: &str) -> Result<(), AcpError> {
+    async fn accept(&self, shared: &Shared, sid: &str) -> Result<(), AcpError> {
+        shared.with_session(sid, |s| s.kickoff.settled = true);
         let sid = sid.to_owned();
         let shard = self.shard.clone();
         let input_id = self.input_id.clone();
@@ -13611,10 +13700,7 @@ impl DispatchKickoff {
 
 fn check_dispatch_session(shared: &Shared, sid: &str) -> Result<(), AcpError> {
     if shared.with_session(sid, |s| {
-        s.dispatch_reserved()
-            && s.pin.is_none()
-            && s.prompt_activity == 0
-            && !s.parent_handoff.cutting_over
+        s.dispatch_reserved() && s.prompt_activity == 0 && !s.parent_handoff.cutting_over
     }) != Some(true)
     {
         return Err(
@@ -14543,7 +14629,9 @@ async fn dispatch_prompt(
             // A new turn starts: clear the previous turn's cancel flag so it
             // cannot suppress failover for this prompt. Prompt accounting and
             // forwarding happen inside the failover-aware sender.
-            shared.with_session(&router_sid, |s| s.cancelled = false);
+            if kickoff.is_none() {
+                shared.with_session(&router_sid, |s| s.cancelled = false);
+            }
             send_prompt_with_failover(shared.clone(), router_sid, req, responder, kickoff).await
         }
         Action::Pin(pin) => {

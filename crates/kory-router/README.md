@@ -737,6 +737,20 @@ keeps the original session reserved and the start unconfirmed.
 `proven_unsent` means the router durably rejected a malformed routing directive
 before dispatch. A refused non-work prompt leaves the designated kickoff
 eligible, and replaying an admitted ID preserves its `accepted` receipt.
+
+A kickoff that fails before the router starts handing it to a provider is not
+used up. The error reads `first ticket prompt did not start: <code>; retry with
+the same input ID`, and the same session, claim and input ID can be sent again,
+also after a router restart. Each retry asks for ticket authorization afresh.
+The codes are `no-provider-available`, `provider-unavailable`,
+`sign-in-required`, `request-refused` and `setup-failed`; the cause goes to
+the router's log. The input stays used, and the error does not offer a retry,
+when handoff may have begun, when a routing classifier may have read the prompt
+(a pre-classifier evaluator was asked, or a `local-model` classifier is
+configured), after Stop, and when the router died during the launch. The
+receipt reads `unknown` in all of these cases, including after a retryable
+failure: only the error to the launch request offers a retry.
+
 An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
 on hold when evidence is uncertain. These lookups provide no permission to

@@ -84,6 +84,12 @@ pub(crate) fn finish(
     transition(shard, sid, input_id, "pending", status)
 }
 
+/// Free a claimed input for another attempt. Only for a failure known to come
+/// before any handoff.
+pub(crate) fn reopen(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
+    transition(shard, sid, input_id, "pending", "fresh")
+}
+
 pub(crate) fn confirm_delivery(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
     transition(shard, sid, input_id, "admitted", "delivered")
 }
