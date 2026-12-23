@@ -34,7 +34,15 @@ permissions:
   pull-requests: write  # Create PRs
 
 jobs:
+  resolve-model:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/resolve-model.yml
+    with:
+      family: claude-opus
+
   update-docs:
+    needs: resolve-model
     name: Update CLI Documentation
     runs-on: ubuntu-latest
     
@@ -88,7 +96,7 @@ jobs:
       - name: Configure goose for CI
         env:
           GOOSE_PROVIDER: ${{ vars.GOOSE_PROVIDER || 'anthropic' }}
-          GOOSE_MODEL: ${{ vars.GOOSE_MODEL || 'claude-opus-4-5' }}
+          GOOSE_MODEL: ${{ vars.GOOSE_MODEL || needs.resolve-model.outputs.model }}
         run: |
           mkdir -p ~/.config/goose
           cat <<EOF > ~/.config/goose/config.yaml

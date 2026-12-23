@@ -23,7 +23,7 @@ parameters:
   - key: reviewer_model
     input_type: string
     requirement: optional
-    default: grok@59aa6fc18f3f4b929dd9d59a6f3bfc11/grok-4.7
+    default: grok@59aa6fc18f3f4b929dd9d59a6f3bfc11/grok
     description: Pinned routeable Grok reviewer candidate and model on the relay host.
   - key: judge_model
     input_type: string

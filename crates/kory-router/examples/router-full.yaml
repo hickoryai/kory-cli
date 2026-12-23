@@ -129,7 +129,7 @@ ticket_context:
 # genuine switch to the most expensive entry.
 skill_routing:
   - pattern: ship-pr
-    candidates: ["*opus*", "*gpt-5.6-terra*"]
+    candidates: ["*opus*", "*terra*"]
     also_acceptable: ["*fable*", "*sol*"]
 
 # Reasoning effort for primary sessions when nobody asked for a level (the

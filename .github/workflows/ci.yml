@@ -66,6 +66,19 @@ jobs:
           node ui/scripts/npm-versions.mjs check-packed-wrapper \
             "$wrapper_pack_dir/package/package.json"
 
+  model-defaults:
+    name: Check Model Defaults
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Check that defaults name models, not versions
+        run: python3 .github/scripts/check-model-defaults.py
+
+      - name: Test the checker, git hook and family resolver
+        run: python3 -m unittest discover -s .github/scripts/tests
+
   rust-format:
     name: Check Rust Code Format
     runs-on: ubuntu-latest
