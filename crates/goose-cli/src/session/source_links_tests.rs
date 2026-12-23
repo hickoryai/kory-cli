@@ -514,16 +514,51 @@ fn many_names_on_one_line_are_all_marked() {
 fn names_settled_together_need_one_lookup() {
     with_source(Fake::Answers, true, |calls| {
         let names = [
+            "```unclosed".to_string(),
             format!("Review {PERSON}"),
             format!("Check {AGENT}"),
             "Fix eng-42".into(),
         ];
-        settle(&names.join("\n\n"));
-        for name in &names {
+        settle_all(&names);
+        assert_as_written(&names[0]);
+        for name in &names[1..] {
             assert_no_raw_id(&text(name));
             assert_no_raw_id(&label(name, 60));
         }
         assert_eq!(calls.lock().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_structured_result_marks_its_records() {
+    let row = json!({"id": "eng-42", "kind": "work"});
+    let payload = json!({"items": [row]});
+    let wrapped = json!({"result": payload.to_string()});
+    let typed = |value: &Value| {
+        let mut result = rmcp::model::CallToolResult::success(vec![]);
+        result.structured_content = Some(value.clone());
+        result
+    };
+    let envelope = json!({"result": {"content": [], "structuredContent": payload}, "error": null});
+    let text = rmcp::model::ContentBlock::text(envelope.to_string());
+    for result in [
+        typed(&payload),
+        typed(&wrapped),
+        rmcp::model::CallToolResult::success(vec![text]),
+    ] {
+        with_source(Fake::Fails, true, |_| {
+            agent_result("kory: search_decisions", result);
+            assert_neutral("eng-42", "🌿 Kory Source item");
+        });
+    }
+    with_source(Fake::Fails, true, |_| {
+        let nested = json!({"items": [{"id": PERSON, "metadata": payload}]});
+        agent_result("kory: search_decisions", typed(&nested));
+        assert_as_written("eng-42");
+        let mut failed = typed(&payload);
+        failed.is_error = Some(true);
+        agent_result("kory: search_decisions", failed);
+        assert_as_written("eng-42");
     });
 }
 

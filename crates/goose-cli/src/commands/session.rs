@@ -52,11 +52,6 @@ async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session
     Ok(())
 }
 
-/// Looks up the references in every name at once, so a long list waits for one answer.
-fn settle_names(names: impl Iterator<Item = String>) {
-    source_links::settle(&names.collect::<Vec<_>>().join("\n\n"));
-}
-
 fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Session>> {
     if sessions.is_empty() {
         println!("No sessions to delete.");
@@ -67,7 +62,7 @@ fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Sessio
         "Select sessions to delete (use spacebar, Enter to confirm, Ctrl+C to cancel):",
     );
 
-    settle_names(sessions.iter().map(|s| s.name.clone()));
+    source_links::settle_all(sessions.iter().map(|s| &s.name));
     let display_map: std::collections::HashMap<String, Session> = sessions
         .iter()
         .map(|s| {
@@ -254,7 +249,7 @@ pub async fn handle_session_list(
                 return Ok(());
             }
 
-            settle_names(sessions.iter().map(|s| s.name.clone()));
+            source_links::settle_all(sessions.iter().map(|s| &s.name));
             for session in sessions {
                 let output = format!(
                     "{} - {} - {} - {}",
@@ -459,7 +454,7 @@ pub async fn prompt_interactive_session_selection(
     let mut selector = select("Select a session");
 
     // Map to display text
-    settle_names(sessions.iter().map(|s| s.name.clone()));
+    source_links::settle_all(sessions.iter().map(|s| &s.name));
     let display_map: std::collections::HashMap<String, Session> = sessions
         .iter()
         .map(|s| {
@@ -552,7 +547,7 @@ pub fn format_resume_session_choice(session: &Session) -> (String, String) {
 pub fn prompt_resume_session_in_dir(sessions: &[Session], cwd: &Path) -> Result<String> {
     const MAX_RECENT_SESSIONS: usize = 20;
     let sessions = &sessions[..sessions.len().min(MAX_RECENT_SESSIONS)];
-    settle_names(sessions.iter().map(resume_session_name));
+    source_links::settle_all(sessions.iter().map(resume_session_name));
     let items: Vec<(String, String, String)> = sessions
         .iter()
         .map(|s| {

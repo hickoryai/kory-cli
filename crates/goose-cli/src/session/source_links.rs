@@ -416,8 +416,10 @@ impl Links {
         if result.is_error == Some(true) {
             return;
         }
-        for text in result.content.iter().filter_map(|block| block.as_text()) {
-            records(&Value::String(text.text.clone()), &mut |record| {
+        let texts = result.content.iter().filter_map(|block| block.as_text());
+        let texts = texts.map(|text| Value::String(text.text.clone()));
+        for payload in texts.chain(result.structured_content.clone()) {
+            records(&payload, &mut |record| {
                 let id = record.get("id").and_then(Value::as_str);
                 state
                     .marked_work
@@ -597,7 +599,7 @@ fn records(value: &Value, record: &mut impl FnMut(&Value)) {
                 listed(&group, "members").iter().for_each(&mut *record);
             }
         }
-        Value::Object(fields) => ["result", "content", "text"]
+        Value::Object(fields) => ["result", "content", "text", "structuredContent"]
             .iter()
             .filter_map(|envelope| fields.get(*envelope))
             .for_each(|inner| records(inner, record)),
@@ -746,8 +748,14 @@ pub fn result(response: &ToolResponse) {
 
 /// Looks up the references in `content` together, before it is drawn piece by piece.
 pub fn settle(content: &str) {
+    settle_all([content]);
+}
+
+/// Looks up the references in separate texts together, so a list waits for one answer.
+pub fn settle_all<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) {
     if let Some(links) = current() {
-        links.settle(links.read(content), true);
+        let ids = texts.into_iter().flat_map(|text| links.read(text.as_ref()));
+        links.settle(ids.collect(), true);
     }
 }
 
