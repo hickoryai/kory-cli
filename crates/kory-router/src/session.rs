@@ -224,11 +224,14 @@ pub struct RouterSession {
     pub required_prompt_caps: RequiredCaps,
     pub strategy: StrategyKind,
     pub candidate_override: Option<CandidateId>,
+    /// Provider-qualified model name restored from an automatic checkpoint.
+    pub(crate) automatic_model: Option<CandidateId>,
+    /// A name selected through `router.candidate`, resolved against the current catalog.
+    pub(crate) config_model: Option<CandidateId>,
     /// Who set `candidate_override` (user or a skill route). Not persisted:
     /// the pin happens on the turn that sets it.
     pub candidate_override_source: Option<OverrideSource>,
-    /// Superseded models a human picked here while a newer version existed. Every other choice
-    /// follows its family to the current version (`version_follow`).
+    /// Versioned models a human explicitly selected here. The selection survives discovery.
     pub older_picks: std::collections::BTreeSet<String>,
     /// Explicit user effort (`auto` clears it); it takes precedence over a
     /// classifier recommendation and is retained across failover.
@@ -447,8 +450,8 @@ pub struct RouterSession {
     /// human-picked model is left there; any other off-pool pin is switched
     /// back to `planning_candidates`.
     pub pin_user_pick: bool,
-    /// A client named a concrete model through the `router.candidate` session
-    /// option. That pin is exact and the prompt is data: completion callers
+    /// A client selected a model through the `router.candidate` session
+    /// option. The prompt is data: completion callers
     /// send transcripts that quote `[router: …]` tags and slash commands,
     /// which must never re-route the call or start a planner run.
     pub config_pin: bool,
@@ -523,6 +526,8 @@ impl RouterSession {
             required_prompt_caps: RequiredCaps::default(),
             strategy: cfg.router,
             candidate_override: None,
+            automatic_model: None,
+            config_model: None,
             older_picks: Default::default(),
             candidate_override_source: None,
             effort_request: if explicit_effort {
@@ -644,6 +649,8 @@ impl RouterSession {
             required_prompt_caps: RequiredCaps::default(),
             strategy: cfg.router,
             candidate_override: None,
+            automatic_model: None,
+            config_model: None,
             older_picks: Default::default(),
             candidate_override_source: None,
             effort_request: None,
@@ -1767,7 +1774,7 @@ impl Shared {
             None,
             true,
             None,
-            matches,
+            &matches,
         )
     }
 
@@ -1782,7 +1789,7 @@ impl Shared {
         matches: impl Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
         self.eligible_views_core(
-            required, class, None, false, excluded, None, false, None, matches,
+            required, class, None, false, excluded, None, false, None, &matches,
         )
     }
 
@@ -1803,7 +1810,7 @@ impl Shared {
             Some(id),
             true,
             None,
-            |_| true,
+            &|_| true,
         )
         .into_iter()
         .find(|v| &v.id == id)
@@ -1837,7 +1844,7 @@ impl Shared {
         serving: Option<&CandidateId>,
         collapse_account_priority: bool,
         mut evidence: Option<&mut Vec<Value>>,
-        matches: impl Fn(&CandidateView) -> bool,
+        matches: &dyn Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
         let candidates = self.candidates.lock().unwrap().clone();
         let cfg = self.runtime_config();
@@ -2037,12 +2044,105 @@ impl Shared {
         }
     }
 
+    fn preview_family_route(
+        &self,
+        sid: &str,
+        strategy: StrategyKind,
+        cfg: &Config,
+        name: &CandidateId,
+    ) -> Option<CandidateId> {
+        let profile = session_profile(self, sid)?;
+        let (required, effort, coordinator, phase, explicit_phase, difficulty, preferred) = self
+            .with_session(sid, |s| {
+                (
+                    s.required_prompt_caps,
+                    s.effort_request,
+                    s.coordinator,
+                    s.planner_phase,
+                    s.planner_explicit_phase,
+                    s.planner_difficulty,
+                    s.preferred_candidate.clone(),
+                )
+            })?;
+        let current_versions = cfg.current_family_candidates(name);
+        let exclusions = self.selection_exclusions(sid);
+        let pool = self.eligible_views_core(
+            &required,
+            profile.class,
+            None,
+            false,
+            &exclusions,
+            None,
+            true,
+            None,
+            &|view| {
+                current_versions.contains(&view.id)
+                    && (!coordinator || self.in_planning_pool(&view.id))
+                    && effort.is_none_or(|level| {
+                        self.scores_for(sid, &view.id)
+                            .effort_levels
+                            .contains(&level)
+                    })
+            },
+        );
+        if pool.is_empty() {
+            return current_versions
+                .into_iter()
+                .filter_map(|id| {
+                    let agent = cfg
+                        .agents
+                        .iter()
+                        .find(|agent| agent.name == id.agent && !agent.account_disabled)?;
+                    self.candidate_runtime(&id)?;
+                    Some((agent.account_priority.unwrap_or(u32::MAX), id))
+                })
+                .min_by_key(|(priority, _)| *priority)
+                .map(|(_, id)| id);
+        }
+        let ctx = RouteContext {
+            profile,
+            required_caps: required,
+            explicit_candidate: None,
+            explicit_source: None,
+            planner_phase: if coordinator {
+                Some(crate::config::PlannerPhase::Planning)
+            } else {
+                phase
+            },
+            planner_difficulty: difficulty,
+            planner_explicit: !coordinator && phase.is_some() && explicit_phase == phase,
+        };
+        let strategy = if strategy == StrategyKind::Static {
+            StrategyKind::Auto
+        } else {
+            strategy
+        };
+        let ranked = make_strategy(strategy, &self.cfg).rank(&ctx, &pool).ok()?;
+        preferred
+            .filter(|id| ranked.iter().any(|route| route.candidate == *id))
+            .or_else(|| ranked.into_iter().next().map(|route| route.candidate))
+    }
+
     pub fn router_config_options(&self, router_sid: &str) -> Vec<SessionConfigOption> {
-        let (strategy, override_, effort) = self
+        let cfg = self.runtime_config();
+        let (strategy, override_, config_model, effort) = self
             .with_session(router_sid, |s| {
-                (s.strategy, s.candidate_override.clone(), s.effort_request)
+                let selected = s
+                    .pin
+                    .as_ref()
+                    .filter(|_| s.config_pin)
+                    .map(|pin| pin.candidate.clone())
+                    .or_else(|| s.candidate_override.clone());
+                (
+                    s.strategy,
+                    selected,
+                    s.config_model.clone(),
+                    s.effort_request,
+                )
             })
-            .unwrap_or((self.cfg.router, None, None));
+            .unwrap_or((self.cfg.router, None, None, None));
+        let override_ = override_
+            .or_else(|| self.preview_family_route(router_sid, strategy, &cfg, &config_model?));
 
         let strategy_option = SessionConfigOption::select(
             "router.strategy",
@@ -2102,7 +2202,7 @@ impl Shared {
                 .collect();
             (usage, agents, exhausted, quarantined)
         };
-        for agent in self.agent_configs().iter().filter(|a| !a.account_disabled) {
+        for agent in cfg.agents.iter().filter(|a| !a.account_disabled) {
             let options: Vec<SessionConfigSelectOption> = self
                 .candidates
                 .lock()
@@ -2119,22 +2219,15 @@ impl Shared {
                         .filter(|level| **level != EffortLevel::Auto)
                         .map(|level| level.as_str())
                         .collect();
+                    let model = cfg.model_config(&c.id);
                     let mut router_meta = json!({
+                        "family": model.and_then(|model| model.family.as_deref()),
+                        "auto_eligible": model.is_some_and(|model| model.auto_eligible),
                         "capabilities": { "effort": { "supported": supported } },
                     });
-                    // Pinned legacy versions stay listed — a picker is
-                    // explicit selection, which is the only way to reach
-                    // them — but are flagged so a client can mark them as
-                    // "manual only". Omitted when true: absent = eligible.
-                    if !c.auto_eligible {
-                        router_meta["auto_eligible"] = json!(false);
-                    }
                     // Versions a `[router: version=…]` directive can select.
-                    if let Some(model) = self.runtime_config().model_config(&c.id)
-                        && !model.versions.is_empty()
-                    {
-                        router_meta["api_model"] =
-                            json!(self.runtime_config().wire_api_model_unpinned(&c.id));
+                    if let Some(model) = model.filter(|model| !model.versions.is_empty()) {
+                        router_meta["api_model"] = json!(cfg.wire_api_model_unpinned(&c.id));
                         router_meta["versions"] = json!(
                             model
                                 .versions
@@ -5749,7 +5842,15 @@ fn plan_route(
     fresh_parent: bool,
 ) -> Result<RoutePlan, AcpError> {
     let cfg = shared.runtime_config();
-    let (strategy, requested, override_, override_source, effort_request, planner_phase) = shared
+    let (
+        strategy,
+        requested,
+        override_,
+        override_source,
+        effort_request,
+        planner_phase,
+        config_model,
+    ) = shared
         .with_session(router_sid, |s| {
             let requested = s.candidate_override.clone();
             crate::version_follow::follow_session(&cfg, s);
@@ -5760,6 +5861,7 @@ fn plan_route(
                 s.candidate_override_source.clone(),
                 s.effort_request,
                 s.planner_phase,
+                s.config_model.clone(),
             )
         })
         .ok_or_else(|| AcpError::invalid_params().data("unknown session"))?;
@@ -5768,9 +5870,18 @@ fn plan_route(
         .with_session(router_sid, |s| {
             s.pin
                 .as_ref()
-                .filter(|_| s.pin_user_pick && s.candidate_override.is_none())
+                .filter(|_| {
+                    s.pin_user_pick && s.candidate_override.is_none() && s.config_model.is_none()
+                })
                 .map(|p| p.candidate.clone())
-                .map(|pin| (crate::version_follow::follow(&cfg, s, &pin), pin))
+                .map(|pin| {
+                    let current = if s.version_request.is_some() {
+                        pin.clone()
+                    } else {
+                        crate::version_follow::follow(&cfg, s, &pin)
+                    };
+                    (current, pin)
+                })
         })
         .flatten();
     // The seat failed, not only the version it ran: a pick that moved on it stays excluded.
@@ -5798,6 +5909,9 @@ fn plan_route(
             .unwrap_or(false);
     let automated = coordinator || shared.automated(router_sid);
     let blocked = |id: &CandidateId| automated && shared.interactive_only(id);
+    let mut configured_family = config_model
+        .as_ref()
+        .map(|name| cfg.current_family_candidates(name));
     let (override_, override_source) = if fresh_parent {
         (
             human_pick.clone(),
@@ -5817,6 +5931,18 @@ fn plan_route(
             (s.coordinator || s.external_worker) && s.pin.is_none() && !s.pin_user_pick
         })
         .unwrap_or(false);
+    if let Some(family) = &configured_family
+        && let Some(first) = family.first()
+        && family.iter().all(blocked)
+    {
+        if fresh_parent || new_pick_for_role {
+            return Err(interactive_route_error(
+                first,
+                "coordinator or worker routing",
+            ));
+        }
+        configured_family = None;
+    }
     if (fresh_parent || new_pick_for_role)
         && matches!(override_source, Some(OverrideSource::UserPick))
         && let Some(candidate) = override_.as_ref().filter(|id| blocked(id))
@@ -5979,6 +6105,26 @@ fn plan_route(
                 .find(|agent| agent.name == candidate.agent)
                 .and_then(crate::accounts::provider)
         });
+    let automatic_override_model = override_.as_ref().map(|candidate| candidate.model.clone());
+    let route_constraints = |view: &CandidateView| {
+        admits(&view.id)
+            && configured_family
+                .as_ref()
+                .is_none_or(|family| family.contains(&view.id))
+            && auto_effort.is_none_or(|effort| {
+                let scores = shared.scores_for(router_sid, &view.id);
+                // `effort_mapping` only renames a level; `effort_levels` says which exist.
+                scores.effort_levels.contains(&effort)
+            })
+            && automatic_group.is_none_or(|group| {
+                let view_group = agents
+                    .iter()
+                    .find(|agent| agent.name == view.id.agent)
+                    .and_then(crate::accounts::provider);
+                view_group != Some(group)
+                    || automatic_override_model.as_ref() == Some(&view.id.model)
+            })
+    };
     let mut eligibility = Vec::new();
     let mut pool = shared.eligible_views_core(
         &required,
@@ -5989,24 +6135,7 @@ fn plan_route(
         None,
         true,
         Some(&mut eligibility),
-        |view| {
-            admits(&view.id)
-                && auto_effort.is_none_or(|effort| {
-                    let scores = shared.scores_for(router_sid, &view.id);
-                    // `effort_mapping` only renames a level; `effort_levels` says which exist.
-                    scores.effort_levels.contains(&effort)
-                })
-                && automatic_group.is_none_or(|group| {
-                    let view_group = agents
-                        .iter()
-                        .find(|agent| agent.name == view.id.agent)
-                        .and_then(crate::accounts::provider);
-                    view_group != Some(group)
-                        || override_
-                            .as_ref()
-                            .is_some_and(|candidate| candidate.model == view.id.model)
-                })
-        },
+        &route_constraints,
     );
     if let Some(min) = larger_context_than {
         pool = prefer_larger_context(shared, router_sid, pool, min);
@@ -6020,6 +6149,18 @@ fn plan_route(
     }
     shared.pause.set_unroutable(router_sid, None);
     if pool.is_empty() {
+        if configured_family.is_some()
+            && let Some(name) = &config_model
+        {
+            return Err(AcpError::invalid_params().data(format!(
+                "router.candidate model name `{}` has no eligible candidate",
+                if name.agent.is_empty() {
+                    name.model.clone()
+                } else {
+                    name.to_string()
+                }
+            )));
+        }
         // A capability or effort nothing offers is refused, never awaited.
         if auto_effort.is_none() {
             let reason = crate::pause::unroutable_reason(shared, |id| {
@@ -6173,6 +6314,8 @@ fn plan_route(
     //    `router.candidate` makes routing static for this session.
     let strategy_kind = if override_.is_some() {
         StrategyKind::Static
+    } else if configured_family.is_some() && strategy == StrategyKind::Static {
+        StrategyKind::Auto
     } else {
         strategy
     };
@@ -6213,6 +6356,16 @@ fn plan_route(
         } else {
             make_strategy(strategy_kind, &shared.cfg)
         };
+    let automatic_model = if override_.is_none()
+        && strategy_kind != StrategyKind::Static
+        && configured_family.is_none()
+    {
+        shared
+            .with_session(router_sid, |s| s.automatic_model.clone())
+            .flatten()
+    } else {
+        None
+    };
     let mut ranked = strategy_impl.rank(&ctx, &pool).map_err(|e| {
         let message = if strategy_kind == StrategyKind::Static {
             static_unrouteable_message(shared, &e.0, override_.as_ref())
@@ -6221,6 +6374,46 @@ fn plan_route(
         };
         AcpError::invalid_params().data(message)
     })?;
+
+    let mut family_eligibility = Vec::new();
+    let mut family_candidates = Vec::new();
+    if let Some(name) = &automatic_model {
+        let mut family_pool = shared.eligible_views_core(
+            &required,
+            profile.class,
+            None,
+            false,
+            &selection_exclusions,
+            None,
+            true,
+            Some(&mut family_eligibility),
+            &|view| {
+                route_constraints(view)
+                    && version_follow::model_name(shared, &cfg, &view.id).as_ref() == Some(name)
+            },
+        );
+        if let Some(minimum) = larger_context_than {
+            let roomier = |view: &CandidateView| {
+                shared
+                    .scores_for(router_sid, &view.id)
+                    .context_window
+                    .is_some_and(|window| window > minimum)
+            };
+            if pool.iter().any(roomier) {
+                family_pool.retain(roomier);
+            } else {
+                family_pool = prefer_larger_context(shared, router_sid, family_pool, minimum);
+            }
+        }
+        if !family_pool.is_empty()
+            && let Ok(mut family_ranked) = strategy_impl.rank(&ctx, &family_pool)
+        {
+            family_candidates.extend(family_ranked.iter().map(|route| route.candidate.clone()));
+            ranked.retain(|route| !family_candidates.contains(&route.candidate));
+            family_ranked.append(&mut ranked);
+            ranked = family_ranked;
+        }
+    }
 
     // Soft preference (`[router: prefer=...]`): if the preferred candidate
     // survived filtering, move it to the front of the fallback chain; if it
@@ -6244,7 +6437,11 @@ fn plan_route(
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
     for rank in &mut ranked {
         if let Some(audit) = rank.weights.get_mut("selection_audit") {
-            let mut eligibility = eligibility.clone();
+            let mut eligibility = if family_candidates.contains(&rank.candidate) {
+                family_eligibility.clone()
+            } else {
+                eligibility.clone()
+            };
             if let Some(cohort) = audit["candidates"].as_array() {
                 for row in &mut eligibility {
                     if row["disposition"] == "eligible"
@@ -6264,6 +6461,8 @@ fn plan_route(
                 "candidates": eligibility});
             audit["preferred_candidate"] =
                 serde_json::json!(preferred.as_ref().map(ToString::to_string));
+            audit["automatic_model"] =
+                serde_json::json!(automatic_model.as_ref().map(ToString::to_string));
         }
     }
 
@@ -6361,6 +6560,9 @@ async fn pin_ranked(
                 let pin_quality = shared
                     .scores_for(router_sid, &candidate)
                     .quality(profile.class);
+                let user_pick = picked.as_ref() == Some(&candidate);
+                let model_name =
+                    version_follow::model_name(shared, &shared.runtime_config(), &candidate);
                 let (requested_effort, resolved_effort, explicit_effort) =
                     match opened_session_effort(shared, router_sid, &candidate, &profile, &opened)
                         .await
@@ -6385,7 +6587,10 @@ async fn pin_ranked(
                             downstream_sid: opened.downstream_sid.clone(),
                             available_modes: available_modes.clone(),
                         });
-                        s.pin_user_pick = picked.as_ref() == Some(&candidate);
+                        s.pin_user_pick = user_pick;
+                        if user_pick || s.automatic_model != model_name {
+                            s.automatic_model = None;
+                        }
                         // Each pin opens a fresh downstream session. Queue its
                         // delegation instruction only if that session actually
                         // received the router tools.
@@ -6555,7 +6760,7 @@ async fn pin_ranked(
                 let details = json!({
                     "strategy": strategy_kind.as_str(),
                     "candidate": candidate.to_string(),
-                    "user_pick": picked.as_ref() == Some(&candidate),
+                    "user_pick": user_pick,
                     "class": profile.class.as_str(),
                     "complexity": (profile.complexity * 100.0).round() / 100.0,
                     "effort": {
@@ -6719,6 +6924,7 @@ async fn pin_ranked(
                 {
                     return Ok(PinOutcome::Cancelled);
                 }
+                forget_ineligible_pick(shared, router_sid);
                 crate::restoration::checkpoint(shared, router_sid)?;
                 return Ok(PinOutcome::Pinned);
             }
@@ -8002,22 +8208,29 @@ async fn replace_ineligible_pin(
 /// The session left a pick `interactive_only` rules out, so later routing and
 /// saved state must not read it as the person's choice of the replacement.
 fn forget_ineligible_pick(shared: &Arc<Shared>, router_sid: &str) {
-    let pick = shared
-        .with_session(router_sid, |s| s.candidate_override.clone())
-        .flatten();
-    if pick.is_some_and(|pick| shared.interactive_blocks(router_sid, &pick)) {
+    let Some((pick, name)) = shared.with_session(router_sid, |s| {
+        (s.candidate_override.clone(), s.config_model.clone())
+    }) else {
+        return;
+    };
+    let blocked_name = name.is_some_and(|name| {
+        let family = shared.runtime_config().current_family_candidates(&name);
+        !family.is_empty()
+            && family
+                .iter()
+                .all(|id| shared.interactive_blocks(router_sid, id))
+    });
+    if blocked_name || pick.is_some_and(|pick| shared.interactive_blocks(router_sid, &pick)) {
         shared.with_session(router_sid, |s| {
             s.candidate_override = None;
             s.candidate_override_source = None;
+            s.config_model = None;
         });
     }
 }
 
 /// The task profile later routing decisions of a classified session reuse.
-fn session_profile(
-    shared: &Arc<Shared>,
-    router_sid: &str,
-) -> Option<crate::classifier::TaskProfile> {
+fn session_profile(shared: &Shared, router_sid: &str) -> Option<crate::classifier::TaskProfile> {
     let (preclass, class, complexity, cwd) = shared.with_session(router_sid, |s| {
         (
             s.preclass_profile.clone(),
@@ -11446,6 +11659,7 @@ async fn handoff_pin(
             ..Default::default()
         },
     );
+    forget_ineligible_pick(shared, router_sid);
     crate::restoration::checkpoint(shared, router_sid)?;
     // A restarted adapter may reuse its session ids from the beginning. In
     // that case the replacement route has the same process key and session id
@@ -12400,7 +12614,7 @@ fn on_session_new(
                 session.pending_history = crate::restoration::lookup_context(&shared, &router_sid);
             }
             session.dispatch_input_id = dispatch_input_id;
-            let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&session))
+            let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&shared, &session))
                 .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
             let state = shared.state.lock().unwrap();
             state
@@ -12641,23 +12855,28 @@ async fn on_set_config_option(
                                 if value == "auto" {
                                     session.candidate_override = None;
                                     session.candidate_override_source = None;
+                                    session.automatic_model = None;
+                                    session.config_model = None;
                                     session.older_picks.clear();
                                     session.config_pin = false;
                                     Action::RouterUpdated
                                 } else {
-                                    match client_setting(&shared.runtime_config(), session, &value)
-                                    {
-                                        Some(id) => {
-                                            session.candidate_override = Some(id);
-                                            session.candidate_override_source =
-                                                Some(OverrideSource::UserPick);
-                                            session.config_pin = true;
-                                            Action::RouterUpdated
-                                        }
-                                        None => Action::BadValue(format!(
+                                    if router_candidate_setting(
+                                        &shared.runtime_config(),
+                                        session,
+                                        &value,
+                                    ) {
+                                        session.candidate_override_source = session
+                                            .candidate_override
+                                            .as_ref()
+                                            .map(|_| OverrideSource::UserPick);
+                                        session.config_pin = true;
+                                        Action::RouterUpdated
+                                    } else {
+                                        Action::BadValue(format!(
                                             "`{value}` is not `auto` or an `agent/model` \
                                              candidate id"
-                                        )),
+                                        ))
                                     }
                                 }
                             }
@@ -12946,6 +13165,29 @@ fn client_setting(cfg: &Config, s: &mut RouterSession, value: &str) -> Option<Ca
     Some(version_follow::request(cfg, s, id, chooser))
 }
 
+fn router_candidate_setting(cfg: &Config, s: &mut RouterSession, value: &str) -> bool {
+    let value = value.trim();
+    let reference = CandidateId::parse(value).unwrap_or_else(|| CandidateId::new("", value));
+    if !cfg.current_family_candidates(&reference).is_empty() {
+        s.config_model = Some(reference);
+        s.candidate_override = None;
+        return true;
+    }
+    let Some(candidate) = cfg.resolve_reference(value).into_iter().next() else {
+        return false;
+    };
+    if let Some(model) = cfg.model_config(&candidate)
+        && model.family.as_deref() == Some(reference.model.as_str())
+        && !model.auto_eligible
+    {
+        return false;
+    }
+    s.config_model = None;
+    version_follow::record_explicit(cfg, s, &candidate);
+    s.candidate_override = Some(candidate);
+    true
+}
+
 /// Who named the model in a prompt's `candidate=`, `switch=` or `model:`.
 fn prompt_chooser(
     s: &RouterSession,
@@ -12968,10 +13210,10 @@ fn resolve_prompt_model_shorthand(
     shared: &Arc<Shared>,
     router_sid: &str,
     prompt: &[ContentBlock],
-) -> Option<(CandidateId, Vec<ContentBlock>)> {
+) -> Option<(String, CandidateId, Vec<ContentBlock>)> {
     let (reference, stripped) = split_model_shorthand(prompt)?;
     let target = resolve_session_model_ref(shared, router_sid, &reference)?;
-    Some((target, stripped))
+    Some((reference, target, stripped))
 }
 
 fn resolve_session_model_ref(
@@ -13565,7 +13807,9 @@ fn prepare_parent_prompt_inner(
                     let cfg = shared.runtime_config();
                     let target = shared
                         .with_session(&router_sid, |s| {
-                            let chooser = prompt_chooser(s, &req, None);
+                            let model = ref_str.rsplit('/').next().unwrap_or(&ref_str);
+                            let chooser =
+                                prompt_chooser(s, &req, None).for_reference(model, &target);
                             version_follow::request(&cfg, s, target.clone(), chooser)
                         })
                         .unwrap_or(target);
@@ -13605,6 +13849,8 @@ fn prepare_parent_prompt_inner(
         }
         Ok(Some((mut directives, mut stripped))) => {
             let runtime = shared.runtime_config();
+            let candidate_model = directives.candidate.as_ref().map(|id| id.model.clone());
+            let mut switch_model = directives.switch.as_ref().map(|id| id.model.clone());
             // Shorthand (`claude/haiku`, `haiku`) names the family's pinned or newest model.
             let canonical = |id: CandidateId| runtime.canonical_candidate(&id);
             directives.candidate = directives.candidate.map(canonical);
@@ -13617,21 +13863,33 @@ fn prepare_parent_prompt_inner(
                 && directives.switch.is_none()
                 && directives.candidate.is_none()
                 && directives.skill.is_none()
-                && let Some((target, remainder)) =
+                && let Some((reference, target, remainder)) =
                     resolve_prompt_model_shorthand(&shared, &router_sid, &stripped)
             {
+                switch_model = Some(
+                    reference
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&reference)
+                        .to_string(),
+                );
                 directives.switch = Some(target);
                 stripped = remainder;
             }
             shared.with_session(&router_sid, |s| {
                 let chooser = prompt_chooser(s, &req, Some(&directives));
                 let unpinned = s.pin.is_none() && !s.pinning;
-                directives.switch = directives
-                    .switch
-                    .take()
-                    .map(|id| version_follow::request(&runtime, s, id, chooser));
+                directives.switch = directives.switch.take().map(|id| {
+                    let chooser =
+                        chooser.for_reference(switch_model.as_deref().unwrap_or(&id.model), &id);
+                    version_follow::request(&runtime, s, id, chooser)
+                });
                 directives.candidate = directives.candidate.take().map(|id| match unpinned {
-                    true => version_follow::request(&runtime, s, id, chooser),
+                    true => {
+                        let chooser = chooser
+                            .for_reference(candidate_model.as_deref().unwrap_or(&id.model), &id);
+                        version_follow::request(&runtime, s, id, chooser)
+                    }
                     // Ignored on a pinned session, so it chooses nothing.
                     false => id,
                 });

@@ -168,6 +168,7 @@ When a hook runs, goose writes a JSON payload to the command's stdin. Every payl
 | `matcher_context` | String the rule's `matcher` is tested against (for example, the tool name on tool events or the prompt text on `UserPromptSubmit`). |
 | `tool_name` | Name of the tool, on tool events. |
 | `tool_input` | Input arguments passed to the tool, on tool events. |
+| `tool_output` | Result of the tool call, on `PostToolUse` and `PostToolUseFailure`. See [Tool Output](#tool-output). |
 | `message` | Prompt text the user submitted, on `UserPromptSubmit`. |
 | `last_assistant_message` | Final assistant text for the turn, on `Stop` when there is assistant output. |
 | `working_dir` | Working directory of the session, on tool events. |
@@ -187,6 +188,10 @@ Example payload for a tool event:
   "matcher_context": "shell",
   "tool_name": "shell",
   "tool_input": { "command": "rg TODO" },
+  "tool_output": {
+    "content": [{ "type": "text", "text": "src/main.rs:12: // TODO" }],
+    "isError": false
+  },
   "working_dir": "/Users/you/project"
 }
 ```
@@ -238,6 +243,20 @@ echo "goose hook: event=$event tool=$tool" >> "${PLUGIN_ROOT}/hook.log"
 | `read_image` | `source`, `crop` (optional) |
 
 For the shell and file tools, `matcher_context` already carries the shell command (on `BeforeShellExecution`/`AfterShellExecution`) or the file path (on `BeforeReadFile`/`AfterFileEdit`), so those hooks can match without parsing `tool_input`.
+
+### Tool Output
+
+`tool_output` holds the tool's result in the MCP tool result shape:
+
+| Key | Description |
+|---|---|
+| `content` | List of content blocks, such as `{ "type": "text", "text": "..." }`. |
+| `structuredContent` | Structured result, only when the tool returns one. |
+| `isError` | `true` when the call failed. A call that failed before the tool produced a result has the error message as its only text block. |
+
+goose sends the hook the same content it gives the agent. When a text block is longer than `GOOSE_MAX_TOOL_RESPONSE_SIZE` characters (200,000 by default), goose usually saves it to a temporary file and sends a message with the file path instead. `structuredContent` is never shortened, so a payload can be large. Read all of stdin before you process it.
+
+Tool output can contain secrets, such as the contents of a file the agent read. Do not log it without checking what it holds.
 
 ## Blocking a Tool Call
 

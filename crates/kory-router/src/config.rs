@@ -2511,6 +2511,26 @@ impl Config {
         })
     }
 
+    /// The current auto-eligible version of the named family on each matching account.
+    pub(crate) fn current_family_candidates(&self, reference: &CandidateId) -> Vec<CandidateId> {
+        self.agents
+            .iter()
+            .filter(|agent| {
+                reference.agent.is_empty()
+                    || crate::presets::same_agent_name(&reference.agent, &agent.name)
+                    || (!reference.agent.contains('@')
+                        && crate::presets::canonical_provider(&reference.agent)
+                            == Self::agent_provider(agent))
+            })
+            .filter_map(|agent| {
+                let model = self.family_choice(agent, &reference.model)?;
+                model
+                    .auto_eligible
+                    .then(|| CandidateId::new(&agent.name, &model.id))
+            })
+            .collect()
+    }
+
     /// The version of `id`'s model its account runs automatically: `id` itself unless a newer
     /// version superseded it there, or the account does not offer it.
     pub fn current_version(&self, id: &CandidateId) -> CandidateId {

@@ -207,6 +207,27 @@ pub(super) async fn emit_extended_pre_hooks(
     }
 }
 
+/// Limited to the fields a hook is promised, so internal `_meta` stays out. A
+/// call that failed before producing a result takes the shape of an error result.
+fn hook_tool_output(result: &std::result::Result<CallToolResult, ErrorData>) -> serde_json::Value {
+    match result {
+        Ok(result) => {
+            let mut output = serde_json::json!({
+                "content": result.content,
+                "isError": result.is_error.unwrap_or(false),
+            });
+            if let Some(structured) = &result.structured_content {
+                output["structuredContent"] = structured.clone();
+            }
+            output
+        }
+        Err(error) => serde_json::json!({
+            "content": [ContentBlock::text(error.message.clone())],
+            "isError": true,
+        }),
+    }
+}
+
 /// Emits the post-tool event for a finished call and reports which one fired.
 ///
 /// Which event fires is policy: a result flagged `is_error` counts as a failure,
@@ -229,6 +250,7 @@ pub(super) async fn emit_post_tool_use(
     if hook_manager.has_hooks(event) {
         let context = HookContext::new(event, session_id)
             .with_tool(tool_name.to_string(), tool_input.cloned())
+            .with_tool_output(hook_tool_output(result))
             .with_tool_call_id(tool_call_id)
             .with_working_dir(working_dir.to_string());
         hook_manager.emit(event, context).await;

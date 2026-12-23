@@ -19,6 +19,10 @@ pub struct SessionConfig {
     strategy: StrategyKind,
     candidate: Option<String>,
     candidate_user_pick: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_model: Option<String>,
     /// Absent from rows saved before older picks were recorded (`version_follow`).
     #[serde(default)]
     older_picks: BTreeSet<String>,
@@ -52,20 +56,29 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    pub fn capture(s: &RouterSession) -> Self {
+    pub fn capture(shared: &Shared, s: &RouterSession) -> Self {
         let candidate = s
             .pending_switch
             .as_ref()
             .map(|sw| &sw.target)
             .or_else(|| s.pin.as_ref().map(|pin| &pin.candidate))
             .or(s.candidate_override.as_ref());
-        Self {
+        let user_pick = s.pending_switch.as_ref().map(|sw| sw.user_pick).unwrap_or(
+            s.pin_user_pick
+                || matches!(s.candidate_override_source, Some(OverrideSource::UserPick)),
+        );
+        let mut config = Self {
             strategy: s.strategy,
-            candidate: candidate.map(ToString::to_string),
-            candidate_user_pick: s.pending_switch.as_ref().map(|sw| sw.user_pick).unwrap_or(
-                s.pin_user_pick
-                    || matches!(s.candidate_override_source, Some(OverrideSource::UserPick)),
-            ),
+            candidate: None,
+            candidate_user_pick: user_pick,
+            automatic_model: s.automatic_model.as_ref().map(ToString::to_string),
+            config_model: s.config_model.as_ref().map(|name| {
+                if name.agent.is_empty() {
+                    name.model.clone()
+                } else {
+                    name.to_string()
+                }
+            }),
             older_picks: s.older_picks.clone(),
             effort: s.effort_request,
             version: s.version_request.clone(),
@@ -90,7 +103,27 @@ impl SessionConfig {
             quiet_turns: s.quiet_turns,
             escalations_done: s.escalations_done,
             struggle: s.struggle,
+        };
+        if let Some(candidate) = candidate {
+            config.capture_candidate(shared, candidate, user_pick);
         }
+        config
+    }
+
+    fn capture_candidate(&mut self, shared: &Shared, candidate: &CandidateId, user_pick: bool) {
+        self.candidate_user_pick = user_pick;
+        self.automatic_model = if !user_pick
+            && self.config_model.is_none()
+            && self.strategy != StrategyKind::Static
+            && self.version.is_none()
+        {
+            crate::version_follow::model_name(shared, &shared.runtime_config(), candidate)
+                .map(|name| name.to_string())
+        } else {
+            None
+        };
+        self.candidate = (self.automatic_model.is_none() && self.config_model.is_none())
+            .then(|| candidate.to_string());
     }
 
     pub fn apply(self, s: &mut RouterSession) {
@@ -98,6 +131,12 @@ impl SessionConfig {
         s.required_prompt_caps = self.required_prompt_caps;
         s.strategy = self.strategy;
         s.candidate_override = self.candidate.and_then(|c| CandidateId::parse(&c));
+        s.automatic_model = self
+            .automatic_model
+            .and_then(|name| CandidateId::parse(&name));
+        s.config_model = self
+            .config_model
+            .map(|name| CandidateId::parse(&name).unwrap_or_else(|| CandidateId::new("", name)));
         s.pin_user_pick = self.candidate_user_pick;
         s.older_picks = self.older_picks;
         s.candidate_override_source = self.candidate_user_pick.then_some(OverrideSource::UserPick);
@@ -129,7 +168,9 @@ impl SessionConfig {
 
 pub fn checkpoint(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError> {
     let value = shared
-        .with_session(sid, |s| serde_json::to_value(SessionConfig::capture(s)))
+        .with_session(sid, |s| {
+            serde_json::to_value(SessionConfig::capture(shared, s))
+        })
         .ok_or_else(|| AcpError::invalid_params().data("unknown router session id"))?
         .map_err(|e| {
             AcpError::internal_error().data(format!("cannot encode session configuration: {e}"))
@@ -165,10 +206,9 @@ pub(crate) fn retarget_config(
     user_pick: bool,
 ) -> Result<(), String> {
     let mut config = shared
-        .with_session(sid, |s| SessionConfig::capture(s))
+        .with_session(sid, |s| SessionConfig::capture(shared, s))
         .ok_or("parent session missing")?;
-    config.candidate = Some(candidate.to_string());
-    config.candidate_user_pick = user_pick;
+    config.capture_candidate(shared, candidate, user_pick);
     persisted.session_config = Some(serde_json::to_value(config).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -333,6 +373,7 @@ pub fn restore_continued_config(
     restore_config(s, persisted)?;
     s.dispatch_input_id = None;
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();
+    s.automatic_model = None;
     if !s.pin_user_pick {
         s.candidate_override = None;
         s.candidate_override_source = None;

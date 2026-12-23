@@ -2,11 +2,11 @@
 //!
 //! Discovery adds a newer version and its predecessor leaves the automatic pool, so a pin saved
 //! or requested on the predecessor would be refused as explicit-only. Such a pin moves to the
-//! family's current version on the same account. An older version a human picks while a newer one
-//! exists stays: `RouterSession::older_picks` records it when it is picked.
+//! family's current version on the same account. A version a human explicitly picks stays
+//! when it is superseded: `RouterSession::older_picks` records the selection.
 
 use crate::candidate::CandidateId;
-use crate::config::Config;
+use crate::config::{Config, StrategyKind};
 use crate::session::{RouterSession, Shared};
 use crate::state::PersistedSession;
 
@@ -20,6 +20,16 @@ pub(crate) enum Chooser {
     Agent,
 }
 
+impl Chooser {
+    pub(crate) fn for_reference(self, model: &str, resolved: &CandidateId) -> Self {
+        if self == Self::Human && !model.eq_ignore_ascii_case(&resolved.model) {
+            Self::Unrecorded
+        } else {
+            self
+        }
+    }
+}
+
 /// The model a request naming `id` runs. Moving it is disclosed; keeping an older one is recorded.
 pub(crate) fn request(
     cfg: &Config,
@@ -29,7 +39,11 @@ pub(crate) fn request(
 ) -> CandidateId {
     let current = cfg.current_version(&id);
     if current == id {
-        keep_only(cfg, s, &id);
+        if chooser == Chooser::Human {
+            record_explicit(cfg, s, &id);
+        } else {
+            keep_only(cfg, s, &id);
+        }
         return id;
     }
     let keep = cfg.is_older_version(&id, &current)
@@ -41,13 +55,19 @@ pub(crate) fn request(
             Chooser::Agent => false,
         };
     if keep {
-        keep_only(cfg, s, &id);
-        s.older_picks.insert(id.model.clone());
+        record_explicit(cfg, s, &id);
         return id;
     }
     keep_only(cfg, s, &current);
     s.pending_disclosure.push(moved(&id, &current));
     current
+}
+
+pub(crate) fn record_explicit(cfg: &Config, s: &mut RouterSession, id: &CandidateId) {
+    keep_only(cfg, s, id);
+    if cfg.model_config(id).is_some_and(|m| m.version.is_some()) {
+        s.older_picks.insert(id.model.clone());
+    }
 }
 
 /// Forget the older picks of `id`'s family that the session leaves by running `id`, so failover
@@ -78,7 +98,9 @@ pub(crate) fn follow(cfg: &Config, s: &RouterSession, id: &CandidateId) -> Candi
 /// Move the session's standing choices to their current versions, for a version discovered after
 /// they were made.
 pub(crate) fn follow_session(cfg: &Config, s: &mut RouterSession) {
-    if let Some(pick) = s.candidate_override.clone() {
+    if s.version_request.is_none()
+        && let Some(pick) = s.candidate_override.clone()
+    {
         let current = follow(cfg, s, &pick);
         if current != pick {
             s.pending_disclosure.push(moved(&pick, &current));
@@ -90,6 +112,29 @@ pub(crate) fn follow_session(cfg: &Config, s: &mut RouterSession) {
     }
 }
 
+/// The provider-qualified model name used for automatic continuity across versions and seats.
+pub(crate) fn model_name(shared: &Shared, cfg: &Config, id: &CandidateId) -> Option<CandidateId> {
+    let provider = cfg
+        .agents
+        .iter()
+        .find(|agent| agent.name == id.agent)
+        .and_then(crate::accounts::provider)
+        .unwrap_or_else(|| {
+            crate::presets::canonical_provider(id.agent.split('@').next().unwrap_or(&id.agent))
+        });
+    let scores = shared.scores();
+    let family = cfg
+        .model_config(id)
+        .and_then(|model| model.family.as_deref())
+        .or_else(|| {
+            scores
+                .row(id)
+                .filter(|row| row.provider.as_deref() == Some(provider))
+                .and_then(|row| row.family.as_deref())
+        })?;
+    Some(CandidateId::new(provider, family))
+}
+
 /// Point restored candidate references at the seats that hold them now (saved ids predate any
 /// later rename of their seat into an account) and at their family's current version.
 pub(crate) fn migrate_restored(
@@ -97,6 +142,7 @@ pub(crate) fn migrate_restored(
     s: &mut RouterSession,
     persisted: &PersistedSession,
 ) {
+    let cfg = shared.runtime_config();
     s.candidate_override = s
         .candidate_override
         .take()
@@ -105,7 +151,22 @@ pub(crate) fn migrate_restored(
         .preferred_candidate
         .take()
         .map(|id| shared.restored_seat(&id));
-    let cfg = shared.runtime_config();
+    // Older checkpoints used the exact running candidate for automatic continuity.
+    // Old worker checkpoints could also hold a requested pin without provenance.
+    if s.strategy != StrategyKind::Static
+        && !s.config_pin
+        && !s.external_worker
+        && !s.pin_user_pick
+        && s.version_request.is_none()
+        && let Some(pick) = s.candidate_override.take()
+    {
+        s.automatic_model = model_name(shared, &cfg, &pick);
+        // A legacy override makes routing static. Allow a fresh automatic choice when
+        // the model has no family to follow and is missing or requires an explicit request.
+        if s.automatic_model.is_none() && cfg.model_config(&pick).is_some_and(|m| m.auto_eligible) {
+            s.candidate_override = Some(pick);
+        }
+    }
     let recorded = persisted
         .session_config
         .as_ref()
@@ -113,6 +174,7 @@ pub(crate) fn migrate_restored(
     if !recorded
         && s.pin_user_pick
         && !s.external_worker
+        && s.version_request.is_none()
         && let Some(pick) = s.candidate_override.take()
     {
         s.candidate_override = Some(request(&cfg, s, pick, Chooser::Unrecorded));
@@ -176,6 +238,17 @@ mod tests {
             request(&cfg, &mut s, id("sol-2"), Chooser::Unrecorded),
             id("sol-2")
         );
+    }
+
+    #[test]
+    fn an_explicit_api_version_does_not_freeze_the_preferred_family() {
+        let (cfg, mut s) = setup("");
+        s.version_request = Some("sol-pinned-api-version".into());
+        s.candidate_override = Some(id("sol-2"));
+        s.preferred_candidate = Some(id("luna-1"));
+        follow_session(&cfg, &mut s);
+        assert_eq!(s.candidate_override, Some(id("sol-2")));
+        assert_eq!(s.preferred_candidate, Some(id("luna-2")));
     }
 
     #[test]
