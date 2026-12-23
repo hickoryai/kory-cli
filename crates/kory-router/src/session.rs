@@ -13510,9 +13510,12 @@ async fn handle_dispatch_input(
         crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(&router_sid);
     let sid = router_sid.clone();
     let begin_shard = shard.clone();
+    let retry_offered = shared
+        .with_session(&router_sid, |s| s.kickoff.retry_offered)
+        .unwrap_or(false);
     let begin_input = input_id.clone();
     let begun = run_receipt_io(move || {
-        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible)
+        crate::dispatch_receipt::begin(&begin_shard, &sid, &begin_input, eligible, retry_offered)
     })
     .await;
     match begun {
@@ -13543,12 +13546,40 @@ async fn handle_dispatch_input(
     // attempt can start in between.
     let result = match launched {
         Err(error) => {
-            settle_failed_kickoff(&shared, &router_sid, shard, input_id, &cancellation, error).await
+            settle_failed_kickoff(
+                &shared,
+                &router_sid,
+                &shard,
+                &input_id,
+                &cancellation,
+                error,
+            )
+            .await
         }
         launched => launched,
     };
+    let offered = |shared: &Shared, sid: &str| {
+        shared
+            .with_session(sid, |s| s.kickoff.retry_offered)
+            .unwrap_or(false)
+    };
+    let retry_offered = offered(&shared, &router_sid);
     drop(activity);
-    responder.respond_with_result(result)
+    responder.respond_with_result(result)?;
+    if retry_offered {
+        let stored = run_receipt_io(move || {
+            crate::dispatch_receipt::offer_retry(&shard, &router_sid, &input_id, || {
+                // A retry that already began withdraws this attempt's offer.
+                turn_stopped(&shared, &router_sid, Some(&cancellation))
+                    || !offered(&shared, &router_sid)
+            })
+        })
+        .await;
+        if let Err(error) = stored {
+            tracing::warn!(%error, "the kickoff cannot be retried after a router restart");
+        }
+    }
+    Ok(())
 }
 
 async fn launch_kickoff(
@@ -13603,16 +13634,19 @@ pub(crate) struct KickoffProgress {
     settled: bool,
     /// A pre-classifier model may hold the prompt text.
     pub(crate) evaluated: bool,
+    /// The failed launch's reply offers a retry, so this process may accept one.
+    retry_offered: bool,
     stage: &'static str,
 }
 
-/// Free the kickoff's receipt when no provider can have received the input.
-/// A Stop at any point before the reply keeps it held.
+/// Decide whether a failed launch's reply may offer a retry: only when no
+/// provider can have received the input and no Stop came before the reply. The
+/// stored receipt stays held here, so a crash or Stop needs nothing undone.
 async fn settle_failed_kickoff(
     shared: &Arc<Shared>,
     sid: &str,
-    shard: PathBuf,
-    input_id: String,
+    shard: &std::path::Path,
+    input_id: &str,
     cancellation: &RequestCancellation,
     error: AcpError,
 ) -> Result<PromptResponse, AcpError> {
@@ -13641,46 +13675,39 @@ async fn settle_failed_kickoff(
     let evaluated = evaluated
         || (shared.cfg.classifier.backend == crate::config::ClassifierBackend::LocalModel
             && shared.cfg.classifier.local_model.is_some());
-    let mut reopened = false;
+    let mut unsent = false;
     let advice = if evaluated {
         "a routing classifier may have received it, so it cannot be retried"
     } else {
         let (task_shared, task_sid) = (shared.clone(), sid.to_owned());
-        let (task_shard, task_input) = (shard.clone(), input_id.clone());
+        let (task_shard, task_input) = (shard.to_owned(), input_id.to_owned());
         let task_cancellation = cancellation.clone();
         let outcome = run_receipt_io(move || {
-            crate::dispatch_receipt::reopen(&task_shard, &task_sid, &task_input, || {
+            crate::dispatch_receipt::mark_unsent(&task_shard, &task_sid, &task_input, || {
                 turn_stopped(&task_shared, &task_sid, Some(&task_cancellation))
             })
         })
         .await;
         match outcome {
             Ok(true) => {
-                reopened = true;
+                unsent = true;
                 "retry with the same input ID"
             }
             Ok(false) => "its receipt changed, so it cannot be retried",
             Err(error) => {
-                tracing::warn!(session = sid, %error, "cannot reopen the kickoff receipt");
+                tracing::warn!(session = sid, %error, "cannot settle the kickoff receipt");
                 "its receipt could not be reset, so it cannot be retried"
             }
         }
     };
-    let stopped = turn_stopped(shared, sid, Some(cancellation));
-    // Holds the input in this process whatever the receipt database says.
-    if stopped || !reopened {
-        shared.with_session(sid, |s| s.kickoff.settled = true);
-    }
+    let stopped = cancellation.is_cancelled()
+        || shared
+            .with_session(sid, |s| {
+                s.kickoff.retry_offered = unsent && !s.cancelled;
+                s.cancelled
+            })
+            .unwrap_or(true);
     if stopped {
-        if reopened {
-            let sid = sid.to_owned();
-            let held =
-                run_receipt_io(move || crate::dispatch_receipt::hold(&shard, &sid, &input_id))
-                    .await;
-            if let Err(error) = held {
-                tracing::error!(%error, "cannot hold the stopped kickoff's receipt");
-            }
-        }
         return Ok(PromptResponse::new(StopReason::Cancelled));
     }
     Err(reply.data(format!(
@@ -13724,10 +13751,7 @@ impl DispatchKickoff {
 
 fn check_dispatch_session(shared: &Shared, sid: &str) -> Result<(), AcpError> {
     if shared.with_session(sid, |s| {
-        s.dispatch_reserved()
-            && !s.kickoff.settled
-            && s.prompt_activity == 0
-            && !s.parent_handoff.cutting_over
+        s.dispatch_reserved() && s.prompt_activity == 0 && !s.parent_handoff.cutting_over
     }) != Some(true)
     {
         return Err(

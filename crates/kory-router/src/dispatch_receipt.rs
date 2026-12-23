@@ -46,6 +46,7 @@ pub(crate) fn begin(
     sid: &str,
     input_id: &str,
     eligible: bool,
+    retry_offered: bool,
 ) -> rusqlite::Result<bool> {
     let mut conn = open(
         shard,
@@ -56,8 +57,9 @@ pub(crate) fn begin(
     let first = eligible
         && tx.execute(
             "UPDATE first_prompts SET status = 'pending'
-         WHERE session_id = ?1 AND input_id = ?2 AND status = 'fresh'",
-            params![sid, input_id],
+         WHERE session_id = ?1 AND input_id = ?2
+           AND (status = 'fresh' OR (?3 AND status = 'unsent'))",
+            params![sid, input_id, retry_offered],
         )? == 1;
     if !first {
         tx.execute(
@@ -85,45 +87,64 @@ pub(crate) fn finish(
 }
 
 /// A failed launch has nothing else to do, and giving up costs the input.
-const REOPEN_BUSY_WAIT: Duration = Duration::from_secs(2);
+const SETTLE_BUSY_WAIT: Duration = Duration::from_secs(2);
 
-/// Free a claimed input for another attempt, unless `stopped` says so by the
+/// Record that a claimed input was never sent, unless `stopped` says so by the
 /// time both databases are writable. Only for a failure known to come before
-/// any handoff.
+/// any handoff. `unsent` is still held: the process that offers a retry may use
+/// it, and `offer_retry` opens it to a later process.
 ///
 /// The logged prompt is relabeled first: it stays in the audit log but leaves
 /// the conversation, and an interruption between the two writes leaves the
 /// input held. This uses its own connections, never the shared state lock.
-pub(crate) fn reopen(
+pub(crate) fn mark_unsent(
     shard: &Path,
     sid: &str,
     input_id: &str,
     stopped: impl Fn() -> bool,
 ) -> rusqlite::Result<bool> {
     let log = Connection::open_with_flags(shard, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    log.busy_timeout(REOPEN_BUSY_WAIT)?;
+    log.busy_timeout(SETTLE_BUSY_WAIT)?;
     log.execute(
         "UPDATE session_log SET kind = 'unsent_prompt'
          WHERE router_session_id = ?1 AND kind = 'user_prompt'",
         [sid],
     )?;
-    let mut conn = open(shard, OpenFlags::SQLITE_OPEN_READ_WRITE, REOPEN_BUSY_WAIT)?;
+    transition_unless(shard, sid, input_id, "pending", "unsent", stopped)
+}
+
+/// Let the input be launched again after a router restart too. Only once the
+/// reply offering the retry has been sent: until then a restart must find the
+/// input held.
+pub(crate) fn offer_retry(
+    shard: &Path,
+    sid: &str,
+    input_id: &str,
+    stopped: impl Fn() -> bool,
+) -> rusqlite::Result<bool> {
+    transition_unless(shard, sid, input_id, "unsent", "fresh", stopped)
+}
+
+fn transition_unless(
+    shard: &Path,
+    sid: &str,
+    input_id: &str,
+    from: &str,
+    to: &str,
+    stopped: impl Fn() -> bool,
+) -> rusqlite::Result<bool> {
+    let mut conn = open(shard, OpenFlags::SQLITE_OPEN_READ_WRITE, SETTLE_BUSY_WAIT)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if stopped() {
         return Ok(false);
     }
-    let freed = tx.execute(
-        "UPDATE first_prompts SET status = 'fresh'
-         WHERE session_id = ?1 AND input_id = ?2 AND status = 'pending'",
-        params![sid, input_id],
+    let moved = tx.execute(
+        "UPDATE first_prompts SET status = ?3
+         WHERE session_id = ?1 AND input_id = ?2 AND status = ?4",
+        params![sid, input_id, to, from],
     )? == 1;
     tx.commit()?;
-    Ok(freed)
-}
-
-/// Take back a `reopen` that a Stop overtook.
-pub(crate) fn hold(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {
-    transition(shard, sid, input_id, "fresh", "pending")
+    Ok(moved)
 }
 
 pub(crate) fn confirm_delivery(shard: &Path, sid: &str, input_id: &str) -> rusqlite::Result<bool> {

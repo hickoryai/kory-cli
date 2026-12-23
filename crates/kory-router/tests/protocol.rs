@@ -8131,6 +8131,17 @@ fn stored_receipt(shared: &Shared, sid: &str) -> String {
         .unwrap()
 }
 
+/// The offer of a retry is stored just after the reply that makes it.
+async fn wait_for_receipt(shared: &Shared, sid: &str, status: &str) {
+    for _ in 0..200 {
+        if stored_receipt(shared, sid) == status {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("receipt is {}", stored_receipt(shared, sid));
+}
+
 #[tokio::test]
 async fn dispatch_kickoff_that_reached_no_provider_runs_once_after_repair() {
     let host = GrantHost::new();
@@ -8162,7 +8173,7 @@ async fn dispatch_kickoff_that_reached_no_provider_runs_once_after_repair() {
             }
             assert_eq!(host.steps(), vec!["kickoff"; attempt]);
         }
-        assert_eq!(stored_receipt(&shared, &sid), "fresh");
+        wait_for_receipt(&shared, &sid, "fresh").await;
         assert_eq!(dispatch_input_status(&config, &sid, kickoff), "unknown");
         assert!(prompt_text(&cx, &sid, "competing").await.is_err());
         Ok(())
@@ -8282,7 +8293,7 @@ async fn dispatch_kickoff_retry_keeps_the_provider_already_chosen() {
              retry with the same input ID"
         );
         assert!(shared.pinned_route(&sid).is_some());
-        assert_eq!(stored_receipt(&shared, &sid), "fresh");
+        wait_for_receipt(&shared, &sid, "fresh").await;
         assert_eq!(prompts_logged(&log), 0);
 
         prompt_with_input_id(&cx, &sid, "kickoff-1", prompt).await?;
@@ -8382,6 +8393,124 @@ async fn dispatch_kickoff_settlement_waits_without_blocking_and_yields_to_a_stop
                 assert_eq!(stored_receipt(&shared, &sid), "delivered");
                 assert_eq!(prompts_logged(&log), 1);
             }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The receipt is already marked unsent when a Stop arrives, or when the router
+/// dies before it can store the retry it offered. A restart must refuse both.
+#[tokio::test]
+async fn dispatch_kickoff_marked_unsent_stays_held_after_a_restart() {
+    for stop in [true, false] {
+        let host = GrantHost::new();
+        host.set("granted");
+        let log = temp_log("kickoff-unsent-restart");
+        let slow = host.dir.path().join("slow.sh");
+        std::fs::write(
+            &slow,
+            "touch \"$0.started\"; until test -e \"$0.go\"; do sleep 0.05; done; echo ticket\n",
+        )
+        .unwrap();
+        let yaml = broken_provider_yaml(
+            &host,
+            &log,
+            "MOCK_EXIT_AFTER_INIT",
+            &format!(
+                "ticket_context: [{{ prefix: ABC-, command: [/bin/sh, '{}', $TICKET] }}]\n",
+                slow.display()
+            ),
+        );
+        let text = "assigned work ABC-123";
+        let mut sid = String::new();
+        run_test_shared(yaml.clone(), async |cx, _, shared| {
+            init(&cx).await?;
+            let ids = serde_json::json!({
+                "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+            });
+            sid = new_claimed_session(&cx, ids).await?;
+            wait_for_provider_exit(&shared).await;
+            let receipts = dispatch_receipt_path(&shared, &sid);
+            let started = host.dir.path().join("slow.sh.started");
+            let (result, ()) = tokio::join!(
+                prompt_with_input_id(&cx, &sid, "kickoff-1", text),
+                async {
+                    while !started.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    // From here no write can open or take back the receipt.
+                    let reader = rusqlite::Connection::open(&receipts).unwrap();
+                    reader
+                        .execute_batch(
+                            "CREATE TRIGGER frozen BEFORE UPDATE ON first_prompts
+                             WHEN OLD.status = 'fresh' OR (NEW.status = 'fresh' AND OLD.status = 'unsent')
+                             BEGIN SELECT RAISE(ABORT, 'frozen'); END;
+                             BEGIN; SELECT count(*) FROM first_prompts;",
+                        )
+                        .unwrap();
+                    std::fs::write(host.dir.path().join("slow.sh.go"), "").unwrap();
+                    // A writer that is past its Stop check and committing keeps
+                    // new readers out, and waits for this one.
+                    let committing = || {
+                        let probe = rusqlite::Connection::open(&receipts).unwrap();
+                        probe.busy_timeout(Duration::ZERO).unwrap();
+                        probe
+                            .query_row("SELECT count(*) FROM first_prompts", [], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                            .is_err()
+                    };
+                    while !committing() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    if stop {
+                        cx.send_notification(CancelNotification::new(sid.clone()))
+                            .unwrap();
+                        while !shared.with_session(&sid, |s| s.cancelled).unwrap() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    reader.execute_batch("COMMIT").unwrap();
+                }
+            );
+            if stop {
+                assert_eq!(result?.stop_reason, StopReason::Cancelled);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("retry with the same input ID"), "{error}");
+            }
+            std::fs::write(host.dir.path().join("repaired"), "").unwrap();
+            if stop {
+                assert!(
+                    prompt_with_input_id(&cx, &sid, "kickoff-1", text)
+                        .await
+                        .is_err()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            rusqlite::Connection::open(&receipts)
+                .unwrap()
+                .execute_batch("DROP TRIGGER frozen")
+                .unwrap();
+            Ok(())
+        })
+        .await;
+        run_test_shared(yaml, async |cx, _, shared| {
+            init(&cx).await?;
+            cx.send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
+                sid.clone(),
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await?;
+            assert!(
+                prompt_with_input_id(&cx, &sid, "kickoff-1", text)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(stored_receipt(&shared, &sid), "unsent");
+            assert_eq!(prompts_logged(&log), 0);
             Ok(())
         })
         .await;
