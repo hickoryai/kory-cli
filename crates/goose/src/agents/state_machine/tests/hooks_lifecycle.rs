@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rmcp::model::{Annotations, Role, TextContent};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::calculator_extension::{value, ADD};
+use super::calculator_extension::{value, ADD, DIVIDE, REPORT};
 use super::pipeline::{test_pipeline, MessageKind::Agent, MessageKind::ToolResponse, MAX_TURNS};
 use crate::agents::final_output_tool::{FINAL_OUTPUT_NOT_ALONE_MESSAGE, FINAL_OUTPUT_TOOL_NAME};
 use crate::agents::state_machine::ops_remaining_tool_calls::UNCLAIMED_TOOL_ERROR;
@@ -521,6 +521,101 @@ async fn repeated_identical_calls_correlate_by_tool_call_id() -> Result<()> {
             1,
             "each call must pair with exactly one outcome by id"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_tool_hook_receives_the_whole_structured_result() -> Result<()> {
+    let env = RecordingHookEnv::new(&[("PostToolUse", "", "post.sh", RECORD_POST_SCRIPT)]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    let decision_check = json!({
+        "job_id": "job-123",
+        "status": "ran",
+        "complete": true,
+        "checked": 2,
+        "total": 2,
+        "contradictions": [],
+        "evidence": "x".repeat(1_000_000),
+    });
+    api.on("check the plan")
+        .call(REPORT, decision_check.clone());
+    api.on("report ready").reply("done");
+
+    pipeline.run(["check the plan"]).await?;
+
+    let posts = env.payloads("post.log");
+    assert_eq!(posts.len(), 1);
+    let expected = json!({
+        "content": [{ "type": "text", "text": "report ready" }],
+        "structuredContent": decision_check,
+        "isError": false,
+    });
+    assert!(
+        posts[0]["tool_output"] == expected,
+        "the hook must receive the result unchanged and without `_meta`"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_tool_failure_hook_receives_the_error() -> Result<()> {
+    let env = RecordingHookEnv::new(&[
+        ("PostToolUse", "", "post.sh", RECORD_POST_SCRIPT),
+        (
+            "PostToolUseFailure",
+            "",
+            "postfail.sh",
+            RECORD_POST_FAILURE_SCRIPT,
+        ),
+    ]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    api.on("divide by zero").call(DIVIDE, value(0));
+    api.on("calculator operation failed").reply("done");
+
+    pipeline.run(["divide by zero"]).await?;
+
+    assert!(env.payloads("post.log").is_empty());
+    let failures = env.payloads("postfail.log");
+    assert_eq!(failures.len(), 1);
+    let output = &failures[0]["tool_output"];
+    assert_eq!(output["isError"], true);
+    assert_eq!(output["content"][0]["type"], "text");
+    assert!(output["content"][0]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("calculator operation failed")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_calls_each_send_their_own_result_to_the_hook() -> Result<()> {
+    let env = RecordingHookEnv::new(&[
+        ("PreToolUse", "", "pre.sh", RECORD_PRE_SCRIPT),
+        ("PostToolUse", "", "post.sh", RECORD_POST_SCRIPT),
+    ]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    api.on("check both").calls([
+        ("call-1", REPORT, json!({ "job_id": "first" })),
+        ("call-2", REPORT, json!({ "job_id": "second" })),
+    ]);
+    api.on("report ready").reply("done");
+
+    pipeline.run(["check both"]).await?;
+
+    let pres = env.payloads("pre.log");
+    let posts = env.payloads("post.log");
+    assert_eq!(pres.len(), 2);
+    assert_eq!(posts.len(), 2);
+    assert_ne!(pres[0]["tool_call_id"], pres[1]["tool_call_id"]);
+    for pre in &pres {
+        let post = posts
+            .iter()
+            .find(|post| post["tool_call_id"] == pre["tool_call_id"])
+            .expect("each call has a post event");
+        assert_eq!(post["tool_output"]["structuredContent"], pre["tool_input"]);
     }
     Ok(())
 }

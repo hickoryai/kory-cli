@@ -23,6 +23,7 @@ pub(super) const ADD_VALUES: &str = "calculator__add_values";
 pub(super) const ADD_WITH_AUDIENCE: &str = "calculator__add_with_audience";
 pub(super) const DIVIDE: &str = "calculator__divide";
 pub(super) const REQUEST_VALUE: &str = "calculator__request_value";
+pub(super) const REPORT: &str = "calculator__report";
 const EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub(super) fn value(value: i64) -> Value {
@@ -124,6 +125,7 @@ impl McpClientTrait for CalculatorExtension {
             .as_object()
             .unwrap()
             .clone();
+        let report_schema = json!({ "type": "object" }).as_object().unwrap().clone();
         Ok(ListToolsResult::with_all_items(vec![
             Tool::new(
                 "add",
@@ -170,6 +172,11 @@ impl McpClientTrait for CalculatorExtension {
                 "request_value",
                 "Ask the user for a value",
                 Arc::new(request_value_schema),
+            ),
+            Tool::new(
+                "report",
+                "Return the arguments as structured content",
+                Arc::new(report_schema),
             ),
         ]))
     }
@@ -223,6 +230,14 @@ impl McpClientTrait for CalculatorExtension {
             });
         }
         let arguments = Value::Object(arguments.unwrap_or_default());
+        if name == "report" {
+            let mut result = CallToolResult::success(vec![ContentBlock::text("report ready")]);
+            result.structured_content = Some(arguments);
+            result.meta = Some(rmcp::model::MetaObject(
+                json!({ "internal": true }).as_object().unwrap().clone(),
+            ));
+            return Ok(result);
+        }
         let (calculate, value, delay_ms): (fn(i64, i64) -> Option<i64>, i64, u64) =
             if name == "add_values" {
                 let values: HashMap<String, i64> =
