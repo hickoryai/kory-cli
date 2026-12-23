@@ -129,6 +129,17 @@ SDK traps below, which were all discovered the hard way.
 ## Architectural invariants (from PLAN.md; do not break casually)
 
 - Never call provider model APIs; everything goes through ACP adapters.
+- **Defaults name a model, never a version.** Workflow fallbacks, script and
+  recipe defaults, example selectors and default constants use a family
+  (`claude/opus`, `grok@seat/grok`, `*terra*`), which follows upgrades; a version
+  strands its users at the next release. Version pins stay supported where
+  someone chooses one: `pinned_versions`, `--model`, a recipe parameter or a
+  configured variable. Where a direct provider needs a wire id, resolve the
+  family with `.github/scripts/resolve-model-family.py`. Enforced by
+  `.github/scripts/check-model-defaults.py` in the pre-commit hook
+  (`scripts/install-git-hooks.sh`) and the `Check Model Defaults` CI job.
+  Catalog wire ids and test fixtures are not defaults. Tests:
+  `tests/stable_model_names.rs`, `.github/scripts/tests/`.
 - **Credential authority:** `src/credentials.rs` is the only canonical writer
   for Claude, Codex, Grok, Kimi, and Antigravity credentials. Native adapters receive
   private access-only runtime stores. Antigravity alone gets its refresh token:
