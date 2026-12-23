@@ -1774,7 +1774,7 @@ impl Shared {
             None,
             true,
             None,
-            matches,
+            &matches,
         )
     }
 
@@ -1789,7 +1789,7 @@ impl Shared {
         matches: impl Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
         self.eligible_views_core(
-            required, class, None, false, excluded, None, false, None, matches,
+            required, class, None, false, excluded, None, false, None, &matches,
         )
     }
 
@@ -1810,7 +1810,7 @@ impl Shared {
             Some(id),
             true,
             None,
-            |_| true,
+            &|_| true,
         )
         .into_iter()
         .find(|v| &v.id == id)
@@ -1844,7 +1844,7 @@ impl Shared {
         serving: Option<&CandidateId>,
         collapse_account_priority: bool,
         mut evidence: Option<&mut Vec<Value>>,
-        matches: impl Fn(&CandidateView) -> bool,
+        matches: &dyn Fn(&CandidateView) -> bool,
     ) -> Vec<CandidateView> {
         let candidates = self.candidates.lock().unwrap().clone();
         let cfg = self.runtime_config();
@@ -2075,7 +2075,7 @@ impl Shared {
             None,
             true,
             None,
-            |view| {
+            &|view| {
                 current_versions.contains(&view.id)
                     && (!coordinator || self.in_planning_pool(&view.id))
                     && effort.is_none_or(|level| {
@@ -6135,7 +6135,7 @@ fn plan_route(
         None,
         true,
         Some(&mut eligibility),
-        route_constraints,
+        &route_constraints,
     );
     if let Some(min) = larger_context_than {
         pool = prefer_larger_context(shared, router_sid, pool, min);
@@ -6387,7 +6387,7 @@ fn plan_route(
             None,
             true,
             Some(&mut family_eligibility),
-            |view| {
+            &|view| {
                 route_constraints(view)
                     && version_follow::model_name(shared, &cfg, &view.id).as_ref() == Some(name)
             },
