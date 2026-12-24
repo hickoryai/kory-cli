@@ -705,6 +705,7 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-opera
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-census --session rtr-… --offset 0
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 registration --session rtr-… --network source
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 input-receipt --session rtr-… --input-id launch-…
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 dispatch-authorization --session rtr-…
 ```
 
 `registration` takes the configured `agent_networks[].server` name. A
@@ -741,10 +742,181 @@ keeps the original session reserved and the start unconfirmed.
 `proven_unsent` means the router durably rejected a malformed routing directive
 before dispatch. A refused non-work prompt leaves the designated kickoff
 eligible, and replaying an admitted ID preserves its `accepted` receipt.
+
+A kickoff that fails before the router starts handing it to a provider is not
+used up. The error reads `first ticket prompt did not start: <code>; retry
+with the same input ID`. The codes are `no-provider-available`,
+`provider-unavailable`, `sign-in-required`, `request-refused` and
+`setup-failed`; the cause goes to the router's log.
+
+`retryable` means that error was sent and its offer is stored: the input
+reached no provider, and this router or a restarted one accepts the same
+session, claim and input ID in an ordinary `session/prompt`. It is an answer
+about the past, not a reservation. The launch itself claims the input in one
+transaction, so of two launches one is refused, and asks for ticket
+authorization afresh. The receipt leaves `retryable` as soon as a launch
+claims it.
+
+The input stays used and reads `unknown` when handoff may have begun, when a
+routing classifier may have read the prompt (a pre-classifier evaluator was
+asked, or a `local-model` classifier is configured), when the receipt could
+not be reset, and when the router died during the launch or before it stored
+the offer. A Stop during the launch or after its error does the same; it
+withdraws an offer already stored. The router records that Stop in both the
+session log and the receipt, and either one is enough to hold the input after
+a restart; a log that cannot be read holds it too. An unused reservation also
+reads `unknown`.
+
 An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
-on hold when evidence is uncertain. These lookups provide no permission to
-retry or submit another prompt.
+on hold when evidence is uncertain. Only `retryable` permits launching the same
+input again; no answer permits submitting another prompt.
+
+#### Ticket authorization
+
+With `ticket_dispatch.authorization` set, the router asks the host that owns
+the owner's grant before each step it takes on a workstation ticket session
+without a person: the kickoff, an agent-origin message (`send-input`, Agents
+messages, prompts marked `agent_origin`), and a turn the router starts itself
+(goal and managed-background continuations, planner wakes, the shutdown note).
+Human prompts and Stop are never gated, and a running turn is not cancelled.
+
+Inside a running turn it also asks before each `tools/call` that the session,
+or a delegate of it, sends through the router's MCP broker (project servers
+the router is signed in to). It asks about every call, reads included: MCP
+gives no reliable way to tell a write apart, and the router does not guess.
+
+**Nothing else inside a turn is checked.** Commands, file edits, `git` and
+`gh`, MCP servers the broker does not serve (stdio, their own credentials, not
+signed in, or sent by the client) and the router's own tools can still act
+after a revocation. A host that needs those covered must isolate the agent.
+
+**A ticket session starts only through `ticket_dispatch.launcher`.** Without
+one, or without its exact confirmation, no agent starts for the ticket and none
+receives its prompt. This covers the first agent, failover, delegates, planner
+children, routing evaluators and titles. There is no fallback to an agent's
+ordinary process, and nothing the agent, its `command` or the session request
+says counts as isolation. Each of these provider sessions gets a process of its
+own, which ends with it. Closing or deleting the ticket session ends all of
+them, including one that is still launching. No agent session opens for a
+session that is not live, because nothing then shows whether it was a ticket.
+
+The router runs the launcher with the agent's environment and writes one line:
+
+```json
+{"event":"ticket_launch","launch_id":"…","claim_id":"…","session":"rtr-…","checkout":"/…","cwd":"/…","command":"…","args":[]}
+```
+
+Once isolated, and before running `command`, the launcher prints one line with
+the same values, then runs `command` on the same stdin and stdout:
+
+```json
+{"isolated":true,"launch_id":"…","claim_id":"…","session":"rtr-…","checkout":"/…","cwd":"/…"}
+```
+
+Any other first line, a missing or extra field, an exit or a timeout refuses the
+launch and kills the launcher's process group. The cause goes to the router's
+log. What this does not do:
+
+- The router believes the launcher. It cannot tell a false confirmation from a
+  true one, so the launcher must be a program that agents cannot change.
+- Ordinary agent processes still start with the router, to list their models.
+  They never receive ticket content.
+- The client runs managed terminals and file callbacks outside the sandbox and
+  must isolate them itself.
+- Stop ends the turn, not the process. What an agent detached runs until its
+  session closes.
+
+No isolation backend is provided. `tests/process_isolation.rs` uses a test-only
+one.
+
+**A claim is protected whatever the configuration says.** A session with a
+`dispatch_claim_id` needs both `ticket_dispatch.authorization` and
+`ticket_dispatch.launcher`. If either is missing, the router refuses to create,
+load or resume it. The saved session and its unused first prompt are not
+changed, so it can be resumed once both are configured. Loading or resuming it
+with another checkout is refused too: the grant and every launch name the real
+path of the one it was created in, whatever alias a client uses. Without
+`ticket_dispatch`, a `dispatch_input_id` alone still only reserves the first
+prompt, and other sessions are not affected.
+
+With `ticket_dispatch` set, `session/new` must carry
+`_meta.router_acp.dispatch_claim_id`, a
+non-secret ID in the same format as `dispatch_input_id`, for the assignment
+the session runs. It is saved with the session across load, resume and
+restart. The command reads one JSON object on stdin:
+
+```json
+{"event":"ticket_dispatch_authorization","claim_id":"…","session":"rtr-…","input_id":"…","checkout":"/…","step":"kickoff|message|continuation|tool_call"}
+```
+
+For `tool_call` the request also has `action_id`, new for every question, and
+`action`:
+
+```json
+{"server":"…","url":"…","tool":"…","arguments":{…},"context":{"session":"…","protocol_version":"…","model":"…","account":"…"},"omitted":[]}
+```
+
+The host decides what the call would change and whether the grant covers it. It
+must return the same `action_id`, or the call is refused as `action-mismatch`.
+The router stores the server and tool names, never the arguments.
+
+The router rebuilds every request of a ticket session, so nothing the agent
+sent can steer a call without the host seeing it:
+
+- `context.session` is the router's own name for the upstream MCP session. Only
+  a session that the same entry opened is accepted, never one from the parent, a
+  delegate or elsewhere. The real session ID is not shown. `null` means none.
+- Redirects are not followed.
+- `_meta`, `Accept`, `Last-Event-ID`, client info and client capabilities from
+  the agent are dropped. `omitted` lists `params._meta` when the router attached
+  its own decision evidence, which is private.
+- A call is refused if it has parameters besides `name` and `arguments`, or if
+  the server's URL has a query or credentials. So is any answer to a question
+  from the server, such as an elicitation, because it could change a call that
+  was already approved. Only an empty result, the reply to a `ping`, is sent.
+- Besides `tools/call`, only `initialize`, `ping`, `tools/list`,
+  `resources/list`, `resources/templates/list`, `resources/read`,
+  `prompts/list`, `prompts/get` and the `initialized` and `cancelled`
+  notifications are sent, plus GET and DELETE for a session the entry opened.
+  The host is **not** asked about these.
+
+It exits 0 and prints `{"authorized":true,"claim_id":"…","session":"rtr-…"}`.
+The step proceeds only when `authorized` is `true` and the claim and session
+are the ones asked about. A denial may add `reason`, a code of lowercase
+letters, digits and `-`. A denial, another claim or session, a malformed
+answer, a failed or slow command and a session without a claim all refuse. The
+answer covers the one step it was asked about and is never cached. If the
+pending work changes to another step while the command runs, the router asks
+again. A Stop, or closing and resuming the session, voids an answer that was
+still pending or not yet used; input that stays queued needs a new check. An
+answer that repeats a field is malformed.
+
+A refused kickoff leaves its receipt unused, so the same session and input ID
+can be tried again. A refused message or wake stays pending and is asked about
+again after 30 seconds, then 2 and 5 minutes. A refused continuation ends the
+turn; a finished background result is kept for the next turn.
+
+The command runs in the router process, in the state directory. It must read
+its own credentials: the agent receives no grant, claim or host detail, and
+its stderr is never logged.
+
+Starting a delegate of the ticket session, a follow-up turn the agent asks for,
+a turn the lifecycle hook sends it back for, and `send-input` to a delegate are
+asked about as a `message` of the ticket session, just before they happen. A
+message a person types to a delegate is not.
+
+The same step is asked about again before each fallback launch or mid-turn
+escalation, and after a wait for an account or the network. Input queued for a session or a delegate counts
+as delivered only once it has been sent to the agent.
+
+Not covered: `_session/steering` that the client does not mark
+`_meta.router_acp.agent_origin: true` (a marked one is declined, so the client
+resends it as a prompt).
+
+`dispatch-authorization` returns the last check as `status: checked` with
+`claim_id`, `step`, `outcome`, `reason` and `checked_at`, or `status: unknown`.
+It is evidence of a past answer and authorizes nothing.
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live
@@ -1613,6 +1785,8 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `probe_timeout_ms` | `120000` | Timeout for downstream initialize/probe/session-open calls. |
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
+| `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset refuses every session with a `dispatch_claim_id` and checks nothing else. See [Ticket authorization](#ticket-authorization). |
+| `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch. Unset refuses every session with a `dispatch_claim_id`; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
 | `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |

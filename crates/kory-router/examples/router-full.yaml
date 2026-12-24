@@ -208,3 +208,18 @@ routers:
 #     # _meta.router_acp.messaging_grant for short-lived messaging tokens
 #     # (README, "Session messaging grants"). Needs gateway_url.
 #     # messaging_credential_command: { command: ~/bin/messaging-credential }
+
+# Ask the owner-grant host before each router-started step on a workstation
+# ticket session (kickoff, agent-origin messages, continuations). Any answer
+# but an exact yes refuses. See README.md, "Ticket authorization".
+# ticket_dispatch:
+#   authorization:
+#     command: /opt/host/bin/ticket-grant   # absolute path
+#     args: [check]
+#     timeout_ms: 30000
+#   # Required too: isolates each ticket agent and confirms that exact launch.
+#   # Without it every claimed session is refused. You supply it.
+#   launcher:
+#     command: /opt/host/bin/ticket-launcher   # absolute path
+#     args: []
+#     timeout_ms: 30000

@@ -26,13 +26,27 @@ fn lookup_persisted(shared: &Arc<Shared>, router_sid: &str) -> Result<PersistedS
 fn restore(
     shared: &Arc<Shared>,
     sid: &str,
-    cwd: std::path::PathBuf,
+    mut cwd: std::path::PathBuf,
     mcp_servers: Vec<McpServer>,
     meta: Option<&Meta>,
 ) -> Result<(), AcpError> {
     let persisted = lookup_persisted(shared, sid)?;
     let mut session = RouterSession::rehydrated(&shared.cfg, &persisted, mcp_servers.clone());
     crate::restoration::restore_config(&mut session, &persisted)?;
+    // Before anything is saved, so the session restores once this is fixed.
+    if session.dispatch_claim_id.is_some() && crate::dispatch_authorization::hosts(shared).is_none()
+    {
+        return Err(AcpError::invalid_request().data(crate::dispatch_authorization::UNCONFIGURED));
+    }
+    // The grant and every launch name the checkout this ticket was claimed for.
+    // Its real path was saved, so an alias pointed elsewhere later changes nothing.
+    if session.dispatch_claim_id.is_some() {
+        if cwd.canonicalize().ok().as_ref() != Some(&persisted.cwd) {
+            return Err(AcpError::invalid_request()
+                .data("a ticket session can only be restored in its own checkout"));
+        }
+        cwd = persisted.cwd.clone();
+    }
     if let Some(input_id) = &session.dispatch_input_id {
         let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);
         session.dispatch_input_sent = crate::dispatch_receipt::released(&shard, sid, input_id);
@@ -276,6 +290,7 @@ fn close(shared: &Arc<Shared>, sid: &str) {
     if let Some(pin) = session.and_then(|s| s.pin) {
         close_downstream_session(shared, &pin.process_key, &pin.downstream_sid);
     }
+    crate::ticket_launch::end(shared, sid);
 }
 
 pub fn on_session_close(

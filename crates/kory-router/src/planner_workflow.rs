@@ -229,6 +229,14 @@ pub enum RunStatus {
 }
 
 impl PlannerRun {
+    /// The run as JSON, through the byte serializer the store uses: a second
+    /// compiled serializer for this type costs about 11 KB of the lean binary.
+    pub(crate) fn document(&self) -> Result<Value, String> {
+        serde_json::to_vec(self)
+            .and_then(|bytes| serde_json::from_slice(&bytes))
+            .map_err(|e| e.to_string())
+    }
+
     // CI observations are addressed to the parent, so retiring the child's
     // own notifications misses them. An audit can also finish after retirement.
     // Keep the observation and wake as history without claiming a passing build.

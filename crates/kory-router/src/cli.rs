@@ -398,6 +398,11 @@ pub enum StateQueryV1 {
         #[arg(long)]
         input_id: String,
     },
+    /// The last owner-authorization check of a workstation ticket session.
+    DispatchAuthorization {
+        #[arg(long)]
+        session: String,
+    },
     /// Compact work inventory, without loading or interrupting the planner owner.
     PlannerCensus {
         #[arg(long)]
@@ -1298,6 +1303,15 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                         crate::dispatch_receipt::status(&cfg.state_file, session, input_id);
                     Some(("input_receipt", serde_json::json!({"status": status})))
                 }
+                StateQueryV1::DispatchAuthorization { session } => {
+                    let store =
+                        crate::state::StateStore::open_readonly(&cfg.state_file, cfg.retention());
+                    let data = match store {
+                        Ok(store) => crate::dispatch_authorization::last(&store, session),
+                        Err(_) => serde_json::json!({"status": "unknown"}),
+                    };
+                    Some(("dispatch_authorization", data))
+                }
                 _ => None,
             };
             if let Some((command, data)) = proof {
@@ -1319,7 +1333,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             }
             let store = crate::state::StateStore::open_readonly(&cfg.state_file, cfg.retention())?;
             let (command, data) = match query {
-                StateQueryV1::Registration { .. } | StateQueryV1::InputReceipt { .. } => {
+                StateQueryV1::Registration { .. }
+                | StateQueryV1::InputReceipt { .. }
+                | StateQueryV1::DispatchAuthorization { .. } => {
                     unreachable!()
                 }
                 StateQueryV1::PlannerCensus { session, offset } => {

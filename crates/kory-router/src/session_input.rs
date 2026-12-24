@@ -20,6 +20,7 @@ use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, StopReason}
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::dispatch_authorization::{Authorized, Proof, Queue, Step};
 use crate::planner_workflow::{self, Attempt, InputWithdrawal};
 use crate::session::Shared;
 use crate::state::StateStore;
@@ -395,6 +396,10 @@ fn steer_due(input: &SessionInput, candidate: Option<&str>, now: i64) -> bool {
 /// oldest pending input when the session is idle, or wake its parked model.
 /// Only `--interrupt` may steer an active adapter or cancel its running turn.
 pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
+    tick_authorized(shared, sid, Authorized::exempt(shared, sid));
+}
+
+fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorized>) {
     if shared.dispatch_reserved(sid) {
         return;
     }
@@ -415,6 +420,32 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
         }
     };
     if pending.is_empty() {
+        return;
+    }
+    let Some(authorized) = authorized else {
+        // Ask only when an answer can be used now.
+        let usable = shared.with_session(sid, |s| {
+            let candidate = s.pin.as_ref().map(|pin| pin.candidate.to_string());
+            candidate.is_some()
+                && (s.prompt_activity == 0
+                    || pending
+                        .iter()
+                        .any(|(_, input)| steer_due(input, candidate.as_deref(), now)))
+        });
+        if usable == Some(true) {
+            crate::dispatch_authorization::defer(
+                shared,
+                sid,
+                Queue::Session,
+                Step::Message,
+                |shared, sid, ok| {
+                    tick_authorized(shared, sid, Some(ok));
+                },
+            );
+        }
+        return;
+    };
+    if !authorized.covers(shared, sid, Step::Message) {
         return;
     }
     let Some(activity) = crate::planner_wake::PromptActivity::idle(shared, sid) else {
@@ -442,7 +473,18 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
         }
         let shared = shared.clone();
         let sid = sid.to_string();
-        tokio::spawn(async move {
+        crate::planner_wake::spawn_task(async move {
+            // A Stop since the check: the input stays pending for a new answer.
+            if !authorized.current(&shared, &sid) {
+                let undone = update(&shared, &sid, &id, |current| {
+                    current.steer_attempted = false;
+                    current.steer_candidate = None;
+                });
+                if let Err(error) = undone {
+                    tracing::warn!(session = sid, %error, "session input steer attempt not undone");
+                }
+                return;
+            }
             let blocks = prompt_blocks(&id, &input);
             // A model switch is applied only when a prompt starts a turn: steered
             // into the running turn, `[router: switch=…]` reached the current
@@ -452,9 +494,22 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
             let injected = if switches {
                 false
             } else if input.interrupt {
-                crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
+                crate::planner_preempt::steer_interrupting(
+                    &shared,
+                    &sid,
+                    &blocks,
+                    authorized.proof(),
+                )
+                .await
             } else {
-                crate::planner_preempt::wake_background(&shared, &sid, &blocks, None)
+                crate::planner_preempt::wake_background(
+                    &shared,
+                    &sid,
+                    &blocks,
+                    None,
+                    authorized.proof(),
+                )
+                .await
             };
             shared.state.lock().unwrap().log(
                 &sid,
@@ -479,7 +534,7 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
                 // this adapter cannot take it mid-turn. End the running turn
                 // (as the operator's Ctrl+C would) so the next tick delivers
                 // it as its own turn; tool calls in flight are cancelled.
-                if input.interrupt {
+                if input.interrupt && authorized.current(&shared, &sid) {
                     let ended = crate::planner_preempt::preempt(
                         &shared,
                         &sid,
@@ -528,9 +583,9 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
     crate::planner_preempt::begin_router_turn(shared, sid);
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    crate::planner_wake::spawn_task(async move {
         let _activity = activity;
-        let result = deliver(&shared, &sid, &id, &input).await;
+        let result = deliver(&shared, &sid, &id, &input, authorized).await;
         crate::planner_preempt::end_router_turn(&shared, &sid);
         match result {
             Ok(()) => crate::session::clear_delivery_failure(&shared, &sid),
@@ -547,6 +602,7 @@ async fn deliver(
     sid: &str,
     id: &str,
     input: &SessionInput,
+    authorized: Authorized,
 ) -> Result<(), String> {
     let prompt = PromptRequest::new(sid.to_string(), prompt_blocks(id, input)).meta(
         serde_json::from_value::<agent_client_protocol::schema::v1::Meta>(
@@ -573,7 +629,7 @@ async fn deliver(
     }
     announce(shared, sid, id, "turn");
     let result =
-        crate::session::run_primary_turn(shared.clone(), sid.to_string(), prompt, None).await;
+        crate::session::run_primary_turn(shared.clone(), sid.to_string(), prompt, authorized).await;
     let completed = result
         .as_ref()
         .is_ok_and(|reply| reply.stop_reason != StopReason::Cancelled);
@@ -621,12 +677,13 @@ pub(crate) trait DelegatePort {
         &self,
         parent: &str,
         child: &str,
+        id: &str,
         work_id: Option<&str>,
         text: &str,
     ) -> Result<String, String>;
 }
 
-struct RouterPort(Arc<Shared>);
+struct RouterPort(Arc<Shared>, Proof);
 
 impl DelegatePort for RouterPort {
     fn runs(&self, parent: &str, child: &str) -> bool {
@@ -639,24 +696,28 @@ impl DelegatePort for RouterPort {
         crate::delegate_message::work_id(&self.0, parent, child)
     }
     async fn steer(&self, parent: &str, child: &str, text: &str) -> bool {
-        crate::delegate_message::steer_into(&self.0, parent, child, text).await
+        crate::delegate_message::steer_into(&self.0, parent, child, text, self.1).await
     }
     fn cancel(&self, parent: &str, child: &str) -> bool {
-        crate::delegate_message::cancel_turn(&self.0, parent, child)
+        self.1.current(&self.0, parent)
+            && crate::delegate_message::cancel_turn(&self.0, parent, child)
     }
     async fn deliver(
         &self,
         parent: &str,
         child: &str,
+        id: &str,
         work_id: Option<&str>,
         text: &str,
     ) -> Result<String, String> {
+        let sender = crate::delegate_message::Sender::Queue(id, self.1);
         if let Some(work_id) = work_id {
-            crate::delegate_message::worker_input(&self.0, parent, work_id, text).await?;
+            crate::delegate_message::worker_input(&self.0, parent, child, work_id, text, sender)
+                .await?;
             return Ok("input".into());
         }
         let reply =
-            crate::delegate_message::deliver_text(&self.0, parent, child, text, false).await?;
+            crate::delegate_message::deliver_text(&self.0, parent, child, text, sender).await?;
         Ok(reply["delivery"].as_str().unwrap_or("turn").to_string())
     }
 }
@@ -710,6 +771,33 @@ fn note(shared: &Shared, sid: &str, kind: &str, summary: String) {
     );
 }
 
+/// The oldest pending input of `child` and what to do with it now, if anything.
+fn due_step<P: DelegatePort>(
+    shared: &Shared,
+    port: &P,
+    parent: &str,
+    child: &str,
+    now: i64,
+) -> Option<(String, SessionInput, bool, DelegateStep)> {
+    let pending = {
+        let state = shared.state.lock().unwrap();
+        load_all(&state, child)
+    };
+    let (id, input) = match pending {
+        Ok(all) => all.into_iter().find(|(id, input)| {
+            !input.resolved() && input.retry_after <= now && !input.claim_alive(id)
+        })?,
+        Err(error) => {
+            tracing::warn!(session = child, %error, "delegate inputs unreadable");
+            return None;
+        }
+    };
+    let runs = port.runs(parent, child);
+    let busy = runs && port.busy(child);
+    let step = delegate_step(&input, runs, busy, now)?;
+    Some((id, input, runs, step))
+}
+
 /// One step for the delegate `child` of `parent`: its oldest pending input is
 /// steered, delivered, or (`--interrupt`, steer declined) the child's turn is
 /// cancelled. `release` runs once the step's bookkeeping is saved, before
@@ -722,22 +810,7 @@ pub(crate) async fn step_delegate<P: DelegatePort>(
     release: impl FnOnce(),
 ) -> Option<&'static str> {
     let now = chrono::Utc::now().timestamp();
-    let pending = {
-        let state = shared.state.lock().unwrap();
-        load_all(&state, child)
-    };
-    let (id, mut input) = match pending {
-        Ok(all) => all.into_iter().find(|(id, input)| {
-            !input.resolved() && input.retry_after <= now && !input.claim_alive(id)
-        })?,
-        Err(error) => {
-            tracing::warn!(session = child, %error, "delegate inputs unreadable");
-            return None;
-        }
-    };
-    let runs = port.runs(parent, child);
-    let busy = runs && port.busy(child);
-    let step = delegate_step(&input, runs, busy, now)?;
+    let (id, mut input, runs, step) = due_step(shared, port, parent, child, now)?;
     let text = crate::planner_input::framed(input.sender.as_deref(), input.interrupt, &input.text);
     match step {
         DelegateStep::Steer => {
@@ -810,7 +883,7 @@ pub(crate) async fn step_delegate<P: DelegatePort>(
             }
             release();
             let work_id = if runs { None } else { input.worker.as_deref() };
-            let result = port.deliver(parent, child, work_id, &text).await;
+            let result = port.deliver(parent, child, &id, work_id, &text).await;
             let at = chrono::Utc::now().timestamp_millis();
             let interrupted = input.cancelled_turn;
             let outcome = result.as_ref().map(|how| {
@@ -861,12 +934,40 @@ pub(crate) async fn step_delegate<P: DelegatePort>(
 /// One wake-loop tick for the delegates of `parent`, which this router has
 /// loaded: one step per child with pending `send-input`.
 pub(crate) fn tick_delegates(shared: &Arc<Shared>, parent: &str) {
-    let children = match shared.state.lock().unwrap().delegate_input_sessions(parent) {
+    tick_delegates_authorized(shared, parent, Authorized::exempt(shared, parent));
+}
+
+fn tick_delegates_authorized(shared: &Arc<Shared>, parent: &str, authorized: Option<Authorized>) {
+    let mut children = match shared.state.lock().unwrap().delegate_input_sessions(parent) {
         Ok(children) => children,
         Err(error) => {
             tracing::debug!(session = parent, %error, "delegate inputs unreadable");
             return;
         }
+    };
+    // A delegate of a ticket session takes one input per answer of the grant's owner.
+    if crate::dispatch_authorization::required(shared, parent) {
+        let (port, now) = (
+            RouterPort(shared.clone(), Proof::NONE),
+            chrono::Utc::now().timestamp(),
+        );
+        children.retain(|child| due_step(shared, &port, parent, child, now).is_some());
+        children.truncate(1);
+    }
+    if children.is_empty() {
+        return;
+    }
+    let Some(authorized) = authorized.map(Arc::new) else {
+        crate::dispatch_authorization::defer(
+            shared,
+            parent,
+            Queue::Delegates,
+            Step::Message,
+            |shared, sid, ok| {
+                tick_delegates_authorized(shared, sid, Some(ok));
+            },
+        );
+        return;
     };
     for child in children {
         if !shared
@@ -879,8 +980,9 @@ pub(crate) fn tick_delegates(shared: &Arc<Shared>, parent: &str) {
         }
         let shared = shared.clone();
         let parent = parent.to_string();
-        tokio::spawn(async move {
-            let port = RouterPort(shared.clone());
+        let authorized = authorized.clone();
+        crate::planner_wake::spawn_task(async move {
+            let port = RouterPort(shared.clone(), authorized.proof());
             let release = || {
                 shared
                     .delegate_inputs_in_flight
@@ -888,7 +990,9 @@ pub(crate) fn tick_delegates(shared: &Arc<Shared>, parent: &str) {
                     .unwrap()
                     .remove(&child);
             };
-            step_delegate(&shared, &port, &parent, &child, release).await;
+            if authorized.covers(&shared, &parent, Step::Message) {
+                step_delegate(&shared, &port, &parent, &child, release).await;
+            }
             shared
                 .delegate_inputs_in_flight
                 .lock()
@@ -1018,6 +1122,7 @@ mod tests {
             &self,
             parent: &str,
             child: &str,
+            _id: &str,
             work_id: Option<&str>,
             text: &str,
         ) -> Result<String, String> {
@@ -1049,6 +1154,115 @@ mod tests {
 
     fn receipt(shared: &Shared, id: &str) -> SessionInputStatus {
         status(&shared.state.lock().unwrap(), CHILD, id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_scheduling_and_delivery_keeps_the_input() {
+        let (dir, shared) = shared();
+        let persisted = crate::state::PersistedSession {
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .upsert(PARENT.into(), persisted.clone());
+        let mut session =
+            crate::session::RouterSession::rehydrated(&shared.cfg, &persisted, vec![]);
+        session.dispatch_claim_id = Some("claim-1".into());
+        session.prompt_activity = 1;
+        session.pin = Some(crate::session::PinInfo {
+            candidate: crate::candidate::CandidateId::new("mock", "m"),
+            process_key: crate::downstream::ProcessKey("mock".into()),
+            downstream_sid: "down".into(),
+            available_modes: vec![],
+        });
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(PARENT.into(), session);
+        let (parked, mut receiver) = tokio::sync::oneshot::channel();
+        shared
+            .background_interrupts
+            .lock()
+            .unwrap()
+            .insert(PARENT.into(), parked);
+        let mut input = pending(None);
+        save(&shared.state.lock().unwrap(), PARENT, "i-1", &mut input).unwrap();
+        let read = || {
+            load(&shared.state.lock().unwrap(), PARENT, "i-1")
+                .unwrap()
+                .unwrap()
+        };
+
+        let yes = || Some(Authorized::checked(&shared, PARENT, Step::Message));
+        tick_authorized(&shared, PARENT, yes());
+        assert!(read().steer_attempted, "scheduled");
+        shared.with_session(PARENT, |s| s.cancels += 1);
+        // Bounded: a delivery that ignored the Stop leaves the attempt set.
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!read().steer_attempted, "the attempt was undone");
+        assert!(receiver.try_recv().is_err(), "nothing reached the agent");
+        assert!(!read().resolved());
+
+        // A stopped sender leaves the channel of a turn that parked since.
+        let stale = Authorized::checked(&shared, PARENT, Step::Message).proof();
+        shared.with_session(PARENT, |s| s.cancels += 1);
+        let (parked, _receiver) = tokio::sync::oneshot::channel();
+        shared
+            .background_interrupts
+            .lock()
+            .unwrap()
+            .insert(PARENT.into(), parked);
+        let words = [ContentBlock::from("old words".to_string())];
+        let steer = crate::planner_preempt::steer_interrupting(&shared, PARENT, &words, stale);
+        let steered = tokio::time::timeout(std::time::Duration::from_secs(5), steer).await;
+        assert_eq!(steered.ok(), Some(false));
+        assert!(
+            shared
+                .background_interrupts
+                .lock()
+                .unwrap()
+                .contains_key(PARENT)
+        );
+
+        // Handed to the parked turn is not sent yet: the turn can still end.
+        for leaves in [false, true] {
+            update(&shared, PARENT, "i-1", |input| {
+                input.steer_attempted = false
+            })
+            .unwrap();
+            let (parked, receiver) = tokio::sync::oneshot::channel();
+            shared
+                .background_interrupts
+                .lock()
+                .unwrap()
+                .insert(PARENT.into(), parked);
+            tick_authorized(&shared, PARENT, yes());
+            let Ok(crate::session::BackgroundInterrupt::Wake(_, _, by)) = receiver.await else {
+                panic!("a new answer hands it over");
+            };
+            assert!(!read().resolved());
+            if leaves {
+                by.sent.fire();
+            } else {
+                assert!(by.proof.current(&shared, PARENT));
+                shared.with_session(PARENT, |s| s.cancels += 1);
+                assert!(
+                    !by.proof.current(&shared, PARENT),
+                    "it brings its own proof"
+                );
+                drop(by);
+            }
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(read().resolved(), leaves);
+        }
     }
 
     #[test]

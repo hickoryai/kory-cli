@@ -9,6 +9,7 @@ use agent_client_protocol::schema::v1::SetSessionModeRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::dispatch_authorization::Proof;
 use crate::planner_workflow::{self, Operation, PlannerRun, RunStatus};
 use crate::session::{self, DownstreamRoute, OpenedSession, PinInfo, Shared};
 
@@ -455,11 +456,15 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str, run: &PlannerRun) -> bool {
         let sid = sid.to_string();
         let policy = policy.clone();
         tokio::spawn(async move {
-            let result = tokio::time::timeout(
-                Duration::from_secs(policy.prepare_timeout_seconds),
-                prepare_parent(&shared, &sid),
-            )
-            .await;
+            let result =
+                tokio::time::timeout(Duration::from_secs(policy.prepare_timeout_seconds), async {
+                    // The router launches this standby by itself.
+                    let step = crate::dispatch_authorization::Step::Continuation;
+                    let answer = crate::dispatch_authorization::check(&shared, &sid, step).await;
+                    let proof = answer.map_err(|refusal| refusal.to_string())?.proof();
+                    prepare_parent(&shared, &sid, proof).await
+                })
+                .await;
             match result {
                 Ok(Ok(prepared)) => {
                     let running = planner_workflow::load(&shared, &sid)
@@ -621,7 +626,7 @@ impl Drop for TokenCleanup {
     }
 }
 
-async fn prepare_parent(shared: &Arc<Shared>, sid: &str) -> Result<Prepared, String> {
+async fn prepare_parent(shared: &Arc<Shared>, sid: &str, proof: Proof) -> Result<Prepared, String> {
     let (old, cwd, dirs, mcp, mode) = shared
         .with_session(sid, |s| {
             (
@@ -655,8 +660,10 @@ async fn prepare_parent(shared: &Arc<Shared>, sid: &str) -> Result<Prepared, Str
         dirs,
         servers,
         DownstreamRoute::PreClass {
+            router_sid: sid.to_string(),
             capture: Arc::new(Mutex::new(String::new())),
             violation: Arc::new(AtomicBool::new(false)),
+            proof,
         },
     )
     .await
@@ -769,7 +776,7 @@ pub(crate) fn native_checkpoint(
     if !previous.is_empty() && !previous.starts_with(MARKER) {
         atomic_write(&notes, previous.as_bytes())?;
     }
-    let snapshot = json!({"event":event,"session_id":sid,"run_revision":run.revision,"saved_at":chrono::Utc::now().to_rfc3339(),"native_state":run});
+    let snapshot = json!({"event":event,"session_id":sid,"run_revision":run.revision,"saved_at":chrono::Utc::now().to_rfc3339(),"native_state":run.document()?});
     atomic_write(
         &raw,
         &serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?,
@@ -1010,6 +1017,8 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         &prepared.opened.downstream_sid,
         DownstreamRoute::Primary {
             router_sid: sid.into(),
+            // Only names the open session: nothing is sent.
+            proof: Proof::NONE,
         },
     );
     let pin_quality = shared
@@ -1125,7 +1134,7 @@ impl Drop for CutoverGuard {
     }
 }
 
-pub async fn compact_now(shared: &Arc<Shared>, sid: &str) -> Result<bool, String> {
+pub async fn compact_now(shared: &Arc<Shared>, sid: &str, proof: Proof) -> Result<bool, String> {
     let Some(run) = planner_workflow::load(shared, sid)? else {
         return Ok(false);
     };
@@ -1180,7 +1189,7 @@ pub async fn compact_now(shared: &Arc<Shared>, sid: &str) -> Result<bool, String
         .with_session(sid, |s| s.parent_handoff.prepared.is_none())
         .unwrap_or(false);
     if needs_prepare {
-        let prepared = prepare_parent(shared, sid).await?;
+        let prepared = prepare_parent(shared, sid, proof).await?;
         shared.with_session(sid, |s| {
             s.parent_handoff.prepared = Some(prepared);
         });

@@ -123,6 +123,8 @@ async fn run_queued_switch(shared: &Arc<Shared>, sid: &str) {
         &sw.reason,
         sw.handoff,
         sw.user_pick,
+        // The person chose it from the menu.
+        crate::dispatch_authorization::Proof::NONE,
     )
     .await
     {

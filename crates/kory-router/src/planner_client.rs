@@ -10,9 +10,10 @@ use agent_client_protocol::schema::v1::{
 use serde_json::{Value, json};
 
 use crate::candidate::CandidateId;
+use crate::dispatch_authorization::Proof;
 use crate::downstream::ProcessKey;
 use crate::planner_workflow::{self, WorkerIdentity};
-use crate::session::{DownstreamRoute, OpenedSession, Shared, TargetRuntime};
+use crate::session::{DownstreamRoute, OpenedSession, Shared};
 
 #[derive(Clone)]
 pub struct ChildRoute {
@@ -44,6 +45,7 @@ pub(crate) async fn open_child(
     dirs: Vec<PathBuf>,
     mut servers: Vec<McpServer>,
     capture: Arc<Mutex<String>>,
+    proof: Proof,
 ) -> Result<OpenedSession, agent_client_protocol::schema::v1::Error> {
     use agent_client_protocol::schema::v1::Error;
     let run = planner_workflow::load(shared, sid)
@@ -97,36 +99,7 @@ pub(crate) async fn open_child(
             spec.env.push((name.clone(), value.clone()));
         }
     }
-    if let Some(agent) = shared
-        .agent_configs()
-        .iter()
-        .find(|a| a.name == candidate.agent)
-    {
-        shared
-            .llm_proxy
-            .register_agent(agent, std::slice::from_ref(&spec));
-    }
-    shared
-        .planner_child_targets
-        .lock()
-        .unwrap()
-        .insert(key.clone());
-    shared.targets.lock().unwrap().insert(
-        key.clone(),
-        TargetRuntime {
-            spec,
-            conn: None,
-            init: None,
-            model_config_id: None,
-            auth_pending: false,
-            credential_generation: None,
-            dead: None,
-            last_respawn: None,
-            start_gate: Arc::default(),
-            stop: Default::default(),
-            stopped: Arc::default(),
-        },
-    );
+    crate::ticket_launch::dedicate(shared, spec);
     let result = crate::session::open_downstream_session_at(
         shared,
         candidate,
@@ -138,6 +111,7 @@ pub(crate) async fn open_child(
             parent_router_sid: sid.into(),
             capture,
             diagnostics: Arc::default(),
+            proof,
         },
     )
     .await;
@@ -343,7 +317,7 @@ pub fn session_state(
 /// Sessions of other parents, operators or routers are never listed.
 pub fn session_census(shared: &Shared, sid: &str) -> Vec<SessionCensusEntry> {
     let run = planner_workflow::load(shared, sid).ok().flatten();
-    let dedicated = shared.planner_child_targets.lock().unwrap().clone();
+    let dedicated = shared.dedicated_targets.lock().unwrap().clone();
     let identities = shared.process_identities.lock().unwrap().clone();
     let mut entries = shared
         .live_delegates
@@ -434,12 +408,16 @@ pub async fn control(shared: &Arc<Shared>, params: Value) -> Result<Value, Strin
     if !supported(shared) {
         return Err("client did not negotiate planner children".into());
     }
-    act(shared, params).await
+    act(shared, params, None).await
 }
 
 /// A child control, for a caller that already knows the client may act on the child (the
 /// operator typing into a child's input box: `crate::delegate_message`).
-pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, String> {
+pub(crate) async fn act(
+    shared: &Arc<Shared>,
+    params: Value,
+    proof: Option<Proof>,
+) -> Result<Value, String> {
     let sid = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -526,6 +504,7 @@ pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, St
         return Err("stable original input_id required for child prompt retries".into());
     }
     let human = planner_workflow::human_prompt(&request);
+    let proof = proof.or(human.then_some(Proof::NONE));
     planner_workflow::observe_input(shared, sid, &request)?;
     let input_id = planner_workflow::prompt_input_id(&request)
         .unwrap()
@@ -580,10 +559,12 @@ pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, St
         None
     };
     if let Some(delegate_id) = live_id {
-        let args = serde_json::from_value(json!({"delegate_id":delegate_id,"message":"Reconcile the original client input receipt.","input_ids":[input_id]})).map_err(|e| e.to_string())?;
+        let args: crate::delegate_mcp::DelegateFollowupArgs = serde_json::from_value(json!({"delegate_id":delegate_id,"message":"Reconcile the original client input receipt.","input_ids":[input_id]})).map_err(|e| e.to_string())?;
+        let args = crate::delegate_mcp::DelegateFollowupArgs { proof, ..args };
         crate::delegate_mcp::run_delegate_followup(shared, sid, args).await?;
     } else {
-        let args = serde_json::from_value(json!({"work_id":work_id,"task":"Resume the same durable assignment and reconcile original input.","input_ids":[input_id],"keep_open":true})).map_err(|e| e.to_string())?;
+        let args: crate::delegate_mcp::DelegateTaskArgs = serde_json::from_value(json!({"work_id":work_id,"task":"Resume the same durable assignment and reconcile original input.","input_ids":[input_id],"keep_open":true})).map_err(|e| e.to_string())?;
+        let args = crate::delegate_mcp::DelegateTaskArgs { proof, ..args };
         crate::delegate_mcp::run_delegate_task(shared, sid, args).await?;
     }
     Ok(json!({"stopReason":"end_turn","input_id":input_id}))
