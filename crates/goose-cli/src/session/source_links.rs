@@ -22,7 +22,7 @@
 //! its product name as the host, or "Kory Source item" written before the id. Such a mark only
 //! hides the id behind the neutral label; a title or a link still needs a confirmed record.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::ops::Range;
@@ -30,6 +30,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use goose::conversation::message::ToolResponse;
 use goose::utils::safe_truncate;
 use kory_router::agent_network::{holds_grant, remote_source, Source};
@@ -1092,10 +1093,23 @@ fn network() -> Option<Network> {
     })
 }
 
+/// What a free slot takes first.
+#[derive(Clone, Copy)]
+enum Priority {
+    /// The site turns every other answer into a link.
+    Site,
+    Batch,
+    /// One request per id, so a turn that names many must not hold up the next one.
+    Legacy,
+}
+
+type Waiting = [VecDeque<BoxFuture<'static, ()>>; 3];
+
 /// Runs lookups in the background, a few at a time.
 struct Queue {
     runtime: tokio::runtime::Runtime,
     slots: Arc<Semaphore>,
+    waiting: Arc<Mutex<Waiting>>,
 }
 
 impl Queue {
@@ -1103,14 +1117,24 @@ impl Queue {
         Self {
             runtime,
             slots: Arc::new(Semaphore::new(REQUESTS_AT_ONCE)),
+            waiting: Arc::default(),
         }
     }
 
-    fn run(&self, lookup: impl Future<Output = ()> + Send + 'static) {
-        let slots = self.slots.clone();
+    fn run(&self, priority: Priority, lookup: impl Future<Output = ()> + Send + 'static) {
+        self.waiting.lock().unwrap()[priority as usize].push_back(Box::pin(lookup));
+        let (slots, waiting) = (self.slots.clone(), self.waiting.clone());
+        // Each task runs one lookup, but the first in line rather than the one that spawned it.
         self.runtime.spawn(async move {
             let _slot = slots.acquire_owned().await;
-            lookup.await;
+            let next = waiting
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find_map(VecDeque::pop_front);
+            if let Some(lookup) = next {
+                lookup.await;
+            }
         });
     }
 }
@@ -1130,12 +1154,11 @@ impl Lookup for Remote {
         let (legacy, current): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| is_legacy(id));
         let batches = current
             .chunks(IDS_PER_CALL)
-            .map(<[String]>::to_vec)
-            .chain(legacy.into_iter().map(|id| vec![id]));
-        // The site turns every other answer into a link, so it goes first.
+            .map(|ids| (Priority::Batch, ids.to_vec()))
+            .chain(legacy.into_iter().map(|id| (Priority::Legacy, vec![id])));
         if site {
             let (source, links) = (self.source.clone(), links.clone());
-            self.queue.run(async move {
+            self.queue.run(Priority::Site, async move {
                 // Any row names the site. Kory Source ranks every match of a query, so none is sent.
                 let answer = source.call("search_decisions", json!({"limit": 1})).await;
                 links.arrived(match answer {
@@ -1144,9 +1167,9 @@ impl Lookup for Remote {
                 });
             });
         }
-        for asked in batches {
+        for (priority, asked) in batches {
             let (source, links) = (self.source.clone(), links.clone());
-            self.queue.run(async move {
+            self.queue.run(priority, async move {
                 let answer = source
                     .call("get_live_decisions", json!({ "ids": asked }))
                     .await

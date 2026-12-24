@@ -1070,20 +1070,25 @@ fn a_turn_looks_up_a_bounded_number_of_ids() {
     });
 }
 
+fn queue() -> Queue {
+    Queue::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    )
+}
+
 #[test]
 fn only_a_few_lookups_run_at_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let queue = Queue::new(runtime);
+    let queue = queue();
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (done, finished) = std::sync::mpsc::channel();
     for _ in 0..40 {
         let (running, most, done) = (running.clone(), most.clone(), done.clone());
-        queue.run(async move {
+        queue.run(Priority::Batch, async move {
             most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(5)).await;
             running.fetch_sub(1, Ordering::SeqCst);
@@ -1094,6 +1099,39 @@ fn only_a_few_lookups_run_at_once() {
         finished.recv_timeout(Duration::from_secs(10)).unwrap();
     }
     assert_eq!(most.load(Ordering::SeqCst), REQUESTS_AT_ONCE);
+}
+
+#[test]
+fn waiting_legacy_lookups_do_not_hold_up_later_ones() {
+    let queue = queue();
+    let release = Arc::new(Semaphore::new(0));
+    let (started, starts) = std::sync::mpsc::channel();
+    let run = |priority, name: &'static str| {
+        let (started, release) = (started.clone(), release.clone());
+        queue.run(priority, async move {
+            started.send(name).unwrap();
+            release.acquire().await.unwrap().forget();
+        });
+    };
+    let next = || starts.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    for _ in 0..LEGACY_IDS_PER_TURN {
+        run(Priority::Legacy, "legacy");
+    }
+    for _ in 0..REQUESTS_AT_ONCE {
+        assert_eq!(next(), "legacy");
+    }
+    run(Priority::Batch, "batch");
+    run(Priority::Site, "site");
+    for expected in ["site", "batch", "legacy"] {
+        release.add_permits(1);
+        assert_eq!(next(), expected);
+    }
+
+    release.add_permits(LEGACY_IDS_PER_TURN);
+    for _ in REQUESTS_AT_ONCE + 1..LEGACY_IDS_PER_TURN {
+        assert_eq!(next(), "legacy");
+    }
 }
 
 #[test]
