@@ -9685,6 +9685,13 @@ async fn a_tickets_queued_delegate_input_stays_pending_until_it_is_sent() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             assert!(input_delivered(&shared, &child, "to-child"));
+            // Delivered means it left the router; the agent logs it on arrival.
+            for _ in 0..200 {
+                if !mock_prompts(&log, "queued for the child").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             assert_eq!(mock_prompts(&log, "queued for the child").len(), 1);
             assert_eq!(host.requests().len(), asked + 2);
             Ok(())
