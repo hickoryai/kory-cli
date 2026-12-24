@@ -69,7 +69,7 @@ open = { version = "5", default-features = false }
 url = { workspace = true }
 urlencoding = { workspace = true }
 clap_complete = { version = "4", default-features = false }
-comfy-table = { version = "8", default-features = false }
+comfy-table = { version = "8", default-features = false, features = ["custom_styling"] }
 sha2 = { workspace = true }
 sigstore-verify = { version = "0.11", default-features = false, optional = true }
 snap = { workspace = true, optional = true }

@@ -577,6 +577,11 @@ impl Source {
         }
     }
 
+    /// The name the project gives the server, which sessions see on its tools.
+    pub fn server_name(&self) -> &str {
+        &self.server.name
+    }
+
     async fn call_tool(&self, tool: &str, arguments: &Value) -> Result<ToolCall, CallFailure> {
         if let Some(credentials) = &self.session {
             return self
@@ -2119,10 +2124,15 @@ pub(crate) async fn call_session_tool(
                 .call("find_agent_sessions", json!(args))
                 .await
                 .map_err(|error| error.to_string()),
-            SessionCall::Send(args) => send_as(shared, sid, &args).await,
+            SessionCall::Send(args) => {
+                let sending = caller.track_send(&args.id);
+                let result = send_as(shared, sid, &args).await;
+                sending.end(result.clone());
+                result
+            }
             SessionCall::Status(args) => {
                 let id = match caller.send_result(&args.message_id).await {
-                    Some(sent) => sent?["id"].as_str().map(str::to_string),
+                    Some(sent) => sent?["message_id"].as_str().map(str::to_string),
                     None => None,
                 };
                 status_via(&source, "", id.as_deref().unwrap_or(&args.message_id)).await
@@ -2155,7 +2165,7 @@ pub(crate) async fn call_session_tool(
         if proven {
             caller.prove();
         }
-        if let Some((ended, args)) = sending {
+        if let Some((sending, args)) = sending {
             let result = if proven {
                 send_as(&shared, &sid, &args).await
             } else {
@@ -2164,7 +2174,7 @@ pub(crate) async fn call_session_tool(
             if let Err(error) = &result {
                 tracing::warn!(sid, error, "an agent message was not sent");
             }
-            ended.send_replace(Some(result));
+            sending.end(result);
         }
     });
     Ok(answer)
@@ -2198,6 +2208,14 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
 // Sending (`send-input --to-agent`)
 // ----------------------------------------------------------------------
 
+/// Whether `sid`, or the session it is a delegate of, holds a messaging grant
+/// on the network of `cwd`: the workstation's sign-in then never speaks for it.
+pub fn holds_grant(cfg: &Config, state_file: &Path, sid: &str, cwd: &Path) -> bool {
+    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    grant_mark(state_file, holder).exists()
+        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
+}
+
 /// This command's caller names the sender, so it never speaks for a session
 /// with a messaging grant, or its delegate, on a network that takes grants.
 fn refuse_granted_sender(
@@ -2206,10 +2224,7 @@ fn refuse_granted_sender(
     sid: &str,
     cwd: &Path,
 ) -> Result<(), String> {
-    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    if grant_mark(state_file, holder).exists()
-        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
-    {
+    if holds_grant(cfg, state_file, sid, cwd) {
         return Err(format!(
             "session {sid} sends agent messages only through its own router tools \
              `{SEND_TOOL_NAME}` and `{STATUS_TOOL_NAME}`"
@@ -2218,7 +2233,9 @@ fn refuse_granted_sender(
     Ok(())
 }
 
-fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
+/// The Source a checkout's agent network names, reached with the sign-in the
+/// router already holds. No decision evidence travels on this path.
+pub fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
     let (network, server, _) = resolve(&cfg.agent_networks, cwd)
         .ok_or("this checkout joins no agent network under the router's `agent_networks` policy")?;
     let broker = Broker::new(

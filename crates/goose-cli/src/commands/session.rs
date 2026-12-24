@@ -1,19 +1,73 @@
 use anyhow::{Context, Result};
 
+use crate::session::source_links;
 use cliclack::{confirm, multiselect, select};
 use etcetera::home_dir;
+use goose::agents::provider_manager::provider_name_for;
+use goose::providers::router_acp::is_kory_router;
 use goose::session::{
     export_session_to_html, export_session_to_markdown, generate_diagnostics, DiagnosticsLevel,
     Session, SessionManager, SessionType,
 };
-use goose::utils::safe_truncate;
 use regex::Regex;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::path::PathBuf;
 
 const TRUNCATED_DESC_LENGTH: usize = 60;
+
+/// The sessions of a list whose rows may show Kory Source titles, looked up together. A session
+/// that ran with a messaging grant may not, nor may one whose router session is unknown.
+struct ReadableRows(HashSet<String>);
+
+impl ReadableRows {
+    async fn settle(
+        session_manager: &SessionManager,
+        sessions: &[Session],
+        name: fn(&Session) -> String,
+    ) -> Self {
+        let mut readable = HashSet::new();
+        let mut names = Vec::new();
+        for session in sessions {
+            let name = name(session);
+            if source_links::names_items(&name) && may_show_titles(session_manager, session).await {
+                readable.insert(session.id.clone());
+                names.push(name);
+            }
+        }
+        source_links::settle_all(names);
+        Self(readable)
+    }
+
+    fn text(&self, session: &Session) -> String {
+        source_links::row_text(&session.name, self.0.contains(&session.id))
+    }
+
+    fn label(&self, session: &Session, name: &str) -> String {
+        source_links::row_label(name, TRUNCATED_DESC_LENGTH, self.0.contains(&session.id))
+    }
+}
+
+async fn may_show_titles(session_manager: &SessionManager, session: &Session) -> bool {
+    let Ok(ran_as) = session_manager.provider_sessions(&session.id).await else {
+        return false;
+    };
+    let ids: Vec<String> = ran_as
+        .into_iter()
+        .filter(|(provider, _)| is_kory_router(provider))
+        .map(|(_, id)| id)
+        .collect();
+    if ids.is_empty() && provider_name_for(session).map_or(true, |name| is_kory_router(&name)) {
+        return false;
+    }
+    source_links::row_readable(&ids, &session.working_dir)
+}
+
+fn session_name(session: &Session) -> String {
+    session.name.clone()
+}
 
 fn display_path_with_tilde(path: &Path) -> String {
     #[cfg(not(target_os = "windows"))]
@@ -26,12 +80,13 @@ fn display_path_with_tilde(path: &Path) -> String {
 }
 
 async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session>) -> Result<()> {
+    let rows = ReadableRows::settle(session_manager, &sessions, session_name).await;
     println!("The following sessions will be removed:");
     for session in &sessions {
         println!(
             "- {} {} ({})",
             session.id,
-            session.name,
+            rows.text(session),
             display_path_with_tilde(&session.working_dir)
         );
     }
@@ -52,7 +107,10 @@ async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session
     Ok(())
 }
 
-fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Session>> {
+async fn prompt_interactive_session_removal(
+    session_manager: &SessionManager,
+    sessions: &[Session],
+) -> Result<Vec<Session>> {
     if sessions.is_empty() {
         println!("No sessions to delete.");
         return Ok(vec![]);
@@ -62,6 +120,7 @@ fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Sessio
         "Select sessions to delete (use spacebar, Enter to confirm, Ctrl+C to cancel):",
     );
 
+    let rows = ReadableRows::settle(session_manager, sessions, session_name).await;
     let display_map: std::collections::HashMap<String, Session> = sessions
         .iter()
         .map(|s| {
@@ -70,7 +129,7 @@ fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Sessio
             } else {
                 &s.name
             };
-            let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
+            let truncated_desc = rows.label(s, desc);
             let display_text = format!(
                 "{} - {} ({}) - {}",
                 session_activity_at(s),
@@ -139,7 +198,8 @@ pub async fn handle_session_remove(
         if visible_sessions.is_empty() {
             return Err(anyhow::anyhow!("No sessions found."));
         }
-        matched_sessions = prompt_interactive_session_removal(&visible_sessions)?;
+        matched_sessions =
+            prompt_interactive_session_removal(&session_manager, &visible_sessions).await?;
     }
 
     if matched_sessions.is_empty() {
@@ -226,17 +286,22 @@ pub async fn handle_session_list(
         sessions.truncate(n);
     }
 
+    let rows = match format.as_str() {
+        "json" => None,
+        _ => Some(ReadableRows::settle(&session_manager, &sessions, session_name).await),
+    };
+
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    match format.as_str() {
-        "json" => {
+    match rows {
+        None => {
             let payload = serde_json::to_string(&sessions)?;
             if !write_line_or_broken_pipe_ok(&mut out, &payload)? {
                 return Ok(());
             }
         }
-        _ => {
+        Some(rows) => {
             if sessions.is_empty() {
                 if !write_line_or_broken_pipe_ok(&mut out, "No sessions found")? {
                     return Ok(());
@@ -252,7 +317,7 @@ pub async fn handle_session_list(
                 let output = format!(
                     "{} - {} - {} - {}",
                     session.id,
-                    session.name,
+                    rows.text(&session),
                     session_activity_at(&session),
                     display_path_with_tilde(&session.working_dir)
                 );
@@ -452,6 +517,7 @@ pub async fn prompt_interactive_session_selection(
     let mut selector = select("Select a session");
 
     // Map to display text
+    let rows = ReadableRows::settle(session_manager, &sessions, session_name).await;
     let display_map: std::collections::HashMap<String, Session> = sessions
         .iter()
         .map(|s| {
@@ -460,7 +526,7 @@ pub async fn prompt_interactive_session_selection(
             } else {
                 &s.name
             };
-            let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
+            let truncated_desc = rows.label(s, desc);
 
             let display_text = format!("{} - {} ({})", s.updated_at, truncated_desc, s.id);
             (display_text, s.clone())
@@ -510,8 +576,8 @@ pub async fn recent_sessions_in_dir(
     Ok(sessions)
 }
 
-pub fn format_resume_session_choice(session: &Session) -> (String, String) {
-    let raw_label = if session.user_set_name && !session.name.trim().is_empty() {
+fn resume_session_name(session: &Session) -> String {
+    if session.user_set_name && !session.name.trim().is_empty() {
         session.name.trim().to_string()
     } else if let Some(snippet) = session
         .last_message_snippet
@@ -524,9 +590,11 @@ pub fn format_resume_session_choice(session: &Session) -> (String, String) {
         session.name.trim().to_string()
     } else {
         "CLI Session".to_string()
-    };
+    }
+}
 
-    let label = safe_truncate(&raw_label, TRUNCATED_DESC_LENGTH);
+fn format_resume_session_choice(session: &Session, rows: &ReadableRows) -> (String, String) {
+    let label = rows.label(session, &resume_session_name(session));
     let ts = session_activity_at(session)
         .with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M");
@@ -539,13 +607,18 @@ pub fn format_resume_session_choice(session: &Session) -> (String, String) {
     (label, hint)
 }
 
-pub fn prompt_resume_session_in_dir(sessions: &[Session], cwd: &Path) -> Result<String> {
+pub async fn prompt_resume_session_in_dir(
+    session_manager: &SessionManager,
+    sessions: &[Session],
+    cwd: &Path,
+) -> Result<String> {
     const MAX_RECENT_SESSIONS: usize = 20;
+    let sessions = &sessions[..sessions.len().min(MAX_RECENT_SESSIONS)];
+    let rows = ReadableRows::settle(session_manager, sessions, resume_session_name).await;
     let items: Vec<(String, String, String)> = sessions
         .iter()
-        .take(MAX_RECENT_SESSIONS)
         .map(|s| {
-            let (label, hint) = format_resume_session_choice(s);
+            let (label, hint) = format_resume_session_choice(s, &rows);
             (s.id.clone(), label, hint)
         })
         .collect();
@@ -683,5 +756,89 @@ mod diagnostics_output_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_title_tests {
+    use super::*;
+    use crate::session::source_links::testing::{
+        assert_no_raw_id, with_calls, AGENT, GRANTED, PERSON,
+    };
+    use goose::config::GooseMode;
+    use goose::conversation::message::{InferenceMetadata, Message};
+
+    async fn stored(
+        manager: &SessionManager,
+        name: String,
+        provider: &str,
+        ran_as: &[&str],
+    ) -> Session {
+        let dir = PathBuf::from("/tmp/checkout");
+        let id = manager
+            .create_session(dir, name, SessionType::User, GooseMode::default())
+            .await
+            .unwrap()
+            .id;
+        manager
+            .update(&id)
+            .provider_name(provider)
+            .apply()
+            .await
+            .unwrap();
+        for router_session in ran_as {
+            let mut reply = Message::assistant().with_text("done");
+            reply.metadata.inference = Some(InferenceMetadata {
+                provider: provider.into(),
+                requested_model: "auto".into(),
+                resolved_model: None,
+                provider_session_id: Some((*router_session).into()),
+            });
+            manager.add_message(&id, &reply).await.unwrap();
+        }
+        manager.get_session(&id, false).await.unwrap()
+    }
+
+    #[test]
+    fn a_list_looks_up_and_names_only_the_rows_that_hold_no_messaging_grant() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        with_calls(|asked| {
+            runtime.block_on(async {
+                let dir = tempfile::TempDir::new().unwrap();
+                let manager = SessionManager::new(dir.path().to_path_buf());
+                let name = |id: &str| format!("Follow {id}");
+                let sessions = [
+                    stored(&manager, name(PERSON), "kory", &["rtr-ordinary"]).await,
+                    stored(&manager, name(AGENT), "kory", &[GRANTED]).await,
+                    // The grant held for part of the session, or nothing says whether it did.
+                    stored(&manager, name(AGENT), "kory", &[GRANTED, "rtr-later"]).await,
+                    stored(&manager, name(AGENT), "kory", &[]).await,
+                    stored(&manager, "Plain words".into(), "kory", &[GRANTED]).await,
+                    stored(&manager, name(PERSON), "openai", &[]).await,
+                    // A title the lookup of another row already read.
+                    stored(&manager, name(PERSON), "kory", &[GRANTED]).await,
+                ];
+                let rows = ReadableRows::settle(&manager, &sessions, session_name).await;
+                assert_eq!(asked(), [PERSON]);
+                let titled = "Follow ⚖️ Keep the review (https://source.example/decisions/";
+                for (row, session) in sessions.iter().enumerate() {
+                    let resumed = format_resume_session_choice(session, &rows).0;
+                    let shown = [
+                        rows.text(session),
+                        rows.label(session, &session.name),
+                        resumed,
+                    ];
+                    for shown in shown {
+                        assert_no_raw_id(&shown);
+                        match row {
+                            0 | 5 => assert!(shown.starts_with(titled), "{row}: {shown}"),
+                            4 => assert_eq!(shown, "Plain words"),
+                            _ => assert_eq!(shown, "Follow 🌿 Kory Source item", "{row}"),
+                        }
+                    }
+                }
+                assert_eq!(asked(), [PERSON], "drawing asks for nothing more");
+            });
+        });
     }
 }

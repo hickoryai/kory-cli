@@ -22,6 +22,7 @@ use std::io::{Error, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use super::source_links;
 use super::streaming_buffer::MarkdownBuffer;
 
 pub const DEFAULT_MIN_PRIORITY: f32 = 0.0;
@@ -855,7 +856,10 @@ pub fn render_message(message: &Message, debug: bool) {
                     outln!("action_required(tool_confirmation): {}", tool_name)
                 }
                 ActionRequiredData::Elicitation { message, .. } => {
-                    outln!("action_required(elicitation): {}", message)
+                    outln!(
+                        "action_required(elicitation): {}",
+                        source_links::text(message)
+                    )
                 }
                 ActionRequiredData::ElicitationResponse { id, .. } => {
                     outln!("action_required(elicitation_response): {}", id)
@@ -892,7 +896,11 @@ pub fn render_message(message: &Message, debug: bool) {
                     }
                     SystemNotificationType::InlineMessage => {
                         hide_thinking();
-                        outln!("\n{} {}", style("·").dim(), &notification.msg);
+                        outln!(
+                            "\n{} {}",
+                            style("·").dim(),
+                            source_links::text(&notification.msg)
+                        );
                     }
                     SystemNotificationType::CreditsExhausted => {
                         render_credits_exhausted_notification(notification);
@@ -901,7 +909,11 @@ pub fn render_message(message: &Message, debug: bool) {
             }
             MessageContent::Error(error) => {
                 hide_thinking();
-                outln!("\n{} {}", danger("error:").bold(), &error.message);
+                outln!(
+                    "\n{} {}",
+                    danger("error:").bold(),
+                    source_links::text(&error.message)
+                );
             }
             _ => {
                 eprintln!("WARNING: Message content type could not be rendered");
@@ -992,7 +1004,10 @@ pub fn render_message_streaming(
                         outln!("action_required(tool_confirmation): {}", tool_name)
                     }
                     ActionRequiredData::Elicitation { message, .. } => {
-                        outln!("action_required(elicitation): {}", message)
+                        outln!(
+                            "action_required(elicitation): {}",
+                            source_links::text(message)
+                        )
                     }
                     ActionRequiredData::ElicitationResponse { id, .. } => {
                         outln!("action_required(elicitation_response): {}", id)
@@ -1025,7 +1040,11 @@ pub fn render_message_streaming(
                     SystemNotificationType::InlineMessage => {
                         flush_markdown_buffer(buffer, theme);
                         hide_thinking();
-                        outln!("\n{} {}", style("·").dim(), &notification.msg);
+                        outln!(
+                            "\n{} {}",
+                            style("·").dim(),
+                            source_links::text(&notification.msg)
+                        );
                     }
                     SystemNotificationType::CreditsExhausted => {
                         flush_markdown_buffer(buffer, theme);
@@ -1036,7 +1055,11 @@ pub fn render_message_streaming(
             MessageContent::Error(error) => {
                 flush_markdown_buffer(buffer, theme);
                 hide_thinking();
-                outln!("\n{} {}", danger("error:").bold(), &error.message);
+                outln!(
+                    "\n{} {}",
+                    danger("error:").bold(),
+                    source_links::text(&error.message)
+                );
             }
             _ => {
                 flush_markdown_buffer(buffer, theme);
@@ -1111,7 +1134,11 @@ pub fn render_transcript(entries: &[TranscriptEntry], debug: bool) -> String {
                     if !at_line_start() {
                         outln!();
                     }
-                    outln!("{} {}", style("·").dim(), sanitize_terminal_line(notice));
+                    outln!(
+                        "{} {}",
+                        style("·").dim(),
+                        source_links::text(&sanitize_terminal_line(notice))
+                    );
                 }
             }
         }
@@ -1148,12 +1175,18 @@ pub(super) fn print_submitted(text: &str) {
     if !at_line_start() {
         outln!();
     }
-    let mut lines = text.trim_matches(['\n', '\r']).lines();
+    let sanitized: Vec<String> = text
+        .trim_matches(['\n', '\r'])
+        .lines()
+        .map(sanitize_terminal_line)
+        .collect();
+    let shown = source_links::text(&sanitized.join("\n"));
+    let mut lines = shown.split('\n');
     if let Some(first) = lines.next() {
-        outln!("💬 {}", sanitize_terminal_line(first));
+        outln!("💬 {first}");
     }
     for line in lines {
-        outln!("   {}", sanitize_terminal_line(line));
+        outln!("   {line}");
     }
 }
 
@@ -1342,7 +1375,7 @@ impl ThinkingBlock {
             }];
             let mark = super::child_sessions::tool_call_mark(&id);
             let width = self.width.or_else(terminal_width);
-            let line = super::history_groups::render_group_line(
+            let line = super::history_groups::render_finished_line(
                 super::history_groups::GroupKind::Thinking,
                 &items,
                 width,
@@ -1404,6 +1437,7 @@ fn render_thinking_streaming(
 fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
     match &req.tool_call {
         Ok(call) => {
+            source_links::call(&req.id, &call.name);
             let acp_kind = req
                 .tool_meta
                 .as_ref()
@@ -1683,8 +1717,12 @@ fn print_context_boundary(label: &str) {
         outln!();
     }
     outln!();
-    for line in context_boundary_lines(label, terminal_width().unwrap_or(80)) {
+    let title = source_links::row(label, true);
+    for line in context_boundary_lines(&title, terminal_width().unwrap_or(80)) {
         outln!("{}", style(line).red().bold());
+    }
+    for line in source_links::list(label) {
+        outln!("{line}");
     }
     outln!();
 }
@@ -1715,6 +1753,11 @@ fn context_boundary_lines(label: &str, width: usize) -> Vec<String> {
 /// `print_tool_call_line` for call `id`: the line carries the relay's mark, so a click on it
 /// opens that call. The mark shows nothing and is on the line itself, captured or not.
 fn print_marked_tool_call_line(summary: &str, id: Option<&str>) {
+    print_marked_line(summary, id, false);
+}
+
+/// `print_marked_tool_call_line`, with Kory Source references as titles when `linked`.
+fn print_marked_line(summary: &str, id: Option<&str>, linked: bool) {
     finish_live_history_group();
     set_reply_open(false);
     if !at_line_start() {
@@ -1723,14 +1766,23 @@ fn print_marked_tool_call_line(summary: &str, id: Option<&str>) {
     let mark = id
         .map(super::child_sessions::tool_call_mark)
         .unwrap_or_default();
-    let (kind, detail) = super::history_groups::classify_tool_call(None, summary, None, summary);
+    let (kind, written) = super::history_groups::classify_tool_call(None, summary, None, summary);
+    // Classifying removes escape sequences, so links are drawn after it.
+    let detail = if linked {
+        source_links::row(&written, true)
+    } else {
+        written.clone()
+    };
     let items = [super::history_groups::GroupItem {
         description: None,
         id: id.unwrap_or_default().to_string(),
         detail,
         status: super::tool_calls::CallStatus::Done,
     }];
-    let line = super::history_groups::render_group_line(kind, &items, terminal_width());
+    let mut line = super::history_groups::render_group_line(kind, &items, terminal_width());
+    if linked {
+        line = source_links::with_addresses(line, &written, terminal_width());
+    }
     outln!("{mark}{line}");
 }
 
@@ -1742,7 +1794,10 @@ pub fn print_status_line(line: &str) {
     if !at_line_start() {
         outln!();
     }
-    outln!("{}", style(sanitize_terminal_line(line)).dim());
+    outln!(
+        "{}",
+        style(source_links::text(&sanitize_terminal_line(line))).dim()
+    );
     let _ = std::io::stdout().flush();
 }
 
@@ -1850,7 +1905,7 @@ fn print_external_message(message: &super::router_notices::ExternalMessage, noti
         detail: message.body.clone(),
         status: super::tool_calls::CallStatus::Done,
     }];
-    let line = super::history_groups::render_group_line(
+    let line = super::history_groups::render_finished_line(
         super::history_groups::GroupKind::ExternalMessage,
         &items,
         terminal_width(),
@@ -1865,7 +1920,14 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
     for segment in super::router_notices::split(text) {
         match segment {
             super::router_notices::Segment::Text(text) => {
-                if let Some(safe_content) = buffer.push(&text) {
+                if let Some(mut safe_content) = buffer.push(&text) {
+                    // A reference still arriving waits for its end, so no part of it shows.
+                    let unfinished =
+                        safe_content.split_off(source_links::unfinished(&safe_content));
+                    buffer.hold(&unfinished);
+                    if safe_content.is_empty() {
+                        continue;
+                    }
                     // A blank line waits for the next paragraph, so it never ends up as a gap
                     // above a thinking block or tool call.
                     let body = safe_content.trim_end_matches('\n');
@@ -1892,9 +1954,10 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
                     print_external_message(&message, &super::router_notices::notice_id(&notice));
                     continue;
                 }
-                print_marked_tool_call_line(
+                print_marked_line(
                     &sanitize_terminal_line(&super::router_notices::summary(&notice)),
                     Some(&super::router_notices::notice_id(&notice)),
+                    true,
                 );
             }
         }
@@ -1902,6 +1965,7 @@ fn render_reply_text(text: &str, buffer: &mut MarkdownBuffer, theme: Theme) {
 }
 
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
+    source_links::result(resp);
     let status = match &resp.tool_result {
         Ok(result) if result.is_error == Some(true) => super::tool_calls::CallStatus::Failed,
         Ok(_) => super::tool_calls::CallStatus::Done,
@@ -2241,19 +2305,24 @@ fn print_markdown(content: &str, theme: Theme) {
             }
             return;
         }
-        if let Some((before, table, after)) = extract_markdown_table(content) {
-            if !before.is_empty() {
-                print_markdown_raw(&before, theme);
-            }
-            print_table(&table, theme);
-            if !after.is_empty() {
-                print_markdown(after, theme);
-            }
-        } else {
-            print_markdown_raw(content, theme);
-        }
+        source_links::settle(content);
+        print_markdown_source(content, theme);
     } else {
         out!("{}", content);
+    }
+}
+
+pub(super) fn print_markdown_source(content: &str, theme: Theme) {
+    if let Some((before, table, after)) = extract_markdown_table(content) {
+        if !before.is_empty() {
+            print_markdown_raw(&source_links::plain_text(&before), theme);
+        }
+        print_table(&table, theme);
+        if !after.is_empty() {
+            print_markdown_source(after, theme);
+        }
+    } else {
+        print_markdown_raw(&source_links::plain_text(content), theme);
     }
 }
 
@@ -2388,7 +2457,7 @@ fn print_table(table_lines: &[&str], theme: Theme) {
             .trim()
             .trim_matches('|')
             .split('|')
-            .map(|s| s.trim().to_string())
+            .map(|s| source_links::plain_text(s.trim()))
             .collect();
 
         let is_separator = cells.iter().all(|c| {
