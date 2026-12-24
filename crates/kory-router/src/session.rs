@@ -89,6 +89,8 @@ pub struct TargetRuntime {
     pub dead: Option<String>,
     /// Last respawn attempt for a dead target (cooldown bookkeeping).
     pub last_respawn: Option<std::time::Instant>,
+    /// Startup left the adapter down because its account was at a usage limit.
+    pub held_for_limit: bool,
     /// Held only across a cold start + probe, so two sessions opening the
     /// same missing process start it once.
     pub start_gate: Arc<tokio::sync::Mutex<()>>,
@@ -1020,6 +1022,7 @@ impl Shared {
                     auth_pending: false,
                     dead: None,
                     last_respawn: None,
+                    held_for_limit: false,
                     start_gate: Arc::default(),
                     stop: Default::default(),
                     stopped: Arc::default(),
@@ -1251,6 +1254,7 @@ impl Shared {
         if let Some(t) = self.targets.lock().unwrap().get_mut(key) {
             t.conn = Some(conn);
             t.dead = None;
+            t.held_for_limit = false;
             // A new process has not answered initialize yet.
             t.init = None;
             t.model_config_id = None;
@@ -1267,6 +1271,43 @@ impl Shared {
         if let Some(t) = self.targets.lock().unwrap().get_mut(key) {
             t.model_config_id = Some(id);
         }
+    }
+
+    /// Leaves `key`'s adapter down while its account is at a usage limit: it could
+    /// not serve, and its startup delays `initialize` for the accounts that can.
+    fn hold_target_for_limit(&self, key: &ProcessKey) -> bool {
+        let limited = self
+            .target_spec(key)
+            .is_some_and(|spec| self.agent_cordoned(&spec.agent_name));
+        if limited && let Some(target) = self.targets.lock().unwrap().get_mut(key) {
+            tracing::info!(target = %key, "account is at a usage limit: its adapter stays down");
+            target.held_for_limit = true;
+        }
+        limited
+    }
+
+    fn agent_cordoned(&self, agent: &str) -> bool {
+        self.headroom.lock().unwrap().cordon_active(agent).is_some()
+    }
+
+    /// Targets startup held for a usage limit that has since ended.
+    fn released_targets(&self) -> Vec<ProcessKey> {
+        let held: Vec<(ProcessKey, String)> = self
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| t.held_for_limit)
+            .map(|(key, t)| (key.clone(), t.spec.agent_name.clone()))
+            .collect();
+        held.into_iter()
+            .filter(|(_, agent)| !self.agent_cordoned(agent))
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    pub(crate) fn has_released_target(&self) -> bool {
+        !self.released_targets().is_empty()
     }
 
     pub fn set_target_auth_pending(&self, key: &ProcessKey) {
@@ -1384,6 +1425,27 @@ impl Shared {
             .unwrap()
             .iter()
             .filter(|c| c.status == CandidateStatus::Routeable)
+            .cloned()
+            .collect()
+    }
+
+    /// Routeable candidates and those whose adapter is only waiting for a usage
+    /// limit to end, for decisions that outlast the limit.
+    pub fn routeable_or_held_candidates(&self) -> Vec<CandidateRuntime> {
+        // Adding an account locks `targets`, then `candidates`: never hold both here.
+        let held: HashSet<ProcessKey> = self
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| t.held_for_limit)
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.candidates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.status == CandidateStatus::Routeable || held.contains(&c.process_key))
             .cloned()
             .collect()
     }
@@ -1938,7 +2000,15 @@ impl Shared {
             let rejected = if c.status != CandidateStatus::Routeable
                 && !(explicit_pick && matches!(c.status, CandidateStatus::Down(_)))
             {
-                Some("not-routeable")
+                let held = targets
+                    .get(&c.process_key)
+                    .is_some_and(|t| t.held_for_limit)
+                    && headroom.cordon_active(&c.id.agent).is_some();
+                Some(if held {
+                    "agent-cordon"
+                } else {
+                    "not-routeable"
+                })
             } else if is_excluded(&c.id, excluded) {
                 Some("excluded")
             } else if logging_in.contains(&c.id.agent) {
@@ -3344,6 +3414,19 @@ fn forward_xai_ask(
     Ok(())
 }
 
+/// How long a limit with no reported reset is remembered for later routers.
+/// It is a guess, so it is short: a wrongly limited account is tried again soon.
+const GUESSED_LIMIT_SAVE: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn save_usage_limit(shared: &Shared, agent: &str, lasts: std::time::Duration, reason: &str) {
+    if let Some(config) = shared.agent_configs().into_iter().find(|a| a.name == agent)
+        && let Err(error) =
+            crate::usage_cache::save_cordon(&config, std::time::SystemTime::now() + lasts, reason)
+    {
+        tracing::error!(agent, %error, "cannot save usage-limit cordon");
+    }
+}
+
 fn note_xai_gate(shared: &Arc<Shared>, key: &ProcessKey, params: &serde_json::Value) {
     if !shared.cfg.cordon.enabled {
         return;
@@ -3359,6 +3442,7 @@ fn note_xai_gate(shared: &Arc<Shared>, key: &ProcessKey, params: &serde_json::Va
         .lock()
         .unwrap()
         .cordon(&agent, None, reason.clone());
+    save_usage_limit(shared, &agent, dur.min(GUESSED_LIMIT_SAVE), &reason);
     shared.publish_config_options();
     tracing::warn!(
         agent = agent,
@@ -4960,6 +5044,15 @@ fn is_excluded(candidate: &CandidateId, patterns: &[String]) -> bool {
     patterns.iter().any(|p| candidate.matches(p))
 }
 
+fn usage_limit_reason(shared: &Shared, candidate: &CandidateId) -> Option<String> {
+    let (left, reason) = shared
+        .headroom
+        .lock()
+        .unwrap()
+        .cordon_active(&candidate.agent)?;
+    Some(format!("{reason} ({} left)", crate::limits::humanize(left)))
+}
+
 /// Why each planning-pool candidate is out of an empty coordinator pool, one
 /// line per account and cause with the models it covers. Without it the
 /// operator saw only "no planning candidate is routeable" while every seat sat
@@ -4985,7 +5078,8 @@ pub(crate) fn planning_pool_exclusions(shared: &Arc<Shared>, excluded: &[String]
                         "routeable, but filtered by the requested effort, capabilities or provider group"
                             .to_string()
                     }),
-                CandidateStatus::Unverified => "not yet probed".to_string(),
+                CandidateStatus::Unverified => usage_limit_reason(shared, &candidate.id)
+                    .unwrap_or_else(|| "not yet probed".to_string()),
                 CandidateStatus::AuthPending => "waiting for sign-in".to_string(),
                 CandidateStatus::Invalid(error) => format!("invalid: {error}"),
                 CandidateStatus::Down(error) => format!("process down: {error}"),
@@ -5473,21 +5567,12 @@ pub(crate) fn apply_failure(
                     cordon_secs = effective.as_secs(),
                     "agent cordoned by token/usage limit"
                 );
-                // A reported reset outlives this process: save it for status
-                // readers and later routers. A guessed default does not.
-                if retry_after.is_some()
-                    && let Some(agent) = shared
-                        .agent_configs()
-                        .into_iter()
-                        .find(|agent| agent.name == candidate.agent)
-                    && let Err(error) = crate::usage_cache::save_cordon(
-                        &agent,
-                        std::time::SystemTime::now() + effective,
-                        &reason,
-                    )
-                {
-                    tracing::error!(agent = candidate.agent, %error, "cannot save usage-limit cordon");
-                }
+                save_usage_limit(
+                    shared,
+                    &candidate.agent,
+                    retry_after.unwrap_or(effective.min(GUESSED_LIMIT_SAVE)),
+                    &reason,
+                );
             }
             shared.publish_config_options();
             reason
@@ -5569,18 +5654,23 @@ pub(crate) fn apply_failure(
     }
 }
 
-/// Respawn downstream processes that died, subject to the failover respawn
-/// cooldown. Called before routing decisions so an agent that recovered from
-/// an outage rejoins the candidate pool.
-async fn revive_dead_targets(shared: &Arc<Shared>) {
+/// Respawn downstream processes that died, and start those held for a usage limit
+/// that has ended, subject to the failover respawn cooldown. Called before routing
+/// decisions so an agent that recovered rejoins the candidate pool.
+pub(crate) async fn revive_dead_targets(shared: &Arc<Shared>) {
     let cooldown = std::time::Duration::from_secs(shared.cfg.failover.respawn_cooldown_secs);
     let now = std::time::Instant::now();
+    let released = shared.released_targets();
     let keys: Vec<ProcessKey> = {
         let mut targets = shared.targets.lock().unwrap();
         targets
             .iter_mut()
             // A ticket's next session gets a new process, never this one.
-            .filter(|(_, t)| t.conn.is_none() && t.dead.is_some() && t.spec.launch.is_none())
+            .filter(|(key, t)| {
+                t.conn.is_none()
+                    && t.spec.launch.is_none()
+                    && (t.dead.is_some() || released.contains(key))
+            })
             .filter(|(_, t)| {
                 t.last_respawn
                     .map(|at| now.duration_since(at) >= cooldown)
@@ -5610,7 +5700,7 @@ async fn revive_dead_targets(shared: &Arc<Shared>) {
         if shared.target_conn(&key).is_some() {
             continue; // a session open already restarted it
         }
-        tracing::info!(target = %key, "attempting downstream respawn after outage");
+        tracing::info!(target = %key, "starting a downstream that was down");
         match start_downstream(shared, &key).await {
             Ok(()) => {
                 probe_target(shared, &key).await;
@@ -11533,7 +11623,8 @@ fn static_unrouteable_message(
             format!("static candidate `{id}` is not routeable (authentication pending)")
         }
         Some(CandidateStatus::Unverified) => {
-            format!("static candidate `{id}` is not routeable (not yet verified)")
+            let why = usage_limit_reason(shared, &id).unwrap_or_else(|| "not yet verified".into());
+            format!("static candidate `{id}` is not routeable ({why})")
         }
         Some(CandidateStatus::Routeable) | None => err.to_string(),
     }
@@ -12381,6 +12472,14 @@ fn build_initialize_response(shared: &Arc<Shared>) -> InitializeResponse {
     let mut seen_agents: Vec<String> = Vec::new();
     for key in keys {
         let Some(t) = targets.get(&key) else { continue };
+        if t.held_for_limit {
+            // Clients read this once, and the account serves later. Routing still
+            // checks what each adapter supports.
+            prompt.image = true;
+            prompt.embedded_context = true;
+            mcp.http = true;
+            any_dirs = true;
+        }
         let Some(init) = &t.init else { continue };
         let caps = &init.agent_capabilities;
         prompt.image |= caps.prompt_capabilities.image;
@@ -12823,6 +12922,9 @@ fn on_initialize(
                 task_shared.set_target_auth_pending(key);
                 continue;
             }
+            if task_shared.hold_target_for_limit(key) {
+                continue;
+            }
             if let Err(err) = start_downstream(&task_shared, key).await {
                 task_shared.set_target_failed(key, &format!("failed to start: {err}"));
             }
@@ -13154,7 +13256,11 @@ const SIGNED_IN_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
 /// `refresh_provider` re-probed one afterwards. On Chordzy 2026-11-19, a sign-in made in
 /// another session left the running router routing only to one account while two
 /// others were signed in and available.
-pub(crate) async fn refresh_signed_in_targets(shared: &Arc<Shared>) {
+pub async fn refresh_signed_in_targets(shared: &Arc<Shared>) {
+    // Held accounts need no proof of a new sign-in, only the end of their limit.
+    if shared.has_released_target() {
+        revive_dead_targets(shared).await;
+    }
     let in_login: HashSet<String> = shared.account_login.lock().unwrap().clone();
     let agents = shared.agent_configs();
     let keys: Vec<ProcessKey> = shared
@@ -13167,7 +13273,10 @@ pub(crate) async fn refresh_signed_in_targets(shared: &Arc<Shared>) {
             let Some(agent) = agents.iter().find(|a| a.name == spec.agent_name) else {
                 return false;
             };
-            if agent.account_disabled || in_login.contains(&agent.name) {
+            if agent.account_disabled
+                || in_login.contains(&agent.name)
+                || shared.agent_cordoned(&agent.name)
+            {
                 return false;
             }
             if crate::accounts::provider(agent).is_none()

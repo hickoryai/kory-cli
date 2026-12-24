@@ -312,6 +312,10 @@ pub async fn until_routable(
         guard.note();
         if started.elapsed() >= MIN_HOLD && looked.elapsed() >= Duration::from_secs(1) {
             looked = Instant::now();
+            // Delegates never respawn adapters before selecting, so the wait does.
+            if shared.has_released_target() {
+                crate::session::revive_dead_targets(shared).await;
+            }
             // Offline holds routing too: it ends in `until_online`.
             let grew = available().difference(&seen).next().is_some();
             if !shared.pause.is_offline() && (grew || started.elapsed() >= RECHECK) {
