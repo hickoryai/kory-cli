@@ -156,8 +156,12 @@ agents:
     .unwrap();
     (dir, config)
 }
-/// Its own home: saving a reserve also locks the user configuration found there.
 fn spawn(config: &std::path::Path) -> Client {
+    spawn_with_env(config, &[])
+}
+
+/// Saving a reserve also locks the user configuration under the home directory.
+fn spawn_with_own_home(config: &std::path::Path) -> Client {
     let home = config.parent().unwrap().to_str().unwrap();
     spawn_with_env(config, &[("HOME", home)])
 }
@@ -1401,7 +1405,7 @@ async fn standalone_relogin_reuses_codex_directory_name_reserve_and_priority() {
 #[tokio::test]
 async fn standalone_menu_sets_listed_account_priority_and_reserve() {
     let fixture = login_fixture("codex", Some("old"));
-    let mut client = spawn(&fixture.config);
+    let mut client = spawn_with_own_home(&fixture.config);
     client
         .request(
             "initialize",
@@ -1679,7 +1683,7 @@ async fn standalone_structured_login_has_provider_account_and_action_forms() {
 #[tokio::test]
 async fn standalone_structured_reserve_uses_bounded_integer_input() {
     let (_dir, config) = fixture();
-    let mut client = spawn(&config);
+    let mut client = spawn_with_own_home(&config);
     client
         .answers
         .extend(["1", "1", "4", "1", "37"].map(String::from));
