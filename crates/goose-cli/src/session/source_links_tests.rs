@@ -460,8 +460,6 @@ fn an_owner_statement_stays_in_fenced_code_and_out_of_titles() {
         );
         assert_eq!(calls.lock().unwrap()[0].0, [PERSON]);
     });
-    let row = json!({"id": PERSON, "kind": "decision", "title": format!("From {STATEMENT}")});
-    assert!(item(&row, &row).is_none());
 }
 
 #[test]
@@ -1158,6 +1156,34 @@ fn records_are_read_by_exact_id_with_their_own_author() {
     assert_eq!(found_items(&renamed, &legacy).unwrap()[LEGACY].id, "eng-42");
 }
 
+#[test_case(AGENT; "a decision")]
+#[test_case(LEGACY; "a legacy id")]
+#[test_case(STATEMENT; "an owner statement")]
+fn a_title_that_names_an_id_is_neutral_and_still_opens(named: &str) {
+    let row = json!({"id": PERSON, "kind": "decision", "title": format!("From {named}"), "author_kind": "human"});
+    let asked = [PERSON.to_string()];
+    let found = found_items(&rows(json!([{"representative": row}])), &asked).unwrap();
+    for labeled in [true, false] {
+        with_source(Fake::Silent, labeled, |_| {
+            let links = current().unwrap();
+            links.arrived(Answer::Site(Some(SITE.into())));
+            links.arrived(Answer::Items {
+                asked: asked.to_vec(),
+                found: found.clone(),
+            });
+            let address = format!("{SITE}/decisions/{PERSON}");
+            for shown in [text(PERSON), markdown(PERSON)] {
+                assert_no_raw_id(&shown);
+                assert!(
+                    visible(&shown).starts_with("🌿 Kory Source item"),
+                    "{shown:?}"
+                );
+                assert!(shown.contains(&address), "{shown:?}");
+            }
+        });
+    }
+}
+
 #[test]
 fn a_hostile_title_cannot_reach_the_terminal() {
     let titled = |title: &str| {
@@ -1168,7 +1194,6 @@ fn a_hostile_title_cannot_reach_the_terminal() {
         titled("Good\x1b]8;;https://evil.example\x07 link\x1b[2J\u{202e}\r\nnext").as_deref(),
         Some("Good link next")
     );
-    assert_eq!(titled(&format!("About {AGENT}")), None);
     assert_eq!(titled("\x1b[2J"), None);
 }
 

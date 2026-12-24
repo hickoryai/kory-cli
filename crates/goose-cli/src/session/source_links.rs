@@ -1124,7 +1124,15 @@ fn item(text: &Value, row: &Value) -> Option<Item> {
         _ => return None,
     };
     let title = field(text, "plain_title").or_else(|| field(text, "title"))?;
-    (!RAW_ID.is_match(&title)).then_some(Item { id, title, author })
+    if RAW_ID.is_match(&title) {
+        // The record is real and opens its page, but its title would show an id.
+        return Some(Item {
+            id,
+            title: ITEM.to_string(),
+            author: Author::Other,
+        });
+    }
+    Some(Item { id, title, author })
 }
 
 fn site_of(payload: &Value) -> Option<String> {
