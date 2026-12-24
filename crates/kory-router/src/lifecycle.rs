@@ -41,7 +41,7 @@ fn restore(
     // The grant and every launch name the checkout this ticket was claimed for.
     // Its real path was saved, so an alias pointed elsewhere later changes nothing.
     if session.dispatch_claim_id.is_some() {
-        if cwd != persisted.cwd && cwd.canonicalize().ok().as_ref() != Some(&persisted.cwd) {
+        if cwd.canonicalize().ok().as_ref() != Some(&persisted.cwd) {
             return Err(AcpError::invalid_request()
                 .data("a ticket session can only be restored in its own checkout"));
         }

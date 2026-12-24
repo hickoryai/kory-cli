@@ -2036,6 +2036,11 @@ async fn main() {
                             )?;
                             Ok(Handled::Yes)
                         }
+                        Dispatch::Request(msg, responder) if msg.method() == "_session/goal" => {
+                            mock.log(json!({"event": "goal", "params": msg.params()}));
+                            responder.respond(json!({}))?;
+                            Ok(Handled::Yes)
+                        }
                         message => Ok(Handled::No {
                             message,
                             retry: false,

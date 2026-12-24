@@ -8494,9 +8494,34 @@ fn turn_caps(shared: &Arc<Shared>, router_sid: &str, added: RequiredCaps) -> Req
 
 /// What a prompt takes from its session, put back if the prompt does not leave.
 struct Unsent {
+    /// The attachment it was taken from: a resumed session has its own.
+    instance: u64,
     delegation: Option<CandidateId>,
     injects: Vec<String>,
     handoff: Option<String>,
+    history: Vec<ContentBlock>,
+    goal_kickoff: bool,
+}
+
+impl Unsent {
+    fn restore(self, shared: &Shared, router_sid: &str) {
+        let mut sessions = shared.sessions.lock().unwrap();
+        let Some(s) = sessions
+            .get_mut(router_sid)
+            .filter(|s| s.instance == self.instance)
+        else {
+            return;
+        };
+        s.pending_history = self.history;
+        s.pending_context = s.pending_context.take().or(self.handoff);
+        s.pending_delegation_directive = s.pending_delegation_directive.take().or(self.delegation);
+        s.pending_injects.splice(0..0, self.injects);
+        if let Some(goal) = s.goal.as_mut().filter(|_| self.goal_kickoff) {
+            goal.kickoff = true;
+        }
+        // Under the same lock, so it is still this attachment's.
+        shared.planner_deliveries.lock().unwrap().remove(router_sid);
+    }
 }
 
 async fn run_primary_turn_inner(
@@ -8710,8 +8735,8 @@ async fn run_primary_turn_inner(
             s.turn_native_subagent_warned = false;
         });
         shared.state.lock().unwrap().touch(&router_sid);
-        // The send is tested again. This is for the goal control below, which goes out
-        // on its own, and leaves what a stopped turn would only have to put back.
+        // The send is tested again. This only leaves alone what a stopped turn would
+        // have to put back.
         if !proof.current(&shared, &router_sid) {
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
@@ -8719,20 +8744,24 @@ async fn run_primary_turn_inner(
         // attempt — pre-loop pending_switch, or a mid-turn escalation on the
         // previous iteration) is prepended, consumed once. It is already fully
         // framed by `switch_pin` (summary or SQLite lookup fallback).
-        let (delegation, injects, handoff, history) = shared
+        let (instance, delegation, injects, handoff, history) = shared
             .with_session(&router_sid, |s| {
                 (
+                    s.instance,
                     s.pending_delegation_directive.take(),
                     std::mem::take(&mut s.pending_injects),
                     s.pending_context.take(),
                     std::mem::take(&mut s.pending_history),
                 )
             })
-            .unwrap_or((None, Vec::new(), None, Vec::new()));
-        let unsent = Unsent {
+            .unwrap_or((u64::MAX, None, Vec::new(), None, Vec::new()));
+        let mut unsent = Unsent {
+            instance,
             delegation: delegation.clone(),
             injects: injects.clone(),
             handoff: handoff.clone(),
+            history: history.clone(),
+            goal_kickoff: false,
         };
         // `/goal` (crate::goals): the turn that sets a goal reaches the agent the way the
         // agent takes one, and every other turn with an active goal ends with its terms.
@@ -8755,7 +8784,7 @@ async fn run_primary_turn_inner(
         if let (Some(objective), crate::goals::Family::ControlRequest) =
             (&goal_kickoff, goal_family)
         {
-            crate::goals::send_control(&shared, &router_sid, Some(objective));
+            crate::goals::send_control(&shared, &router_sid, Some(objective), proof);
         }
         // Claude and Grok run a goal natively only when the prompt is the command itself.
         // A turn that carries a handoff or a continuation keeps its framing and says the
@@ -9008,21 +9037,8 @@ async fn run_primary_turn_inner(
             .is_err_and(crate::dispatch_authorization::is_stopped)
         {
             // Nothing left, so the next turn still needs what this one had taken.
-            shared.with_session(&router_sid, |s| {
-                s.pending_history = history;
-                s.pending_context = s.pending_context.take().or(unsent.handoff);
-                s.pending_delegation_directive =
-                    s.pending_delegation_directive.take().or(unsent.delegation);
-                s.pending_injects.splice(0..0, unsent.injects);
-                if let Some(goal) = s.goal.as_mut().filter(|_| goal_kickoff.is_some()) {
-                    goal.kickoff = true;
-                }
-            });
-            shared
-                .planner_deliveries
-                .lock()
-                .unwrap()
-                .remove(&router_sid);
+            unsent.goal_kickoff = goal_kickoff.is_some();
+            unsent.restore(&shared, &router_sid);
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
         // A failed/cancelled send cannot discard the restored conversation.
@@ -9035,7 +9051,11 @@ async fn run_primary_turn_inner(
                 .with_session(&router_sid, |s| s.cancelled)
                 .unwrap_or(true)
         {
-            shared.with_session(&router_sid, |s| s.pending_history = history);
+            shared.with_session(&router_sid, |s| {
+                if s.instance == instance {
+                    s.pending_history = history;
+                }
+            });
         }
         let persistence_error = shared
             .with_session(&router_sid, |s| s.persistence_error.clone())
@@ -9121,6 +9141,11 @@ async fn run_primary_turn_inner(
                 .flatten()
                 .filter(|esc| !refuse_coordinator_switch(&shared, &router_sid, esc))
         {
+            // The first attempt was sent on the last answer. This is another launch.
+            let Some(next) = renewed(&shared, &router_sid, proof).await? else {
+                return Ok(PromptResponse::new(StopReason::Cancelled));
+            };
+            proof = next;
             shared.with_session(&router_sid, |s| {
                 s.escalations_done += 1;
                 s.elevation = Some("escalation".to_string());
@@ -9352,6 +9377,10 @@ async fn run_primary_turn_inner(
                         && !repaired_once
                     {
                         repaired_once = true;
+                        let Some(next) = renewed(&shared, &router_sid, proof).await? else {
+                            return Ok(PromptResponse::new(StopReason::Cancelled));
+                        };
+                        proof = next;
                         if crate::downstream::restart_after_repair(&shared, &process_key)
                             .await
                             .is_ok()
@@ -15941,6 +15970,7 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
                                 tokio::select! {
                                     result = crate::steering::send(
                                         &task_shared, &router_sid, &key, &conn, fwd.params().clone(),
+                                        (Proof::NONE, &router_sid),
                                     ) => result,
                                     _ = cancellation.cancelled() => Ok(json!({"outcome": "declined"})),
                                 }
@@ -16650,6 +16680,51 @@ agents:
             .lock()
             .unwrap()
             .insert(id.to_string(), session);
+    }
+
+    /// A close and resume in between makes another attachment under the same ID.
+    #[test]
+    fn an_unsent_prompt_gives_back_only_to_the_attachment_it_took_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "state_file: {}/state.db\nagents:\n  - name: a\n    \
+             command: {{ type: stdio, command: /bin/true }}\n    \
+             model_selection: {{ type: config-option }}\n    \
+             models: [{{ id: m, cost_rank: 1 }}]\n",
+            dir.path().display()
+        );
+        let shared = Shared::new(crate::config::Config::from_yaml(&yaml).unwrap()).unwrap();
+        let attach = || {
+            let saved = crate::state::PersistedSession::default();
+            let mut session = RouterSession::rehydrated(&shared.cfg, &saved, vec![]);
+            session.pending_history = vec![ContentBlock::from("its own".to_string())];
+            let instance = session.instance;
+            shared.sessions.lock().unwrap().insert("s".into(), session);
+            instance
+        };
+        let unsent = |instance| Unsent {
+            instance,
+            delegation: None,
+            injects: vec!["taken".into()],
+            handoff: Some("taken".into()),
+            history: vec![],
+            goal_kickoff: false,
+        };
+        let pending = || {
+            shared
+                .with_session("s", |s| {
+                    let context = s.pending_context.clone();
+                    (s.pending_history.len(), s.pending_injects.len(), context)
+                })
+                .unwrap()
+        };
+        let old = attach();
+        attach();
+        unsent(old).restore(&shared, "s");
+        assert_eq!(pending(), (1, 0, None), "the resumed session keeps its own");
+        let same = attach();
+        unsent(same).restore(&shared, "s");
+        assert_eq!(pending(), (0, 1, Some("taken".into())));
     }
 
     #[tokio::test(start_paused = true)]

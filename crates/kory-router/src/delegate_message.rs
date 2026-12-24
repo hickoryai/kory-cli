@@ -191,7 +191,9 @@ pub(crate) async fn deliver_text(
 ) -> Result<Value, String> {
     let target = target(shared, parent, child)
         .ok_or("this child is not running in this router, so it takes no messages")?;
-    if matches!(sender, Sender::Person) && steer(shared, child, &target, text).await {
+    if matches!(sender, Sender::Person)
+        && steer(shared, parent, child, &target, text, Proof::NONE).await
+    {
         log(shared, child, text, "steered");
         return Ok(json!({"delivery": "steered"}));
     }
@@ -203,7 +205,13 @@ pub(crate) async fn deliver_text(
     let delegate_id = target
         .delegate_id
         .ok_or("this child is in its first turn and declined the message")?;
-    let (sent, left) = Sent::watch();
+    let (sent, left) = match sender {
+        Sender::Person => (Sent::default(), None),
+        Sender::Queue(..) => {
+            let (sent, left) = Sent::watch();
+            (sent, Some(left))
+        }
+    };
     let args = crate::delegate_mcp::DelegateFollowupArgs {
         delegate_id,
         message: text.to_string(),
@@ -215,7 +223,9 @@ pub(crate) async fn deliver_text(
     let job = crate::delegate_mcp::start_background_followup(shared, parent, args)?;
     // A queued input counts as delivered once it has left, however long the job
     // waits for its turn. Otherwise it is still pending.
-    if matches!(sender, Sender::Queue(..)) && left.await.is_err() {
+    if let Some(left) = left
+        && left.await.is_err()
+    {
         return Err("the delegate's turn ended before this input was sent".into());
     }
     log(shared, child, text, "turn");
@@ -264,9 +274,15 @@ pub(crate) async fn worker_input(
 
 /// Steer `text` into the child's running turn; false when it is idle, not ours, or its agent
 /// declined.
-pub(crate) async fn steer_into(shared: &Shared, parent: &str, child: &str, text: &str) -> bool {
+pub(crate) async fn steer_into(
+    shared: &Shared,
+    parent: &str,
+    child: &str,
+    text: &str,
+    proof: Proof,
+) -> bool {
     match target(shared, parent, child) {
-        Some(target) => steer(shared, child, &target, text).await,
+        Some(target) => steer(shared, parent, child, &target, text, proof).await,
         None => false,
     }
 }
@@ -286,7 +302,14 @@ pub(crate) fn cancel_turn(shared: &Shared, parent: &str, child: &str) -> bool {
 }
 
 /// Into the child's running turn; false when it is idle or its agent declined.
-async fn steer(shared: &Shared, child: &str, target: &Target, text: &str) -> bool {
+async fn steer(
+    shared: &Shared,
+    parent: &str,
+    child: &str,
+    target: &Target,
+    text: &str,
+    proof: Proof,
+) -> bool {
     let Some(conn) = shared.target_conn(&target.process_key) else {
         return false;
     };
@@ -298,6 +321,7 @@ async fn steer(shared: &Shared, child: &str, target: &Target, text: &str) -> boo
             &target.process_key,
             &conn,
             json!({"sessionId": target.downstream_sid, "prompt": [{"type": "text", "text": text}]}),
+            (proof, parent),
         ),
     )
     .await;

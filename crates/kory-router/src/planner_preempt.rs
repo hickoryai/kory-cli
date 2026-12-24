@@ -134,7 +134,11 @@ pub(crate) async fn wake_background(
     wake: Option<(&str, bool)>,
     proof: Proof,
 ) -> bool {
-    if shared.dispatch_reserved(sid) || shared.interactive_pin(sid).is_some() {
+    // A stopped sender must not take the channel of a turn that parked since.
+    if shared.dispatch_reserved(sid)
+        || shared.interactive_pin(sid).is_some()
+        || !proof.current(shared, sid)
+    {
         return false;
     }
     let Some(interrupt) = shared.background_interrupts.lock().unwrap().remove(sid) else {
@@ -156,7 +160,10 @@ async fn steer_with_background_policy(
     preserve_backgrounds: bool,
     proof: Proof,
 ) -> bool {
-    if shared.dispatch_reserved(sid) || shared.interactive_pin(sid).is_some() {
+    if shared.dispatch_reserved(sid)
+        || shared.interactive_pin(sid).is_some()
+        || !proof.current(shared, sid)
+    {
         return false;
     }
     // A managed wait has no active downstream prompt to steer. Use the same
@@ -202,6 +209,7 @@ async fn steer_with_background_policy(
             &key,
             &conn,
             json!({"sessionId": down_sid, "prompt": prompt}),
+            (proof, sid),
         ),
     )
     .await;

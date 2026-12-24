@@ -91,8 +91,16 @@ impl Proof {
             return Ok(self);
         };
         self.require(shared, sid)?;
-        let proof = check(shared, sid, step).await?.proof();
+        let proof = self.renewed_by(check(shared, sid, step).await?.proof())?;
         proof.require(shared, sid).map(|()| proof)
+    }
+
+    /// The new answer must be for the attachment and cancel count of the old one.
+    /// Both are read again when the host is asked, and a session that has closed by
+    /// then is not asked about at all.
+    fn renewed_by(self, answer: Self) -> Result<Self, Refusal> {
+        let same = answer.0.is_some() && answer.0 == self.0;
+        same.then_some(answer).ok_or(Refusal::STOPPED)
     }
 }
 
@@ -637,6 +645,24 @@ mod tests {
         shared.sessions.lock().unwrap().remove("rtr-1");
         assert!(!sends(proof), "closed");
         assert_eq!(Proof::NONE.send(&shared, "rtr-1", || 1), Some(1));
+    }
+
+    #[test]
+    fn a_renewed_answer_is_for_the_attachment_and_cancel_count_of_the_old_one() {
+        let proof = |asked| Proof(Some((Step::Message, asked)));
+        let old = proof((1, 0));
+        assert!(old.renewed_by(proof((1, 0))).is_ok());
+        for (why, answer) in [
+            ("a Stop", proof((1, 1))),
+            ("a close and resume", proof((2, 0))),
+            ("a close, after which nothing is asked", Proof::NONE),
+        ] {
+            assert_eq!(
+                old.renewed_by(answer).err(),
+                Some(Refusal::STOPPED),
+                "{why}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1265,10 +1265,6 @@ pub(crate) fn start_background_followup(
         return Err("delivery-only follow-up must run in the foreground".into());
     }
     if let Some(result) = queue_running_background_followup(shared, router_sid, &args) {
-        if result.is_ok() {
-            // Durable under an ID of its own from here on.
-            args.sent.fire();
-        }
         return result;
     }
     let job_id = format!("b-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
@@ -3818,10 +3814,6 @@ pub async fn run_delegate_followup(
         .await;
     }
     if let Some(result) = queue_running_background_followup(shared, router_sid, &args) {
-        if result.is_ok() {
-            // Durable under an ID of its own from here on.
-            args.sent.fire();
-        }
         return result;
     }
     let planner = shared

@@ -696,7 +696,7 @@ impl DelegatePort for RouterPort {
         crate::delegate_message::work_id(&self.0, parent, child)
     }
     async fn steer(&self, parent: &str, child: &str, text: &str) -> bool {
-        crate::delegate_message::steer_into(&self.0, parent, child, text).await
+        crate::delegate_message::steer_into(&self.0, parent, child, text, self.1).await
     }
     fn cancel(&self, parent: &str, child: &str) -> bool {
         self.1.current(&self.0, parent)
@@ -1208,6 +1208,27 @@ mod tests {
         assert!(!read().steer_attempted, "the attempt was undone");
         assert!(receiver.try_recv().is_err(), "nothing reached the agent");
         assert!(!read().resolved());
+
+        // A stopped sender leaves the channel of a turn that parked since.
+        let stale = Authorized::checked(&shared, PARENT, Step::Message).proof();
+        shared.with_session(PARENT, |s| s.cancels += 1);
+        let (parked, _receiver) = tokio::sync::oneshot::channel();
+        shared
+            .background_interrupts
+            .lock()
+            .unwrap()
+            .insert(PARENT.into(), parked);
+        let words = [ContentBlock::from("old words".to_string())];
+        let steer = crate::planner_preempt::steer_interrupting(&shared, PARENT, &words, stale);
+        let steered = tokio::time::timeout(std::time::Duration::from_secs(5), steer).await;
+        assert_eq!(steered.ok(), Some(false));
+        assert!(
+            shared
+                .background_interrupts
+                .lock()
+                .unwrap()
+                .contains_key(PARENT)
+        );
 
         // Handed to the parked turn is not sent yet: the turn can still end.
         for leaves in [false, true] {

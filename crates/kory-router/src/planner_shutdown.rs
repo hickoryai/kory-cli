@@ -593,7 +593,9 @@ async fn drain_worker(
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         matches!(tokio::time::timeout(remaining.min(Duration::from_secs(3)),
                             crate::steering::send(shared, &child_sid, &process, &conn,
-                                json!({"sessionId":child,"prompt":[ContentBlock::from(WORKER_PROMPT)]}))
+                                json!({"sessionId":child,"prompt":[ContentBlock::from(WORKER_PROMPT)]}),
+                                // Only tells the worker to save its state and stop.
+                                (crate::dispatch_authorization::Proof::NONE, sid))
                         ).await, Ok(Ok(reply)) if reply["outcome"] == "injected")
                     } else {
                         false

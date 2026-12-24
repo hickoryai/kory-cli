@@ -906,8 +906,8 @@ a turn the lifecycle hook sends it back for, and `send-input` to a delegate are
 asked about as a `message` of the ticket session, just before they happen. A
 message a person types to a delegate is not.
 
-The same step is asked about again before each fallback launch, and after a wait
-for an account or the network. Input queued for a session or a delegate counts
+The same step is asked about again before each fallback launch or mid-turn
+escalation, and after a wait for an account or the network. Input queued for a session or a delegate counts
 as delivered only once it has been sent to the agent.
 
 Not covered: `_session/steering` that the client does not mark

@@ -9696,6 +9696,101 @@ async fn dispatch_authorization_is_asked_before_a_delegates_next_turn() {
     .await;
 }
 
+/// These go to an agent that is already working, or ahead of its prompt.
+#[tokio::test]
+async fn a_stopped_answer_steers_nothing_and_sets_no_goal() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-stop-steer");
+    let gate = host.dir.path().join("continue");
+    host.set("granted");
+    host.run(&log, async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        let answer = async || {
+            let answer = kory_router::delegate_mcp::check_delegate(&shared, &sid).await;
+            answer.unwrap()
+        };
+        let stopped = answer().await;
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let person = {
+            let (cx, sid) = (cx.clone(), sid.clone());
+            let text = format!("a person continues\nWAIT_FILE:{}", gate.display());
+            tokio::spawn(async move { prompt_text(&cx, &sid, &text).await })
+        };
+        wait_for_mock_prompt(&log, "a person continues").await;
+        let events = |kind: &str| {
+            let events = read_log(&log);
+            events.iter().filter(|e| e["event"] == kind).count()
+        };
+        for (proof, sent) in [(stopped, 0), (answer().await, 1)] {
+            let words = [ContentBlock::from("agent words".to_string())];
+            let steered =
+                kory_router::planner_preempt::steer_interrupting(&shared, &sid, &words, proof)
+                    .await;
+            assert_eq!((steered, events("steer")), (sent == 1, sent));
+            kory_router::goals::send_control(&shared, &sid, Some("agent goal"), proof);
+            for _ in 0..40 {
+                if events("goal") == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(events("goal"), sent);
+        }
+        std::fs::write(&gate, "").unwrap();
+        person.await.unwrap()?;
+        Ok(())
+    })
+    .await;
+}
+
+/// The grant ends while the cheap model investigates, before the stronger one starts.
+#[tokio::test]
+async fn dispatch_authorization_is_asked_again_before_a_mid_turn_escalation() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-escalate");
+    let gate = host.dir.path().join("continue");
+    host.set("granted");
+    let scores = escalation_scores("grant", false);
+    let strong = agent_yaml(
+        "strong",
+        &[("m2", 3)],
+        &[("MOCK_LOG", log.to_str().unwrap())],
+    );
+    let yaml = host.yaml(&log).replace(
+        "agents:\n",
+        &format!(
+            "score_table: {}\nrouter: escalation\nrouters:\n  escalation:\n    \
+             escalate_after_reads: 3\nagents:\n",
+            scores.display()
+        ),
+    ) + &strong;
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "just say hi").await?;
+        let launched = host.launches().len();
+        let reads = "READFILE:/a\nREADFILE:/b\nREADFILE:/c\nREADFILE:/d\nREADFILE:/e";
+        let words = format!("WAIT_FILE:{}\n{reads}\ninvestigate this", gate.display());
+        let turn = send_agent_prompt(&cx, &sid, &words);
+        wait_for_mock_prompt(&log, "investigate this").await;
+        host.set("revoked");
+        std::fs::write(&gate, "").unwrap();
+        let refused = turn.await.unwrap().unwrap_err().to_string();
+        assert!(refused.contains("revoked"), "{refused}");
+        assert_eq!(
+            host.launches().len(),
+            launched,
+            "the stronger model never started"
+        );
+        assert_eq!(mock_prompts(&log, "investigate this").len(), 1);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
     use agent_client_protocol::schema::v1::{LoadSessionRequest, ResumeSessionRequest};
@@ -9737,6 +9832,27 @@ async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
         let close = agent_client_protocol::schema::v1::CloseSessionRequest::new(sid.clone());
         cx.send_request(close).block_task().await?;
         let resume = ResumeSessionRequest::new(sid.clone(), alias);
+        let refused = cx.send_request(resume).block_task().await.map(|_| ());
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("its own checkout")
+        );
+
+        // The same path, but it now leads to another checkout.
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().canonicalize().unwrap().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let moved = new_claimed_session_at(&cx, &checkout, ids).await?;
+        let close = agent_client_protocol::schema::v1::CloseSessionRequest::new(moved.clone());
+        cx.send_request(close).block_task().await?;
+        std::fs::remove_dir(&checkout).unwrap();
+        std::os::unix::fs::symlink(other.path(), &checkout).unwrap();
+        let resume = ResumeSessionRequest::new(moved, checkout);
         let refused = cx.send_request(resume).block_task().await.map(|_| ());
         assert!(
             refused
