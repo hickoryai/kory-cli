@@ -958,6 +958,11 @@ asked. The hold survives close, resume and restart, and passes to a session
 continued from a held one. The first prompt from a person ends it for good, saved
 before the turn starts; if the save fails, the prompt is refused and the hold
 stays. From then on it is an ordinary session, also for whoever continues it.
+The same hold applies to a session that continues, resumes or loads a delegate of
+a ticket session. History continued from an unclaimed ticket on a router without
+`ticket_dispatch` stays marked, so a router that has it holds it until a person's
+prompt. It also holds a delegate whose parent session was deleted, because nothing
+then shows whether that was a ticket.
 "A person" means what it means for every prompt here: one the client did not mark
 as an agent's (`_meta.router_acp.agent_origin`, `origin` or `planner_role`). The
 router trusts that marking, so an unmarked prompt counts as a person's.

@@ -248,6 +248,9 @@ pub struct RouterSession {
     /// Holds a ticket's history that no person has continued yet, so every step
     /// without one is refused (`restoration::release_history`).
     pub(crate) history_hold: bool,
+    /// Such history from a ticket without a claim. It is held only where
+    /// `ticket_dispatch` is configured, whichever router continued it.
+    pub(crate) unclaimed_history: bool,
     /// By `dispatch_authorization::Queue`.
     pub(crate) dispatch_checks: [crate::dispatch_authorization::Deferred; 2],
     /// Unique to this attachment: resuming a closed session makes another.
@@ -570,6 +573,7 @@ impl RouterSession {
             kickoff: Default::default(),
             dispatch_claim_id: None,
             history_hold: false,
+            unclaimed_history: false,
             dispatch_checks: Default::default(),
             instance: next_instance(),
             cancels: 0,
@@ -700,6 +704,7 @@ impl RouterSession {
             kickoff: Default::default(),
             dispatch_claim_id: None,
             history_hold: false,
+            unclaimed_history: false,
             dispatch_checks: Default::default(),
             instance: next_instance(),
             cancels: 0,
@@ -13153,8 +13158,10 @@ fn on_session_new(
                 let saved = shared.state.lock().unwrap().get(source).ok_or_else(|| {
                     AcpError::invalid_params().data(format!("unknown router session id `{source}`"))
                 })?;
-                crate::restoration::restore_continued_config(&shared, &mut session, &saved)?;
-                if session.history_hold && dispatch_input_id.is_some() {
+                crate::restoration::restore_continued_config(&shared, &mut session, source, &saved)?;
+                if crate::dispatch_authorization::held(&shared, &session)
+                    && dispatch_input_id.is_some()
+                {
                     return Err(AcpError::invalid_params()
                         .data("a ticket's history cannot be continued as another ticket session"));
                 }

@@ -9349,11 +9349,18 @@ async fn dispatch_authorization_pending_during_a_stop_dispatches_nothing() {
 }
 
 async fn close_and_resume(cx: &ConnectionTo<AgentPeer>, sid: &str) -> Result<(), AcpError> {
-    use agent_client_protocol::schema::v1::{CloseSessionRequest, ResumeSessionRequest};
+    use agent_client_protocol::schema::v1::CloseSessionRequest;
     let close = CloseSessionRequest::new(sid.to_owned());
     cx.send_request(close).block_task().await?;
-    let resume = ResumeSessionRequest::new(sid.to_owned(), std::env::temp_dir());
-    cx.send_request(resume).block_task().await?;
+    resume(cx, sid).await
+}
+
+async fn resume(cx: &ConnectionTo<AgentPeer>, sid: &str) -> Result<(), AcpError> {
+    let request = agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+        sid.to_owned(),
+        std::env::temp_dir(),
+    );
+    cx.send_request(request).block_task().await?;
     Ok(())
 }
 
@@ -22134,8 +22141,10 @@ async fn resumed_automatic_parent_reranks_recovered_models_and_honors_current_pi
                     let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
                     shared.with_session(&sid, |s| {
                         assert!(s.required_prompt_caps.image);
-                        kory_router::restoration::restore_continued_config(&shared, s, &persisted)
-                            .unwrap();
+                        kory_router::restoration::restore_continued_config(
+                            &shared, s, &sid, &persisted,
+                        )
+                        .unwrap();
                         assert!(
                             !s.required_prompt_caps.image,
                             "new work does not replay the old image"
@@ -27690,25 +27699,120 @@ async fn the_history_of_a_ticket_without_a_claim_is_held_too() {
     host.set("granted");
     let yaml = host.yaml(&log);
     let [without_dispatch, _] = unprotected(&yaml);
-    let mut source = String::new();
-    for (yaml, held) in [(without_dispatch, false), (yaml, true)] {
-        run_test_shared(yaml, async |cx, _, _| {
-            init(&cx).await?;
-            if source.is_empty() {
-                source = new_dispatch_session(&cx, "kickoff-1").await?;
-            }
-            let ids = serde_json::json!({"continue_from": source});
-            let sid = new_claimed_session(&cx, ids).await?;
-            let text = format!("an agent continues, held: {held}");
-            let sent = send_agent_prompt(&cx, &sid, &text).await.unwrap();
-            let refusal = sent.err().map(|e| e.to_string()).unwrap_or_default();
-            assert_eq!(refusal.contains("ticket-history"), held, "{refusal}");
-            assert_eq!(mock_prompts(&log, &text).is_empty(), held, "{refusal}");
-            Ok(())
-        })
-        .await;
-    }
+    let continued = async |cx: &ConnectionTo<AgentPeer>, source: &str| {
+        new_claimed_session(cx, serde_json::json!({"continue_from": source})).await
+    };
+    let agent_prompt = async |cx: &ConnectionTo<AgentPeer>, sid: &str, text: &str, held: bool| {
+        let sent = send_agent_prompt(cx, sid, text).await.unwrap();
+        let refusal = sent.err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(
+            refusal.contains("ticket-history"),
+            held,
+            "{text}: {refusal}"
+        );
+        assert_eq!(
+            mock_prompts(&log, text).is_empty(),
+            held,
+            "{text}: {refusal}"
+        );
+    };
+    let (mut source, mut early, mut released) = Default::default();
+    run_test_shared(without_dispatch, async |cx, _, _| {
+        init(&cx).await?;
+        source = new_dispatch_session(&cx, "kickoff-1").await?;
+        early = continued(&cx, &source).await?;
+        agent_prompt(&cx, &early, "without dispatch", false).await;
+        released = continued(&cx, &source).await?;
+        prompt_text(&cx, &released, "a person continues").await?;
+        Ok(())
+    })
+    .await;
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let late = continued(&cx, &source).await?;
+        agent_prompt(&cx, &late, "continued here", true).await;
+        let again = continued(&cx, &early).await?;
+        agent_prompt(&cx, &again, "continued twice", true).await;
+        resume(&cx, &early).await?;
+        agent_prompt(&cx, &early, "continued before", true).await;
+        prompt_text(&cx, &early, "a person continues it here").await?;
+        agent_prompt(&cx, &early, "after a person", false).await;
+        resume(&cx, &released).await?;
+        agent_prompt(&cx, &released, "released before", false).await;
+        Ok(())
+    })
+    .await;
     assert!(host.steps().is_empty(), "no host is asked");
+}
+
+#[tokio::test]
+async fn the_history_of_a_tickets_delegate_is_held_too() {
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("delegate-history");
+    host.set("granted");
+    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
+        init(&cx).await?;
+        let turn = |task: &str| {
+            let task = serde_json::json!({"task": task});
+            format!(
+                "[router: candidate=mock/m1] work\nMCP_CALL:router-delegate delegate_task {task}"
+            )
+        };
+        let delegate_of = |parent: &str| {
+            let rows = shared.state.lock().unwrap().all();
+            let mut ids = rows.into_iter().map(|(sid, _)| sid);
+            ids.find(|sid| sid.starts_with(&format!("{parent}::delegate-")))
+                .expect("the delegate's row")
+        };
+        let agent_prompt = async |sid: &str, text: &str, held: bool| {
+            let sent = send_agent_prompt(&cx, sid, text).await.unwrap();
+            let refusal = sent.err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(
+                refusal.contains("ticket-history"),
+                held,
+                "{text}: {refusal}"
+            );
+            assert_eq!(
+                mock_prompts(&log, text).is_empty(),
+                held,
+                "{text}: {refusal}"
+            );
+        };
+        let ticket = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &ticket, "kickoff-1", &turn("ticket child")).await?;
+        let child = delegate_of(&ticket);
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        prompt_text(&cx, &ordinary, &turn("ordinary child")).await?;
+        let ordinary_child = delegate_of(&ordinary);
+
+        let ids = serde_json::json!({
+            "continue_from": child,
+            "dispatch_input_id": "kickoff-2", "dispatch_claim_id": "claim-1"
+        });
+        let refused = new_claimed_session(&cx, ids).await.unwrap_err().to_string();
+        assert!(refused.contains("another ticket session"), "{refused}");
+        let from = |source: &str| serde_json::json!({"continue_from": source});
+        let continued = new_claimed_session(&cx, from(&child)).await?;
+        agent_prompt(&continued, "continues the child", true).await;
+        let plain = new_claimed_session(&cx, from(&ordinary_child)).await?;
+        agent_prompt(&plain, "continues an ordinary child", false).await;
+
+        resume(&cx, &child).await?;
+        agent_prompt(&child, "resumes the child", true).await;
+        close_and_resume(&cx, &child).await?;
+        agent_prompt(&child, "resumes it again", true).await;
+        prompt_text(&cx, &child, "a person resumes the child").await?;
+        close_and_resume(&cx, &child).await?;
+        agent_prompt(&child, "after the person", false).await;
+
+        shared.state.lock().unwrap().remove(&ordinary);
+        let orphan = new_claimed_session(&cx, from(&ordinary_child)).await?;
+        agent_prompt(&orphan, "continues an orphan", true).await;
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]

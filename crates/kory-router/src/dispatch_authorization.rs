@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::config::{Config, PlannerHostConfig};
 use crate::session::{RouterSession, Shared};
-use crate::state::{LogEntry, StateStore};
+use crate::state::{LogEntry, StateStore, TicketMarks};
 
 const LOG_KIND: &str = "dispatch_authorization";
 const MAX_REASON: usize = 64;
@@ -272,16 +272,32 @@ pub(crate) struct Deferred {
 /// A claim is protected whatever this router's configuration says, so a missing
 /// one holds the session. An input ID alone only reserves the first prompt.
 pub(crate) fn protected(shared: &Shared, session: &RouterSession) -> bool {
-    is_ticket(
-        &shared.cfg,
-        session.dispatch_input_id.is_some(),
-        session.dispatch_claim_id.is_some(),
-    )
+    marks(session).is_ticket(&shared.cfg)
 }
 
-/// The rule of `protected`, for a session that is saved but not live.
-pub(crate) fn is_ticket(cfg: &Config, has_input: bool, has_claim: bool) -> bool {
-    has_claim || (has_input && cfg.ticket_dispatch.is_some())
+/// Whether the session holds a ticket's history no person has continued yet.
+pub(crate) fn held(shared: &Shared, session: &RouterSession) -> bool {
+    marks(session).is_held(&shared.cfg)
+}
+
+fn marks(session: &RouterSession) -> TicketMarks {
+    TicketMarks {
+        input: session.dispatch_input_id.is_some(),
+        claim: session.dispatch_claim_id.is_some(),
+        history_hold: session.history_hold,
+        unclaimed_history: session.unclaimed_history,
+    }
+}
+
+/// One rule for live and saved sessions.
+impl TicketMarks {
+    pub(crate) fn is_ticket(self, cfg: &Config) -> bool {
+        self.claim || (self.input && cfg.ticket_dispatch.is_some())
+    }
+
+    pub(crate) fn is_held(self, cfg: &Config) -> bool {
+        self.history_hold || (self.unclaimed_history && cfg.ticket_dispatch.is_some())
+    }
 }
 
 /// Whether a step without a person needs an answer first: a ticket session, or
@@ -290,7 +306,7 @@ pub(crate) fn is_ticket(cfg: &Config, has_input: bool, has_claim: bool) -> bool 
 /// refuse that case itself.
 pub(crate) fn required(shared: &Shared, sid: &str) -> bool {
     shared
-        .with_session(sid, |s| s.history_hold || protected(shared, s))
+        .with_session(sid, |s| held(shared, s) || protected(shared, s))
         .unwrap_or(false)
 }
 
@@ -425,7 +441,7 @@ pub(crate) async fn check_live(
     step: Step,
 ) -> Result<Authorized, Refusal> {
     let (held, protected) = shared
-        .with_session(sid, |s| (s.history_hold, protected(shared, s)))
+        .with_session(sid, |s| (held(shared, s), protected(shared, s)))
         .ok_or_else(|| Refusal::new("session-missing"))?;
     if held {
         // No claim, so there is no host to ask. Only a person's prompt releases it.

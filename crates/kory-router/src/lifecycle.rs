@@ -32,7 +32,7 @@ fn restore(
 ) -> Result<(), AcpError> {
     let persisted = lookup_persisted(shared, sid)?;
     let mut session = RouterSession::rehydrated(&shared.cfg, &persisted, mcp_servers.clone());
-    crate::restoration::restore_config(&mut session, &persisted)?;
+    crate::restoration::restore_config(shared, &mut session, sid, &persisted)?;
     // Before anything is saved, so the session restores once this is fixed.
     if session.dispatch_claim_id.is_some() && crate::dispatch_authorization::hosts(shared).is_none()
     {

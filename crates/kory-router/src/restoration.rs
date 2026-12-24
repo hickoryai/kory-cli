@@ -44,6 +44,8 @@ pub struct SessionConfig {
     dispatch_claim_id: Option<String>,
     #[serde(default)]
     history_hold: bool,
+    #[serde(default)]
+    unclaimed_history: bool,
     preclass_done: bool,
     preclass_profile: Option<crate::classifier::TaskProfile>,
     required_mcp_capabilities: Vec<String>,
@@ -97,6 +99,7 @@ impl SessionConfig {
             dispatch_input_id: s.dispatch_input_id.clone(),
             dispatch_claim_id: s.dispatch_claim_id.clone(),
             history_hold: s.history_hold,
+            unclaimed_history: s.unclaimed_history,
             preclass_done: s.preclass_done,
             preclass_profile: s.preclass_profile.clone(),
             required_mcp_capabilities: s.required_mcp_capabilities.clone(),
@@ -136,6 +139,7 @@ impl SessionConfig {
         s.dispatch_input_id = self.dispatch_input_id;
         s.dispatch_claim_id = self.dispatch_claim_id;
         s.history_hold = self.history_hold;
+        s.unclaimed_history = self.unclaimed_history;
         s.required_prompt_caps = self.required_prompt_caps;
         s.strategy = self.strategy;
         s.candidate_override = self.candidate.and_then(|c| CandidateId::parse(&c));
@@ -181,11 +185,17 @@ pub fn checkpoint(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError> {
 /// A person continues a ticket's history: from here on the session is an
 /// ordinary one. Saved first, so a failed save keeps the hold.
 pub fn release_history(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError> {
-    if shared.with_session(sid, |s| s.history_hold) != Some(true) {
+    if shared.with_session(sid, |s| s.history_hold || s.unclaimed_history) != Some(true) {
         return Ok(());
     }
-    save(shared, sid, |config| config.history_hold = false)?;
-    shared.with_session(sid, |s| s.history_hold = false);
+    save(shared, sid, |config| {
+        config.history_hold = false;
+        config.unclaimed_history = false;
+    })?;
+    shared.with_session(sid, |s| {
+        s.history_hold = false;
+        s.unclaimed_history = false;
+    });
     Ok(())
 }
 
@@ -374,7 +384,9 @@ pub fn snapshot(shared: &Arc<Shared>, sid: &str) -> Result<Vec<ContentBlock>, Ac
 }
 
 pub fn restore_config(
+    shared: &Shared,
     s: &mut RouterSession,
+    sid: &str,
     persisted: &crate::state::PersistedSession,
 ) -> Result<(), AcpError> {
     if let Some(value) = &persisted.session_config {
@@ -387,6 +399,28 @@ pub fn restore_config(
         s.candidate_override = Some(CandidateId::new(&persisted.agent, &persisted.model));
         s.candidate_override_source = s.pin_user_pick.then_some(OverrideSource::UserPick);
     }
+    if persisted.session_config.is_none()
+        && let Some(parent) = crate::session_input::delegate_parent(sid)
+    {
+        hold_delegate_history(shared, s, parent)?;
+    }
+    Ok(())
+}
+
+/// A delegate's row carries no ticket marks of its own until it is opened as a
+/// session, so its parent's decide. A deleted parent no longer shows whether it
+/// was a ticket.
+fn hold_delegate_history(
+    shared: &Shared,
+    s: &mut RouterSession,
+    parent: &str,
+) -> Result<(), AcpError> {
+    let marks = shared.state.lock().unwrap().ticket_marks(parent);
+    let marks = marks.map_err(|e| {
+        AcpError::internal_error().data(format!("cannot tell whether {parent} is a ticket: {e}"))
+    })?;
+    s.history_hold = marks.is_some_and(|m| m.is_ticket(&shared.cfg) || m.is_held(&shared.cfg));
+    s.unclaimed_history = marks.is_none_or(|m| m.input || m.unclaimed_history);
     Ok(())
 }
 
@@ -398,10 +432,12 @@ pub fn restore_config(
 pub fn restore_continued_config(
     shared: &Shared,
     s: &mut RouterSession,
+    source: &str,
     persisted: &crate::state::PersistedSession,
 ) -> Result<(), AcpError> {
-    restore_config(s, persisted)?;
+    restore_config(shared, s, source, persisted)?;
     s.history_hold |= crate::dispatch_authorization::protected(shared, s);
+    s.unclaimed_history |= s.dispatch_input_id.is_some();
     s.dispatch_input_id = None;
     s.dispatch_claim_id = None;
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();

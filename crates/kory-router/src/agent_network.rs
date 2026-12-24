@@ -2294,14 +2294,15 @@ fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<()
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
     let marks = StateStore::open_readonly(state_file, cfg.retention())
         .and_then(|store| store.ticket_marks(holder))
-        .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?;
-    if marks.held {
+        .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?
+        .unwrap_or_default();
+    if marks.is_held(cfg) {
         return Err(format!(
             "session {sid} holds a ticket's history (ticket-history): a person must continue it \
              before it sends agent messages"
         ));
     }
-    if crate::dispatch_authorization::is_ticket(cfg, marks.input, marks.claim) {
+    if marks.is_ticket(cfg) {
         return Err(format!(
             "session {sid} is a ticket session: it sends agent messages only through its own \
              router tool `{SEND_TOOL_NAME}`"
