@@ -90,6 +90,7 @@ impl ProviderDef for CodexAcpProvider {
                 mode_mapping,
                 terminal: false,
                 notification_callback: None,
+                messaging_grant: None,
             };
 
             let metadata = Self::metadata();

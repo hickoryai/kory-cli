@@ -1699,6 +1699,25 @@ logical session, and a different one for every other session. Keep it out of the
 session's environment and files. The router holds it in memory, passes it only
 to the helper's stdin, and never logs or stores it.
 
+**One-shot runs.** `kory run` opens its own session, so a host passes the grant
+on standard input with `--messaging-grant-stdin`:
+
+- Write one line ended by `\n`: the grant itself, not JSON, 1 to 1024 visible
+  ASCII characters. The pipe may stay open; later bytes are ignored.
+- The line must arrive within 10 seconds. If it is late, missing or malformed,
+  or standard input is a terminal, the run prints one warning that never quotes
+  the input, sends the grant `unavailable`, and works without messaging. A
+  helper must decline that grant. A host that cannot make a grant writes
+  `unavailable` itself.
+- The flag exits with status 2, before anything starts, with
+  `--instructions -`, `--interactive`, `--resume`, `--session-id`, `--path`,
+  `--explain` or `--render-recipe`.
+- The grant goes only to the run's own session, not to goose subagents. A
+  flagged run also keeps the protocol library's message logs out of every log
+  and trace export, whatever `RUST_LOG` says.
+- The process exits when its turn ends. A message accepted during that turn is
+  saved but may never reach the agent.
+
 **Helper.** It runs once per token and reads one JSON object on stdin:
 
 | Field | Value |

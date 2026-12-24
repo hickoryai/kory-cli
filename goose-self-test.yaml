@@ -104,7 +104,9 @@ instructions: |
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol sessions_with_messaging_grants`,
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_receipt_`,
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_authorization_`,
-  and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test state_query_cli dispatch_proof_queries`
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test state_query_cli dispatch_proof_queries`,
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p goose --lib messaging_grant`,
+  and `GOOSE_DISABLE_KEYRING=1 cargo test -p goose-cli --test run_messaging_grant`
   from the checkout after sourcing bin/activate-hermit and setting OPENSSL_ROOT_DIR
   on macOS. Run the tests with a temporary XDG_STATE_HOME and a clean
   environment that retains HOME, PATH, TMPDIR, GOOSE_DISABLE_KEYRING, and
@@ -112,9 +114,9 @@ instructions: |
   resolution with and without project MCP, the exact credential helper request,
   no provider MCP gateway, one persisted registration address, idle delivery,
   a second delivery after forced reconnect, that a session with a messaging
-  grant sends only as itself, that another process with its connection token cannot, the verified workstation binding,
+  grant sends only as itself, that `kory run --messaging-grant-stdin` keeps its grant private and still runs without messaging when the grant is unusable, that another process with its connection token cannot, the verified workstation binding,
   durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, refusal of a missing, revoked or mismatched owner grant without exposing it to the agent, and read-only behavior. Report exit statuses and test
-  counts. Run all six commands sequentially in one shell invocation, printing each
+  counts. Run all eight commands sequentially in one shell invocation, printing each
   command's exit status before starting the next. Use the local fixtures only.
   Do not delegate or run other phases.
 
