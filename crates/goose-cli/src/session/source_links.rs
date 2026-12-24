@@ -11,6 +11,10 @@
 //! address is compiled in. A checkout without that server looks nothing up: its ids read
 //! "Kory Source item", and its addresses stay as written.
 //!
+//! A decision Kory Source has not answered for, or could not be read, also reads "Kory Source
+//! item", but opens its page once the site is known: the id is exact, and the page says when
+//! the reader cannot see it. One it answered it has no record of opens nothing.
+//!
 //! An owner statement (`own_…`) has no page, so it always reads "Kory Source item".
 //!
 //! `eng-42` and `/work/eng-42` are common elsewhere, so while Kory Source cannot be read they
@@ -134,6 +138,7 @@ trait Lookup: Send + Sync {
 struct State {
     /// The router session being shown.
     session: Option<String>,
+    /// What Kory Source answered: `None` for an id the reader has no record of.
     items: HashMap<String, Option<Item>>,
     /// `Some(None)` once Kory Source answered without an address.
     site: Option<Option<String>>,
@@ -149,6 +154,15 @@ struct State {
     marked_sites: HashSet<String>,
     /// The agent's own reads of Kory Source still waiting for their results.
     reads: HashSet<String>,
+}
+
+impl State {
+    /// Whether the caller must start reading the site; true once per read.
+    fn needs_site(&mut self) -> bool {
+        let needed = self.site.is_none() && !self.asked_site && !self.site_failed;
+        self.asked_site |= needed;
+        needed
+    }
 }
 
 /// The checkout's Kory Source server.
@@ -464,6 +478,28 @@ impl Links {
         }
     }
 
+    /// Whether the session shown may read Kory Source with the workstation's sign-in.
+    fn may_read(&self, network: &Network) -> bool {
+        let session = self.state.lock().unwrap().session.clone();
+        !session.is_some_and(|session| (network.holds_grant)(&session))
+    }
+
+    /// Reads the site ahead of the first reference, so a slow title can still be a link.
+    fn begin_turn(self: &Arc<Self>, session: Option<String>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.session = session;
+            state.failed = false;
+            state.site_failed = false;
+        }
+        let Some(network) = &self.network else {
+            return;
+        };
+        if self.may_read(network) && self.state.lock().unwrap().needs_site() {
+            network.lookup.start(self, Vec::new(), true);
+        }
+    }
+
     /// Looks up what `ids` still need and, when `wait`, gives the answers time to arrive.
     fn settle(self: &Arc<Self>, mut ids: Vec<String>, wait: bool) {
         let Some(network) = &self.network else {
@@ -473,8 +509,7 @@ impl Links {
         if ids.is_empty() {
             return;
         }
-        let session = self.state.lock().unwrap().session.clone();
-        if session.is_some_and(|session| (network.holds_grant)(&session)) {
+        if !self.may_read(network) {
             return;
         }
         let (missing, site) = {
@@ -488,9 +523,7 @@ impl Links {
                     missing.push(id.clone());
                 }
             }
-            let site = state.site.is_none() && !state.asked_site && !state.site_failed;
-            state.asked_site |= site;
-            (missing, site)
+            (missing, state.needs_site())
         };
         if site || !missing.is_empty() {
             network.lookup.start(self, missing, site);
@@ -524,7 +557,6 @@ impl Links {
             labeled,
             underline: self.underline,
         };
-        // Without a record there is no page to promise, even where the address could be guessed.
         let unverified = || shown(Author::Other.icon(), ITEM, None, false);
         if let Some(written) = &reference.site {
             match site {
@@ -552,7 +584,14 @@ impl Links {
                 self.labeled,
             )),
             None if reference.is_candidate() && !state.marked_work.contains(&reference.id) => None,
-            None => Some(unverified()),
+            None => {
+                let unanswered =
+                    DECISION_ID.is_match(&reference.id) && !state.items.contains_key(&reference.id);
+                let url = site
+                    .filter(|_| unanswered)
+                    .map(|site| page(site, &reference.id));
+                Some(shown(Author::Other.icon(), ITEM, url, self.labeled))
+            }
         }
     }
 
@@ -860,10 +899,7 @@ fn unfinished_word(text: &str) -> usize {
 /// up on them.
 pub fn begin_turn(session: Option<String>) {
     if let Some(links) = current() {
-        let mut state = links.state.lock().unwrap();
-        state.session = session;
-        state.failed = false;
-        state.site_failed = false;
+        links.begin_turn(session);
     }
 }
 
@@ -1004,9 +1040,8 @@ impl Lookup for Remote {
         if site {
             let (source, links) = (self.source.clone(), links.clone());
             self.runtime.spawn(async move {
-                let answer = source
-                    .call("search_decisions", json!({"query": "decision", "limit": 1}))
-                    .await;
+                // Any row names the site. Kory Source ranks every match of a query, so none is sent.
+                let answer = source.call("search_decisions", json!({"limit": 1})).await;
                 links.arrived(match answer {
                     Ok(payload) => Answer::Site(site_of(&payload)),
                     Err(_) => Answer::Failed { asked: Vec::new() },

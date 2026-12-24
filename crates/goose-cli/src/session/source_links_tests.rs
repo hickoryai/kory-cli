@@ -32,6 +32,8 @@ enum Fake {
     NoSite,
     /// The records cannot be read, but the site can.
     ItemsFail,
+    /// The site answers, but the records do not in time.
+    ItemsSilent,
     /// The records can be read, but the site cannot.
     SiteFails,
     Fails,
@@ -81,6 +83,8 @@ impl Lookup for FakeSource {
                 }
                 return;
             }
+            Fake::ItemsSilent => {}
+            Fake::ItemsFail if ids.is_empty() => {}
             Fake::ItemsFail => links.arrived(Answer::Failed { asked: ids }),
             Fake::Answers | Fake::NoSite | Fake::SiteFails => links.arrived(Answer::Items {
                 asked: ids,
@@ -307,8 +311,6 @@ fn a_reference_with_no_record_is_neutral_and_promises_no_page() {
         "[Mine](SITE/work/eng-99)",
     ];
     let unread = [
-        PERSON,
-        "SITE/decisions/PERSON",
         "SITE/work/eng-42",
         "[Mine](SITE/work/eng-42)",
         "[eng-42](SITE/work/eng-42)",
@@ -320,10 +322,7 @@ fn a_reference_with_no_record_is_neutral_and_promises_no_page() {
         ] {
             with_source(mode, labeled, |_| {
                 for written in written {
-                    let written = written
-                        .replace("SITE", SITE)
-                        .replace("HIDDEN", HIDDEN)
-                        .replace("PERSON", PERSON);
+                    let written = written.replace("SITE", SITE).replace("HIDDEN", HIDDEN);
                     let row = with_addresses(row(&written, true), &written, Some(20));
                     for shown in [
                         text(&written),
@@ -341,6 +340,73 @@ fn a_reference_with_no_record_is_neutral_and_promises_no_page() {
             });
         }
     }
+}
+
+#[test_case("ID"; "bare")]
+#[test_case("SITE/decisions/ID"; "its address")]
+#[test_case("[Mine](SITE/decisions/ID)"; "its address behind a label")]
+#[test_case("[`ID`](https://elsewhere.example/x)"; "a label")]
+fn an_unanswered_decision_is_neutral_and_still_opens(written: &str) {
+    for id in [PERSON, LEGACY] {
+        let written = written.replace("SITE", SITE).replace("ID", id);
+        let address = format!("{SITE}/decisions/{id}");
+        let printed = format!("🌿 Kory Source item ({address})");
+        let link = format!("\x1b]8;;{address}\x1b\\");
+        for mode in [Fake::ItemsSilent, Fake::ItemsFail] {
+            with_source(mode, true, |_| {
+                for shown in [text(&written), markdown(&written)] {
+                    assert_eq!(visible(&shown).trim(), "🌿 Kory Source item", "{written}");
+                    assert!(shown.contains(&link), "{written}: {shown:?}");
+                }
+                assert_eq!(plain_text(&written), printed);
+                assert_eq!(list(&written).len(), 1);
+            });
+        }
+        for mode in [Fake::ItemsSilent, Fake::ItemsFail] {
+            with_source(mode, false, |_| {
+                for shown in [text(&written), markdown(&written), plain_text(&written)] {
+                    assert_eq!(visible(&shown).trim(), printed, "{written}");
+                }
+                let cut = with_addresses(row(&written, true), &written, Some(20));
+                assert_eq!(cut, format!("🌿 Kory Source item\n   ↳ {printed}"));
+            });
+        }
+    }
+}
+
+#[test]
+fn only_an_unanswered_decision_opens_without_a_record() {
+    with_source(Fake::ItemsSilent, true, |_| {
+        assert_neutral(
+            "Kory Source item eng-42",
+            "Kory Source item 🌿 Kory Source item",
+        );
+        assert_neutral(&format!("{SITE}/work/eng-42"), "🌿 Kory Source item");
+        assert_neutral(STATEMENT, "🌿 Kory Source item");
+        assert_neutral(
+            &format!("[{PERSON}](https://other.example/decisions/{PERSON})"),
+            "🌿 Kory Source item",
+        );
+    });
+}
+
+#[test]
+fn the_site_is_read_once_before_the_first_reference() {
+    with_source(Fake::ItemsSilent, true, |calls| {
+        begin_turn(None);
+        assert_eq!(*calls.lock().unwrap(), [(vec![], true)]);
+        assert!(text(PERSON).contains(&format!("{SITE}/decisions/{PERSON}")));
+        begin_turn(None);
+        text(AGENT);
+        let read = calls.lock().unwrap();
+        assert_eq!(read.iter().filter(|(_, site)| *site).count(), 1);
+    });
+    with_source(Fake::Silent, true, |calls| {
+        begin_turn(None);
+        begin_turn(None);
+        assert_eq!(calls.lock().unwrap().len(), 1, "one is still under way");
+    });
+    without_source(|| begin_turn(None));
 }
 
 #[test_case("ID"; "bare")]
@@ -899,10 +965,18 @@ fn a_failed_or_slow_lookup_waits_once_for_the_turn() {
                 "🌿 Kory Source item eng-42"
             );
             assert!(started.elapsed() < Duration::from_millis(40));
-            assert_eq!(calls.lock().unwrap().len(), 1);
+            let reads = || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| !c.0.is_empty())
+                    .count()
+            };
+            assert_eq!(reads(), 1);
             begin_turn(None);
             text(AGENT);
-            assert_eq!(calls.lock().unwrap().len(), 2);
+            assert_eq!(reads(), 2);
         });
     }
 }
@@ -920,7 +994,8 @@ fn a_session_with_a_messaging_grant_looks_nothing_up() {
         assert!(calls.lock().unwrap().is_empty());
         begin_turn(Some("rtr-ordinary".into()));
         assert!(text(PERSON).contains("Keep the review"));
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        let expected = [(vec![], true), (vec![PERSON.to_string()], false)];
+        assert_eq!(*calls.lock().unwrap(), expected);
     });
 }
 
