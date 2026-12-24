@@ -59,7 +59,7 @@ use sha2::{Digest, Sha256};
 
 use crate::agent_network::credentials::{Purpose, SessionCredentials};
 use crate::decision_evidence;
-use crate::dispatch_authorization::ToolGate;
+use crate::dispatch_authorization::{Guard, ToolGate};
 use crate::downstream::ProcessKey;
 use crate::mcp_oauth::{AccessError, RemoteServer, StatusState, TokenSource};
 
@@ -278,7 +278,17 @@ impl Broker {
         if source.denies(&token, tool).await {
             return Err(CallFailure::SignedOut(denied_message(&entry.name, tool)));
         }
-        match call_once(http, &entry.upstream, &token, tool, arguments, timeout).await {
+        match call_once(
+            http,
+            &entry.upstream,
+            &token,
+            tool,
+            arguments,
+            timeout,
+            None,
+        )
+        .await
+        {
             Err(RpcError::Refused) => {}
             outcome => return outcome.map_err(rpc_failure),
         }
@@ -287,7 +297,17 @@ impl Broker {
             .access_token(true, Some(&rejected))
             .await
             .map_err(|e| access_failure_cli(entry, e))?;
-        match call_once(http, &entry.upstream, &token, tool, arguments, timeout).await {
+        match call_once(
+            http,
+            &entry.upstream,
+            &token,
+            tool,
+            arguments,
+            timeout,
+            None,
+        )
+        .await
+        {
             Err(RpcError::Refused) => {
                 source.mark_access_rejected(&token).await;
                 Err(CallFailure::SignedOut(format!(
@@ -323,7 +343,8 @@ impl Broker {
     }
 
     /// One router-owned `tools/call` with the session's own messaging
-    /// credential and no other. A refused token is replaced once.
+    /// credential and no other. A refused token is replaced once. `guard` is
+    /// tested as each `tools/call` starts, after the sign-in and handshake.
     pub(crate) async fn call_as_session(
         &self,
         server: &RemoteServer,
@@ -331,6 +352,7 @@ impl Broker {
         tool: &str,
         arguments: &Value,
         timeout: Duration,
+        guard: Option<Guard<'_>>,
     ) -> Result<ToolCall, CallFailure> {
         let call = async |rejected: Option<&str>| {
             let token = credentials
@@ -345,6 +367,7 @@ impl Broker {
                 tool,
                 arguments,
                 timeout,
+                guard,
             )
             .await
             {
@@ -1553,6 +1576,7 @@ async fn call_once(
     tool: &str,
     arguments: &Value,
     timeout: Duration,
+    guard: Option<Guard<'_>>,
 ) -> Result<ToolCall, RpcError> {
     let mut rpc = Rpc {
         http,
@@ -1569,13 +1593,16 @@ async fn call_once(
         timeout,
     )
     .await?;
-    let reply = rpc
-        .post(
-            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": tool, "arguments": arguments}}),
-            timeout,
-        )
-        .await?;
+    let payload = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}});
+    let call = rpc.post(&payload, timeout);
+    let reply = match guard {
+        Some(guard) => guard
+            .run(call)
+            .await
+            .map_err(|refusal| RpcError::Other(refusal.to_string()))?,
+        None => call.await,
+    }?;
     let message =
         reply.ok_or_else(|| RpcError::Other("MCP tools/call returned no result".into()))?;
     if let Some(error) = message.get("error") {

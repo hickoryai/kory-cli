@@ -638,6 +638,11 @@ async fn probe_target_inner(shared: &Arc<Shared>, key: &ProcessKey) -> ProbeOutc
     // 1. initialize, passing through the upstream client's capabilities so
     //    fs/terminal callbacks relay cleanly.
     let mut capabilities = shared.upstream_client_capabilities();
+    // Client-run terminals are outside the launcher's isolation, so a ticket's
+    // adapter uses its own shell (`ticket_launch::refuses_terminal`).
+    if spec.launch.is_some() {
+        capabilities.terminal = false;
+    }
     if spec.is_codex {
         capabilities.session.get_or_insert_default().notices = Some(NoticeCapabilities::new());
     }

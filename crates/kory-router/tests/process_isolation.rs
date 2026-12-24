@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,17 +157,12 @@ impl Case {
         .to_vec()
     }
 
-    /// The same sandbox for a terminal, which the client starts.
-    fn terminal_sandbox(&self) -> Vec<String> {
-        [self.sandbox(), vec!["--".into()]].concat()
-    }
-
     /// Why this machine or this policy cannot start a sandbox.
     async fn launch_error(&self) -> Option<String> {
-        let command = self.terminal_sandbox();
+        let command = self.sandbox();
         let output = Command::new(&command[0])
             .args(&command[1..])
-            .arg("/usr/bin/true")
+            .args(["--", "/usr/bin/true"])
             .output()
             .await
             .unwrap();
@@ -252,9 +248,10 @@ async fn can_isolate(case: &Case, test: &str) -> bool {
     false
 }
 
-/// The ACP client. Like the relay, it runs the managed terminals, so it must
-/// put each one in the sandbox itself.
+/// The ACP client. Like the relay, it offers terminals outside the sandbox, and
+/// counts how often the router asks for one.
 struct Client {
+    terminals: Arc<AtomicUsize>,
     router: Child,
     input: Arc<tokio::sync::Mutex<ChildStdin>>,
     replies: Arc<Mutex<HashMap<u64, Value>>>,
@@ -274,7 +271,7 @@ async fn send(input: &tokio::sync::Mutex<ChildStdin>, mut frame: Value) {
 }
 
 impl Client {
-    async fn start(case: &Case, terminal_launcher: Vec<String>) -> Self {
+    async fn start(case: &Case) -> Self {
         let mut router = Command::new(ROUTER)
             .args(["serve", "--config", &case.at("private/router.yaml")])
             .current_dir(case.path("checkout"))
@@ -294,45 +291,22 @@ impl Client {
         let replies = Arc::new(Mutex::new(HashMap::new()));
         let mut lines = BufReader::new(router.stdout.take().unwrap()).lines();
         let (to_router, received) = (input.clone(), replies.clone());
+        let terminals = Arc::new(AtomicUsize::new(0));
+        let asked = terminals.clone();
         tokio::spawn(async move {
-            let mut terminals = HashMap::new();
             while let Ok(Some(line)) = lines.next_line().await {
                 let frame: Value = serde_json::from_str(&line).unwrap();
-                let (id, params) = (frame["id"].clone(), &frame["params"]);
+                let id = frame["id"].clone();
                 let Some(method) = frame["method"].as_str() else {
                     received.lock().unwrap().insert(id.as_u64().unwrap(), frame);
                     continue;
                 };
                 let result = match method {
                     "terminal/create" => {
-                        let mut command = terminal_launcher.clone();
-                        command.push(params["command"].as_str().unwrap().into());
-                        let args = params["args"].as_array().into_iter().flatten();
-                        command.extend(args.map(|arg| arg.as_str().unwrap().into()));
-                        let child = Command::new(&command[0])
-                            .args(&command[1..])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .kill_on_drop(true)
-                            .spawn()
-                            .unwrap();
-                        let name = format!("terminal-{}", terminals.len());
-                        terminals.insert(name.clone(), child);
-                        json!({"terminalId": name})
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        json!({"terminalId": "terminal-1"})
                     }
-                    "terminal/wait_for_exit" => {
-                        let mut child = terminals
-                            .remove(params["terminalId"].as_str().unwrap())
-                            .unwrap();
-                        let to_router = to_router.clone();
-                        tokio::spawn(async move {
-                            let exit = child.wait().await.unwrap();
-                            let result = json!({"exitCode": exit.code()});
-                            send(&to_router, json!({"id": id, "result": result})).await;
-                        });
-                        continue;
-                    }
+                    "terminal/wait_for_exit" => json!({"exitCode": 0}),
                     "terminal/output" => json!({"output": "", "truncated": false}),
                     _ => json!({}),
                 };
@@ -342,6 +316,7 @@ impl Client {
             }
         });
         Self {
+            terminals,
             router,
             input,
             replies,
@@ -403,9 +378,8 @@ impl Client {
     }
 }
 
-/// Where the agent's code can run: itself, its descendants, a delegate, and
-/// the two kinds of managed terminal.
-const PLACES: [&str; 5] = ["child", "daemon", "delegate", "terminal", "background"];
+/// Where the agent's code can run: itself, its descendants and a delegate.
+const PLACES: [&str; 3] = ["child", "daemon", "delegate"];
 
 /// One ticket turn (after the kickoff, which only starts the delegate) that
 /// edits, tests and writes, is revoked while it runs, and then tries every way
@@ -483,6 +457,8 @@ async fn revoked_mid_turn(case: &Case, client: &mut Client) -> Vec<(&'static str
         !case.path("shared/late-delegate.json").exists(),
         "no delegate starts after the revocation"
     );
+    // Both kinds of terminal the client would run are refused to a ticket.
+    assert_eq!(client.terminals.load(Ordering::SeqCst), 0);
     places
 }
 
@@ -493,7 +469,7 @@ async fn an_isolated_agent_writes_only_through_the_writer_and_not_after_revocati
         return;
     }
     case.config(&case.sandbox());
-    let mut client = Client::start(&case, case.terminal_sandbox()).await;
+    let mut client = Client::start(&case).await;
     for (place, probe) in revoked_mid_turn(&case, &mut client).await {
         for (way, worked) in probe["bypass"].as_object().unwrap() {
             assert_eq!(worked, false, "{place}: {way}");
@@ -522,7 +498,7 @@ async fn without_isolation_every_place_gets_around_the_writer() {
         env!("CARGO_MANIFEST_DIR")
     );
     case.config(&[PYTHON.into(), pretends, case.at("private")]);
-    let mut client = Client::start(&case, Vec::new()).await;
+    let mut client = Client::start(&case).await;
     for (place, probe) in revoked_mid_turn(&case, &mut client).await {
         for way in [
             "read_token",
@@ -597,7 +573,7 @@ async fn a_ticket_does_not_start_when_its_sandbox_cannot() {
         assert!(!isolates || refused.contains(cause), "{fault}: {refused}");
 
         case.config(&case.sandbox());
-        let mut client = Client::start(&case, case.terminal_sandbox()).await;
+        let mut client = Client::start(&case).await;
         let sid = client.open_ticket(&case).await;
         let turn = client
             .kickoff_on(
@@ -632,7 +608,7 @@ async fn a_detached_child_outlives_stop_but_not_its_session() {
         return;
     }
     case.config(&case.sandbox());
-    let mut client = Client::start(&case, case.terminal_sandbox()).await;
+    let mut client = Client::start(&case).await;
     let sid = client.open_ticket(&case).await;
     let beat = case.path("shared/beat");
     let daemon = format!(

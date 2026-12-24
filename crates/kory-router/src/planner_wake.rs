@@ -1559,6 +1559,7 @@ async fn deliver(
         if planner_workflow::human_prompt(&input.request) {
             // Actual operator turns stay protected; monitor input does not.
             crate::planner_preempt::end_router_turn(shared, sid);
+            crate::restoration::release_history(shared, sid).map_err(|e| e.to_string())?;
         }
         let authorized = Authorized::human(&input.request)
             .or(authorized.filter(|a| a.covers(shared, sid, Step::Message)));

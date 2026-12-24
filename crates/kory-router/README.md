@@ -808,7 +808,8 @@ gives no reliable way to tell a write apart, and the router does not guess.
 **Nothing else inside a turn is checked.** Commands, file edits, `git` and
 `gh`, MCP servers the broker does not serve (stdio, their own credentials, not
 signed in, or sent by the client) and the router's own tools can still act
-after a revocation. A host that needs those covered must isolate the agent.
+after a revocation. Starting delegates and sending agent messages are the
+exceptions, described below. A host that needs those covered must isolate the agent.
 
 **A ticket session starts only through `ticket_dispatch.launcher`.** Without
 one, or without its exact confirmation, no agent starts for the ticket and none
@@ -841,10 +842,18 @@ log. What this does not do:
   true one, so the launcher must be a program that agents cannot change.
 - Ordinary agent processes still start with the router, to list their models.
   They never receive ticket content.
-- The client runs managed terminals and file callbacks outside the sandbox and
-  must isolate them itself.
+- File callbacks (`fs/read_text_file`, `fs/write_text_file`) are not covered. The
+  router forwards them, and a client that offers file access reads and writes in
+  its own process, outside the sandbox. It must confine them itself.
 - Stop ends the turn, not the process. What an agent detached runs until its
   session closes.
+
+**A ticket session has no client-run terminals.** The client would run them
+outside the sandbox. The router refuses every `terminal/*` request from the
+ticket's agents and their delegates, and `background_start`, which it neither
+lists nor mentions to them. It tells their adapters that the client has no
+terminal, so they use their own shell inside the sandbox. This is always on.
+Ordinary sessions keep both.
 
 No isolation backend is provided. `tests/process_isolation.rs` uses a test-only
 one.
@@ -925,9 +934,29 @@ a turn the lifecycle hook sends it back for, and `send-input` to a delegate are
 asked about as a `message` of the ticket session, just before they happen. A
 message a person types to a delegate is not.
 
+Each `agent_message_send` of the ticket session or of a delegate is asked about
+the same way, as a `message` of the ticket session. A send that waited for its
+receipt is asked about after that wait, and a Stop, close or resume before it
+leaves sends nothing. The host sees neither recipient nor text.
+`agent_message_find` and `agent_message_status` are not asked about.
+`kory send-input --to-agent` refuses to send for a ticket session or its
+delegate, because a separate process has no live session to bind an answer to.
+
 The same step is asked about again before each fallback launch or mid-turn
 escalation, and after a wait for an account or the network. Input queued for a session or a delegate counts
 as delivered only once it has been sent to the agent.
+
+**Only a person continues a ticket's history.** A session created with
+`continue_from` a ticket session has no claim and no grant, and cannot carry
+`dispatch_input_id` or `dispatch_claim_id`. Until a person's first prompt it is
+held: every step without a person is refused as `ticket-history`, and no host is
+asked. The hold survives close, resume and restart, and passes to a session
+continued from a held one. The first prompt from a person ends it for good, saved
+before the turn starts; if the save fails, the prompt is refused and the hold
+stays. From then on it is an ordinary session, also for whoever continues it.
+"A person" means what it means for every prompt here: one the client did not mark
+as an agent's (`_meta.router_acp.agent_origin`, `origin` or `planner_role`). The
+router trusts that marking, so an unmarked prompt counts as a person's.
 
 Not covered: `_session/steering` that the client does not mark
 `_meta.router_acp.agent_origin: true` (a marked one is declined, so the client
@@ -2101,7 +2130,7 @@ Do not launch a provider CLI against canonical credentials outside the router.
 
 `session/list`, `session/load`, `session/resume`, `session/delete`, and `session/close` are router capabilities. They do not depend on provider lifecycle support:
 
-- `session/new` saves the router id and configuration before the first prompt. `_meta.router_acp.continue_from` snapshots another router conversation into the new id. The new id keeps the source's human choices (strategy, a user-picked model, effort, version, exclusions, coordinator role) and drops what the source's own work derived (planner phase, pre-class verdict, skill elevation, an automatically chosen model, escalation counters), so its first turn routes the new request afresh. Resuming the same id keeps everything.
+- `session/new` saves the router id and configuration before the first prompt. `_meta.router_acp.continue_from` snapshots another router conversation into the new id. The new id keeps the source's human choices (strategy, a user-picked model, effort, version, exclusions, coordinator role) and drops what the source's own work derived (planner phase, pre-class verdict, skill elevation, an automatically chosen model, escalation counters), so its first turn routes the new request afresh. Continuing a workstation ticket session starts held until a person's first prompt ([Ticket authorization](#ticket-authorization)). Resuming the same id keeps everything.
 - Every user content block and downstream update is stored in SQLite without a row or character cap.
 - `load` and `resume` require a known router id. They restore routing settings and open a fresh private adapter runtime. The incoming agent receives the router session id, SQLite database path, and a runnable history lookup command, then retrieves the records it needs itself. Provider-local session files are optional.
 - `load` also replays saved ACP updates to the client. `resume` restores model context without duplicating a host's existing UI transcript.

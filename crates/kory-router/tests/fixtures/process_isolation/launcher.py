@@ -5,7 +5,7 @@ starts, so there is no unsandboxed fallback.
 
 usage: launcher.py POLICY.json                 the router's launch: reads the
            handoff on stdin, confirms it from inside the finished sandbox
-       launcher.py POLICY.json -- COMMAND...   a managed terminal, run by the client
+       launcher.py POLICY.json -- COMMAND...   any command, to check that a sandbox starts
 """
 
 import ctypes

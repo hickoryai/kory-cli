@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{Error as AcpError, PromptRequest};
+use futures::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -101,6 +102,32 @@ impl Proof {
     fn renewed_by(self, answer: Self) -> Result<Self, Refusal> {
         let same = answer.0.is_some() && answer.0 == self.0;
         same.then_some(answer).ok_or(Refusal::STOPPED)
+    }
+}
+
+/// The proof of one request to a server, tested as the request starts.
+#[derive(Clone, Copy)]
+pub(crate) struct Guard<'a> {
+    pub(crate) shared: &'a Shared,
+    pub(crate) owner: &'a str,
+    pub(crate) proof: Proof,
+}
+
+impl Guard<'_> {
+    /// Start `request` while the proof stands, then wait for it without the lock.
+    pub(crate) async fn run<T>(
+        self,
+        request: impl Future<Output = T> + Send,
+    ) -> Result<T, Refusal> {
+        let mut request = request.boxed();
+        let started = self
+            .proof
+            .send(self.shared, self.owner, || (&mut request).now_or_never())
+            .ok_or(Refusal::STOPPED)?;
+        match started {
+            Some(finished) => Ok(finished),
+            None => Ok(request.await),
+        }
     }
 }
 
@@ -249,12 +276,21 @@ pub(crate) fn protected(shared: &Shared, session: &RouterSession) -> bool {
         || (session.dispatch_input_id.is_some() && shared.cfg.ticket_dispatch.is_some())
 }
 
-/// False for a session that is not live. Anything that starts or serves an
-/// agent must refuse that case itself.
+/// Whether a step without a person needs an answer first: a ticket session, or
+/// one that holds a ticket's history no person has continued yet. False for a
+/// session that is not live. Anything that starts or serves an agent must
+/// refuse that case itself.
 pub(crate) fn required(shared: &Shared, sid: &str) -> bool {
     shared
-        .with_session(sid, |s| protected(shared, s))
+        .with_session(sid, |s| s.history_hold || protected(shared, s))
         .unwrap_or(false)
+}
+
+/// Whether agents of this session may use the terminals its client runs. Those
+/// run outside the launcher's isolation, so a ticket session has none.
+pub(crate) fn client_terminals(shared: &Shared, sid: &str) -> bool {
+    shared.upstream_client_capabilities().terminal
+        && shared.with_session(sid, |s| protected(shared, s)) == Some(false)
 }
 
 pub(crate) const UNCONFIGURED: &str = "a session with dispatch_claim_id needs \
@@ -369,6 +405,26 @@ async fn ask(
 pub(crate) async fn check(shared: &Shared, sid: &str, step: Step) -> Result<Authorized, Refusal> {
     if let Some(exempt) = Authorized::exempt(shared, sid) {
         return Ok(exempt);
+    }
+    check_live(shared, sid, step).await
+}
+
+/// `check`, refusing a session that is not live: nothing says then whether it
+/// was a ticket.
+pub(crate) async fn check_live(
+    shared: &Shared,
+    sid: &str,
+    step: Step,
+) -> Result<Authorized, Refusal> {
+    let (held, protected) = shared
+        .with_session(sid, |s| (s.history_hold, protected(shared, s)))
+        .ok_or_else(|| Refusal::new("session-missing"))?;
+    if held {
+        // No claim, so there is no host to ask. Only a person's prompt releases it.
+        return Err(Refusal::new("ticket-history"));
+    }
+    if !protected {
+        return Ok(Authorized(Basis::Exempt));
     }
     ask_and_record(shared, sid, step, None).await
 }

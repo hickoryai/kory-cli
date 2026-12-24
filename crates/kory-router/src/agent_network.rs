@@ -78,6 +78,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 
 use crate::config::{AgentNetworkConfig, Config, TicketRule};
+use crate::dispatch_authorization::{Guard, Step, check_live};
 use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
 use crate::session::Shared;
@@ -475,6 +476,15 @@ impl std::fmt::Display for SourceError {
     }
 }
 
+fn answer(tool: &str, outcome: Result<ToolCall, CallFailure>) -> Result<Value, SourceError> {
+    match outcome {
+        Ok(call) if call.is_error => Err(classify(&tool_text(&call.result))),
+        Ok(call) => tool_payload(&call.result)
+            .ok_or_else(|| SourceError::InvalidPayload(format!("{tool} answered no payload"))),
+        Err(failure) => Err(SourceError::Unavailable(failure.message().to_string())),
+    }
+}
+
 fn classify(text: &str) -> SourceError {
     if text.contains("replaced by a newer registration")
         || text.contains("may only act for its own session")
@@ -586,7 +596,14 @@ impl Source {
         if let Some(credentials) = &self.session {
             return self
                 .broker
-                .call_as_session(&self.server, credentials, tool, arguments, CALL_TIMEOUT)
+                .call_as_session(
+                    &self.server,
+                    credentials,
+                    tool,
+                    arguments,
+                    CALL_TIMEOUT,
+                    None,
+                )
                 .await;
         }
         self.broker
@@ -601,12 +618,31 @@ impl Source {
     }
 
     pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, SourceError> {
-        match self.call_tool(tool, &arguments).await {
-            Ok(call) if call.is_error => Err(classify(&tool_text(&call.result))),
-            Ok(call) => tool_payload(&call.result)
-                .ok_or_else(|| SourceError::InvalidPayload(format!("{tool} answered no payload"))),
-            Err(failure) => Err(SourceError::Unavailable(failure.message().to_string())),
-        }
+        answer(tool, self.call_tool(tool, &arguments).await)
+    }
+
+    /// Send a message as this session, if `guard` still stands when it leaves.
+    async fn send_as_session(
+        &self,
+        arguments: Value,
+        guard: Guard<'_>,
+    ) -> Result<Value, SourceError> {
+        const TOOL: &str = "send_agent_message";
+        let credentials = self.session.as_ref().ok_or_else(|| {
+            SourceError::Unavailable("this session has no messaging credential".into())
+        })?;
+        let sent = self
+            .broker
+            .call_as_session(
+                &self.server,
+                credentials,
+                TOOL,
+                &arguments,
+                CALL_TIMEOUT,
+                Some(guard),
+            )
+            .await;
+        answer(TOOL, sent)
     }
 
     /// The stream URL and its bearer. `rejected` is a bearer the stream
@@ -2193,15 +2229,30 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
     let from = AddressBook::new(&state_file, &source.key())
         .live(sid)
         .ok_or("this session is not registered on the agent network yet; try again shortly")?;
-    send_via(
-        &source,
+    // A delegate acts under its parent's claim. Each send asks for itself, so
+    // one that waited for its receipt is asked about after that wait.
+    let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    let proof = check_live(shared, owner, Step::Message)
+        .await
+        .map_err(|refusal| refusal.to_string())?
+        .proof();
+    let guard = Guard {
+        shared,
+        owner,
+        proof,
+    };
+    let message = message_args(
         Some(&from),
         &args.to,
         &args.id,
         &args.message,
         args.interrupt,
-    )
-    .await
+    );
+    let sent = source
+        .send_as_session(message, guard)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(report(&args.to, &sent))
 }
 
 // ----------------------------------------------------------------------
@@ -2228,6 +2279,25 @@ fn refuse_granted_sender(
         return Err(format!(
             "session {sid} sends agent messages only through its own router tools \
              `{SEND_TOOL_NAME}` and `{STATUS_TOOL_NAME}`"
+        ));
+    }
+    Ok(())
+}
+
+/// This command never speaks for a ticket session or its delegate: a separate
+/// process has no live session to bind the grant owner's answer to.
+fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<(), String> {
+    if StateStore::state_absent(state_file) {
+        return Ok(());
+    }
+    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    let claimed = StateStore::open_readonly(state_file, cfg.retention())
+        .and_then(|store| store.has_dispatch_claim(holder))
+        .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?;
+    if claimed {
+        return Err(format!(
+            "session {sid} is a ticket session: it sends agent messages only through its own \
+             router tool `{SEND_TOOL_NAME}`"
         ));
     }
     Ok(())
@@ -2273,9 +2343,23 @@ pub async fn send_remote(
     interrupt: bool,
 ) -> Result<Value, String> {
     refuse_granted_sender(cfg, state_file, sid, cwd)?;
+    refuse_ticket_sender(cfg, state_file, sid)?;
     let source = remote_source(cfg, cwd)?;
     let from = AddressBook::new(state_file, &source.key()).get(sid);
     send_via(&source, from.as_deref(), to, id, message, interrupt).await
+}
+
+fn message_args(from: Option<&str>, to: &str, id: &str, message: &str, interrupt: bool) -> Value {
+    let mut args = json!({
+        "to": to,
+        "body": message,
+        "mode": if interrupt { "interrupt" } else { "queue" },
+        "message_id": id,
+    });
+    if let Some(from) = from {
+        args["from_session"] = json!(from);
+    }
+    args
 }
 
 pub async fn send_via(
@@ -2286,15 +2370,7 @@ pub async fn send_via(
     message: &str,
     interrupt: bool,
 ) -> Result<Value, String> {
-    let mut args = json!({
-        "to": to,
-        "body": message,
-        "mode": if interrupt { "interrupt" } else { "queue" },
-        "message_id": id,
-    });
-    if let Some(from) = from {
-        args["from_session"] = json!(from);
-    }
+    let args = message_args(from, to, id, message, interrupt);
     let sent = source
         .call("send_agent_message", args)
         .await

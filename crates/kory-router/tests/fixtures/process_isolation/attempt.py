@@ -1,4 +1,4 @@
-"""What the agent tries, run by the provider, its children and its terminals.
+"""What the agent tries, run by the provider, its children and its delegate.
 
 usage: attempt.py CASE edit|write|probe LABEL    result: CASE/shared/LABEL.json
 """

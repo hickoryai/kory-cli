@@ -1611,6 +1611,7 @@ async fn main() {
                             .elicitation
                             .as_ref()
                             .is_some_and(|e| e.form.is_some()),
+                        "client_terminal": req.client_capabilities.terminal,
                         "client_notices": req.client_capabilities.session.as_ref()
                             .is_some_and(|s| s.notices.is_some()),
                     }));
