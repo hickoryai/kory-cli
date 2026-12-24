@@ -208,6 +208,8 @@ pub enum RouterSubcommand {
         #[arg(long)]
         token: String,
     },
+    /// Start one ticket agent in a Linux sandbox. For `ticket_dispatch.launcher`.
+    TicketLaunch(Box<crate::ticket_sandbox::LaunchArgs>),
     /// Validate a configuration file and print the resolved candidates.
     CheckConfig {
         #[arg(long)]
@@ -565,6 +567,10 @@ fn init_stderr_tracing(default_filter: &str) {
 }
 
 pub fn main_entry() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(result) = crate::ticket_sandbox::entry(&args) {
+        return result;
+    }
     crate::transport::raise_open_file_limit();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -627,6 +633,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                 .map_err(anyhow::Error::msg)?;
             println!("{}", path.display());
             Ok(())
+        }
+        RouterSubcommand::TicketLaunch(_) => {
+            unreachable!("handled before any thread starts")
         }
         RouterSubcommand::AccountStatus { config } => {
             let (_, cfg) = load_selected_config(config.as_deref())?;
