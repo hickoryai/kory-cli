@@ -237,6 +237,15 @@ SDK traps below, which were all discovered the hard way.
   queued skill switch ran, and skill targets were chosen as if every turn were
   interactive, so an automated `/ship-pr` died on a Gemini session. Tests:
   `*neon*` and `an_automated_*` in `tests/protocol.rs`.
+- **Limits across routers** (`save_usage_limit`, `TargetRuntime::held_for_limit`):
+  every usage limit is saved with its account. One without a reported reset is a
+  guess, saved for `GUESSED_LIMIT_SAVE` (5 min) while this process keeps
+  `cordon_default_secs`. `on_initialize` holds the adapter of a limited account
+  down; `revive_dead_targets` starts it once the limit ends (every pin, the 60 s
+  sweep, a paused turn). A held account still counts in the advertised
+  capabilities and in `delegation_available`, which outlast the limit.
+  Tests: `*_remembered_by_the_next_router`, `*skipped_account*`,
+  `an_account_skipped_for_its_limit_*`, `the_sign_in_sweep_leaves_*`.
 - **Proactive usage cordons** (`cordon.*` + per-agent `usage_source`;
   `src/usage.rs`): a periodic poll (`spawn_usage_poller` in `serve_shared`,
   aborted on return) reads the provider usage API and marks exhausted candidates
@@ -300,7 +309,8 @@ SDK traps below, which were all discovered the hard way.
   owning agent via `target_spec(key)`, and `headroom.cordon`s it (per-agent
   reactive cordon; `cordon_default_secs` since grok reports no reset time),
   gated on `cordon.enabled`. Fail-open: a `true`/absent flag with empty
-  `gate_message` never cordons. The cordon is automatic. Pure decision is
+  `gate_message` never cordons. The cordon is automatic, and later routers
+  remember it for `GUESSED_LIMIT_SAVE`. Pure decision is
   `xai_gate_reason` (tested, `xai_gate_tests`). The provider default
   `usage_source: grok-billing` is **display only**: `poll_all` refreshes the
   `grok-billing.json` snapshot from the CLI chat proxy's

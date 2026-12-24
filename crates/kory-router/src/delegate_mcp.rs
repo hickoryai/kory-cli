@@ -634,7 +634,7 @@ pub fn delegation_available(shared: &Arc<Shared>, candidate: &CandidateId) -> bo
     if !shared.cfg.delegation.enabled {
         return false;
     }
-    let routeable = shared.routeable_candidates();
+    let routeable = shared.routeable_or_held_candidates();
     if routeable.len() <= 1 {
         return false;
     }

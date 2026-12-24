@@ -756,6 +756,7 @@ fn add_spawn_target(shared: &Arc<Shared>, agent: &AgentConfig, model: &ModelConf
                 auth_pending: false,
                 dead: Some("new model; not started yet".into()),
                 last_respawn: None,
+                held_for_limit: false,
                 start_gate: Arc::default(),
                 stop: Default::default(),
                 stopped: Arc::default(),

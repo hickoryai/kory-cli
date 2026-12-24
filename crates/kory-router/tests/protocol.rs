@@ -29491,3 +29491,314 @@ async fn a_delegate_hint_that_follows_its_family_is_disclosed() {
         .await;
     }
 }
+
+/// A signed-in Claude account whose login the router can name, so a usage limit
+/// has somewhere to be remembered.
+fn named_claude_account(outcome: Option<&str>) -> tempfile::TempDir {
+    let home = claude_credential_fixture(outcome);
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"limited@example.test"}}"#,
+    )
+    .unwrap();
+    home
+}
+
+/// `claude@a` signed in at `home` beside an unlimited `cheap` agent.
+fn limited_account_yaml(
+    label: &str,
+    home: &std::path::Path,
+    log: &std::path::Path,
+    env: &[(&str, &str)],
+    rest: &str,
+) -> String {
+    let home = home.display().to_string();
+    let log = log.display().to_string();
+    let mut all = vec![
+        ("CLAUDE_CONFIG_DIR", home.as_str()),
+        ("MOCK_LOG", log.as_str()),
+    ];
+    all.extend_from_slice(env);
+    format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\n\
+         cordon: {{ enabled: false }}\nagents:\n{}{rest}",
+        temp_state_file(label).display(),
+        agent_yaml("claude@a", &[("opus", 3)], &all),
+    )
+}
+
+fn account_config(yaml: &str, name: &str) -> kory_router::config::AgentConfig {
+    Config::from_yaml(yaml)
+        .unwrap()
+        .agents
+        .into_iter()
+        .find(|agent| agent.name == name)
+        .unwrap()
+}
+
+fn save_limit(yaml: &str, name: &str, lasts: Duration) {
+    kory_router::usage_cache::save_cordon(
+        &account_config(yaml, name),
+        std::time::SystemTime::now() + lasts,
+        "token/usage limit",
+    )
+    .unwrap();
+}
+
+fn adapter_starts(log: &PathBuf) -> usize {
+    read_log(log)
+        .iter()
+        .filter(|event| event["event"] == "initialize")
+        .count()
+}
+
+/// How long the next router will keep `name` out, if anything was saved.
+fn remembered_for(yaml: &str, name: &str) -> Option<Duration> {
+    let now = std::time::SystemTime::now();
+    let saved = kory_router::usage_cache::saved_cordon(&account_config(yaml, name), now)?;
+    (std::time::UNIX_EPOCH + Duration::from_secs(saved.resets_at))
+        .duration_since(now)
+        .ok()
+}
+
+/// Review calls each run their own router. A refusal without a reset time lived
+/// only in the router that saw it, so every call tried the limited account again.
+#[tokio::test]
+async fn a_usage_limit_without_a_reset_time_is_remembered_by_the_next_router() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-remembered");
+    let cheap_log = temp_log("limit-remembered-cheap");
+    let yaml = limited_account_yaml(
+        "limit-remembered",
+        home.path(),
+        &log,
+        &[("MOCK_FAIL_PROMPT_MSG", "usage limit reached")],
+        &agent_yaml(
+            "cheap",
+            &[("haiku", 1)],
+            &[("MOCK_LOG", &cheap_log.display().to_string())],
+        ),
+    );
+    run_test_shared(yaml.clone(), async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: prefer=claude@a/opus]\nreview this").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:haiku:"));
+        let (left, _) = shared
+            .headroom
+            .lock()
+            .unwrap()
+            .cordon_active("claude@a")
+            .expect("limited in this router");
+        assert!(left > Duration::from_secs(600), "{left:?}");
+        Ok(())
+    })
+    .await;
+    assert_eq!(adapter_starts(&log), 1);
+    let left = remembered_for(&yaml, "claude@a").expect("the limit was saved");
+    assert!(left <= Duration::from_secs(300), "{left:?}");
+    assert!(left > Duration::from_secs(200), "{left:?}");
+
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "review this too").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:haiku:"), "{text}");
+        assert!(!text.contains("failing over"), "{text}");
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        adapter_starts(&log),
+        1,
+        "the limited account's adapter stayed down"
+    );
+    assert_eq!(
+        adapter_starts(&cheap_log),
+        2,
+        "an account with no limit starts with the router"
+    );
+}
+
+#[tokio::test]
+async fn a_closed_grok_gate_is_remembered_by_the_next_router() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("auth.json"),
+        serde_json::json!({"https://auth.x.ai::fixture": {"key": "synthetic-key",
+            "email": "limited@example.test", "create_time": "2026-10-01T00:00:00Z"}})
+        .to_string(),
+    )
+    .unwrap();
+    let log = temp_log("gate-remembered");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}{}",
+        temp_state_file("gate-remembered").display(),
+        agent_yaml(
+            "grok@a",
+            &[("grok-4.5", 3)],
+            &[
+                ("GROK_HOME", &home.path().display().to_string()),
+                ("MOCK_LOG", &log.display().to_string()),
+            ],
+        ),
+        agent_yaml("cheap", &[("haiku", 1)], &[]),
+    );
+    run_test_shared(yaml.clone(), async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(
+            &cx,
+            &sid,
+            "[router: candidate=grok@a/grok-4.5]\nXAI_GATE_CLOSED",
+        )
+        .await?;
+        until("the gate cordons the account", || {
+            shared
+                .headroom
+                .lock()
+                .unwrap()
+                .cordon_active("grok@a")
+                .is_some()
+        })
+        .await;
+        Ok(())
+    })
+    .await;
+    let left = remembered_for(&yaml, "grok@a").expect("the gate was saved");
+    assert!(left <= Duration::from_secs(300), "{left:?}");
+    let before = adapter_starts(&log);
+    run_test(yaml, async |cx, _observed| init(&cx).await.map(|_| ())).await;
+    assert_eq!(adapter_starts(&log), before);
+}
+
+/// The skipped adapter comes up for the first pick after the limit ends, not at
+/// the next sweep.
+#[tokio::test]
+async fn an_account_skipped_for_its_limit_starts_when_picked_after_the_limit_ends() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-pick");
+    let yaml = limited_account_yaml(
+        "limit-pick",
+        home.path(),
+        &log,
+        &[],
+        &agent_yaml("cheap", &[("haiku", 1)], &[]),
+    );
+    save_limit(&yaml, "claude@a", Duration::from_secs(6));
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        assert_eq!(adapter_starts(&log), 0, "no adapter for a limited account");
+        until("the limit ends", || {
+            shared
+                .headroom
+                .lock()
+                .unwrap()
+                .cordon_active("claude@a")
+                .is_none()
+        })
+        .await;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=claude@a/opus]\nhello").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:opus:"), "{text}");
+        assert_eq!(adapter_starts(&log), 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// With only the limited account to serve, the held turn continues soon after the
+/// limit ends although nothing had started the account.
+#[tokio::test]
+async fn a_held_turn_starts_the_skipped_account_when_its_limit_ends() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-held");
+    let yaml = limited_account_yaml("limit-held", home.path(), &log, &[], "");
+    save_limit(&yaml, "claude@a", Duration::from_secs(6));
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        assert_eq!(adapter_starts(&log), 0);
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            prompt_text(&cx, &sid, "keep going"),
+        )
+        .await
+        .expect("the turn continues when the limit ends")?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        assert!(agent_text(&observed, &sid).contains("echo:opus:"));
+        Ok(())
+    })
+    .await;
+}
+
+/// The sign-in sweep starts signed-in accounts that are not routeable, which
+/// describes a skipped one too.
+#[tokio::test]
+async fn the_sign_in_sweep_leaves_a_limited_account_down_until_its_limit_ends() {
+    for outcome in [None, Some("Repaired")] {
+        let home = named_claude_account(outcome);
+        let log = temp_log("limit-sweep");
+        let yaml = limited_account_yaml("limit-sweep", home.path(), &log, &[], "");
+        save_limit(&yaml, "claude@a", Duration::from_secs(3600));
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            kory_router::session::refresh_signed_in_targets(&shared).await;
+            assert_eq!(adapter_starts(&log), 0, "{outcome:?}");
+            shared
+                .headroom
+                .lock()
+                .unwrap()
+                .clear_cordon_if_older_than("claude@a", far_cordon().resets_at);
+            kory_router::session::refresh_signed_in_targets(&shared).await;
+            assert_eq!(adapter_starts(&log), 1, "{outcome:?}");
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// A skipped account still counts for what the session is offered at the start:
+/// clients read capabilities once, and the delegation tool is added at the pin.
+#[tokio::test]
+async fn a_skipped_account_still_counts_in_what_a_session_is_offered() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-offer");
+    let parent_log = temp_log("limit-offer-parent");
+    let yaml = limited_account_yaml(
+        "limit-offer",
+        home.path(),
+        &log,
+        &[("MOCK_CAPS_IMAGE", "1"), ("MOCK_MCP_HTTP", "1")],
+        &agent_yaml(
+            "costly",
+            &[("m1", 9)],
+            &[("MOCK_LOG", &parent_log.display().to_string())],
+        ),
+    )
+    .replace(
+        "delegation: { enabled: false }",
+        "delegation: { enabled: true }",
+    );
+    save_limit(&yaml, "claude@a", Duration::from_secs(3600));
+    run_test(yaml, async |cx, _observed| {
+        let caps = init(&cx).await?.agent_capabilities;
+        assert!(caps.prompt_capabilities.image);
+        assert!(caps.mcp_capabilities.http);
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=costly/m1]\nhello").await?;
+        assert_eq!(adapter_starts(&log), 0);
+        let opened = read_log(&parent_log)
+            .into_iter()
+            .rfind(|event| event["event"] == "session_new")
+            .unwrap();
+        assert!(
+            !opened["mcpServers"].as_array().unwrap().is_empty(),
+            "the delegation server is offered: {opened}"
+        );
+        Ok(())
+    })
+    .await;
+}

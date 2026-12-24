@@ -544,6 +544,13 @@ async fn run_prompt(
         return responder.respond(PromptResponse::new(StopReason::EndTurn));
     }
 
+    if text.contains("XAI_GATE_CLOSED") {
+        cx.send_notification(UntypedMessage::new(
+            "_x.ai/settings/update",
+            json!({"allow_access": false}),
+        )?)?;
+    }
+
     if mock.exit_on_prompt {
         // Simulate a crash mid-turn.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -129,6 +129,7 @@ pub(crate) fn dedicate(shared: &Shared, spec: ProcessTargetSpec) {
             credential_generation: None,
             dead: None,
             last_respawn: None,
+            held_for_limit: false,
             start_gate: Arc::default(),
             stop: Default::default(),
             stopped: Arc::default(),
