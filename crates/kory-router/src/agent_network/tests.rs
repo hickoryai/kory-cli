@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::mcp_oauth::tests::{serve, server, signed_in, token_endpoint, tokens};
+use agent_client_protocol::schema::v1::NewSessionRequest;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -2672,6 +2673,14 @@ impl Messaging {
         .unwrap();
         cfg.state_file = root.path().join("state.db");
         let shared = Shared::new(cfg).unwrap();
+        // A send is refused for a session that is not live.
+        let request = NewSessionRequest::new(root.path());
+        let session = crate::session::RouterSession::new(&shared.cfg, &request);
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(Self::SID.into(), session);
         let source = granted(&base, root.path(), "ada");
         shared.agent_network.joined.lock().unwrap().insert(
             Self::SID.into(),

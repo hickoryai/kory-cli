@@ -9170,7 +9170,14 @@ async fn dispatch_authorization_revoked_mid_turn_stops_router_continuations() {
         prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
         host.set("revoked");
 
-        let turn = prompt_text(&cx, &sid, "BACKGROUND_START:echo managed").await?;
+        // A ticket cannot start one itself.
+        let managed = vec!["managed-terminal-1".to_string()];
+        shared
+            .managed_backgrounds
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), managed);
+        let turn = prompt_text(&cx, &sid, "wait for it").await?;
         assert_eq!(turn.stop_reason, StopReason::EndTurn);
         assert_eq!(host.steps(), ["kickoff", "continuation"]);
         assert!(mock_prompts(&log, "managed background completed").is_empty());
@@ -9342,11 +9349,18 @@ async fn dispatch_authorization_pending_during_a_stop_dispatches_nothing() {
 }
 
 async fn close_and_resume(cx: &ConnectionTo<AgentPeer>, sid: &str) -> Result<(), AcpError> {
-    use agent_client_protocol::schema::v1::{CloseSessionRequest, ResumeSessionRequest};
+    use agent_client_protocol::schema::v1::CloseSessionRequest;
     let close = CloseSessionRequest::new(sid.to_owned());
     cx.send_request(close).block_task().await?;
-    let resume = ResumeSessionRequest::new(sid.to_owned(), std::env::temp_dir());
-    cx.send_request(resume).block_task().await?;
+    resume(cx, sid).await
+}
+
+async fn resume(cx: &ConnectionTo<AgentPeer>, sid: &str) -> Result<(), AcpError> {
+    let request = agent_client_protocol::schema::v1::ResumeSessionRequest::new(
+        sid.to_owned(),
+        std::env::temp_dir(),
+    );
+    cx.send_request(request).block_task().await?;
     Ok(())
 }
 
@@ -9678,6 +9692,13 @@ async fn a_tickets_queued_delegate_input_stays_pending_until_it_is_sent() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             assert!(input_delivered(&shared, &child, "to-child"));
+            // Delivered means it left the router; the agent logs it on arrival.
+            for _ in 0..200 {
+                if !mock_prompts(&log, "queued for the child").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             assert_eq!(mock_prompts(&log, "queued for the child").len(), 1);
             assert_eq!(host.requests().len(), asked + 2);
             Ok(())
@@ -22120,7 +22141,10 @@ async fn resumed_automatic_parent_reranks_recovered_models_and_honors_current_pi
                     let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
                     shared.with_session(&sid, |s| {
                         assert!(s.required_prompt_caps.image);
-                        kory_router::restoration::restore_continued_config(s, &persisted).unwrap();
+                        kory_router::restoration::restore_continued_config(
+                            &shared, s, &sid, &persisted,
+                        )
+                        .unwrap();
                         assert!(
                             !s.required_prompt_caps.image,
                             "new work does not replay the old image"
@@ -26635,6 +26659,8 @@ struct FakeAgentNetwork {
     verified: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The bearer of each call, by tool.
     bearers: Arc<Mutex<Vec<(String, String)>>>,
+    /// Answer no handshake while set: a call has its token but is not sent yet.
+    hold_handshakes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// (id, to, body, mode, status)
@@ -26655,6 +26681,13 @@ impl FakeAgentNetwork {
                 serde_json::json!({"content": [{"type": "text", "text": payload.to_string()}],
                     "structuredContent": payload, "isError": false})
             };
+            while message["method"] == "initialize"
+                && fake
+                    .hold_handshakes
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let result = match message["method"].as_str().unwrap_or_default() {
                 "initialize" => serde_json::json!({"protocolVersion": "2025-06-18",
                     "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}),
@@ -27356,6 +27389,569 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
     }
     let adapter = String::from_utf8_lossy(&std::fs::read(&adapter_log).unwrap()).into_owned();
     assert!(!adapter.contains("secret-grant") && !adapter.contains("agent-messaging|"));
+}
+
+/// The first call of a connection is sent late, after its receipt is back; a
+/// later one directly. The mock opens a connection for each prompt.
+#[tokio::test]
+async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sends() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    use std::sync::atomic::Ordering;
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    std::fs::remove_file(joined.path().join(".mcp.json")).unwrap();
+    let host = GrantHost::new();
+    let log = temp_log("grant-messages");
+    host.set("granted");
+    let yaml = format!(
+        "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
+        with_helper(&host, &log)
+    );
+    run_test_config(
+        yaml,
+        messaging_with_grants(url),
+        async |cx, observed, shared| {
+            init(&cx).await?;
+            let ids = serde_json::json!({
+                "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1",
+                "messaging_grant": "grant-ada"
+            });
+            let sid = new_claimed_session_at(&cx, joined.path(), ids).await?;
+            let kickoff = "[router: candidate=mock/m1] assigned work";
+            prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
+            eventually("the ticket registers", || {
+                fake.calls("register_agent_session").len() == 1
+            })
+            .await;
+            let send = |server: &str, id: &str| {
+                let args = serde_json::json!({"to": "s-peer", "message": "hi", "id": id});
+                format!("MCP_CALL:{server} agent_message_send {args}")
+            };
+            let find = "MCP_CALL:router-delegate agent_message_find {}";
+            let status = |id: &str| {
+                let args = serde_json::json!({"message_id": id});
+                format!("MCP_CALL:router-delegate agent_message_status {args}")
+            };
+            let sent = || -> Vec<String> {
+                fake.calls("send_agent_message")
+                    .iter()
+                    .map(|call| call["message_id"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+
+            let (late, direct) = (
+                send("router-delegate", "late"),
+                send("router-delegate", "direct"),
+            );
+            prompt_text(&cx, &sid, &format!("{late}\n{}", status("late"))).await?;
+            prompt_text(&cx, &sid, &format!("{find}\n{direct}")).await?;
+            assert_eq!(sent(), ["late", "direct"]);
+            assert_eq!(host.steps(), ["kickoff", "message", "message"]);
+
+            host.set("revoked");
+            let refused = |id: &str| send("router-delegate", id);
+            prompt_text(
+                &cx,
+                &sid,
+                &format!("{}\n{}", refused("late-2"), status("late-2")),
+            )
+            .await?;
+            assert!(agent_text(&observed, &sid).contains("not authorized: denied (revoked)"));
+            prompt_text(&cx, &sid, &format!("{find}\n{}", refused("direct-2"))).await?;
+            assert_eq!(sent(), ["late", "direct"]);
+            assert_eq!(host.steps().len(), 5);
+
+            // Looking for agents and reading a status are not asked about.
+            let (finds, statuses) = (
+                fake.calls("find_agent_sessions").len(),
+                fake.calls("get_agent_message_status").len(),
+            );
+            prompt_text(&cx, &sid, &format!("{find}\n{find}\n{}", status("m-sent"))).await?;
+            assert_eq!(fake.calls("find_agent_sessions").len(), finds + 1);
+            assert_eq!(fake.calls("get_agent_message_status").len(), statuses + 1);
+            assert_eq!(host.steps().len(), 5);
+
+            // The host said yes, and the person stops the turn before it is sent.
+            host.set("granted");
+            fake.hold_handshakes.store(true, Ordering::SeqCst);
+            let turn = {
+                let (cx, sid, text) = (cx.clone(), sid.clone(), send("router-delegate", "stopped"));
+                tokio::spawn(async move { prompt_text(&cx, &sid, &text).await })
+            };
+            host.wait_for_step(6).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cx.send_notification(CancelNotification::new(sid.clone()))?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            fake.hold_handshakes.store(false, Ordering::SeqCst);
+            let _ = turn.await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(sent(), ["late", "direct"], "stopped before it was sent");
+            prompt_text(&cx, &sid, "a person continues").await?;
+
+            let task = serde_json::from_value::<DelegateTaskArgs>(
+                serde_json::json!({"task": "child", "keep_open": true}),
+            );
+            run_delegate_task(&shared, &sid, task.unwrap())
+                .await
+                .unwrap();
+            eventually("the delegate registers", || {
+                fake.calls("register_agent_session").len() == 2
+            })
+            .await;
+            let delegate = shared
+                .live_delegates
+                .lock()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            for (grant, id) in [("granted", "child"), ("revoked", "child-2")] {
+                host.set("granted");
+                let asked = host.requests().len();
+                let gate = host.dir.path().join(id);
+                let message = format!(
+                    "WAIT_FILE:{}\n{}",
+                    gate.display(),
+                    send("router-worker", id)
+                );
+                let args = serde_json::from_value::<DelegateFollowupArgs>(
+                    serde_json::json!({"delegate_id": delegate, "message": message}),
+                );
+                let turn = run_delegate_followup(&shared, &sid, args.unwrap());
+                let release = async {
+                    wait_for_mock_prompt(&log, &gate.display().to_string()).await;
+                    host.set(grant);
+                    std::fs::write(&gate, "").unwrap();
+                };
+                tokio::join!(turn, release).0.unwrap();
+                host.wait_for_step(asked + 2).await;
+                assert_eq!(
+                    host.requests()[asked + 1]["session"],
+                    sid,
+                    "asked as its parent"
+                );
+                assert_eq!(host.requests()[asked + 1]["step"], "message");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(sent(), ["late", "direct", "child"], "{grant}");
+            }
+            Ok(())
+        },
+    )
+    .await;
+}
+
+/// `send-input --to-agent` runs in a process of its own.
+#[tokio::test]
+async fn the_send_command_never_speaks_for_a_ticket() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-send-command");
+    let url = FakeAgentNetwork::default().serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let yaml = format!(
+        "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
+        host.yaml(&log)
+    );
+    let [without_dispatch, _] = unprotected(&yaml);
+    let mut unclaimed = String::new();
+    run_test_shared(without_dispatch, async |cx, _, _| {
+        init(&cx).await?;
+        unclaimed = new_dispatch_session(&cx, "kickoff-2").await?;
+        Ok(())
+    })
+    .await;
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let ticket = new_ticket(&cx).await?;
+        let ids = serde_json::json!({"continue_from": ticket});
+        let continued = new_claimed_session(&cx, ids.clone()).await?;
+        let released = new_claimed_session(&cx, ids).await?;
+        prompt_text(&cx, &released, "a person continues").await?;
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        let cwd = joined.path();
+        let mut without_dispatch = shared.cfg.clone();
+        without_dispatch.ticket_dispatch = None;
+        let opened = |parent: &str, id: &str, marks: serde_json::Value| {
+            let sid = format!("{parent}::delegate-{id}");
+            let row = kory_router::state::PersistedSession {
+                session_config: Some(marks),
+                ..Default::default()
+            };
+            shared.state.lock().unwrap().upsert(sid.clone(), row);
+            sid
+        };
+        let hold = serde_json::json!({"history_hold": true});
+        let no_marks = serde_json::json!({});
+        let deleted = new_session(&cx).await?.session_id.to_string();
+        shared.state.lock().unwrap().remove(&deleted);
+        let orphan = format!("{deleted}::delegate-d1");
+        let held_child = opened(&ordinary, "held", hold.clone());
+        let held_orphan = opened(&deleted, "held", hold);
+        let released_orphan = opened(&deleted, "released", no_marks.clone());
+        let released_child = opened(&ticket, "released", no_marks);
+        let is_ticket = Some("is a ticket session");
+        let held = Some("ticket-history");
+        for (cfg, sid, refusal) in [
+            (&shared.cfg, ticket.clone(), is_ticket),
+            (&shared.cfg, format!("{ticket}::delegate-d1"), is_ticket),
+            (&shared.cfg, unclaimed.clone(), is_ticket),
+            (&shared.cfg, format!("{unclaimed}::delegate-d1"), is_ticket),
+            (&shared.cfg, continued.clone(), held),
+            (&shared.cfg, format!("{continued}::delegate-d1"), held),
+            (&shared.cfg, released, None),
+            (&shared.cfg, orphan.clone(), held),
+            (&shared.cfg, held_child, held),
+            (&shared.cfg, held_orphan, held),
+            (&shared.cfg, released_orphan, None),
+            (&shared.cfg, released_child, is_ticket),
+            (&shared.cfg, format!("{ordinary}::delegate-d1"), None),
+            (&shared.cfg, ordinary, None),
+            (&without_dispatch, orphan, None),
+            (&without_dispatch, ticket, is_ticket),
+            (&without_dispatch, unclaimed, None),
+            (&without_dispatch, continued, held),
+        ] {
+            let send = kory_router::agent_network::send_remote(
+                cfg,
+                &cfg.state_file,
+                &sid,
+                cwd,
+                "s-peer",
+                "n-1",
+                "hi",
+                false,
+            );
+            let error = send.await.err().unwrap_or_default();
+            for reason in [is_ticket, held] {
+                let given = error.contains(reason.unwrap());
+                assert_eq!(given, reason == refusal, "{sid}: {error}");
+            }
+            let status = kory_router::agent_network::remote_status(
+                cfg,
+                &cfg.state_file,
+                &sid,
+                cwd,
+                "s-peer",
+                "n-1",
+            );
+            let error = status.await.err().unwrap_or_default();
+            for reason in [is_ticket, held] {
+                assert!(!error.contains(reason.unwrap()), "{sid}: {error}");
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_ticket_and_its_delegates_have_no_client_run_terminals() {
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("ticket-terminals");
+    host.set("granted");
+    run_test_shared(with_helper(&host, &log), async |cx, observed, _| {
+        init_with_terminals(&cx).await?;
+        let task = serde_json::json!({"task": "TERMINAL_GROK:echo child"});
+        let turn = |marker: &str| {
+            format!(
+                "[router: candidate=mock/m1] {marker}\nTERMINAL_GROK:echo own\n\
+                 MCP_LIST:router-delegate\nMCP_CALL:router-delegate delegate_task {task}\n\
+                 BACKGROUND_START:echo managed"
+            )
+        };
+        let created = || observed.lock().unwrap().terminal_creates.len();
+        let instructed = |marker: &str| {
+            let events = read_log(&log);
+            let prompt = events.iter().find_map(|event| {
+                let text = event["text"].as_str()?;
+                (event["event"] == "prompt" && text.contains(marker)).then(|| text.to_owned())
+            });
+            prompt.expect(marker).contains("[kory managed backgrounds]")
+        };
+        let adapters = |terminal: bool| {
+            read_log(&log)
+                .iter()
+                .filter(|e| e["event"] == "initialize" && e["client_terminal"] == terminal)
+                .count()
+        };
+
+        let ticket = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &ticket, "kickoff-1", &turn("ticket work")).await?;
+        let text = agent_text(&observed, &ticket);
+        assert_eq!(created(), 0, "{text}");
+        assert_eq!(text.matches("terminal-error:").count(), 2, "{text}");
+        assert!(
+            text.contains("background-start-error:a ticket session has no"),
+            "{text}"
+        );
+        let listed = text.split("mcp-list:router-delegate:").nth(1).unwrap();
+        let listed = listed.lines().next().unwrap();
+        assert!(listed.contains("delegate_task") && !listed.contains("background_start"));
+        assert!(!instructed("ticket work"));
+        assert_eq!(host.launches().len(), 2, "the session and its delegate");
+        assert_eq!(
+            adapters(false),
+            2,
+            "each was told the client has no terminal"
+        );
+        assert!(adapters(true) > 0);
+
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        prompt_text(&cx, &ordinary, &turn("ordinary work")).await?;
+        let text = agent_text(&observed, &ordinary);
+        assert_eq!(created(), 3, "{text}");
+        assert!(!text.contains("terminal-error:"), "{text}");
+        assert!(text.contains(",background_start"), "{text}");
+        assert!(instructed("ordinary work"));
+        Ok(())
+    })
+    .await;
+}
+
+/// Only a router without `ticket_dispatch` creates a ticket without a claim. It
+/// is a ticket once a router that has it reads the same state.
+#[tokio::test]
+async fn the_history_of_a_ticket_without_a_claim_is_held_too() {
+    let host = GrantHost::new();
+    let log = temp_log("unclaimed-history");
+    host.set("granted");
+    let yaml = host.yaml(&log);
+    let [without_dispatch, _] = unprotected(&yaml);
+    let continued = async |cx: &ConnectionTo<AgentPeer>, source: &str| {
+        new_claimed_session(cx, serde_json::json!({"continue_from": source})).await
+    };
+    let agent_prompt = async |cx: &ConnectionTo<AgentPeer>, sid: &str, text: &str, held: bool| {
+        let sent = send_agent_prompt(cx, sid, text).await.unwrap();
+        let refusal = sent.err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(
+            refusal.contains("ticket-history"),
+            held,
+            "{text}: {refusal}"
+        );
+        assert_eq!(
+            mock_prompts(&log, text).is_empty(),
+            held,
+            "{text}: {refusal}"
+        );
+    };
+    let (mut source, mut early, mut released) = Default::default();
+    run_test_shared(without_dispatch, async |cx, _, _| {
+        init(&cx).await?;
+        source = new_dispatch_session(&cx, "kickoff-1").await?;
+        early = continued(&cx, &source).await?;
+        agent_prompt(&cx, &early, "without dispatch", false).await;
+        released = continued(&cx, &source).await?;
+        prompt_text(&cx, &released, "a person continues").await?;
+        Ok(())
+    })
+    .await;
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let late = continued(&cx, &source).await?;
+        agent_prompt(&cx, &late, "continued here", true).await;
+        let again = continued(&cx, &early).await?;
+        agent_prompt(&cx, &again, "continued twice", true).await;
+        resume(&cx, &early).await?;
+        agent_prompt(&cx, &early, "continued before", true).await;
+        prompt_text(&cx, &early, "a person continues it here").await?;
+        agent_prompt(&cx, &early, "after a person", false).await;
+        resume(&cx, &released).await?;
+        agent_prompt(&cx, &released, "released before", false).await;
+        Ok(())
+    })
+    .await;
+    assert!(host.steps().is_empty(), "no host is asked");
+}
+
+#[tokio::test]
+async fn the_history_of_a_tickets_delegate_is_held_too() {
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("delegate-history");
+    host.set("granted");
+    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
+        init(&cx).await?;
+        let turn = |task: &str| {
+            let task = serde_json::json!({"task": task});
+            format!(
+                "[router: candidate=mock/m1] work\nMCP_CALL:router-delegate delegate_task {task}"
+            )
+        };
+        let delegate_of = |parent: &str| {
+            let rows = shared.state.lock().unwrap().all();
+            let mut ids = rows.into_iter().map(|(sid, _)| sid);
+            ids.find(|sid| sid.starts_with(&format!("{parent}::delegate-")))
+                .expect("the delegate's row")
+        };
+        let agent_prompt = async |sid: &str, text: &str, held: bool| {
+            let sent = send_agent_prompt(&cx, sid, text).await.unwrap();
+            let refusal = sent.err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(
+                refusal.contains("ticket-history"),
+                held,
+                "{text}: {refusal}"
+            );
+            assert_eq!(
+                mock_prompts(&log, text).is_empty(),
+                held,
+                "{text}: {refusal}"
+            );
+        };
+        let ticket = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &ticket, "kickoff-1", &turn("ticket child")).await?;
+        let child = delegate_of(&ticket);
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        prompt_text(&cx, &ordinary, &turn("ordinary child")).await?;
+        let ordinary_child = delegate_of(&ordinary);
+
+        let ids = serde_json::json!({
+            "continue_from": child,
+            "dispatch_input_id": "kickoff-2", "dispatch_claim_id": "claim-1"
+        });
+        let refused = new_claimed_session(&cx, ids).await.unwrap_err().to_string();
+        assert!(refused.contains("another ticket session"), "{refused}");
+        let from = |source: &str| serde_json::json!({"continue_from": source});
+        let continued = new_claimed_session(&cx, from(&child)).await?;
+        agent_prompt(&continued, "continues the child", true).await;
+        let plain = new_claimed_session(&cx, from(&ordinary_child)).await?;
+        agent_prompt(&plain, "continues an ordinary child", false).await;
+
+        resume(&cx, &child).await?;
+        agent_prompt(&child, "resumes the child", true).await;
+        close_and_resume(&cx, &child).await?;
+        agent_prompt(&child, "resumes it again", true).await;
+        prompt_text(&cx, &child, "a person resumes the child").await?;
+        close_and_resume(&cx, &child).await?;
+        agent_prompt(&child, "after the person", false).await;
+
+        shared.state.lock().unwrap().remove(&ordinary);
+        let orphan = new_claimed_session(&cx, from(&ordinary_child)).await?;
+        agent_prompt(&orphan, "continues an orphan", true).await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tickets_history_is_held_until_a_person_continues_it() {
+    // SAFETY: the test process sets it to the same value everywhere.
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("ticket-history");
+    host.set("granted");
+    let yaml = with_helper(&host, &log);
+    let continued = async |cx: &ConnectionTo<AgentPeer>, source: &str| {
+        new_claimed_session(cx, serde_json::json!({"continue_from": source})).await
+    };
+    let held = async |cx: &ConnectionTo<AgentPeer>, sid: &str, when: &str| {
+        let refused = send_agent_prompt(cx, sid, "an agent continues")
+            .await
+            .unwrap();
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("ticket-history"), "{when}: {refused}");
+        assert_eq!(host.steps(), ["kickoff"], "{when}: no host is asked");
+        assert!(
+            mock_prompts(&log, "an agent continues").is_empty(),
+            "{when}"
+        );
+    };
+    let saved_hold = |shared: &Shared, sid: &str| {
+        let saved = shared.state.lock().unwrap().get(sid).unwrap();
+        saved.session_config.unwrap()["history_hold"].clone()
+    };
+    let mut first = String::new();
+    run_test_shared(yaml.clone(), async |cx, _, shared| {
+        init(&cx).await?;
+        let ticket = new_ticket(&cx).await?;
+        let kickoff = "[router: candidate=mock/m1] assigned work";
+        prompt_with_input_id(&cx, &ticket, "kickoff-1", kickoff).await?;
+        first = continued(&cx, &ticket).await?;
+        held(&cx, &first, "new").await;
+        for source in [&ticket, &first] {
+            let ids = serde_json::json!({
+                "continue_from": source,
+                "dispatch_input_id": "kickoff-2", "dispatch_claim_id": "claim-1"
+            });
+            let refused = new_claimed_session(&cx, ids).await.unwrap_err().to_string();
+            assert!(refused.contains("another ticket session"), "{refused}");
+        }
+        close_and_resume(&cx, &first).await?;
+        held(&cx, &first, "resumed").await;
+        queue_input(&shared, &first, "queued-1", "queued by an agent");
+
+        // Without a saved release there is none.
+        let unsaved = continued(&cx, &ticket).await?;
+        shared.state.lock().unwrap().remove(&unsaved);
+        assert!(
+            prompt_text(&cx, &unsaved, "a person, unsaved")
+                .await
+                .is_err()
+        );
+        assert!(mock_prompts(&log, "a person, unsaved").is_empty());
+        held(&cx, &unsaved, "after a failed save").await;
+        Ok(())
+    })
+    .await;
+
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let load = agent_client_protocol::schema::v1::LoadSessionRequest::new(
+            first.clone(),
+            std::env::temp_dir(),
+        );
+        cx.send_request(load).block_task().await?;
+        held(&cx, &first, "in a new router").await;
+        let second = continued(&cx, &first).await?;
+        held(&cx, &second, "continued while held").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!input_delivered(&shared, &first, "queued-1"));
+
+        let launches = host.launches().len();
+        let task = serde_json::json!({"task": "child of the first turn"});
+        assert_eq!(saved_hold(&shared, &first), true);
+        prompt_text(
+            &cx,
+            &first,
+            &format!(
+                "[router: candidate=mock/m1] a person continues\n\
+                 MCP_CALL:router-delegate delegate_task {task}"
+            ),
+        )
+        .await?;
+        assert_eq!(saved_hold(&shared, &first), false);
+        let child = |event: &serde_json::Value| {
+            let text = event["text"].as_str().unwrap_or_default();
+            text.contains("child of the first turn") && !text.contains("MCP_CALL:")
+        };
+        assert!(read_log(&log).iter().any(child), "the delegate ran");
+        wait_for_mock_prompt(&log, "queued by an agent").await;
+        send_agent_prompt(&cx, &first, "an agent after the person")
+            .await
+            .unwrap()?;
+        assert_eq!(mock_prompts(&log, "an agent after the person").len(), 1);
+
+        let third = continued(&cx, &first).await?;
+        send_agent_prompt(&cx, &third, "an agent in the third")
+            .await
+            .unwrap()?;
+        assert_eq!(mock_prompts(&log, "an agent in the third").len(), 1);
+        held(&cx, &second, "still held").await;
+        assert_eq!(
+            host.launches().len(),
+            launches,
+            "an ordinary process served it"
+        );
+        Ok(())
+    })
+    .await;
 }
 
 /// The mock reports and asks about its calls the way codex-acp does.

@@ -245,6 +245,12 @@ pub struct RouterSession {
     pub(crate) kickoff: KickoffProgress,
     /// The assignment the host's owner grant must name (`dispatch_authorization`).
     pub(crate) dispatch_claim_id: Option<String>,
+    /// Holds a ticket's history that no person has continued yet, so every step
+    /// without one is refused (`restoration::release_history`).
+    pub(crate) history_hold: bool,
+    /// Such history from a ticket without a claim. It is held only where
+    /// `ticket_dispatch` is configured, whichever router continued it.
+    pub(crate) unclaimed_history: bool,
     /// By `dispatch_authorization::Queue`.
     pub(crate) dispatch_checks: [crate::dispatch_authorization::Deferred; 2],
     /// Unique to this attachment: resuming a closed session makes another.
@@ -566,6 +572,8 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
+            history_hold: false,
+            unclaimed_history: false,
             dispatch_checks: Default::default(),
             instance: next_instance(),
             cancels: 0,
@@ -695,6 +703,8 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
+            history_hold: false,
+            unclaimed_history: false,
             dispatch_checks: Default::default(),
             instance: next_instance(),
             cancels: 0,
@@ -3495,6 +3505,19 @@ pub fn handle_downstream_dispatch(
         .upstream()
         .ok_or_else(|| AcpError::internal_error().data("upstream not connected"))?;
 
+    // A pre-classifier's callback is a violation, recorded below.
+    let message = match message {
+        Dispatch::Request(msg, responder)
+            if crate::ticket_launch::refuses_terminal(shared, key, msg.method())
+                && !matches!(route, DownstreamRoute::PreClass { .. }) =>
+        {
+            responder.respond_with_error(
+                AcpError::method_not_found().data(crate::ticket_launch::NO_TERMINALS),
+            )?;
+            return Ok(Handled::Yes);
+        }
+        message => message,
+    };
     match route {
         DownstreamRoute::Primary { router_sid, .. } => match message {
             Dispatch::Notification(msg) => {
@@ -8908,7 +8931,7 @@ async fn run_primary_turn_inner(
             // question policy closes the prompt so it is both recent and does
             // not disturb the task's established first-content-block transport
             // semantics.
-            if shared.upstream_client_capabilities().terminal {
+            if crate::dispatch_authorization::client_terminals(&shared, &router_sid) {
                 blocks.push(ContentBlock::from(build_background_instructions()));
             }
             if let Some(directive_candidate) = delegation {
@@ -13135,7 +13158,13 @@ fn on_session_new(
                 let saved = shared.state.lock().unwrap().get(source).ok_or_else(|| {
                     AcpError::invalid_params().data(format!("unknown router session id `{source}`"))
                 })?;
-                crate::restoration::restore_continued_config(&mut session, &saved)?;
+                crate::restoration::restore_continued_config(&shared, &mut session, source, &saved)?;
+                if crate::dispatch_authorization::held(&shared, &session)
+                    && dispatch_input_id.is_some()
+                {
+                    return Err(AcpError::invalid_params()
+                        .data("a ticket's history cannot be continued as another ticket session"));
+                }
                 session.external_worker |= meta_marks_worker(req.meta.as_ref());
                 crate::version_follow::migrate_restored(&shared, &mut session, &saved);
                 session.coordinator |= meta_marks_coordinator(req.meta.as_ref());
@@ -13522,9 +13551,11 @@ fn on_prompt(
     if reserved {
         return responder.respond_with_error(dispatch_reserved_error());
     }
-    if crate::planner_workflow::human_prompt(&req)
-        || !crate::dispatch_authorization::required(&shared, &router_sid)
-    {
+    let human = crate::planner_workflow::human_prompt(&req);
+    if human && let Err(error) = crate::restoration::release_history(&shared, &router_sid) {
+        return responder.respond_with_error(error);
+    }
+    if human || !crate::dispatch_authorization::required(&shared, &router_sid) {
         return admit_prompt(shared, router_sid, req, responder, cx, None);
     }
     let task_cx = cx.clone();

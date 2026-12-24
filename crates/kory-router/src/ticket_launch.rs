@@ -22,6 +22,8 @@ use crate::downstream::{ProcessKey, ProcessTargetSpec};
 use crate::session::{Shared, TargetRuntime};
 
 const MAX_CONFIRMATION: usize = 4096;
+pub(crate) const NO_TERMINALS: &str = "a ticket session has no client-run terminals, because they \
+     run outside its isolation; run the command in the agent's own shell";
 const CLOSED: &str = "the session is closed";
 
 /// How one ticket adapter must be started. Kept in its target, so a restart of
@@ -135,6 +137,15 @@ pub(crate) fn dedicate(shared: &Shared, spec: ProcessTargetSpec) {
             stopped: Arc::default(),
         },
     );
+}
+
+/// Whether a request from the adapter at `key` asks the client to run a terminal
+/// for a ticket. A target that is already gone may have been a ticket's.
+pub(crate) fn refuses_terminal(shared: &Shared, key: &ProcessKey, method: &str) -> bool {
+    method.starts_with("terminal/")
+        && shared
+            .target_spec(key)
+            .is_none_or(|spec| spec.launch.is_some())
 }
 
 /// Stop a dedicated process. Nothing for a shared one.

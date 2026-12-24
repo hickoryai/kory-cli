@@ -42,6 +42,10 @@ pub struct SessionConfig {
     dispatch_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch_claim_id: Option<String>,
+    #[serde(default)]
+    history_hold: bool,
+    #[serde(default)]
+    unclaimed_history: bool,
     preclass_done: bool,
     preclass_profile: Option<crate::classifier::TaskProfile>,
     required_mcp_capabilities: Vec<String>,
@@ -94,6 +98,8 @@ impl SessionConfig {
             config_pin: s.config_pin,
             dispatch_input_id: s.dispatch_input_id.clone(),
             dispatch_claim_id: s.dispatch_claim_id.clone(),
+            history_hold: s.history_hold,
+            unclaimed_history: s.unclaimed_history,
             preclass_done: s.preclass_done,
             preclass_profile: s.preclass_profile.clone(),
             required_mcp_capabilities: s.required_mcp_capabilities.clone(),
@@ -132,6 +138,8 @@ impl SessionConfig {
     pub fn apply(self, s: &mut RouterSession) {
         s.dispatch_input_id = self.dispatch_input_id;
         s.dispatch_claim_id = self.dispatch_claim_id;
+        s.history_hold = self.history_hold;
+        s.unclaimed_history = self.unclaimed_history;
         s.required_prompt_caps = self.required_prompt_caps;
         s.strategy = self.strategy;
         s.candidate_override = self.candidate.and_then(|c| CandidateId::parse(&c));
@@ -171,9 +179,36 @@ impl SessionConfig {
 }
 
 pub fn checkpoint(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError> {
+    save(shared, sid, |_| {})
+}
+
+/// A person continues a ticket's history: from here on the session is an
+/// ordinary one. Saved first, so a failed save keeps the hold.
+pub fn release_history(shared: &Arc<Shared>, sid: &str) -> Result<(), AcpError> {
+    if shared.with_session(sid, |s| s.history_hold || s.unclaimed_history) != Some(true) {
+        return Ok(());
+    }
+    save(shared, sid, |config| {
+        config.history_hold = false;
+        config.unclaimed_history = false;
+    })?;
+    shared.with_session(sid, |s| {
+        s.history_hold = false;
+        s.unclaimed_history = false;
+    });
+    Ok(())
+}
+
+fn save(
+    shared: &Arc<Shared>,
+    sid: &str,
+    change: impl FnOnce(&mut SessionConfig),
+) -> Result<(), AcpError> {
     let value = shared
         .with_session(sid, |s| {
-            serde_json::to_value(SessionConfig::capture(shared, s))
+            let mut config = SessionConfig::capture(shared, s);
+            change(&mut config);
+            serde_json::to_value(config)
         })
         .ok_or_else(|| AcpError::invalid_params().data("unknown router session id"))?
         .map_err(|e| {
@@ -349,7 +384,9 @@ pub fn snapshot(shared: &Arc<Shared>, sid: &str) -> Result<Vec<ContentBlock>, Ac
 }
 
 pub fn restore_config(
+    shared: &Shared,
     s: &mut RouterSession,
+    sid: &str,
     persisted: &crate::state::PersistedSession,
 ) -> Result<(), AcpError> {
     if let Some(value) = &persisted.session_config {
@@ -362,6 +399,25 @@ pub fn restore_config(
         s.candidate_override = Some(CandidateId::new(&persisted.agent, &persisted.model));
         s.candidate_override_source = s.pin_user_pick.then_some(OverrideSource::UserPick);
     }
+    if persisted.session_config.is_none() && crate::session_input::delegate_parent(sid).is_some() {
+        hold_delegate_history(shared, s, sid)?;
+    }
+    Ok(())
+}
+
+fn hold_delegate_history(
+    shared: &Shared,
+    s: &mut RouterSession,
+    sid: &str,
+) -> Result<(), AcpError> {
+    let marks = shared.state.lock().unwrap().ticket_marks(sid);
+    let marks = marks.map_err(|e| {
+        AcpError::internal_error().data(format!(
+            "cannot tell whether {sid} belongs to a ticket: {e}"
+        ))
+    })?;
+    s.history_hold = marks.is_ticket(&shared.cfg) || marks.is_held(&shared.cfg);
+    s.unclaimed_history = marks.input || marks.unclaimed_history;
     Ok(())
 }
 
@@ -371,10 +427,14 @@ pub fn restore_config(
 /// a finished ship flow's implementation phase, pre-class verdict, or ship-pr
 /// elevation must not skip planning for the new request.
 pub fn restore_continued_config(
+    shared: &Shared,
     s: &mut RouterSession,
+    source: &str,
     persisted: &crate::state::PersistedSession,
 ) -> Result<(), AcpError> {
-    restore_config(s, persisted)?;
+    restore_config(shared, s, source, persisted)?;
+    s.history_hold |= crate::dispatch_authorization::protected(shared, s);
+    s.unclaimed_history |= s.dispatch_input_id.is_some();
     s.dispatch_input_id = None;
     s.dispatch_claim_id = None;
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();

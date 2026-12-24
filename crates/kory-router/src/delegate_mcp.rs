@@ -702,7 +702,7 @@ fn parent_server_entry(
     if !delegation_available(shared, candidate)
         && !planner_session
         && !messaging
-        && !shared.upstream_client_capabilities().terminal
+        && !crate::dispatch_authorization::client_terminals(shared, router_sid)
     {
         return None;
     }
@@ -868,7 +868,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
     let call_worker = worker.clone();
     let host_directed = worker.as_ref().is_some_and(|w| w.host_directed);
     let planner_worker = worker.as_ref().is_some_and(|w| w.planner.is_some());
-    let terminal_enabled = shared.upstream_client_capabilities().terminal;
+    let terminal_enabled = crate::dispatch_authorization::client_terminals(&shared, &router_sid);
     let catalogs = shared.cfg.delegation.mcp_catalogs.clone();
     UntypedRole
         .builder()
@@ -1165,6 +1165,9 @@ async fn run_background_start(
     }
     if shared.with_session(router_sid, |_| ()).is_none() {
         return Err("parent session no longer exists".to_string());
+    }
+    if !crate::dispatch_authorization::client_terminals(shared, router_sid) {
+        return Err(crate::ticket_launch::NO_TERMINALS.to_string());
     }
     if args.wake_on_exit && shared.interactive_pin(router_sid).is_some() {
         return Err("interactive_only excludes this provider from automatic background resumes; use wake_on_exit: false".to_string());
