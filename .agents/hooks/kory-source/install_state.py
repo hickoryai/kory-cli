@@ -245,6 +245,10 @@ def problems(root: Path) -> list[str]:
     try:
         lock = load_json((root / LOCK).read_text(encoding="utf-8"))
         files, entries = dict(lock["files"]), dict(lock["entries"])
+        for entry in entries.values():
+            kind, expected = entry
+            if kind not in KINDS or not isinstance(expected, str):
+                raise ValueError("an entry is damaged")
     except FileNotFoundError:
         return [f"{LOCK} is missing"]
     except (OSError, KeyError, TypeError, ValueError):

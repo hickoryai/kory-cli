@@ -18,7 +18,9 @@ when it is unset, empty, ``1``, ``true``, ``yes``, or ``on``. It is off only
 for ``0``, ``false``, ``no``, or ``off``. Any other value is on, so a typo
 fails closed to the primary bar. ``--gate-warning`` names that value.
 
-A body whose ``Role:`` line is ``gate`` counts. An opinion review, and a
+A body whose ``Role:`` line is ``gate`` counts. A ``Role: incomplete``
+review never makes the gate present, but its Blockers count and wake the
+waiter until a later gate review of that head. An opinion review, and a
 review with no role line, do not satisfy the wait and their blockers do not
 count, with one exception. A Kory review of the exact head, of any role,
 whose body rates it ``Confidence: 5/5`` is final for that head when no Kory
@@ -61,7 +63,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from kory_source_review import is_kory_source_review
+from kory_source_review import is_kory_source_app
 
 HEAD_WAIT = timedelta(minutes=30)
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -291,11 +293,30 @@ def commit_time(raw: str) -> datetime | None:
     return None
 
 
-def _of_this_head(item: dict, sha: str) -> bool:
-    if not (is_kory_source_review(item) and head_sha_of(item.get("body")) == sha):
+def _of_this_head(item: dict, sha: str, role: str = "gate") -> bool:
+    if not (is_kory_source_app(item) and head_sha_of(item.get("body")) == sha):
         return False
     # Only Role: gate counts. The off switch does not accept another role.
-    return role_of(item.get("body")) == "gate"
+    return role_of(item.get("body")) == role
+
+
+def _incomplete_blockers(reviews: list, comments: list, sha: str) -> list[dict]:
+    """Blockers of a ``Role: incomplete`` review of this head that no later gate review replaced.
+
+    That review is a gate review that could not finish. It never makes the gate present.
+    """
+    gates = [item for item in reviews if isinstance(item, dict) and _of_this_head(item, sha)]
+    times = [parse_time(item.get("submitted_at")) for item in gates]
+    judged = max((time for time in times if time is not None), default=None)
+    found = []
+    for item in comments:
+        if not (isinstance(item, dict) and _of_this_head(item, sha, "incomplete")):
+            continue
+        created = parse_time(item.get("created_at"))
+        later = judged is not None and created is not None and created > judged
+        if _real_blocker(item.get("body")) and (later or not gates):
+            found.append(item)
+    return found
 
 
 def _real_blocker(body: object) -> bool:
@@ -324,7 +345,7 @@ def _outage_blockers(reviews: list, comments: list, sha: str) -> list[dict]:
     return [
         {"severity": "blocker", "where": _where(item), "title": _title(item.get("body"))}
         for item in head_reviews + head_comments
-        if is_kory_source_review(item) and _real_blocker(item.get("body"))
+        if is_kory_source_app(item) and _real_blocker(item.get("body"))
     ]
 
 
@@ -339,7 +360,7 @@ def _final_five(reviews: list, comments: list, sha: str) -> bool:
         item
         for item in reviews
         if isinstance(item, dict)
-        and is_kory_source_review(item)
+        and is_kory_source_app(item)
         and head_sha_of(item.get("body")) == sha
         and confidence_of(item.get("body")) == 5
     ]
@@ -347,7 +368,7 @@ def _final_five(reviews: list, comments: list, sha: str) -> bool:
         return False
     return not any(
         isinstance(item, dict)
-        and is_kory_source_review(item)
+        and is_kory_source_app(item)
         and head_sha_of(item.get("body")) == sha
         and _real_blocker(item.get("body"))
         for item in comments
@@ -403,7 +424,8 @@ def classify(
     review is present, or when it is absent and the head commit is at least
     30 minutes old. A missing clock or an unreadable list stays ``open``.
     ``kory_wake`` is 1 when a gate Blocker names this sha, or a gate Warning
-    on this sha is newer than ``since``. A decision-row title does not wake
+    on this sha is newer than ``since``. A Blocker of an ``incomplete`` review
+    counts and wakes too, until a later gate review of this sha. A decision-row title does not wake
     and does not count as a Blocker or a Warning. An opinion review does
     not count.
     The merge-gate switch does not change this result.
@@ -417,17 +439,22 @@ def classify(
         "kory_ack": "",
         "findings": [],
     }
-    if reviews is None or comments is None or not sha:
+    if reviews is None and comments is None or not sha:
         return _apply_gate_switch(unreadable)
+    if reviews is None or comments is None:
+        # One list is unreadable. A Blocker in the other one still counts.
+        read = classify(reviews or [], comments or [], sha, head_time, now, since)
+        return apply_incomplete(read)
 
     review_hit = any(_of_this_head(item, sha) for item in reviews if isinstance(item, dict))
     own = [item for item in comments if isinstance(item, dict) and _of_this_head(item, sha)]
+    unfinished = _incomplete_blockers(reviews, comments, sha)
     findings = []
     blockers = 0
     warnings = 0
     wake = 0
     ack_at = None
-    for item in own:
+    for item in own + unfinished:
         kind = severity_of(item.get("body"))
         if kind in {"blocker", "warning"} and (
             _is_decision_fyi(item.get("body")) or _is_human_attention(item.get("body"))
@@ -490,6 +517,8 @@ def apply_incomplete(result: dict) -> dict:
     """
     out = dict(result)
     out["kory_wait"] = "open"
+    if out["kory_head"] == "absent":
+        out["kory_head"] = "unreadable"  # A gate review may be in the part that was not read.
     if out["kory_blockers"] == 0:
         out["kory_head"] = "unreadable"
         out["kory_wake"] = 0
@@ -524,6 +553,8 @@ def format_report(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Anyone can comment on a public pull request. GitHub names the author's role in each comment.
+_MAY_ANSWER = {"OWNER", "MEMBER", "COLLABORATOR"}
 DISPOSITION_OPEN = re.compile(r"<!-- kory-opinion-dispositions head=([0-9a-f]{40}) -->")
 DISPOSITION_CLOSE = "<!-- /kory-opinion-dispositions -->"
 # The location is ``path:line``, ``path`` alone when the finding has no line,
@@ -545,7 +576,7 @@ def opinion_findings(reviews: list | None, comments: list | None, sha: str) -> l
         item.get("id")
         for item in reviews
         if isinstance(item, dict)
-        and is_kory_source_review(item)
+        and is_kory_source_app(item)
         and head_sha_of(item.get("body")) == sha
         and role_of(item.get("body")) == "opinion"
         and isinstance(item.get("id"), int)
@@ -603,10 +634,10 @@ def parse_dispositions(text: str) -> list[dict]:
 
 
 def answered(issue_comments: list, sha: str) -> list[dict]:
-    """Disposition rows already written for this head in any PR-level comment."""
+    """Disposition rows for this head in PR-level comments of people who work on the repository."""
     rows: list[dict] = []
     for item in issue_comments:
-        if isinstance(item, dict):
+        if isinstance(item, dict) and item.get("author_association") in _MAY_ANSWER:
             rows.extend(row for row in parse_dispositions(item.get("body")) if row["head"] == sha)
     return rows
 

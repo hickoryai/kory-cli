@@ -177,8 +177,8 @@ function betterChooser(current, incoming) {
   function rank(label) {
     if (!label) return 0;
     if (label === "the coding agent" || label === "the coding agent, not a person" ||
-        label.startsWith("the coding agent (") || label.startsWith(UNNAMED_PERSON)) return 1;
-    return 2;
+        label.startsWith(UNNAMED_PERSON)) return 1;
+    return label.startsWith("the coding agent (") ? 2 : 3;
   }
   return rank(incoming) > rank(current) ? incoming : current;
 }

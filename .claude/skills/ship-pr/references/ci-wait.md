@@ -25,8 +25,11 @@ End the turn after you start it. The router resumes the session with the verdict
 ### Claude Code on a laptop
 
 Claude Code has no `background_start`. Use the Bash tool with
-`run_in_background: true`. It resumes you when the process exits. The command is the
-script path itself:
+`run_in_background: true`. It resumes you when the process exits.
+
+First look in the repository's instructions for a waiter of its own. If they name one, run
+that one, because a hook there can refuse this script. Otherwise the command is the script
+path itself:
 
 ```
 .claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh <pr>
@@ -52,7 +55,7 @@ says why on stderr. `complete` does not mean "no findings".
 
 | Verdict | Meaning | Do |
 | --- | --- | --- |
-| `FEEDBACK kory …` | A Blocker on this head, or a Warning newer than the ack | Fix a Blocker and push. A Warning gets one fix cycle |
+| `FEEDBACK kory …` | A Blocker on this head, also from an incomplete review, or a Warning newer than the ack | Fix a Blocker and push. A Warning gets one fix cycle |
 | `FEEDBACK ci-failure …` | A required check failed. `also=kory` means the same poll has review findings | Fix both in one push |
 | `FEEDBACK complete … head=<sha> bar=kory` | Required CI passed and this head meets the review bar | Read the findings of that sha again. Pin the merge to it |
 | `FEEDBACK complete … bar=outage-waiver` | Required CI passed, the outage was confirmed, and the PR comment that records the skip is posted | Read findings with `--outage --report`. Pin the merge to that sha |

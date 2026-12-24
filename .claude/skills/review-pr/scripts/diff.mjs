@@ -4,6 +4,8 @@
 // Prints JSON. Does not post to GitHub. Uses git and gh only.
 import { execFile as nodeExecFile } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -48,9 +50,9 @@ export function reviewBaseBranch(name) {
   return raw;
 }
 
-function run(execFile, cmd, args, cwd) {
+function run(execFile, cmd, args, cwd, timeout = 30_000) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd, timeout: 30_000, maxBuffer: LOCAL_DIFF_MAX + 65_536 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd, timeout, maxBuffer: LOCAL_DIFF_MAX + 65_536 }, (err, stdout, stderr) => {
       if (err) {
         err.stderr = String(stderr || "");
         err.stdout = String(stdout || "");
@@ -110,6 +112,35 @@ export async function readLocalBranchDiff({ cwd, execFile = nodeExecFile, defaul
   return { ok: true, mode: "branch", repo: null, number: null, baseSha: base, headSha: head, diff };
 }
 
+// GitHub's compare starts at the merge base, so after a rebase it can leave out a file that
+// only the reviewed head had. Compare the two commits themselves, in a repository that has both.
+async function readExactDiff({ cwd, base, head, repository, execFile }) {
+  const diff = (dir) =>
+    run(execFile, "git", ["-C", dir, "diff", "--no-ext-diff", "--no-color", base, head], dir);
+  try {
+    return await diff(cwd);
+  } catch (err) {
+    if (!repository || gitTooLarge(err)) throw err;
+  }
+  // The checkout lacks a commit. Fetch both into a scratch repository and leave the checkout alone.
+  const scratch = await mkdtemp(path.join(tmpdir(), "review-range-"));
+  try {
+    const url = `https://github.com/${repository}.git`;
+    const helper = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"];
+    await run(execFile, "git", ["init", "-q", "--bare", scratch], scratch);
+    await run(
+      execFile,
+      "git",
+      ["-C", scratch, ...helper, "fetch", "-q", "--no-tags", "--depth=1", url, base, head],
+      scratch,
+      120_000,
+    );
+    return await diff(scratch);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 export async function readRangeDiff({ cwd, baseSha, headSha, execFile = nodeExecFile, repository = null, number = null } = {}) {
   const base = String(baseSha || "").toLowerCase();
   const head = String(headSha || "").toLowerCase();
@@ -117,16 +148,7 @@ export async function readRangeDiff({ cwd, baseSha, headSha, execFile = nodeExec
   if (!cwd && !repository) return fail("This session has no checkout.");
   let diff;
   try {
-    if (repository) {
-      diff = await run(
-        execFile,
-        "gh",
-        ["api", "-H", "Accept: application/vnd.github.diff", `repos/${repository}/compare/${base}...${head}`],
-        cwd || process.cwd(),
-      );
-    } else {
-      diff = await run(execFile, "git", ["-C", cwd, "diff", "--no-ext-diff", "--no-color", base, head], cwd);
-    }
+    diff = await readExactDiff({ cwd: cwd || process.cwd(), base, head, repository, execFile });
   } catch (err) {
     if (gitTooLarge(err)) return fail("This diff is too large to review.");
     return fail("Could not read the diff since the last reviewed head.");
@@ -232,6 +254,9 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   const base = argValue(argv, "--base");
   if (base != null && reviewBaseBranch(base) !== base) return fail("Invalid review base branch.");
   const prFlag = argValue(argv, "--pr");
+  if (prFlag != null && !parseReviewTarget(prFlag)?.number) {
+    return fail("A pull request review needs a pull request number or URL.");
+  }
   const positional = argv.filter((arg, index) => {
     if (arg.startsWith("--")) return false;
     const prev = argv[index - 1];

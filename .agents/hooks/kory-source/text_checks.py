@@ -9,33 +9,44 @@ A text that could not be checked may be filed only when the owner saw all of it,
 marked as not checked, and picked the option that files it. An agent never files
 unchecked text by itself.
 
-State holds hashes, job ids, verdicts and decision ids, never plan or ticket text.
+A worker's plan report is never refused. The agent is only told when the report's
+``Plan check:`` line is missing or is not what the check said.
+
+State holds hashes, kinds, ticket and job ids, verdicts and decision ids, never plan or ticket text.
+A judge's prompt is the one exception. It is in a private file of its own until
+the check is over, so that a separate judge reads the exact words.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
 import os
 import re
+import stat
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from posixpath import normpath
 from urllib.parse import unquote
 
 from payload import Payload
-from saved_rules import _open
+from saved_rules import KORY, WRAPPERS, _open, _state_folder
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
 _CHECK = r"(check_text_decisions|complete_text_decision_check)"
-# Any server can offer a tool of this name, so the name must say that it is Kory's.
-_KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
-_KORY_CHECK = re.compile(rf"(?:mcp__?)?{_KORY}__?{_CHECK}", re.I)
-# Only these client tools pass a call on to a server, and only these ask the owner.
-_WRAPPERS = {"call_mcp_tool", "use_tool"}
+_KORY_CHECK = re.compile(rf"(?:mcp__?)?{KORY}__?{_CHECK}", re.I)
+# Only these client tools ask the owner.
 _ASKERS = {"askuserquestion", "request_user_input", "ask_user_question", "ask_question"}
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
+_WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r)")
+_PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
+_REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
+_RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
+_COUNTS = re.compile(r"(\d+) of (\d+)")
+_SAID = {"clean": "clean", "failed": "findings"}
 # Claude Code gives a hook only this message when a result is too large to show.
 _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?(?:\n|$)")
 _OFFER = "create epic"
@@ -78,6 +89,7 @@ _NAMES = (
 _CURL_HARMLESS = re.compile(
     rf"(?:(?:{_NAMES})(?=[\s=:]|$)|(?:--(?:{_NAMES})|-[HuAbEksSfLm])(?=\s|$))"
 )
+_TICKET = re.compile(r"[A-Z][A-Z0-9]*-[0-9]+", re.I)
 _TICKET_WORDS = ("createEpic", "title", "body", "description", "children", "epic")
 
 HOW_TO_CHECK = (
@@ -106,6 +118,27 @@ def _clean(text: str) -> str:
 
 def digest(text: str) -> str:
     return hashlib.sha256(_clean(text).encode("utf-8", "replace")).hexdigest()
+
+
+def ticket_id(value: object) -> str:
+    """The ticket ``value`` names, or "" when it names none that a check could name too."""
+    value = value.strip() if isinstance(value, str) else ""
+    return value.upper() if _TICKET.fullmatch(value) else ""
+
+
+def _about(checks: dict, texts: list[str], kind: str, ticket: str = "") -> list[dict]:
+    """The checks of one of ``texts`` as this ``kind``, for ``ticket`` when it is known.
+
+    Without a known ticket, a finding for any ticket comes before a clean check for another.
+    """
+    keys = {digest(text) for text in texts}
+    found = []
+    for key, check in checks.items():
+        of, _, rest = key.partition(":")
+        named, _, text = rest.rpartition(":")
+        if text in keys and of == kind and (not ticket or named == ticket):
+            found.append(check)
+    return sorted(found, key=lambda check: check.get("verdict") != "failed")
 
 
 def ticket_text(title: object, body: object) -> str:
@@ -151,7 +184,7 @@ def _check_call(payload: Payload) -> tuple[str, dict] | None:
     """The check tool this call used and what it was given, also through a wrapper tool."""
     if found := _KORY_CHECK.fullmatch(payload.tool):
         return found.group(1).lower(), payload.input
-    if payload.tool not in _WRAPPERS:
+    if payload.tool not in WRAPPERS:
         return None
     named = _get(payload.input, "toolname", "tool_name", "name")
     server = _get(payload.input, "servername", "server_name", "server")
@@ -160,7 +193,7 @@ def _check_call(payload: Payload) -> tuple[str, dict] | None:
         return None
     found = _KORY_CHECK.fullmatch(named)
     if server is not None:
-        ours = isinstance(server, str) and re.fullmatch(_KORY, server, re.I)
+        ours = isinstance(server, str) and re.fullmatch(KORY, server, re.I)
         found = (found or re.fullmatch(_CHECK, named)) if ours else None
     return (found.group(1).lower(), given) if found else None
 
@@ -233,17 +266,28 @@ def _verdict(result: dict) -> tuple[str, list]:
     return ("clean" if clean else "unchecked"), []
 
 
-def after_tool(payload: Payload) -> None:
-    """Note what a check said, or that the owner picked to file the texts a question showed."""
+def after_tool(payload: Payload, cwd: str) -> str | None:
+    """Note what a check said, or that the owner picked to file the texts a question showed.
+
+    Returns what the agent should know: where a judge's prompt is, or what a plan report lacks.
+    """
+    drop_prompts()
     if not payload.session:
-        return
+        return None
     if call := _check_call(payload):
-        _note_check(payload, *call)
+        try:
+            _note_check(payload, *call)
+        finally:
+            told = _save_prompt(payload, *call)
+        return told
+    if payload.command is not None:
+        return _report_note(payload, cwd)
     # Any other tool can return anything, so only the client's question tool counts.
-    elif payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
+    if payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
         with _open(payload.session) as session:
             picked = session.setdefault("picked", [])
             picked += [key for key in map(digest, texts) if key not in picked]
+    return None
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
@@ -258,7 +302,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         if tool == "check_text_decisions":
             if not isinstance(text, str) or not text.strip():
                 return
-            key = digest(text)
+            kind = str(given.get("kind") or "plan").strip().lower()
+            key = f"{kind}:{ticket_id(given.get('ticket'))}:{digest(text)}"
             if job:
                 # Only the newest job speaks for a text. A late page of an older one is dropped.
                 for old_job in [name for name, of in jobs.items() if of == key and name != job]:
@@ -269,11 +314,13 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         else:
             return
         verdict, found = _verdict(result)
+        said = result.get("decision_check")
+        counts = [said.get("checked"), said.get("total")] if isinstance(said, dict) else []
         before = checks.get(key, {})
         if verdict == "failed":
             old = before.get("found", []) if before.get("job") == job else []
             found = [*old, *(row for row in found if row not in old)]
-            checks[key] = {"verdict": verdict, "found": found, "job": job}
+            checks[key] = {"verdict": verdict, "found": found, "job": job, "counts": counts}
         elif (
             not before
             # A clean page cannot clear a finding on another page of the same job.
@@ -286,7 +333,168 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             and before.get("verdict") == "clean"
             and before.get("job") != job
         ):
-            checks[key] = {"verdict": verdict, "job": job}
+            checks[key] = {"verdict": verdict, "job": job, "counts": counts}
+
+
+# --- The judge's prompt --------------------------------------------------------------------
+def _prompt_folder() -> Path:
+    """The private folder of prompt files. Raises when others could read what is in it."""
+    folder = _state_folder() / "judge-prompts"
+    folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir(mode=0o700)
+    known = folder.lstat()
+    owner = os.getuid() if hasattr(os, "getuid") else known.st_uid
+    if not stat.S_ISDIR(known.st_mode) or known.st_mode & 0o077 or known.st_uid != owner:
+        raise OSError(f"{folder} is not a private folder of this user")
+    real = folder.resolve()
+    if any((above / ".git").exists() for above in real.parents):
+        raise OSError(f"{folder} is inside a git checkout")
+    shown = os.environ.get("KORY_CODE_ROOT")
+    if shown and Path(shown).resolve() in real.parents:
+        raise OSError(f"{folder} is inside a folder that is shown to others")
+    return folder
+
+
+def _prompt_owner(session: str) -> str:
+    return digest(session)[:16]
+
+
+def drop_prompts(session: str = "", job: str = "") -> None:
+    """Delete this session's prompt files, or those of ``job``, and every one left behind."""
+    mine = f"{_prompt_owner(session)}-{job}" if session else None
+    folder = _state_folder() / "judge-prompts"
+    if folder.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        for file in folder.iterdir():
+            with contextlib.suppress(OSError):
+                ours = mine is not None and file.name.startswith(mine)
+                if ours or time.time() - file.lstat().st_mtime > _PROMPT_SECONDS:
+                    file.unlink()
+
+
+def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
+    """Keep the one prompt this call handed out in a file, and say where. Drop any other."""
+    result = None if payload.data.get("error") else _result(payload, payload.result)
+    job = (result or {}).get("id") or given.get("job_id")
+    if not isinstance(job, str) or not _JOB.fullmatch(job):
+        return None
+    if tool == "check_text_decisions" and result:
+        # A new check of a text takes the place of its older ones.
+        with _open(payload.session) as session:
+            jobs = dict(session.get("jobs", {}))
+        for old in _kept(payload.session) - set(jobs):
+            drop_prompts(payload.session, old)
+    items = (result or {}).get("pending_work")
+    item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+    prompt, work = item.get("prompt"), item.get("work_id")
+    if not isinstance(prompt, str) or not isinstance(work, str) or not _WORK.fullmatch(work):
+        drop_prompts(payload.session, job)
+        return None
+    name = f"{_prompt_owner(payload.session)}-{job}-{work}.txt"
+    drop_prompts(payload.session, job)
+    judge = "Give it to a separate delegate, never judge your own text, and send back its answer."
+    try:
+        path = _prompt_folder() / name
+        # Private from the first moment. An existing file or link is never written to.
+        file = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(file, "w", encoding="utf-8", newline="") as out:
+            out.write(prompt)
+    except OSError as exc:
+        drop_prompts(payload.session, job)  # Perhaps only half of it was written.
+        why = str(exc) if exc.errno is None else type(exc).__name__
+        return f"The judge prompt {work} was not saved to a file: {why}. {judge}"
+    return (
+        f"The judge prompt {work} is in {path}, word for word. {judge} Tell the delegate to read "
+        "the whole file and do only what it says. The file is deleted when the check moves on or "
+        "your turn ends. Do not copy it."
+    )
+
+
+def _kept(session: str) -> set[str]:
+    """The jobs of ``session`` that still have a prompt file."""
+    mine = _prompt_owner(session) + "-"
+    names = [file.name for file in (_state_folder() / "judge-prompts").glob(mine + "*")]
+    return {name[len(mine) :].split("-")[0] for name in names}
+
+
+# --- A worker's plan report ------------------------------------------------------------------
+def _reported(command: str, cwd: str) -> list[str]:
+    """The text of each report ``command`` sent. Raises when one cannot be read."""
+    found = []
+    for run in runs(command, cwd):
+        if os.path.basename(run.words[0]) != "curl" or not any(map(_REPORT.search, run.words)):
+            continue
+        run.settled = True  # The command is over, so its files are as curl read them.
+        bodies = []
+        args = iter(run.words[1:])
+        for arg in args:
+            name, given, value = arg.partition("=")
+            if name == "--json" or name.startswith("--data"):
+                bodies.append((name, value if given else next(args, "")))
+            elif arg.startswith("-d"):
+                bodies.append(("--data", arg[2:] or next(args, "")))
+        if len(bodies) != 1:
+            raise Unreadable("it has no single JSON body")
+        body = _loaded(_sent(run, *bodies[0]))
+        summary = _get(body, "summary")
+        if not isinstance(summary, str) or UNKNOWN in summary:
+            raise Unreadable("its summary is built by the shell")
+        found.append(summary)
+    return found
+
+
+def _report_note(payload: Payload, cwd: str) -> str | None:
+    """What a plan report lacks. A report that links a pull request is not a plan."""
+    command = payload.command or ""
+    if "/api/agent/report" not in command or re.search(r"/pull/\d", command):
+        return None
+    try:
+        reports = _reported(command, payload.command_cwd or cwd)
+    except Unreadable as exc:
+        return (
+            f"Kory Source cannot read this report: {exc}. If it is a plan, make sure that it has a "
+            "`Plan check:` line. Next time, write the request to a file and send it with "
+            "`curl -d @<file>`. Nothing was refused."
+        )
+    notes = [
+        why
+        for text in reports
+        if not re.search(r"/pull/\d", text) and (why := _lacks(payload, text))
+    ]
+    if not notes:
+        return None
+    return (
+        f"If this report is a plan: {' '.join(notes)} See `Check your own plan` in the "
+        "`create-plan` skill, then report it again. Nothing was refused."
+    )
+
+
+def _lacks(payload: Payload, text: str) -> str | None:
+    line = _RESULT.search(text)
+    if not line:
+        return "it has no `Plan check:` line, so nobody can see whether it was checked."
+    said, rest = line.group(1).lower(), line.group(2)
+    if said == "not checked" and not re.search(r"[:;(,.-]\s*(?!none compared)[A-Za-z]", rest):
+        return "its `Plan check: not checked` line gives no reason."
+    if payload.client == "kory" and payload.result is None:
+        return None  # An older kory CLI gives its hooks no result to compare with.
+    plan = _headed(text)
+    if not plan:
+        return "it has no `## Plan to approve` heading above the plan, so its result cannot be compared."
+    with _open(payload.session) as session:
+        checks = session.get("checks", {})
+    check = next(iter(_about(checks, _forms(plan), "plan")), {})
+    was = _SAID.get(check.get("verdict", ""), "not checked")
+    if said != was:
+        return f"its line says `{said}`, but for this exact text the last check here says `{was}`."
+    counts = check.get("counts") or []
+    if was != "not checked" and all(map(_whole, counts)) and len(counts) == 2:
+        given = _COUNTS.search(rest)
+        if not given or [int(n) for n in given.groups()] != counts:
+            return f"its line must say `{counts[0]} of {counts[1]} decisions compared`."
+    return None
 
 
 # --- Questions ------------------------------------------------------------------
@@ -499,10 +707,14 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
 
 
 # --- Which tickets does a shell command file? ----------------------------------
-def _entries(body: dict) -> list[tuple[str, str]]:
-    """The name and checked text of each ticket in one request to the tickets route."""
+# The name, the checked text and the parent ticket, which is "" when the request names none.
+Filed = tuple[str, str, str]
 
-    def one(data: object) -> tuple[str, str]:
+
+def _entries(body: dict) -> list[Filed]:
+    """The name, checked text and parent of each ticket in one request to the tickets route."""
+
+    def one(data: object) -> Filed:
         if not isinstance(data, dict):
             raise Unreadable("a ticket in it is not an object")
         words, more = data.get("body"), data.get("description")
@@ -510,7 +722,8 @@ def _entries(body: dict) -> list[tuple[str, str]]:
             raise Unreadable("a ticket in it has a body and a different description")
         words = words or more
         text = ticket_text(data.get("title"), words)
-        return str(data["title"]).strip(), text
+        parent = ticket_id(data.get("parentId")) or ticket_id(body.get("parentId"))
+        return str(data["title"]).strip(), text, parent
 
     children = body.get("children")
     if children is not None and not isinstance(children, list):
@@ -522,7 +735,7 @@ def _entries(body: dict) -> list[tuple[str, str]]:
     return epic + [one(child) for child in children or []]
 
 
-def _request(raw: str, route: str) -> list[tuple[str, str]]:
+def _request(raw: str, route: str) -> list[Filed]:
     try:
         body = json.loads(raw)
     except ValueError:
@@ -580,7 +793,7 @@ def _several(run: Run) -> bool:
     return False
 
 
-def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[str, str]]:
+def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[Filed]:
     """What ``curl`` files when only the shell knows its URL: nothing, unless its body could."""
     why = "its URL is built by the shell"
     split = _several(run) or any(name == "--json" for name, _ in data)
@@ -614,7 +827,7 @@ def _config_sends(run: Run, path: str) -> bool:
     return not all(_CURL_HARMLESS.match(line) for line in lines if line and line[0] != "#")
 
 
-def _curl(run: Run) -> list[tuple[str, str]]:
+def _curl(run: Run) -> list[Filed]:
     """What one ``curl`` posts to a ticket route."""
     urls, data, method, unread, config = [], [], "", False, False
     configs = []
@@ -708,7 +921,7 @@ def _graphql(tokens: list[tuple[str, str]], names: dict) -> object:
     return None  # A number, a name or true: never a title or a body.
 
 
-def _linear_api(run: Run, words: list[str]) -> list[tuple[str, str]]:
+def _linear_api(run: Run, words: list[str]) -> list[Filed]:
     query, names = "", {}
     args = iter(words)
     for arg in args:
@@ -751,16 +964,16 @@ def _linear_api(run: Run, words: list[str]) -> list[tuple[str, str]]:
             if not isinstance(issue, dict) or issue.get("descriptionData"):
                 raise Unreadable("the mutation's title and description cannot be read")
             text = ticket_text(issue.get("title"), issue.get("description"))
-            found.append((str(issue["title"]).strip(), text))
+            found.append((str(issue["title"]).strip(), text, ticket_id(issue.get("parentId"))))
     if calls and not found:
         raise Unreadable("the mutation cannot be read")
     return found
 
 
-def _linear_create(run: Run, words: list[str]) -> list[tuple[str, str]]:
+def _linear_create(run: Run, words: list[str]) -> list[Filed]:
     if {"-h", "--help"} & set(words):
         return []
-    title = body = None
+    title = body = parent = None
     args = iter(words)
     for arg in args:
         name, given, value = arg.partition("=")
@@ -770,13 +983,17 @@ def _linear_create(run: Run, words: list[str]) -> list[tuple[str, str]]:
                 title = value
             else:
                 body = run.file(value) if name.endswith("-file") else value
+        elif name in ("-p", "--parent"):
+            parent = value if given else next(args, "")
+        elif re.match(r"-p\S", arg):
+            parent = arg[2:]
         elif re.match(r"-[td]\S", arg):
             title, body = (arg[2:], body) if arg[1] == "t" else (title, arg[2:])
-    return [(str(title).strip(), ticket_text(title, body))]
+    return [(str(title).strip(), ticket_text(title, body), ticket_id(parent))]
 
 
-def filings(command: str, cwd: str) -> list[tuple[str, str]]:
-    """The name and text of every ticket ``command`` files. Raises when one cannot be read."""
+def filings(command: str, cwd: str) -> list[Filed]:
+    """The name, text and parent of every ticket ``command`` files. Raises when one cannot be read."""
     found = []
     for run in runs(command, cwd):
         name, words = os.path.basename(run.words[0]), run.words[1:]
@@ -846,18 +1063,16 @@ def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) 
     return "\n".join(lines)
 
 
-def _open_texts(
-    payload: Payload, texts: list[tuple[str, str]], picks: bool, plan: bool = True
-) -> list:
-    """The texts that may not go on, each with its last check."""
+def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -> list:
+    """The texts that may not go on, each with its last check as a plan or as a ticket."""
     if not payload.session:
-        return [(name, text, {}) for name, text in texts]
+        return [(row[0], row[1], {}) for row in texts]
     with _open(payload.session) as session:
         checks, picked = session.get("checks", {}), session.get("picked", [])
     found = []
-    for name, text in texts:
+    for name, text, *parent in texts:
         forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
-        known = [checks.get(digest(form), {}) for form in forms]
+        known = _about(checks, forms, "plan" if plan else "ticket", *parent)
         bad = next((check for check in known if check.get("verdict") == "failed"), None)
         if bad is None and any(check.get("verdict") == "clean" for check in known):
             continue

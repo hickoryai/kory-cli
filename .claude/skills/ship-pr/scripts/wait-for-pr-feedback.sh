@@ -7,9 +7,10 @@
 #
 # A Kory gate or Blocker-free 5/5 review of the exact head meets the normal bar.
 # In --ship mode a confirmed outage can waive a missing gate on the exact head,
-# after a fresh CI and findings read. When the review is absent and no waiver
-# applies, a budget exit after 30 minutes prints `waiting-for-kory`. Do not ship
-# on unreadable reviews. KORY_SOURCE_MERGE_GATE=0|false|no|off does not change
+# after a fresh CI and findings read. An outage is a service that is down, or
+# reviews that have stalled on every PR of the repository. When the review is
+# absent and no waiver applies, a budget exit after 30 minutes prints
+# `waiting-for-kory`. Do not ship on unreadable reviews. KORY_SOURCE_MERGE_GATE=0|false|no|off does not change
 # the bar, and any unknown value prints one warning.
 #
 # CI is what GitHub requires for this PR, so there is no repository setting. When
@@ -155,6 +156,7 @@ fi
 
 deadline=$(($(date +%s) + BUDGET))
 outage_head=""
+outage_reason=""
 full=""
 head_misses=0
 check_misses=0
@@ -190,6 +192,9 @@ while :; do
     if [ -n "$after_full" ]; then
       [ "$after_full" = "$full" ] || sha_changed "$full" "$after_full"
       head_ok=1
+      # The checks of a draft say nothing about the ready PR, which can start its own.
+      # The findings of this head still count.
+      [ "${after##* }" = "$draft" ] || ci=pending
     fi
   fi
   outage_head=""
@@ -270,7 +275,13 @@ while :; do
   if [ "$ship" = 1 ] && [ "$ci" = success ] && [ "$kory_head" = absent ] && [ "$after" = "OPEN $full $draft" ] &&
     python3 "$support/kory_source_ship_outage.py" authorize "$REPO" "$PR" "$full"; then
     if [ "$confirmed_outage" = 0 ]; then
+      outage_reason=""
       if python3 "$support/kory_source_ship_outage.py" probe; then
+        outage_reason="Kory Source was down"
+      elif [ "$kory_wait" = done ] && python3 "$support/kory_source_ship_outage.py" stalled "$REPO"; then
+        outage_reason="Kory Source reviews had stalled"
+      fi
+      if [ -n "$outage_reason" ]; then
         # The probes take time. Read CI, head and findings again before using
         # this result, including Blockers from any role on this head.
         outage_head="$full"
@@ -282,7 +293,7 @@ while :; do
     else
       skipped_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       if gh pr comment "$PR" --repo "$REPO" \
-        --body "🤖 Bot note: Kory Source review for $full was skipped because Kory Source was down at $skipped_at." \
+        --body "🤖 Bot note: Kory Source review for $full was skipped because $outage_reason at $skipped_at." \
         >/dev/null; then
         echo "FEEDBACK complete sha=$short ci=$ci kory_head=waived kory_blockers=0 kory_warnings=0 head=$full bar=outage-waiver"
       else

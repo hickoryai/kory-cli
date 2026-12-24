@@ -106,17 +106,35 @@ def _installs(path: str, cache: dict[str, Install | None]) -> list[tuple[Install
     return found
 
 
-def _restores(after: str | None, written: list) -> bool:
+def _restores(kind: str, after: str | None, written: object) -> bool:
+    """Whether ``after`` holds the Kory Source part as the installer wrote it."""
     try:
-        return (
-            after is not None and state.owned_digest(state.owned("mcp-toml", after)) == written[1]
-        )
-    except ValueError:
+        return after is not None and state.owned_digest(state.owned(kind, after)) == written[1]
+    except (IndexError, TypeError, ValueError):
         return False
 
 
+def _full(path: str, cwd: str) -> str:
+    return os.path.join(cwd, os.path.expanduser(path.replace("file://", "", 1)))
+
+
+def _read(path: str | Path) -> str:
+    # A byte that is not UTF-8 stays in the text as a mark, so the rest is still checked.
+    return Path(path).read_text("utf-8", "surrogateescape")
+
+
+def _after(edit: Edit, text: str, cwd: str) -> str | None:
+    """What ``edit`` leaves in a file that holds ``text``, or None when it cannot be worked out."""
+    if edit.source is None:
+        return edit.apply(text)
+    try:
+        return edit.apply(_read(_full(edit.source, cwd)))
+    except OSError:
+        return None
+
+
 def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
-    path = os.path.join(cwd, os.path.expanduser(edit.path.replace("file://", "", 1)))
+    path = _full(edit.path, cwd)
     for install, relative in _installs(path, cache):
         if install.owns(relative):
             return f"{relative} is a shared Kory Source file. {ADVICE}"
@@ -126,29 +144,39 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         if edit.removes:
             return f"{relative} holds Kory Source entries, so it cannot be deleted. {ADVICE}"
         try:
-            text = (Path(install.root) / relative).read_text(encoding="utf-8")
-            before = state.owned(kind, text)
+            text = _read(Path(install.root) / relative)
         except OSError:
             continue
+        damaged = re.search("[\\udc80-\\udcff]", text) is not None
+        written = install.written.get(relative)
+        after = _after(edit, text, cwd)
+        if damaged and _restores(kind, after, written):
+            continue
+        try:
+            before = state.owned(kind, text)
         except ValueError:
+            if kind != "mcp-toml" and not damaged:
+                continue
+            # Our part is already changed or unreadable. Only an edit that restores it may run.
+            if _restores(kind, after, written):
+                continue
             if kind != "mcp-toml":
-                continue
-            # The server is already changed or unreadable. Only an edit that restores it may run.
-            if _restores(edit.apply(text), install.written[relative]):
-                continue
+                return (
+                    f"{relative} holds bytes that are not UTF-8, so its Kory Source entries cannot "
+                    f"be read, and this edit does not restore them. {ADVICE}"
+                )
             return (
                 f"{relative} no longer defines the Kory Source server as installed, and this edit "
                 f"does not restore it. Take out what was added around the marked block. {ADVICE}"
             )
         if before is None:
             continue
-        after = edit.apply(text)
         if after is None:
             # The edit does not match the file as read here, so judge it by the text it replaces.
-            replaced = "\n".join(old for old, _, _ in edit.replacements)
+            # A move replaces all of the file.
             marks = [state.HOOK_MARK, state.BEGIN, state.END]
             marks += [state.SERVER] if kind.startswith("mcp-") else []
-            kept = not any(m in replaced for m in marks)
+            kept = edit.source is None and not any(m in edit.replaced for m in marks)
         else:
             try:
                 kept = state.owned(kind, after) == before

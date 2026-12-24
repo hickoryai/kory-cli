@@ -2,8 +2,9 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
-stdin. ``guard`` checks a tool call before it runs. ``saved_rules`` checks a turn
-before it ends. ``text_checks`` holds an unchecked plan or ticket. An error in
+stdin. ``guard`` and ``scratch_copies`` check a tool call before it runs.
+``saved_rules`` checks a turn before it ends. ``text_checks`` holds an unchecked plan
+or ticket, and notes a plan report without its check result. An error in
 ``text_checks`` refuses the offer or filing it looked at. Any other error lets the
 agent go on. Codex sends the same JSON as Claude Code, so
 its settings name it where the difference matters.
@@ -55,13 +56,13 @@ def _deny(client: str, reason: str) -> int:
     return 2
 
 
-def _context(client: str, text: str) -> None:
+def _context(client: str, text: str, event: str = "SessionStart") -> None:
     if client == "agy":
         answer: dict = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
     elif client == "kory":
         answer = {"banner": text}
     else:
-        output = {"hookEventName": "SessionStart", "additionalContext": text}
+        output = {"hookEventName": event, "additionalContext": text}
         answer = {"hookSpecificOutput": output}
     print(json.dumps(answer))
 
@@ -139,6 +140,10 @@ def run(event: str, data: dict, client: str = "") -> int:
         import guard
 
         reason = guard.check(payload, str(ROOT))
+        if not reason:
+            import scratch_copies
+
+            reason = scratch_copies.check(payload, str(ROOT))
         return _deny(payload.client, reason) if reason else 0
     import saved_rules
 
@@ -148,7 +153,8 @@ def run(event: str, data: dict, client: str = "") -> int:
         finally:
             import text_checks
 
-            text_checks.after_tool(payload)
+            if note := text_checks.after_tool(payload, str(ROOT)):
+                _context(payload.client, note, event)
     elif event == "UserPromptSubmit":
         saved_rules.start_turn(payload)
     elif event == "Stop":
@@ -157,6 +163,11 @@ def run(event: str, data: dict, client: str = "") -> int:
             print(json.dumps({"decision": decision, "reason": reason}))
     elif event == "SessionStart" and (report := _start_report(ROOT, client or payload.client)):
         _context(payload.client, report)
+    if event in ("SessionStart", "Stop"):
+        import text_checks  # Last, so that a fault in it cannot stop the checks above.
+
+        # A check whose turn ended is abandoned. Reading it again saves its prompt again.
+        text_checks.drop_prompts(payload.session if event == "Stop" else "")
     return 0
 
 

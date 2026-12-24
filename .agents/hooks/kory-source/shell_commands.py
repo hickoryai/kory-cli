@@ -13,8 +13,14 @@ import re
 UNKNOWN = "\ufffc"
 _ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time"}
-_OPENS = {"if", "while", "until", "for", "case", "select", "{"}
-_CLOSES = {"fi", "done", "esac", "}"}
+# A pipe before or after one of these is for every command up to its end.
+_BLOCKS = {
+    "if": "fi",
+    "case": "esac",
+    "{": "}",
+    **dict.fromkeys(("for", "while", "until", "select"), "done"),
+}
+_OPENS, _CLOSES = set(_BLOCKS), set(_BLOCKS.values())
 _WRAPPERS = {"sudo", "env", "command", "nohup", "nice", "timeout", "exec", "builtin", "xargs"}
 _WRAPPER_VALUES = {
     "sudo": {"-u", "-g"},
@@ -37,12 +43,21 @@ class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
         self.writes: list[tuple[str, str]] = []  # (mode, path) of each output redirect
+        self.output: list[str] = []  # The one of them that takes standard output, if any.
+        self.onto_file: dict[str, str] = {}  # Its descriptors that write to a file.
         self.stdin = ""
         # The operators around it, the subshells it is in, and the one before the innermost.
         self.before = self.after = self.outer = ""
         self.group: tuple[int, ...] = ()
         self.in_block = False  # In an if, a loop, a case, a function or braces.
         self.depth = 0  # How many such blocks the operator before it is in.
+        self.sure = True  # It runs whatever the commands before it return.
+        self.source: object | None = None  # The pipe it reads, and the one it writes to.
+        self.pipe: object | None = None
+        self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
+        self.input = ""  # The file that its standard input reads, if any.
+        self.fed: Command | None = None  # Holds the input redirect of its group.
+        self.onto: Command | None = None  # Holds the output redirects of its group.
 
 
 class _Reader:
@@ -53,6 +68,44 @@ class _Reader:
         self.heredocs: list[tuple[str, Command]] = []
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
+        self.number = ""  # Written before a redirect, as the 2 of ``2>file``.
+        self.parts: list[tuple[str, int, object | None]] = []  # (end, first command, pipe)
+        self.source: object | None = None
+        self.first = 0  # Where this part of a pipeline starts in ``done``.
+        self.closed = False  # It is a whole group, so what follows are its redirects.
+        self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
+        self.around: list[bool] = []  # The same for each subshell around it.
+
+    def open(self, end: str) -> None:
+        self.parts.append((end, len(self.done), self.source))
+        self.closed = False
+
+    def close(self, end: str) -> None:
+        if self.parts and self.parts[-1][0] == end:
+            _, self.first, self.source = self.parts.pop()
+            self.closed = True
+
+    def connect(self, mark: str) -> None:
+        """Called after each separator: what the next command reads."""
+        if mark in ("|", "|&"):
+            self.source = object()
+            for command in self.done[self.first :]:
+                command.pipe = command.pipe or self.source
+        elif mark == "\n" and self.first == len(self.done):
+            return  # A line may end just after its ``|``.
+        else:
+            self.source = self.parts[-1][2] if self.parts else None
+        self.first, self.closed = len(self.done), False
+
+    def redirect_group(self, by: Command) -> None:
+        for command in self.done[self.first :]:
+            if by.output and not command.output and command.pipe is None:
+                command.onto = command.onto or by
+            if by.source and command.source is self.source:
+                command.source, command.input, command.fed = by.source, by.input, by
+
+    def sure(self) -> bool:
+        return not (self.blocks or self.skips or any(self.around))
 
     def enter(self) -> tuple[int, ...]:
         self.groups += 1
@@ -64,10 +117,14 @@ class _Reader:
         while words:
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
+            if words[0] in _BLOCKS:
+                self.open(_BLOCKS[words[0]])
+            self.close(words[0])
             if words[0] not in _KEYWORDS:
                 break
             words.pop(0)
         last.after, last.group, last.in_block = operator, self.group, self.blocks > 0
+        last.sure = self.sure()
         while words and (found := _ASSIGN.fullmatch(words[0])):
             if len(words) == 1 or words[1:2] and _ASSIGN.fullmatch(words[1]):
                 self.names[found.group(1)] = found.group(2)
@@ -76,7 +133,10 @@ class _Reader:
             for word in words[1:]:
                 if found := _ASSIGN.fullmatch(word):
                     self.names[found.group(1)] = found.group(2)
+        if self.closed and (not words or words[0] in _CLOSES):
+            self.redirect_group(last)
         if words or self.now.writes:
+            last.source = last.source or self.source
             self.done.append(last)
         self.now = Command()
         # A line may break after an operator, which still joins the two commands.
@@ -85,9 +145,18 @@ class _Reader:
         self.now.outer = last.outer if empty else ""
         if operator == "(":
             self.group = self.enter()
+            self.around.append(self.skips)
+            self.skips = False
             self.now.outer = last.outer if last.before == "(" else last.before
+            self.open(")")
         elif operator == ")":
             self.group = self.group[:-1]
+            self.skips = self.around.pop() if self.around else False
+            self.close(")")
+        else:
+            if operator not in ("|", "|&") and not (empty and operator == "\n"):
+                self.skips = operator in ("&&", "||")
+            self.connect(operator)
 
     def skip_heredocs(self) -> None:
         """Called just after a newline: take the bodies of the heredocs before it."""
@@ -124,15 +193,33 @@ class _Reader:
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
+                command.sure = command.sure and self.sure()
                 command.group = (*group, *command.group)
+                command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
-            return UNKNOWN
+            return self.made(commands)
         found = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))").match(text, start)
         if not found:
             self.at += 1
             return "$"
         self.at = found.end()
         return self.names.get(found.group(1) or found.group(2), UNKNOWN)
+
+    def made(self, commands: list[Command]) -> str:
+        """The folder that ``$(mktemp -d)`` prints, as far as it is known."""
+        words = commands[-1].words if commands else []
+        if words[:1] != ["mktemp"] or "TMPDIR" not in self.names:
+            return UNKNOWN
+        name = next((w for w in words[1:] if "XXX" in w and not w.startswith("-")), "")
+        # A template alone starts at the current folder, not at the temporary one.
+        folder = "" if name else self.names["TMPDIR"]
+        for at, word in enumerate(words[1:], 1):
+            if into := re.fullmatch(r"-[a-oq-z]*p(.*)", word):  # Also ``-dp/tmp``.
+                folder = into[1] or "".join(words[at + 1 : at + 2]) or self.names["TMPDIR"]
+            elif re.fullmatch(r"-[a-z]*t|--tmpdir(?:=.*)?", word):
+                folder = word.partition("=")[2] or self.names["TMPDIR"]
+        name = name or "mktemp"
+        return name if name.startswith(("/", UNKNOWN)) else os.path.join(folder, name)
 
     def word(self) -> str:
         text, out = self.text, []
@@ -178,15 +265,33 @@ class _Reader:
     def redirect(self) -> None:
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
         op = found.group() if found else ">"
+        number, self.number = self.number, ""
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
+        opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
+        if opens:
+            files = self.now.opened
+            file = files[target] if op == "<&" else target if op in ("<", "<>") else ""
+            files[number or "0"] = file
+            if number in ("", "0"):
+                self.now.source = object()  # Its input is not the pipe before it.
+                self.now.input = file
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
             self.now.stdin = target
-        elif op.startswith(("&>", ">")) and not re.fullmatch(r"\d+|-|", target):
-            self.now.writes.append(("append" if op.endswith(">>") else "write", target))
+        elif op.startswith(("&>", ">")):
+            files = self.now.onto_file
+            if not target or op == ">&" and re.fullmatch(r"\d*-?", target):
+                # ``1>&3``: the same file as 3 has now.
+                files[number or "1"] = files.get(target.rstrip("-"), "")
+            else:
+                self.now.writes.append(("append" if op.endswith(">>") else "write", target))
+                files[number or "1"] = target
+                if op.startswith("&") or op == ">&":
+                    files["2"] = target
+            self.now.output = [files["1"]] if files.get("1") else []
 
     def read(self) -> list[Command]:
         text = self.text
@@ -214,7 +319,9 @@ class _Reader:
                 self.end(operator)
             else:
                 word = self.word()
-                if not (word.isdigit() and text[self.at : self.at + 1] in ("<", ">")):
+                if word.isdigit() and text[self.at : self.at + 1] in ("<", ">"):
+                    self.number = word
+                else:
                     self.now.words.append(word)
         self.end()
         return self.done
@@ -437,34 +544,83 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     return found
 
 
-def operations(text: str, cwd: str, root: str | None = None, depth: int = 0) -> list:
+class Step:
+    """One simple command, without its wrappers, and the folder it runs in."""
+
+    def __init__(self, words: list[str], command: Command, folder: str):
+        self.words, self.folder = words, folder
+        self.writes = command.writes
+        self.output = [(path, folder) for path in command.output]  # Where its output goes.
+        self.source, self.pipe = command.source, command.pipe
+        self.input = (command.input, folder)  # The file it reads, empty if there is none.
+        self.sure = command.sure
+
+
+def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
+    """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
+    home = os.path.expanduser("~")
+    temp = os.environ.get("TMPDIR") or "/tmp"
+    names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
+    found: list[Step] = []
+    folders = {(): cwd}
+    starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
+    for command in parse(text, names):
+        group = command.group
+        while group not in folders:
+            group = group[:-1]
+        folder = starts.get(id(command), folders[group])
+        for by in (command.onto, command.fed):
+            if by and id(by) not in starts:
+                near = by.group
+                while near not in folders:
+                    near = near[:-1]
+                starts[id(by)] = folders[near]
+        words = _unwrap(command.words)
+        this = Step(words, command, folder)
+        if command.onto and not command.output:
+            this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
+        if command.fed:
+            this.input = (command.input, starts[id(command.fed)])
+        found.append(this)
+        name = os.path.basename(words[0]) if words else ""
+        inner: list[Step] = []
+        if name in ("cd", "pushd"):
+            to = (_plain(words[1:]) or [home])[0]
+            # An unknown folder may be anywhere, not only below this one.
+            to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
+            folders[command.group] = to
+        elif name == "eval" and depth < 4:
+            inner = steps(" ".join(words[1:]), folder, names, depth + 1)
+        elif name in SHELLS and depth < 4:
+            flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
+            script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
+            inner = steps(script, folder, names, depth + 1)
+        for step in inner:
+            step.sure = step.sure and this.sure
+            if not step.source:
+                step.source, step.input = this.source, this.input
+            if not step.pipe and not step.output:
+                step.pipe, step.output = this.pipe, this.output
+        found += inner
+    return found
+
+
+def step_operations(step: Step) -> list[tuple[str, str, str]]:
+    """Every ``(mode, path, folder)`` of one command. See ``operations``."""
+    found = [(mode, path, step.folder) for mode, path in step.writes]
+    here, words = step.folder, step.words
+    if not words:
+        return found
+    if os.path.basename(words[0]) == "git" and words[1:2] == ["-C"] and len(words) > 3:
+        here, words = os.path.join(here, words[2]), [words[0], *words[3:]]
+    return found + [(mode, path, here) for mode, path in _operations(words)]
+
+
+def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of ``text``.
 
     ``mode`` is ``remove``, ``write``, ``append``, ``chmod`` or ``find:<names>``.
     ``folder`` is where a relative path starts: ``cd`` in the command is followed.
     """
-    names = {"HOME": os.path.expanduser("~"), "PWD": cwd}
-    if root:
-        names.update({"ROOT/": root, "CLAUDE_PROJECT_DIR": root})
-    found: list[tuple[str, str, str]] = []
-    folder = cwd
-    for command in parse(text, names):
-        found += [(mode, path, folder) for mode, path in command.writes]
-        words = _unwrap(command.words)
-        if not words:
-            continue
-        name = os.path.basename(words[0])
-        if name in ("cd", "pushd"):
-            folder = os.path.join(folder, (_plain(words[1:]) or [names["HOME"]])[0])
-        elif name == "eval" and depth < 4:
-            found += operations(" ".join(words[1:]), folder, root, depth + 1)
-        elif name in SHELLS and depth < 4:
-            flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
-            script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            found += operations(script, folder, root, depth + 1)
-        else:
-            here = folder
-            if name == "git" and words[1:2] == ["-C"] and len(words) > 3:
-                here, words = os.path.join(folder, words[2]), [words[0], *words[3:]]
-            found += [(mode, path, here) for mode, path in _operations(words)]
-    return found
+    names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}
+    return [found for step in steps(text, cwd, names) for found in step_operations(step)]

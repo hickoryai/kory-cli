@@ -16,9 +16,10 @@ for the default branch.
 - Do not mark the ticket done. That happens at the merge.
 - "Finished" means all three: the PR is marked ready, required CI is green on the head,
   and the [Kory gate](../ship-pr/references/kory-source-gate.md) holds on the head. An
-  absent gate review is not finished. Report that state and stop.
+  absent gate review is not finished: request it once for that head and keep waiting.
 - The outage waiver belongs to an authorized `/ship-pr`. Run the waiter without `--ship`.
-  If the gate is missing during an outage, report it as pending.
+  It cannot waive a missing review, so in an outage keep waiting and say that the gate is
+  pending.
 - When the diff holds SQL, runbook commands or snippets, name in the handback what has to
   run again at the merge ([traps](references/review-loop-traps.md)).
 
@@ -87,7 +88,8 @@ Each round:
    `@kory-source re-review`. Do not ask for another reviewer.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
    start it and what each verdict means: [Waiting on a PR](../ship-pr/references/ci-wait.md).
-   `waiting-for-kory` means request the review, keep waiting and say so.
+   `waiting-for-kory` means request the review once for that head, start the waiter again
+   and say so.
 
 ## 5. Mark ready, then CI and the bar again
 
@@ -112,8 +114,6 @@ When the PR is ready, required CI is green and the gate holds on the head:
 
 - A finding asks for a design or behavior change, or conflicts with the ticket.
 - The same Blocker or Warning comes back for a third round.
-- The gate review is absent 30 minutes after the head commit. Request it, say
-  so and keep waiting.
 
 ## Do not
 

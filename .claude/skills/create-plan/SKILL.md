@@ -63,6 +63,44 @@ plan text and found nothing. Check each ticket text the same way before you file
    ticket body in one structured question, each marked `Not checked`. The hook's
    refusal gives the exact form. File only what the person picked there.
 
+## Check your own plan
+
+Do this when you report a plan to a coordinator or an owner instead of asking the
+handoff question, such as at a plan checkpoint.
+
+1. Write the exact plan to a Markdown file. Call `check_text_decisions` with that
+   text, `kind: "plan"` and `ticket` set to its ticket.
+2. Give each `pending_work` prompt to a separate delegate, unchanged. Never judge
+   your own plan. The shared hook names a private file that holds the prompt:
+   tell the delegate to read that whole file, do only what it says, and return
+   only the JSON. With no file named, pass the prompt itself.
+3. Use the delegate tool your instructions allow: the router's `delegate_task`
+   where it is offered, else the client's own subagent. Do not start another agent
+   CLI to get one.
+4. Send the answer with `complete_text_decision_check` and go on with the next
+   prompt. Pass a `fault` on to the delegate. Wait for each delegate in the same
+   turn, because the file is deleted when your turn ends.
+5. Start the report with one of these lines. Give the counts the check returned.
+   - `Plan check: clean, 12 of 12 decisions compared`, only for a check that is
+     clean as step 3 of the section above says.
+   - `Plan check: findings, 12 of 12 decisions compared`
+   - `Plan check: not checked, none compared: <reason>`. Use it when there is no
+     delegate, or the check cannot run or finish. Name the real reason. Give the
+     counts instead of `none compared` when some were compared.
+6. Fix a finding and check the new text. List each one that is left: the plan's
+   own clause, then the decision as `[<plain_title>](<url>)` with its
+   `plain_summary`, from `get_live_decisions` with its `ids`. Without a `url`, give
+   the title alone. Never quote `decision_clause` or any other stored wording.
+7. Put the plan last, under the heading `## Plan to approve`, exactly as checked.
+   If the report is too long, shorten the plan and check it again. Do not drop a
+   finding.
+8. Write the request to a file and send it with `curl -d @<file>`, so that the
+   hook can read it.
+
+The hook tells you when the line is missing or is not what the check said. It
+refuses nothing here. Whoever approves the plan settles the findings. Kory Source
+cannot prove who judged a prompt, so say so if anything but a separate delegate did.
+
 ## Hand off
 
 Put a new inline plan or addition under the Markdown heading `Plan to approve`.

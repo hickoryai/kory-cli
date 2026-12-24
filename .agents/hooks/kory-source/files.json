@@ -6,6 +6,7 @@
     ".agents/hooks/kory-source/install_state.py",
     ".agents/hooks/kory-source/payload.py",
     ".agents/hooks/kory-source/saved_rules.py",
+    ".agents/hooks/kory-source/scratch_copies.py",
     ".agents/hooks/kory-source/shell_commands.py",
     ".agents/hooks/kory-source/text_checks.py",
     ".agents/hooks/kory-source/toml_reader.py",

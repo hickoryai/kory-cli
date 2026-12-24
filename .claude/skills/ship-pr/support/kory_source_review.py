@@ -14,6 +14,7 @@ label is not.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 
@@ -39,6 +40,20 @@ def is_kory_source_review(comment: object) -> bool:
     if str(user.get("type") or "").lower() == "bot":
         return True
     return login.lower().endswith("[bot]")
+
+
+def is_kory_source_app(item: object) -> bool:
+    """True only when the Kory Source GitHub App itself posted this comment or review.
+
+    The ship gate uses this. A person cannot have a login with brackets, and a bot that
+    quotes the label has its own login. ``KORY_SOURCE_APP_LOGIN`` names the app of a
+    deployment that registered its own.
+    """
+    user = item.get("user") if isinstance(item, dict) else None
+    if not isinstance(user, dict) or str(user.get("type") or "").lower() != "bot":
+        return False
+    app = os.environ.get("KORY_SOURCE_APP_LOGIN", "").strip().lower() or "kory-source[bot]"
+    return str(user.get("login") or "").lower() == app
 
 
 def omit_kory_source_reviews(doc: object) -> object:
