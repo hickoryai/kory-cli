@@ -33,8 +33,8 @@ account exclusions before account priority. A confirmed cap costs no retry,
 so a later eligible account can continue the assignment. When all matching
 accounts are capped, workers pause or report exhaustion with waiting disabled.
 Team credit refusals cover the whole login. A Grok billing snapshot cannot
-clear that refusal. Accounts lacking both login material and an environment
-credential remain listed with routing unavailable.
+clear that refusal. Accounts lacking both login material and their own
+provider's key in `command.env` remain listed with routing unavailable.
 
 For watched planner workers, the first task output, thought or tool activity
 must arrive within `routers.planner.stuck_turn_secs` of the prompt. Titles,

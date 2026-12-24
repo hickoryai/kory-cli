@@ -1524,10 +1524,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_seats_own_provider_key_counts_as_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = |key: &str| {
+            let blank: String = crate::accounts::AUTH_ENV
+                .iter()
+                .filter(|var| **var != key)
+                .map(|var| format!(", {{name: {var}, value: \"\"}}"))
+                .collect();
+            let agent: AgentConfig = serde_yaml::from_str(&format!(
+                "name: claude@one\ncommand: {{type: stdio, command: claude-agent-acp, env: [{{name: CLAUDE_CONFIG_DIR, value: {}}}, {{name: {key}, value: synthetic}}{blank}]}}\nmodel_selection: {{type: config-option}}\nusage_source: {{type: anthropic-oauth}}\nmodels: [{{id: opus, cost_rank: 3}}]\n",
+                dir.path().display()
+            ))
+            .unwrap();
+            routing_status(
+                &agent,
+                None,
+                &AuthAvailability::Unknown,
+                true,
+                SystemTime::now(),
+            )
+        };
+        for foreign in ["OPENAI_API_KEY", "XAI_API_KEY", "KIMI_API_KEY"] {
+            assert_eq!(status(foreign)["reason"], "authentication", "{foreign}");
+        }
+        for own in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert_eq!(status(own)["available"], true, "{own}");
+        }
+    }
+
+    #[test]
     fn grok_billing_neither_cordons_nor_reopens_a_seat() {
         let dir = tempfile::tempdir().unwrap();
         let agent: AgentConfig = serde_yaml::from_str(&format!(
-            "name: grok@one\ncommand: {{type: stdio, command: /opt/bin/grok, env: [{{name: GROK_HOME, value: {}}}]}}\nmodel_selection: {{type: config-option}}\nusage_source: {{type: grok-billing}}\nmodels: [{{id: grok-4.7, cost_rank: 5}}]\n",
+            "name: grok@one\ncommand: {{type: stdio, command: /opt/bin/grok, env: [{{name: GROK_HOME, value: {}}}, {{name: XAI_API_KEY, value: \"\"}}, {{name: OPENAI_API_KEY, value: other-provider}}]}}\nmodel_selection: {{type: config-option}}\nusage_source: {{type: grok-billing}}\nmodels: [{{id: grok-4.7, cost_rank: 5}}]\n",
             dir.path().display()
         ))
         .unwrap();

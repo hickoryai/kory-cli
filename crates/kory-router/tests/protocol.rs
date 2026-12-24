@@ -8331,7 +8331,13 @@ async fn dispatch_authorization_holds_a_kickoff_until_the_exact_grant_exists() {
             assert_eq!(request["claim_id"], "claim-1");
             assert_eq!(request["session"], sid);
             assert_eq!(request["input_id"], "kickoff-1");
-            assert_eq!(request["checkout"], std::env::temp_dir().to_str().unwrap());
+            assert_eq!(
+                request["checkout"],
+                std::fs::canonicalize(std::env::temp_dir())
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            );
         }
 
         // Nothing the agent received names the grant, its host or the claim.
@@ -10231,7 +10237,10 @@ async fn a_ticket_starts_only_in_a_process_its_launcher_confirmed() {
         let [launch] = &launches[tried..] else {
             panic!("one launch: {launches:?}");
         };
-        let checkout = std::env::temp_dir().display().to_string();
+        let checkout = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .display()
+            .to_string();
         for (field, value) in [
             ("event", "ticket_launch"),
             ("claim_id", "claim-1"),
