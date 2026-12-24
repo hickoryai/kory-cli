@@ -15,9 +15,7 @@ use serde_json::{Value, json};
 
 use crate::candidate::CandidateId;
 use crate::notice::Reason;
-use crate::session::{
-    CandidateRuntime, CandidateStatus, Shared, candidate_unavailable_reason, cordon_end,
-};
+use crate::session::{CandidateRuntime, Shared, candidate_unavailable_reason, cordon_end};
 
 pub const STATE: &str = "seat_exhausted";
 
@@ -41,11 +39,11 @@ pub(crate) fn error(
     let mut accounts: BTreeMap<AccountRow, (Vec<CandidateId>, Option<SystemTime>)> =
         BTreeMap::new();
     for candidate in candidates.into_iter().filter(admits) {
-        let cause = crate::pause::cause(shared, &candidate).map(crate::pause::Reason::slug);
+        let cause = crate::pause::cause(shared, &candidate);
         let id = candidate.id;
         // Never "not signed in": callers read that phrase as an auth failure.
         let reason = match candidate_unavailable_reason(shared, &id, false) {
-            _ if candidate.status == CandidateStatus::AuthPending => "signed out".to_string(),
+            _ if cause == Some(crate::pause::Reason::SignedOut) => "signed out".to_string(),
             Some((Reason::SignIn, _)) => "signed out".to_string(),
             Some((_, reason)) => reason,
             None => continue,
@@ -56,7 +54,7 @@ pub(crate) fn error(
             .entry(AccountRow {
                 account: id.agent.clone(),
                 reason,
-                cause,
+                cause: cause.map(crate::pause::Reason::slug),
             })
             .or_default();
         row.0.push(id);

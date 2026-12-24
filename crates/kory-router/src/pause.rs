@@ -343,14 +343,17 @@ pub async fn until_routable(
     }
 }
 
-/// Why `id` cannot serve now, when waiting can cure it. A disabled account, a
-/// dead adapter or a candidate that never matched is not something to wait for.
-pub(crate) fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
-    if shared
+fn disabled(shared: &Shared, id: &CandidateId) -> bool {
+    shared
         .agent_configs()
         .iter()
         .any(|agent| agent.name == id.agent && crate::accounts::routing_disabled(agent))
-    {
+}
+
+/// Why `id` cannot serve now, when waiting can cure it. A disabled account, a
+/// dead adapter or a candidate that never matched is not something to wait for.
+pub(crate) fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
+    if disabled(shared, id) {
         return None;
     }
     let lineage = shared.runtime_config().lineage_of(&id.agent);
@@ -379,7 +382,7 @@ pub(crate) fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
 /// `recoverable`, and an account the router found signed out when it started,
 /// which has no rejection on record.
 pub(crate) fn cause(shared: &Shared, candidate: &CandidateRuntime) -> Option<Reason> {
-    if candidate.status == CandidateStatus::AuthPending {
+    if candidate.status == CandidateStatus::AuthPending && !disabled(shared, &candidate.id) {
         return Some(Reason::SignedOut);
     }
     recoverable(shared, &candidate.id)

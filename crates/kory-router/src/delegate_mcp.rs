@@ -2070,7 +2070,7 @@ async fn run_delegate_task_inner(
                 } else {
                     "no account is available for this worker"
                 },
-                |c| c.auto_eligible && admits(&c.id),
+                |c| c.auto_eligible && allowed(&c.id),
             )
         {
             return Err(crate::seat_exhausted::describe(&error));

@@ -26460,6 +26460,29 @@ async fn a_turn_only_usage_limits_stop_ends_at_once_when_asked() {
     .await;
 }
 
+/// A 100% reserve takes the account out of routing, but its adapter still
+/// starts and reports that it is signed out.
+#[tokio::test]
+async fn a_disabled_signed_out_account_beside_a_limit_ends_at_once_when_asked() {
+    let disabled = agent_yaml("off", &[("m2", 2)], &[("MOCK_AUTH_REQUIRED", "1")]).replace(
+        "  - name: off\n",
+        "  - name: off\n    reserve_capacity: { weekly: 100 }\n",
+    );
+    let yaml = capped_accounts_yaml(
+        "limit-fail-disabled",
+        "{ on_usage_limit: fail }",
+        &["a"],
+        &disabled,
+    );
+    run_test(yaml, async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_pinned_model_only_usage_limits_stop_ends_at_once_when_asked() {
     let yaml = capped_accounts_yaml(
@@ -26752,9 +26775,9 @@ async fn a_lost_request_is_still_caught_when_limits_fail() {
 /// Each account row types its cause, so a caller never reads the sentence.
 #[tokio::test]
 async fn seat_exhausted_rows_carry_a_typed_cause() {
-    let disabled = agent_yaml("disabled", &[("m1", 1)], &[]).replace(
+    let disabled = agent_yaml("disabled", &[("m1", 1)], &[("MOCK_AUTH_REQUIRED", "1")]).replace(
         "  - name: disabled\n",
-        "  - name: disabled\n    account_disabled: true\n",
+        "  - name: disabled\n    reserve_capacity: { weekly: 100 }\n",
     );
     let yaml = capped_accounts_yaml(
         "typed-cause",
