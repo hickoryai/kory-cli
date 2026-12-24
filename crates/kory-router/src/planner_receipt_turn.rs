@@ -123,6 +123,7 @@ pub(crate) async fn deliver(
     sid: &str,
     delegate: &str,
     ids: &[String],
+    proof: crate::dispatch_authorization::Proof,
 ) -> Result<String, String> {
     let _permit = shared
         .delegate_semaphore
@@ -179,7 +180,7 @@ pub(crate) async fn deliver(
     let releases_before = run.releases.clone();
     drop(run);
     let receipt_sid =
-        crate::pre_classifier::receive_originals(shared, sid, &candidate, blocks).await?;
+        crate::pre_classifier::receive_originals(shared, sid, &candidate, blocks, proof).await?;
 
     planner_workflow::mutate(shared, sid, |run| {
         if Owner::closed(run, delegate)? != owner {

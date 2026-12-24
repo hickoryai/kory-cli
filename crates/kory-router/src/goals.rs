@@ -26,6 +26,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::dispatch_authorization::Proof;
 use crate::session::Shared;
 
 pub const METHOD: &str = "_router/goal";
@@ -300,7 +301,8 @@ pub fn handle_command(
                 },
             );
             if had && pinned_family == Some(Family::ControlRequest) {
-                send_control(shared, router_sid, None);
+                // Ends work, so nobody is asked.
+                send_control(shared, router_sid, None, Proof::NONE);
             }
             // Claude and Grok clear their own goal mode from the prompt.
             Some(
@@ -324,7 +326,7 @@ pub fn handle_command(
 }
 
 /// Send the pinned Codex-family agent its `_session/goal` control (set or clear).
-pub fn send_control(shared: &Arc<Shared>, router_sid: &str, objective: Option<&str>) {
+pub fn send_control(shared: &Arc<Shared>, router_sid: &str, objective: Option<&str>, proof: Proof) {
     let Some((conn, down_sid, _)) = shared.pinned_route(router_sid) else {
         return;
     };
@@ -335,9 +337,11 @@ pub fn send_control(shared: &Arc<Shared>, router_sid: &str, objective: Option<&s
         return;
     };
     let session = router_sid.to_string();
-    let task_conn = conn.clone();
+    let Some(reply) = proof.send(shared, router_sid, || conn.send_request(request)) else {
+        return;
+    };
     let _ = conn.spawn(async move {
-        if let Err(error) = task_conn.send_request(request).block_task().await {
+        if let Err(error) = reply.block_task().await {
             tracing::warn!(session, %error, "agent refused its native goal control");
         }
         Ok(())
@@ -366,7 +370,8 @@ pub fn control(shared: &Arc<Shared>, params: &Value) -> Result<Value, String> {
             let goal = Goal::new(objective);
             shared.with_session(sid, |s| s.goal = Some(goal.clone()));
             if family == Some(Family::ControlRequest) {
-                send_control(shared, sid, Some(objective));
+                // A person edits the goal in the client.
+                send_control(shared, sid, Some(objective), Proof::NONE);
             }
             Some(goal)
         }
@@ -376,7 +381,7 @@ pub fn control(shared: &Arc<Shared>, params: &Value) -> Result<Value, String> {
                     s.goal.take().is_some() && family == Some(Family::SlashCommand);
             });
             if family == Some(Family::ControlRequest) {
-                send_control(shared, sid, None);
+                send_control(shared, sid, None, Proof::NONE);
             }
             None
         }

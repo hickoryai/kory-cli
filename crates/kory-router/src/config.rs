@@ -1890,6 +1890,10 @@ pub struct Config {
     /// (`decision_evidence`). Absent attaches none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_evidence: Option<DecisionEvidenceConfig>,
+    /// Who answers for the owner's grant on workstation ticket sessions
+    /// (`dispatch_authorization`). Absent checks nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_dispatch: Option<TicketDispatchConfig>,
     /// The Kory Source instances whose agent network sessions in participating
     /// repositories join (`agent_network`). Empty joins none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1941,6 +1945,19 @@ pub struct DecisionEvidenceConfig {
     /// Exact URLs, compared after URL normalization.
     pub gateways: Vec<String>,
     pub meta_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketDispatchConfig {
+    /// Reads one JSON request on stdin and prints
+    /// `{authorized, claim_id, session, reason?}`. Its command must be
+    /// absolute, so neither `PATH` nor a checkout can stand in for it.
+    pub authorization: PlannerHostConfig,
+    /// Starts every adapter of a ticket session in isolation
+    /// (`crate::ticket_launch`). Without it no ticket session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<PlannerHostConfig>,
 }
 
 /// One Kory Source instance's agent network. A session joins the first
@@ -3102,6 +3119,28 @@ impl Config {
                 ));
             }
         }
+        if let Some(TicketDispatchConfig {
+            authorization,
+            launcher,
+        }) = &self.ticket_dispatch
+        {
+            for (name, host) in [
+                ("authorization", Some(authorization)),
+                ("launcher", launcher.as_ref()),
+            ] {
+                let Some(host) = host else { continue };
+                if !std::path::Path::new(&host.command).is_absolute() {
+                    return Err(ConfigError(format!(
+                        "ticket_dispatch.{name}: command must be an absolute path"
+                    )));
+                }
+                if host.timeout_ms == 0 {
+                    return Err(ConfigError(format!(
+                        "ticket_dispatch.{name}: timeout_ms must be positive"
+                    )));
+                }
+            }
+        }
         for network in &self.agent_networks {
             if network.server.trim().is_empty() {
                 return Err(ConfigError("agent_networks: server must be named".into()));
@@ -3740,6 +3779,42 @@ routers:
             "  gateways: [https://gateway.example/mcp]\n",
         ] {
             assert!(Config::from_yaml(&with(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_ticket_dispatch() {
+        assert!(
+            Config::from_yaml(minimal_yaml())
+                .unwrap()
+                .ticket_dispatch
+                .is_none()
+        );
+        let with = |host: &str| {
+            Config::from_yaml(&format!(
+                "ticket_dispatch:\n  authorization: {host}\n{}",
+                minimal_yaml()
+            ))
+        };
+        let host = with("{ command: /opt/host/grant, args: [check] }")
+            .unwrap()
+            .ticket_dispatch
+            .unwrap()
+            .authorization;
+        assert_eq!(host.command, "/opt/host/grant");
+        assert_eq!(host.args, ["check"]);
+        assert_eq!(host.timeout_ms, default_lifecycle_hook_timeout_ms());
+        for bad in [
+            "{ command: grant }",
+            "{ command: ./grant }",
+            "{ command: '' }",
+            "{ command: /opt/host/grant, timeout_ms: 0 }",
+            "{ command: /opt/host/grant, cache: true }",
+            "{}",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+            let launcher = with(&format!("{{ command: /opt/grant }}\n  launcher: {bad}"));
+            assert!(launcher.is_err(), "{bad}");
         }
     }
 

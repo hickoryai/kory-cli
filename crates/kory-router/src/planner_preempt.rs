@@ -31,8 +31,10 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::{CancelNotification, ContentBlock};
 use serde_json::{Value, json};
 
+use crate::dispatch_authorization::{Proof, Sent};
 use crate::planner_guard::with_runtime;
 use crate::session::Shared;
+use crate::session::{BackgroundInterrupt, Handed};
 
 /// How long a steer may take before leaving delivery with the caller.
 const STEER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -108,39 +110,47 @@ pub fn preempted(shared: &Shared, sid: &str) -> bool {
 /// Deliver an automatic wake without cancelling managed work. `true` when
 /// the downstream or parked turn took it.
 pub async fn steer(shared: &Shared, sid: &str, prompt: &[ContentBlock]) -> bool {
-    steer_with_background_policy(shared, sid, prompt, true).await
+    steer_with_background_policy(shared, sid, prompt, true, Proof::NONE).await
 }
 
 /// Operator input and explicitly interrupting messages retain cancellation
 /// authority over a turn's managed terminals.
-pub async fn steer_interrupting(shared: &Shared, sid: &str, prompt: &[ContentBlock]) -> bool {
-    steer_with_background_policy(shared, sid, prompt, false).await
+pub async fn steer_interrupting(
+    shared: &Shared,
+    sid: &str,
+    prompt: &[ContentBlock],
+    proof: Proof,
+) -> bool {
+    steer_with_background_policy(shared, sid, prompt, false, proof).await
 }
 
 /// Resume only a parked model, retaining its managed terminals. If the wait
 /// ended in the meantime, leave ordinary work queued for the next boundary.
-pub(crate) fn wake_background(
+/// True once the parked turn has sent the input to the agent.
+pub(crate) async fn wake_background(
     shared: &Shared,
     sid: &str,
     prompt: &[ContentBlock],
     wake: Option<(&str, bool)>,
+    proof: Proof,
 ) -> bool {
-    if shared.dispatch_reserved(sid) || shared.interactive_pin(sid).is_some() {
+    // A stopped sender must not take the channel of a turn that parked since.
+    if shared.dispatch_reserved(sid)
+        || shared.interactive_pin(sid).is_some()
+        || !proof.current(shared, sid)
+    {
         return false;
     }
-    shared
-        .background_interrupts
-        .lock()
-        .unwrap()
-        .remove(sid)
-        .is_some_and(|interrupt| {
-            interrupt
-                .send(crate::session::BackgroundInterrupt::Wake(
-                    prompt.to_vec(),
-                    wake.map(|(key, ordinary)| (key.to_string(), ordinary)),
-                ))
-                .is_ok()
-        })
+    let Some(interrupt) = shared.background_interrupts.lock().unwrap().remove(sid) else {
+        return false;
+    };
+    let (sent, left) = Sent::watch();
+    let wake = wake.map(|(key, ordinary)| (key.to_string(), ordinary));
+    let by = Handed { proof, sent };
+    interrupt
+        .send(BackgroundInterrupt::Wake(prompt.to_vec(), wake, by))
+        .is_ok()
+        && left.await.is_ok()
 }
 
 async fn steer_with_background_policy(
@@ -148,14 +158,18 @@ async fn steer_with_background_policy(
     sid: &str,
     prompt: &[ContentBlock],
     preserve_backgrounds: bool,
+    proof: Proof,
 ) -> bool {
-    if shared.dispatch_reserved(sid) || shared.interactive_pin(sid).is_some() {
+    if shared.dispatch_reserved(sid)
+        || shared.interactive_pin(sid).is_some()
+        || !proof.current(shared, sid)
+    {
         return false;
     }
     // A managed wait has no active downstream prompt to steer. Use the same
     // interrupt channel as native client input so urgent planner wakes and
     // queued corrections can resume it instead of waiting for the watcher.
-    if preserve_backgrounds && wake_background(shared, sid, prompt, None) {
+    if preserve_backgrounds && wake_background(shared, sid, prompt, None, proof).await {
         return true;
     }
     let parked = if preserve_backgrounds {
@@ -163,12 +177,15 @@ async fn steer_with_background_policy(
     } else {
         shared.background_interrupts.lock().unwrap().remove(sid)
     };
-    if let Some(interrupt) = parked
-        && interrupt
-            .send(crate::session::BackgroundInterrupt::Steer(prompt.to_vec()))
+    if let Some(interrupt) = parked {
+        let (sent, left) = Sent::watch();
+        let by = Handed { proof, sent };
+        if interrupt
+            .send(BackgroundInterrupt::Steer(prompt.to_vec(), by))
             .is_ok()
-    {
-        return true;
+        {
+            return left.await.is_ok();
+        }
     }
     let Some((conn, down_sid, _)) = shared.pinned_route(sid) else {
         return false;
@@ -192,6 +209,7 @@ async fn steer_with_background_policy(
             &key,
             &conn,
             json!({"sessionId": down_sid, "prompt": prompt}),
+            (proof, sid),
         ),
     )
     .await;

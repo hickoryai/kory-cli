@@ -11,6 +11,7 @@
 //!   an adapter waiting on an interactive sign-in
 //! - `MOCK_FAIL_NEW_AFTER=<n>`: `session/new` fails after the first n
 //!   successes (probe succeeds, pin-time creation fails)
+//! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
 //! - `MOCK_EXIT_AFTER_INIT=1`: process exits shortly after initialize
@@ -23,6 +24,7 @@
 //!   option `<id>` instead of `reasoning_effort` (Antigravity's is `thought_level`)
 //! - `MOCK_LOG`: append JSONL events (initialize/authenticate/new/
 //!   set_config/prompt/cancel) for test assertions
+//! - `MOCK_LOG_ENV=1`: `session_new` events log the process environment.
 //! - `MOCK_MCP_HTTP=1`: advertise HTTP MCP support; `session_new` events log
 //!   every HTTP server (`mcpHttp`) and the process's `CLAUDE_CONFIG_DIR`
 //! - `MOCK_LIST_DELEGATE_TOOLS=1`: during `session/new`, call `tools/list` on
@@ -54,6 +56,8 @@
 //!   creating the file
 //! - `TEXT:<message>` — stream text before the remaining directives
 //! - `HANG_IGNORING_CANCEL` — go silent forever and ignore `session/cancel`
+//! - `RUN:<shell>` — run `/bin/sh -c <shell>` as this process's child and wait
+//!   for it to exit
 //! - `RUN_SILENT:<secs>` — open an execute tool call, run `/bin/sleep <secs>`
 //!   as this process's child with no frames until it exits, then complete
 //!   the call and reply `ran-silent` (Antigravity's `run_command`)
@@ -153,6 +157,8 @@ struct Mock {
     auth_hang: bool,
     fail_new_after: Option<u32>,
     ignore_set_config: bool,
+    /// Effort changes left until the one that fails; 0 = none will.
+    fail_effort_in: std::sync::atomic::AtomicU32,
     native_efforts: bool,
     /// `MOCK_EFFORT_OPTION`: the native effort option's id (default
     /// `reasoning_effort`; Antigravity's is `thought_level`).
@@ -200,6 +206,11 @@ impl Mock {
                 .ok()
                 .and_then(|v| v.parse().ok()),
             ignore_set_config: std::env::var("MOCK_IGNORE_SET_CONFIG").is_ok(),
+            fail_effort_in: std::env::var("MOCK_FAIL_EFFORT_AT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+                .into(),
             native_efforts: std::env::var("MOCK_NATIVE_EFFORTS").is_ok(),
             effort_option: std::env::var("MOCK_EFFORT_OPTION")
                 .unwrap_or_else(|_| "reasoning_effort".into()),
@@ -687,6 +698,18 @@ async fn run_prompt(
                 "update": {"sessionUpdate":"usage_update", "used":used.parse::<u64>().unwrap(), "size":size.parse::<u64>().unwrap()}}),
             )?;
             cx.send_notification(frame)?;
+        } else if let Some(shell) = line.strip_prefix("RUN:") {
+            let output = tokio::process::Command::new("/bin/sh")
+                .args(["-c", shell])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .expect("run the shell command");
+            reply.push(format!(
+                "ran:{}:{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
         } else if let Some(secs) = line.strip_prefix("RUN_SILENT:") {
             // Antigravity's run_command: an open execute call whose shell
             // command runs as this adapter's child and streams nothing until
@@ -1690,6 +1713,9 @@ async fn main() {
                                     _ => None,
                                 }).collect::<Vec<_>>(),
                                 "configDir": std::env::var("CLAUDE_CONFIG_DIR").ok(),
+                                "meta": req.meta,
+                                "env": std::env::var("MOCK_LOG_ENV").is_ok().then(||
+                                    std::env::vars().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()),
                             }));
                             if mock.list_delegate_tools {
                                 match list_router_delegate_tools(&req.mcp_servers).await {
@@ -1749,6 +1775,15 @@ async fn main() {
                         "value": value,
                     }));
                     if req.config_id.0.as_ref() == mock.effort_option && mock.native_efforts {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        if mock.fail_effort_in.load(SeqCst) > 0
+                            && mock.fail_effort_in.fetch_sub(1, SeqCst) == 1
+                        {
+                            return responder.respond_with_error(
+                                AcpError::new(-32603, "synthetic provider message")
+                                    .data("effort change failed"),
+                            );
+                        }
                         if !["low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
                             return responder.respond_with_error(
                                 AcpError::invalid_params().data("unknown effort"),
@@ -1999,6 +2034,11 @@ async fn main() {
                             responder.respond(
                                 json!({"outcome": if declined { "declined" } else { "injected" }}),
                             )?;
+                            Ok(Handled::Yes)
+                        }
+                        Dispatch::Request(msg, responder) if msg.method() == "_session/goal" => {
+                            mock.log(json!({"event": "goal", "params": msg.params()}));
+                            responder.respond(json!({}))?;
                             Ok(Handled::Yes)
                         }
                         message => Ok(Handled::No {

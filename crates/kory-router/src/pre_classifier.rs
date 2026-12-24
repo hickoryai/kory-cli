@@ -31,6 +31,7 @@ use crate::classifier::{
     ClassifyInput, TaskProfile, automatic_effort_with_evidence, classify, cwd_language_fingerprint,
 };
 use crate::config::{ActWhen, Config, PreClassifierConfig};
+use crate::dispatch_authorization::Proof;
 use crate::session::{
     DownstreamRoute, OpenedSession, Shared, close_downstream_session, first_eligible_candidate,
     open_downstream_session,
@@ -733,6 +734,7 @@ pub async fn evaluate(
     router_sid: &str,
     prompt: &[ContentBlock],
     cancel: &RequestCancellation,
+    proof: Proof,
 ) -> PreClassResult {
     let started = Instant::now();
     let cfg = shared.cfg.clone();
@@ -839,6 +841,7 @@ pub async fn evaluate(
             &cfg,
             started,
             cancel,
+            proof,
         )
         .await;
         if outcome
@@ -868,6 +871,7 @@ pub async fn evaluate(
                 &cfg,
                 started,
                 cancel,
+                proof,
             )
             .await;
         }
@@ -1037,10 +1041,16 @@ async fn evaluate_on_candidate(
     cfg: &Config,
     started: Instant,
     cancel: &RequestCancellation,
+    proof: Proof,
 ) -> Result<PreClassResult, AcpError> {
     let cand_str = candidate.to_string();
     let capture = Arc::new(Mutex::new(String::new()));
     let violation = Arc::new(AtomicBool::new(false));
+
+    let stopped = || fail_open("stopped", Some(cand_str.clone()), 0, "");
+    if !proof.current(shared, router_sid) {
+        return Ok(stopped());
+    }
 
     // Phase 1 — spawn + session/new + explicit preclass mode. This is connection
     // ESTABLISHMENT (process spawn + handshake), not the classifier LLM call, so
@@ -1057,6 +1067,7 @@ async fn evaluate_on_candidate(
             dirs,
             capture.clone(),
             violation.clone(),
+            proof,
         ),
     )
     .await
@@ -1108,6 +1119,11 @@ async fn evaluate_on_candidate(
         vec![ContentBlock::from(eval_prompt.to_string())],
     );
     let stall_timeout_ms = cfg.pre_classifier.stall_timeout_ms;
+    if !proof.current(shared, router_sid) {
+        close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
+        return Ok(stopped());
+    }
+    shared.with_session(router_sid, |s| s.kickoff.evaluated = true);
     let turn = cancel
         .run_until_cancelled(guard_turn(
             shared,
@@ -1117,6 +1133,7 @@ async fn evaluate_on_candidate(
             &capture,
             request,
             stall_timeout_ms,
+            proof,
         ))
         .await;
     close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
@@ -1204,6 +1221,7 @@ async fn evaluate_on_candidate(
 /// elapsed time, so an evaluator that is slow but still emitting tokens is
 /// never cut off. An adapter that streams nothing until its final chunk gets
 /// the whole budget as one window, which is why the default is generous.
+#[allow(clippy::too_many_arguments)]
 async fn guard_turn(
     shared: &Arc<Shared>,
     router_sid: &str,
@@ -1212,8 +1230,12 @@ async fn guard_turn(
     capture: &Arc<Mutex<String>>,
     request: PromptRequest,
     stall_timeout_ms: u64,
+    proof: Proof,
 ) -> Result<agent_client_protocol::schema::v1::PromptResponse, AcpError> {
-    let turn = opened.conn.send_request(request).block_task();
+    let turn = proof
+        .send(shared, router_sid, || opened.conn.send_request(request))
+        .ok_or(crate::dispatch_authorization::Refusal::STOPPED)?
+        .block_task();
     tokio::pin!(turn);
 
     let mut last_len = capture.lock().unwrap().len();
@@ -1281,6 +1303,7 @@ fn strip_mock_echo(raw: &str) -> String {
 /// `mode_map.preclass` safe mode. Agents that advertise no modes have no
 /// permission gate to arm and proceed without a `set_mode` request.
 /// Caller owns closing the returned session.
+#[allow(clippy::too_many_arguments)]
 async fn open_evaluator_session(
     shared: &Arc<Shared>,
     router_sid: &str,
@@ -1289,6 +1312,7 @@ async fn open_evaluator_session(
     dirs: Vec<std::path::PathBuf>,
     capture: Arc<Mutex<String>>,
     violation: Arc<AtomicBool>,
+    proof: Proof,
 ) -> Result<OpenedSession, AcpError> {
     let opened = open_downstream_session(
         shared,
@@ -1296,7 +1320,12 @@ async fn open_evaluator_session(
         cwd,
         dirs,
         Vec::<McpServer>::new(), // tool-less
-        DownstreamRoute::PreClass { capture, violation },
+        DownstreamRoute::PreClass {
+            router_sid: router_sid.to_string(),
+            capture,
+            violation,
+            proof,
+        },
     )
     .await?;
 
@@ -1368,6 +1397,7 @@ pub(crate) async fn receive_originals(
     sid: &str,
     candidate: &CandidateId,
     blocks: Vec<ContentBlock>,
+    proof: Proof,
 ) -> Result<String, String> {
     use agent_client_protocol::schema::v1::{CancelNotification, StopReason};
 
@@ -1402,8 +1432,10 @@ pub(crate) async fn receive_originals(
             Vec::new(),
             Vec::new(),
             DownstreamRoute::PreClass {
+                router_sid: sid.to_string(),
                 capture: capture.clone(),
                 violation: violation.clone(),
+                proof,
             },
         ),
     )
@@ -1480,6 +1512,7 @@ pub(crate) async fn receive_originals(
             &capture,
             request,
             shared.cfg.pre_classifier.stall_timeout_ms,
+            proof,
         )
         .await
         .map_err(|e| e.to_string())?;

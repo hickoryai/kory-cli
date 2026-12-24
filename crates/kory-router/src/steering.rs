@@ -12,6 +12,7 @@ use futures::future::{BoxFuture, Shared as SharedFuture};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::dispatch_authorization::Proof;
 use crate::downstream::ProcessKey;
 use crate::session::Shared;
 
@@ -74,7 +75,9 @@ pub(crate) async fn prompt(
     conn: &ConnectionTo<Agent>,
     request: PromptRequest,
     cancellation: Option<RequestCancellation>,
-    kickoff: Option<crate::session::DispatchKickoff>,
+    admission: crate::session::Admission,
+    // The router session the prompt works for: a delegate's parent.
+    owner: &str,
 ) -> Result<PromptResponse, Error> {
     let id = Arc::new(());
     let registered = {
@@ -95,11 +98,28 @@ pub(crate) async fn prompt(
         sid,
         id,
     });
-    let mut sent = conn.send_request(request);
+    let crate::session::Admission {
+        proof,
+        kickoff,
+        sent,
+    } = admission;
+    let Some(mut reply) = proof.send(shared, owner, || conn.send_request(request)) else {
+        return Err(crate::dispatch_authorization::Refusal::STOPPED.into());
+    };
     if let Some(cancellation) = cancellation {
-        sent = sent.forward_cancellation_from(cancellation);
+        reply = reply.forward_cancellation_from(cancellation);
     }
-    let mut result = sent.block_task().await;
+    let mut reply = reply.block_task().boxed();
+    // A closed connection refuses the request at once: it never left. Past that
+    // point nobody can tell, and an uncertain handoff is never sent twice.
+    let refused = (&mut reply).now_or_never();
+    if !matches!(&refused, Some(Err(_))) {
+        sent.fire();
+    }
+    let mut result = match refused {
+        Some(result) => result,
+        None => reply.await,
+    };
     // Only a reply to this request confirms delivery. Enqueue and session
     // notifications cannot establish that the adapter handled this prompt.
     if let Some(kickoff) = kickoff
@@ -153,6 +173,8 @@ pub(crate) async fn send(
     key: &ProcessKey,
     conn: &ConnectionTo<Agent>,
     mut params: Value,
+    // Why it may be sent, and the router session it works for.
+    (proof, owner): (Proof, &str),
 ) -> Result<Value, Error> {
     let request: PromptRequest = serde_json::from_value(params.clone())
         .map_err(|error| Error::invalid_params().data(error.to_string()))?;
@@ -167,7 +189,10 @@ pub(crate) async fn send(
             .insert("idleBehavior".into(), json!("promptRequired"));
         params["_meta"] = json!(meta);
         let request = UntypedMessage::new("_session/steering", params)?;
-        return match conn.send_request(request).block_task().await {
+        let Some(reply) = proof.send(shared, owner, || conn.send_request(request)) else {
+            return Ok(json!({"outcome": "declined"}));
+        };
+        return match reply.block_task().await {
             Err(error) if error.code == agent_client_protocol::ErrorCode::MethodNotFound => {
                 Ok(json!({"outcome": "declined"}))
             }
@@ -184,7 +209,10 @@ pub(crate) async fn send(
         if turn.downstream_sid != request.session_id.to_string() {
             return Ok(json!({"outcome": "declined"}));
         }
-        let reply = conn.send_request(request).block_task().boxed().shared();
+        let Some(reply) = proof.send(shared, owner, || conn.send_request(request)) else {
+            return Ok(json!({"outcome": "declined"}));
+        };
+        let reply = reply.block_task().boxed().shared();
         turn.pending.push_back(Replacement {
             id: id.clone(),
             reply: reply.clone(),
@@ -204,4 +232,47 @@ pub(crate) async fn send(
     };
     pending.accepted = result.as_ref().is_ok_and(|v| v["outcome"] == "injected");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch_authorization::Sent;
+
+    /// A request that the connection refuses has not left, unlike one it took.
+    #[tokio::test]
+    async fn input_counts_as_sent_only_if_the_connection_took_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "state_file: {}/state.db\nagents:\n  - name: a\n    \
+             command: {{ type: stdio, command: /bin/true }}\n    \
+             model_selection: {{ type: config-option }}\n    \
+             models: [{{ id: m, cost_rank: 1 }}]\n",
+            dir.path().display()
+        );
+        let shared = Shared::new(crate::config::Config::from_yaml(&yaml).unwrap()).unwrap();
+        let send = async |conn: &ConnectionTo<Agent>| {
+            let (sent, mut left) = Sent::watch();
+            let admission = crate::session::Admission {
+                sent,
+                ..Default::default()
+            };
+            let request = PromptRequest::new("down", vec!["hello".into()]);
+            let turn = prompt(&shared, "s", conn, request, None, admission, "s");
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), turn).await;
+            left.try_recv().is_ok()
+        };
+        let (ours, _theirs) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(ours);
+        let transport = crate::transport::lines_transport(write, read);
+        let closed = agent_client_protocol::Client
+            .builder()
+            .connect_with(transport, async |conn| {
+                assert!(send(&conn).await, "the connection took it");
+                Ok(conn)
+            })
+            .await
+            .unwrap();
+        assert!(!send(&closed).await, "the connection was closed");
+    }
 }
