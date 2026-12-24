@@ -399,28 +399,25 @@ pub fn restore_config(
         s.candidate_override = Some(CandidateId::new(&persisted.agent, &persisted.model));
         s.candidate_override_source = s.pin_user_pick.then_some(OverrideSource::UserPick);
     }
-    if persisted.session_config.is_none()
-        && let Some(parent) = crate::session_input::delegate_parent(sid)
-    {
-        hold_delegate_history(shared, s, parent)?;
+    if persisted.session_config.is_none() && crate::session_input::delegate_parent(sid).is_some() {
+        hold_delegate_history(shared, s, sid)?;
     }
     Ok(())
 }
 
-/// A delegate's row carries no ticket marks of its own until it is opened as a
-/// session, so its parent's decide. A deleted parent no longer shows whether it
-/// was a ticket.
 fn hold_delegate_history(
     shared: &Shared,
     s: &mut RouterSession,
-    parent: &str,
+    sid: &str,
 ) -> Result<(), AcpError> {
-    let marks = shared.state.lock().unwrap().ticket_marks(parent);
+    let marks = shared.state.lock().unwrap().ticket_marks(sid);
     let marks = marks.map_err(|e| {
-        AcpError::internal_error().data(format!("cannot tell whether {parent} is a ticket: {e}"))
+        AcpError::internal_error().data(format!(
+            "cannot tell whether {sid} belongs to a ticket: {e}"
+        ))
     })?;
-    s.history_hold = marks.is_some_and(|m| m.is_ticket(&shared.cfg) || m.is_held(&shared.cfg));
-    s.unclaimed_history = marks.is_none_or(|m| m.input || m.unclaimed_history);
+    s.history_hold = marks.is_ticket(&shared.cfg) || marks.is_held(&shared.cfg);
+    s.unclaimed_history = marks.input || marks.unclaimed_history;
     Ok(())
 }
 

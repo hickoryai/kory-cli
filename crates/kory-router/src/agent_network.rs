@@ -2291,18 +2291,23 @@ fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<()
     if StateStore::state_absent(state_file) {
         return Ok(());
     }
-    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    // A delegate that was opened as a session has marks of its own, and still
+    // belongs to its parent.
     let marks = StateStore::open_readonly(state_file, cfg.retention())
-        .and_then(|store| store.ticket_marks(holder))
-        .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?
-        .unwrap_or_default();
-    if marks.is_held(cfg) {
+        .and_then(|store| {
+            std::iter::once(sid)
+                .chain(crate::session_input::delegate_parent(sid))
+                .map(|id| store.ticket_marks(id))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?;
+    if marks.iter().any(|marks| marks.is_held(cfg)) {
         return Err(format!(
             "session {sid} holds a ticket's history (ticket-history): a person must continue it \
              before it sends agent messages"
         ));
     }
-    if marks.is_ticket(cfg) {
+    if marks.iter().any(|marks| marks.is_ticket(cfg)) {
         return Err(format!(
             "session {sid} is a ticket session: it sends agent messages only through its own \
              router tool `{SEND_TOOL_NAME}`"

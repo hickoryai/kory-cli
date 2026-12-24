@@ -962,7 +962,8 @@ The same hold applies to a session that continues, resumes or loads a delegate o
 a ticket session. History continued from an unclaimed ticket on a router without
 `ticket_dispatch` stays marked, so a router that has it holds it until a person's
 prompt. It also holds a delegate whose parent session was deleted, because nothing
-then shows whether that was a ticket.
+then shows whether that was a ticket, and `kory send-input --to-agent` refuses to
+send for it.
 "A person" means what it means for every prompt here: one the client did not mark
 as an agent's (`_meta.router_acp.agent_origin`, `origin` or `planner_role`). The
 router trusts that marking, so an unmarked prompt counts as a person's.

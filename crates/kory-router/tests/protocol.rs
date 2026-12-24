@@ -27576,6 +27576,24 @@ async fn the_send_command_never_speaks_for_a_ticket() {
         let cwd = joined.path();
         let mut without_dispatch = shared.cfg.clone();
         without_dispatch.ticket_dispatch = None;
+        let opened = |parent: &str, id: &str, marks: serde_json::Value| {
+            let sid = format!("{parent}::delegate-{id}");
+            let row = kory_router::state::PersistedSession {
+                session_config: Some(marks),
+                ..Default::default()
+            };
+            shared.state.lock().unwrap().upsert(sid.clone(), row);
+            sid
+        };
+        let hold = serde_json::json!({"history_hold": true});
+        let no_marks = serde_json::json!({});
+        let deleted = new_session(&cx).await?.session_id.to_string();
+        shared.state.lock().unwrap().remove(&deleted);
+        let orphan = format!("{deleted}::delegate-d1");
+        let held_child = opened(&ordinary, "held", hold.clone());
+        let held_orphan = opened(&deleted, "held", hold);
+        let released_orphan = opened(&deleted, "released", no_marks.clone());
+        let released_child = opened(&ticket, "released", no_marks);
         let is_ticket = Some("is a ticket session");
         let held = Some("ticket-history");
         for (cfg, sid, refusal) in [
@@ -27586,7 +27604,14 @@ async fn the_send_command_never_speaks_for_a_ticket() {
             (&shared.cfg, continued.clone(), held),
             (&shared.cfg, format!("{continued}::delegate-d1"), held),
             (&shared.cfg, released, None),
+            (&shared.cfg, orphan.clone(), held),
+            (&shared.cfg, held_child, held),
+            (&shared.cfg, held_orphan, held),
+            (&shared.cfg, released_orphan, None),
+            (&shared.cfg, released_child, is_ticket),
+            (&shared.cfg, format!("{ordinary}::delegate-d1"), None),
             (&shared.cfg, ordinary, None),
+            (&without_dispatch, orphan, None),
             (&without_dispatch, ticket, is_ticket),
             (&without_dispatch, unclaimed, None),
             (&without_dispatch, continued, held),

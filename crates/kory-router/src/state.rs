@@ -592,28 +592,49 @@ impl StateStore {
             .flatten()
     }
 
-    /// The marks the session was saved with. An unreadable row is an error, not an
-    /// ordinary session.
-    pub(crate) fn ticket_marks(
+    /// The marks that decide for a saved session. A delegate's row has none until it
+    /// is opened as a session, so its parent's decide. A deleted parent no longer
+    /// shows whether it was a ticket.
+    pub(crate) fn ticket_marks(&self, router_session_id: &str) -> rusqlite::Result<TicketMarks> {
+        let own = self.saved_marks(router_session_id)?;
+        let parent = crate::session_input::delegate_parent(router_session_id);
+        match (own, parent) {
+            (Some((marks, true)), _) => Ok(marks),
+            (_, None) => Ok(TicketMarks::default()),
+            (_, Some(parent)) => Ok(match self.saved_marks(parent)? {
+                Some((marks, _)) => marks,
+                None => TicketMarks {
+                    unclaimed_history: true,
+                    ..Default::default()
+                },
+            }),
+        }
+    }
+
+    /// The marks in one row, and whether it has a session configuration. An
+    /// unreadable row is an error, not an ordinary session.
+    fn saved_marks(
         &self,
         router_session_id: &str,
-    ) -> rusqlite::Result<Option<TicketMarks>> {
+    ) -> rusqlite::Result<Option<(TicketMarks, bool)>> {
         let saved = self.with_file(router_session_id, |file| {
             file.conn
                 .query_row(
                     "SELECT json_extract(session_config, '$.dispatch_input_id') IS NOT NULL, \
                      json_extract(session_config, '$.dispatch_claim_id') IS NOT NULL, \
                      COALESCE(json_extract(session_config, '$.history_hold'), 0), \
-                     COALESCE(json_extract(session_config, '$.unclaimed_history'), 0) \
+                     COALESCE(json_extract(session_config, '$.unclaimed_history'), 0), \
+                     session_config IS NOT NULL \
                      FROM sessions WHERE router_session_id = ?1",
                     params![router_session_id],
                     |row| {
-                        Ok(TicketMarks {
+                        let marks = TicketMarks {
                             input: row.get(0)?,
                             claim: row.get(1)?,
                             history_hold: row.get(2)?,
                             unclaimed_history: row.get(3)?,
-                        })
+                        };
+                        Ok((marks, row.get(4)?))
                     },
                 )
                 .optional()
