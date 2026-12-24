@@ -13153,7 +13153,7 @@ fn on_session_new(
                 let saved = shared.state.lock().unwrap().get(source).ok_or_else(|| {
                     AcpError::invalid_params().data(format!("unknown router session id `{source}`"))
                 })?;
-                crate::restoration::restore_continued_config(&mut session, &saved)?;
+                crate::restoration::restore_continued_config(&shared, &mut session, &saved)?;
                 if session.history_hold && dispatch_input_id.is_some() {
                     return Err(AcpError::invalid_params()
                         .data("a ticket's history cannot be continued as another ticket session"));

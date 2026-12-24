@@ -16,7 +16,7 @@ use futures::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::config::PlannerHostConfig;
+use crate::config::{Config, PlannerHostConfig};
 use crate::session::{RouterSession, Shared};
 use crate::state::{LogEntry, StateStore};
 
@@ -272,8 +272,16 @@ pub(crate) struct Deferred {
 /// A claim is protected whatever this router's configuration says, so a missing
 /// one holds the session. An input ID alone only reserves the first prompt.
 pub(crate) fn protected(shared: &Shared, session: &RouterSession) -> bool {
-    session.dispatch_claim_id.is_some()
-        || (session.dispatch_input_id.is_some() && shared.cfg.ticket_dispatch.is_some())
+    is_ticket(
+        &shared.cfg,
+        session.dispatch_input_id.is_some(),
+        session.dispatch_claim_id.is_some(),
+    )
+}
+
+/// The rule of `protected`, for a session that is saved but not live.
+pub(crate) fn is_ticket(cfg: &Config, has_input: bool, has_claim: bool) -> bool {
+    has_claim || (has_input && cfg.ticket_dispatch.is_some())
 }
 
 /// Whether a step without a person needs an answer first: a ticket session, or

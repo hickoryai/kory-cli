@@ -2291,10 +2291,10 @@ fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<()
         return Ok(());
     }
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    let claimed = StateStore::open_readonly(state_file, cfg.retention())
-        .and_then(|store| store.has_dispatch_claim(holder))
+    let (has_input, has_claim) = StateStore::open_readonly(state_file, cfg.retention())
+        .and_then(|store| store.has_dispatch_ids(holder))
         .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?;
-    if claimed {
+    if crate::dispatch_authorization::is_ticket(cfg, has_input, has_claim) {
         return Err(format!(
             "session {sid} is a ticket session: it sends agent messages only through its own \
              router tool `{SEND_TOOL_NAME}`"

@@ -396,11 +396,12 @@ pub fn restore_config(
 /// a finished ship flow's implementation phase, pre-class verdict, or ship-pr
 /// elevation must not skip planning for the new request.
 pub fn restore_continued_config(
+    shared: &Shared,
     s: &mut RouterSession,
     persisted: &crate::state::PersistedSession,
 ) -> Result<(), AcpError> {
     restore_config(s, persisted)?;
-    s.history_hold |= s.dispatch_claim_id.is_some();
+    s.history_hold |= crate::dispatch_authorization::protected(shared, s);
     s.dispatch_input_id = None;
     s.dispatch_claim_id = None;
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();

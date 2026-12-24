@@ -22134,7 +22134,8 @@ async fn resumed_automatic_parent_reranks_recovered_models_and_honors_current_pi
                     let persisted = shared.state.lock().unwrap().get(&sid).unwrap();
                     shared.with_session(&sid, |s| {
                         assert!(s.required_prompt_caps.image);
-                        kory_router::restoration::restore_continued_config(s, &persisted).unwrap();
+                        kory_router::restoration::restore_continued_config(&shared, s, &persisted)
+                            .unwrap();
                         assert!(
                             !s.required_prompt_caps.image,
                             "new work does not replay the old image"
@@ -27547,15 +27548,29 @@ async fn the_send_command_never_speaks_for_a_ticket() {
         "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
         host.yaml(&log)
     );
+    let [without_dispatch, _] = unprotected(&yaml);
+    let mut unclaimed = String::new();
+    run_test_shared(without_dispatch, async |cx, _, _| {
+        init(&cx).await?;
+        unclaimed = new_dispatch_session(&cx, "kickoff-2").await?;
+        Ok(())
+    })
+    .await;
     run_test_shared(yaml, async |cx, _, shared| {
         init(&cx).await?;
         let ticket = new_ticket(&cx).await?;
         let ordinary = new_session(&cx).await?.session_id.to_string();
-        let (cfg, cwd) = (&shared.cfg, joined.path());
-        for (sid, refused) in [
-            (ticket.clone(), true),
-            (format!("{ticket}::delegate-d1"), true),
-            (ordinary, false),
+        let cwd = joined.path();
+        let mut without_dispatch = shared.cfg.clone();
+        without_dispatch.ticket_dispatch = None;
+        for (cfg, sid, refused) in [
+            (&shared.cfg, ticket.clone(), true),
+            (&shared.cfg, format!("{ticket}::delegate-d1"), true),
+            (&shared.cfg, unclaimed.clone(), true),
+            (&shared.cfg, format!("{unclaimed}::delegate-d1"), true),
+            (&shared.cfg, ordinary, false),
+            (&without_dispatch, ticket, true),
+            (&without_dispatch, unclaimed, false),
         ] {
             let send = kory_router::agent_network::send_remote(
                 cfg,
@@ -27653,6 +27668,36 @@ async fn a_ticket_and_its_delegates_have_no_client_run_terminals() {
         Ok(())
     })
     .await;
+}
+
+/// Only a router without `ticket_dispatch` creates a ticket without a claim. It
+/// is a ticket once a router that has it reads the same state.
+#[tokio::test]
+async fn the_history_of_a_ticket_without_a_claim_is_held_too() {
+    let host = GrantHost::new();
+    let log = temp_log("unclaimed-history");
+    host.set("granted");
+    let yaml = host.yaml(&log);
+    let [without_dispatch, _] = unprotected(&yaml);
+    let mut source = String::new();
+    for (yaml, held) in [(without_dispatch, false), (yaml, true)] {
+        run_test_shared(yaml, async |cx, _, _| {
+            init(&cx).await?;
+            if source.is_empty() {
+                source = new_dispatch_session(&cx, "kickoff-1").await?;
+            }
+            let ids = serde_json::json!({"continue_from": source});
+            let sid = new_claimed_session(&cx, ids).await?;
+            let text = format!("an agent continues, held: {held}");
+            let sent = send_agent_prompt(&cx, &sid, &text).await.unwrap();
+            let refusal = sent.err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(refusal.contains("ticket-history"), held, "{refusal}");
+            assert_eq!(mock_prompts(&log, &text).is_empty(), held, "{refusal}");
+            Ok(())
+        })
+        .await;
+    }
+    assert!(host.steps().is_empty(), "no host is asked");
 }
 
 #[tokio::test]

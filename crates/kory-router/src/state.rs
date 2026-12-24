@@ -583,20 +583,24 @@ impl StateStore {
             .flatten()
     }
 
-    /// Whether the session was saved with a workstation ticket's claim. An
-    /// unreadable row is an error, not an ordinary session.
-    pub(crate) fn has_dispatch_claim(&self, router_session_id: &str) -> rusqlite::Result<bool> {
-        let claimed = self.with_file(router_session_id, |file| {
+    /// Whether the session was saved with a workstation ticket's input ID, and
+    /// with its claim. An unreadable row is an error, not an ordinary session.
+    pub(crate) fn has_dispatch_ids(
+        &self,
+        router_session_id: &str,
+    ) -> rusqlite::Result<(bool, bool)> {
+        let saved = self.with_file(router_session_id, |file| {
             file.conn
                 .query_row(
-                    "SELECT json_extract(session_config, '$.dispatch_claim_id') IS NOT NULL \
+                    "SELECT json_extract(session_config, '$.dispatch_input_id') IS NOT NULL, \
+                     json_extract(session_config, '$.dispatch_claim_id') IS NOT NULL \
                      FROM sessions WHERE router_session_id = ?1",
                     params![router_session_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
         })?;
-        Ok(claimed.transpose()?.flatten().unwrap_or(false))
+        Ok(saved.transpose()?.flatten().unwrap_or_default())
     }
 
     /// Every session in every file, newest activity first.

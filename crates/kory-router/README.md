@@ -941,15 +941,18 @@ leaves sends nothing. The host sees neither recipient nor text.
 `agent_message_find` and `agent_message_status` are not asked about.
 `kory send-input --to-agent` refuses to send for a ticket session or its
 delegate, because a separate process has no live session to bind an answer to.
+A session saved with only a `dispatch_input_id` counts as a ticket session there
+when `ticket_dispatch` is configured, as it does while it is live.
 
 The same step is asked about again before each fallback launch or mid-turn
 escalation, and after a wait for an account or the network. Input queued for a session or a delegate counts
 as delivered only once it has been sent to the agent.
 
 **Only a person continues a ticket's history.** A session created with
-`continue_from` a ticket session has no claim and no grant, and cannot carry
-`dispatch_input_id` or `dispatch_claim_id`. Until a person's first prompt it is
-held: every step without a person is refused as `ticket-history`, and no host is
+`continue_from` a ticket session (with a claim, or with only a
+`dispatch_input_id` where `ticket_dispatch` is configured) has no claim and no
+grant, and cannot carry `dispatch_input_id` or `dispatch_claim_id`. Until a
+person's first prompt it is held: every step without a person is refused as `ticket-history`, and no host is
 asked. The hold survives close, resume and restart, and passes to a session
 continued from a held one. The first prompt from a person ends it for good, saved
 before the turn starts; if the save fails, the prompt is refused and the hold
