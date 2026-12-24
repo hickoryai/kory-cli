@@ -2210,6 +2210,14 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
 // Sending (`send-input --to-agent`)
 // ----------------------------------------------------------------------
 
+/// Whether `sid`, or the session it is a delegate of, holds a messaging grant
+/// on the network of `cwd`: the workstation's sign-in then never speaks for it.
+pub fn holds_grant(cfg: &Config, state_file: &Path, sid: &str, cwd: &Path) -> bool {
+    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    grant_mark(state_file, holder).exists()
+        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
+}
+
 /// This command's caller names the sender, so it never speaks for a session
 /// with a messaging grant, or its delegate, on a network that takes grants.
 fn refuse_granted_sender(
@@ -2218,10 +2226,7 @@ fn refuse_granted_sender(
     sid: &str,
     cwd: &Path,
 ) -> Result<(), String> {
-    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    if grant_mark(state_file, holder).exists()
-        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
-    {
+    if holds_grant(cfg, state_file, sid, cwd) {
         return Err(format!(
             "session {sid} sends agent messages only through its own router tools \
              `{SEND_TOOL_NAME}` and `{STATUS_TOOL_NAME}`"

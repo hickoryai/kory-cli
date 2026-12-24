@@ -22,6 +22,9 @@ const LEGACY: &str = "reg_0123456789ef";
 const HIDDEN: &str = "dec_ffffffffffff";
 const HIDDEN_LEGACY: &str = "reg_ffffffffffff";
 
+/// The router session that holds a messaging grant.
+const GRANTED: &str = "rtr-granted";
+
 enum Fake {
     Answers,
     NoSite,
@@ -104,6 +107,7 @@ fn with_source<T>(mode: Fake, labeled: bool, run: impl FnOnce(&Calls) -> T) -> T
             mode,
             calls: calls.clone(),
         }),
+        Box::new(|session| session == GRANTED),
         labeled,
         labeled,
         Duration::from_millis(50),
@@ -786,11 +790,28 @@ fn a_failed_or_slow_lookup_waits_once_for_the_turn() {
             );
             assert!(started.elapsed() < Duration::from_millis(40));
             assert_eq!(calls.lock().unwrap().len(), 1);
-            begin_turn();
+            begin_turn(None);
             text(AGENT);
             assert_eq!(calls.lock().unwrap().len(), 2);
         });
     }
+}
+
+#[test]
+fn a_session_with_a_messaging_grant_looks_nothing_up() {
+    with_source(Fake::Answers, true, |calls| {
+        begin_turn(Some(GRANTED.into()));
+        assert_eq!(
+            text(&format!("{PERSON} is Kory Source item eng-42")),
+            "🌿 Kory Source item is Kory Source item 🌿 Kory Source item"
+        );
+        settle_all([AGENT]);
+        assert_no_raw_id(&markdown(&format!("[{AGENT}]({SITE}/decisions/{AGENT})")));
+        assert!(calls.lock().unwrap().is_empty());
+        begin_turn(Some("rtr-ordinary".into()));
+        assert!(text(PERSON).contains("Keep the review"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    });
 }
 
 #[test]

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use goose::conversation::message::ToolResponse;
 use goose::utils::safe_truncate;
-use kory_router::agent_network::{remote_source, Source};
+use kory_router::agent_network::{holds_grant, remote_source, Source};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -124,6 +124,8 @@ trait Lookup: Send + Sync {
 
 #[derive(Default)]
 struct State {
+    /// The router session being shown.
+    session: Option<String>,
     items: HashMap<String, Option<Item>>,
     /// `Some(None)` once Kory Source answered without an address.
     site: Option<Option<String>>,
@@ -145,6 +147,9 @@ struct Links {
     /// The name the project gives the Kory Source server, which its tool calls carry.
     server: String,
     lookup: Box<dyn Lookup>,
+    /// Whether a router session holds a messaging grant. The lookups use the workstation's
+    /// sign-in, which must not read for it.
+    holds_grant: Box<dyn Fn(&str) -> bool + Send + Sync>,
     labeled: bool,
     underline: bool,
     wait: Duration,
@@ -334,6 +339,7 @@ impl Links {
     fn new(
         server: &str,
         lookup: Box<dyn Lookup>,
+        holds_grant: Box<dyn Fn(&str) -> bool + Send + Sync>,
         labeled: bool,
         underline: bool,
         wait: Duration,
@@ -341,6 +347,7 @@ impl Links {
         Arc::new(Self {
             server: server.to_string(),
             lookup,
+            holds_grant,
             labeled,
             underline,
             wait,
@@ -432,6 +439,10 @@ impl Links {
     /// Looks up what `ids` still need and, when `wait`, gives the answers time to arrive.
     fn settle(self: &Arc<Self>, ids: Vec<String>, wait: bool) {
         if ids.is_empty() {
+            return;
+        }
+        let session = self.state.lock().unwrap().session.clone();
+        if session.is_some_and(|session| (self.holds_grant)(&session)) {
             return;
         }
         let (missing, site) = {
@@ -810,10 +821,12 @@ fn unfinished_word(text: &str) -> usize {
         .map_or(end, |named| named.start())
 }
 
-/// A new turn waits for titles again after an earlier one gave up on them.
-pub fn begin_turn() {
+/// A new turn of router session `session` waits for titles again after an earlier one gave
+/// up on them.
+pub fn begin_turn(session: Option<String>) {
     if let Some(links) = current() {
         let mut state = links.state.lock().unwrap();
+        state.session = session;
         state.failed = false;
         state.site_failed = false;
     }
@@ -909,6 +922,7 @@ fn connect() -> Option<Arc<Links>> {
             source: Arc::new(source),
             runtime,
         }),
+        Box::new(move |session| holds_grant(&config, &config.state_file, session, &cwd)),
         escapes && labels_links(|name| std::env::var(name).ok()),
         escapes,
         WAIT,

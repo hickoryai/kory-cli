@@ -1729,7 +1729,7 @@ impl CliSession {
         let _drop_handle = AbortOnDropHandle::new(handle);
 
         program_status::report(ProgramStatus::Working, None);
-        source_links::begin_turn();
+        source_links::begin_turn(self.router_session_id().await);
         let mut stream = self
             .agent
             .reply(
@@ -2721,6 +2721,7 @@ impl CliSession {
             console::style(format!("{restored} messages restored")).dim()
         );
 
+        source_links::begin_turn(self.router_session_id().await);
         // Render each message
         for message in &messages {
             output::render_message(message, self.debug);
