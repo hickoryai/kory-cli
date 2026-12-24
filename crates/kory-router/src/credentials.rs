@@ -1248,6 +1248,15 @@ pub fn present(agent: &AgentConfig) -> bool {
     read(agent).is_some()
 }
 
+/// A managed provider needs either a stored login or an environment credential.
+pub(crate) fn missing_login(agent: &AgentConfig) -> bool {
+    crate::accounts::provider(agent).is_some()
+        && !present(agent)
+        && !crate::accounts::AUTH_ENV
+            .iter()
+            .any(|var| agent.env_var(var).is_some_and(|v| !v.is_empty()))
+}
+
 /// OS locks release on cancellation, crash and process exit. There is no
 /// stale-age lock breaking that could permit two live repair owners.
 pub(crate) async fn lock(agent: &AgentConfig) -> Result<crate::local_state::HeldLocks, String> {

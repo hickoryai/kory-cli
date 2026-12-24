@@ -260,6 +260,7 @@ pub struct DelegateTaskArgs {
 pub struct DelegateResume {
     history: Vec<String>,
     failed_candidates: Vec<CandidateId>,
+    charged_failures: usize,
     temporary_accounts: Vec<String>,
     stalled_accounts: Vec<String>,
     auth_failures: Vec<CandidateId>,
@@ -1802,6 +1803,9 @@ async fn run_delegate_task_inner(
         .await
         .map_err(|_| "router shutting down".to_string())?;
     crate::auth::refresh_before_selection(shared).await;
+    if shared.has_released_target() {
+        crate::session::revive_dead_targets(shared).await;
+    }
 
     let (pin, mut cwd, mut dirs, client_mcp, delegate_mcp_catalogs, strategy) = shared
         .with_session(router_sid, |s| {
@@ -1875,14 +1879,68 @@ async fn run_delegate_task_inner(
             "{id}: interactive_only excludes this provider from delegated work"
         ));
     }
-    let eligible = || {
+    let skill_route = if args.planner_identity.is_some() {
+        let run =
+            crate::planner_workflow::load(shared, router_sid)?.ok_or("planner state missing")?;
+        let role = args
+            .planner_role
+            .unwrap_or(crate::planner_skills::PlannerRole::ImplementWork);
+        let skill = &run.policy.roles[&role];
+        crate::session::detect_skill_route(
+            &shared.cfg,
+            &[ContentBlock::from(format!("/{}", skill.name))],
+        )
+    } else {
+        None
+    };
+    let implementation = strategy == StrategyKind::Planner && args.work_id.is_some();
+    let missing: Vec<_> = shared
+        .agent_configs()
+        .into_iter()
+        .filter(crate::credentials::missing_login)
+        .map(|agent| agent.name)
+        .collect();
+    let admits = |id: &CandidateId| {
+        !shared.interactive_only(id)
+            && !missing.contains(&id.agent)
+            && (!implementation
+                || shared
+                    .cfg
+                    .routers
+                    .planner
+                    .implementation_candidates
+                    .iter()
+                    .any(|pattern| id.matches_glob(pattern)))
+            && skill_route.is_none_or(|route| {
+                route
+                    .candidates
+                    .iter()
+                    .any(|pattern| crate::session::candidate_matches(pattern, id))
+            })
+    };
+    // Account priority collapses each provider to one seat. Apply assignment
+    // constraints first so a rejected seat cannot hide its healthy siblings.
+    let eligible = |avoid: &[String]| {
         shared.eligible_views_filtered(
             &RequiredCaps::default(),
             profile.class,
             None,
             false,
             &[],
-            |view| !shared.interactive_only(&view.id),
+            |view| {
+                let id = &view.id;
+                admits(id)
+                    && args.hints.min_quality.is_none_or(|min| view.quality >= min)
+                    && !avoid.contains(&id.agent)
+                    && !args.resume.failed_candidates.contains(id)
+                    && !args.resume.temporary_accounts.contains(&id.agent)
+                    && !args.resume.stalled_accounts.contains(&id.agent)
+                    && !args
+                        .resume
+                        .auth_failures
+                        .iter()
+                        .any(|failed| failed.agent == id.agent)
+            },
         )
     };
     let hinted_effort = parse_effort_hint(args.hints.effort.as_deref())?;
@@ -1895,10 +1953,18 @@ async fn run_delegate_task_inner(
     let mut pool = match (&args.hints.candidate, &hinted) {
         // `exact`: the named model or an error — never a substitute, whatever
         // its tier or agent relative to the parent.
-        (Some(raw), _) if exact => exact_hint_pool(eligible(), raw, hinted.as_ref())?,
-        _ if args.planner_identity.is_some() => eligible(),
+        (Some(raw), _) if exact => exact_hint_pool(eligible(&[]), raw, hinted.as_ref())?,
+        _ if args.planner_identity.is_some() => {
+            let recent = crate::auth::recent_delegate_failures(shared);
+            let preferred = eligible(&recent);
+            if preferred.is_empty() && !recent.is_empty() {
+                eligible(&[])
+            } else {
+                preferred
+            }
+        }
         _ => {
-            let eligible = eligible();
+            let eligible = eligible(&[]);
             let planner_pools =
                 (strategy == StrategyKind::Planner).then_some(&shared.cfg.routers.planner);
             let scoped =
@@ -1909,41 +1975,9 @@ async fn run_delegate_task_inner(
             scoped
         }
     };
-    if args.planner_identity.is_some() {
-        let run =
-            crate::planner_workflow::load(shared, router_sid)?.ok_or("planner state missing")?;
-        let role = args
-            .planner_role
-            .unwrap_or(crate::planner_skills::PlannerRole::ImplementWork);
-        let skill = &run.policy.roles[&role];
-        if let Some(route) = crate::session::detect_skill_route(
-            &shared.cfg,
-            &[ContentBlock::from(format!("/{}", skill.name))],
-        ) {
-            pool.retain(|candidate| {
-                route
-                    .candidates
-                    .iter()
-                    .any(|pattern| crate::session::candidate_matches(pattern, &candidate.id))
-            });
-        }
-    }
-    if let Some(min_quality) = args.hints.min_quality {
-        pool.retain(|v| v.quality >= min_quality);
-    }
-    pool.retain(|v| {
-        !args.resume.failed_candidates.contains(&v.id)
-            && !args.resume.temporary_accounts.contains(&v.id.agent)
-            && !args.resume.stalled_accounts.contains(&v.id.agent)
-            && !args
-                .resume
-                .auth_failures
-                .iter()
-                .any(|id| id.agent == v.id.agent)
-    });
     // A new assignment has a fresh failover budget. Prefer a peer over a
     // recently rejected seat, but keep the last route and exact pins usable.
-    if pool.len() > 1 {
+    if args.planner_identity.is_none() && pool.len() > 1 {
         let recent = crate::auth::recent_delegate_failures(shared);
         if pool.iter().any(|v| !recent.contains(&v.id.agent)) {
             pool.retain(|v| !recent.contains(&v.id.agent));
@@ -1978,12 +2012,6 @@ async fn run_delegate_task_inner(
             "Authentication required on {candidate}; no eligible delegate alternative"
         ));
     }
-    if pool.is_empty() && exact && hinted.is_some() {
-        return Err(format!(
-            "hinted delegate candidate `{}` is below hints.min_quality",
-            args.hints.candidate.as_deref().unwrap_or_default()
-        ));
-    }
     if pool.is_empty() {
         // A planner worker, or any worker already under way, waits for a model
         // like its parent does; a fresh optional delegation is refused as before.
@@ -1992,8 +2020,7 @@ async fn run_delegate_task_inner(
         let reason = waits
             .then(|| {
                 crate::pause::unroutable_reason(shared, |id| {
-                    !shared.interactive_only(id)
-                        && (!exact || hinted.as_ref().is_none_or(|hint| id == hint))
+                    admits(id) && (!exact || hinted.as_ref().is_none_or(|hint| id == hint))
                 })
                 .or_else(|| {
                     (!args.resume.failed_candidates.is_empty())
@@ -2021,10 +2048,20 @@ async fn run_delegate_task_inner(
             }
             // Every account was tried before the wait; all may serve after it.
             args.resume.failed_candidates.clear();
+            args.resume.charged_failures = 0;
             if let Some(proof) = args.proof {
                 args.proof = Some(renewed(shared, router_sid, proof).await?);
             }
             return Box::pin(run_delegate_task_inner(shared, router_sid, args)).await;
+        }
+        if implementation
+            && let Some(error) = crate::seat_exhausted::error(
+                shared,
+                "no implementation account is available",
+                |c| c.auto_eligible && admits(&c.id),
+            )
+        {
+            return Err(crate::seat_exhausted::describe(&error));
         }
         return Err("no eligible candidate is available for delegation".to_string());
     }
@@ -2780,16 +2817,36 @@ async fn run_delegate_task_inner(
             Err(err) => {
                 drop_delegate_token(shared, worker_token.as_deref());
                 tracing::warn!(candidate = %candidate, error = %err, "delegate candidate failed");
-                if crate::downstream::is_auth_required(&err) {
+                let auth_required = crate::downstream::is_auth_required(&err);
+                if auth_required {
                     crate::auth::delegate_auth_failure(
                         shared,
                         &candidate.agent,
                         request_generation.as_deref(),
                     )
                     .await;
-                    args.resume.auth_failures.push(candidate.clone());
                 }
                 let class = crate::limits::classify_failure(&err);
+                // A provider can refuse session/new before the first prompt.
+                // Rebuild the priority pool here too, with fresh launch authority.
+                if implementation
+                    && (auth_required
+                        || matches!(class, crate::limits::FailureClass::RateLimited { .. }))
+                {
+                    if let Some(mut resumed) =
+                        delegate_failover(shared, router_sid, &candidate, &args, &err)
+                    {
+                        drop(_agent_slot);
+                        drop(_permit);
+                        resumed.proof = Some(renewed(shared, router_sid, asked).await?);
+                        return Box::pin(run_delegate_task_inner(shared, router_sid, resumed))
+                            .await;
+                    }
+                    return Err(format!("{candidate}: {err}"));
+                }
+                if auth_required {
+                    args.resume.auth_failures.push(candidate.clone());
+                }
                 let human = crate::session::apply_failure(shared, &candidate, &err, &class);
                 crate::session::notify_user(
                     shared,
@@ -3334,13 +3391,18 @@ fn delegate_failover(
         }
         crate::session::apply_failure(shared, candidate, error, &class)
     };
+    // Keep the exclusion even when a confirmed cap costs no retry. The
+    // assignment can visit each candidate at most once before a real wait.
+    let capped =
+        crate::pause::recoverable(shared, candidate) == Some(crate::pause::Reason::UsageCap);
     if !shared.cfg.failover.enabled
-        || args.resume.failed_candidates.len() + 1
-            >= shared.cfg.failover.max_attempts.max(1) as usize
+        || (!capped
+            && args.resume.charged_failures + 1 >= shared.cfg.failover.max_attempts.max(1) as usize)
     {
         return None;
     }
     let mut resumed = args.clone();
+    resumed.resume.charged_failures += usize::from(!capped);
     resumed.resume.failed_candidates.push(candidate.clone());
     if stalled {
         resumed
@@ -4242,6 +4304,7 @@ async fn run_delegate_followup_inner(
         resume_args.planner_receipt_ids = args.planner_receipt_ids.clone();
         // Each follow-up owns a new bounded retry budget.
         resume_args.resume.failed_candidates.clear();
+        resume_args.resume.charged_failures = 0;
         resume_args.resume.temporary_accounts.clear();
         resume_args.resume.stalled_accounts.clear();
         resume_args.resume.auth_failures.clear();

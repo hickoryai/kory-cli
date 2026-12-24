@@ -28,6 +28,14 @@ A failed checkpoint or cancelled initial route releases its pin reservation so t
 delegates use the existing account failover route and preserve their continuation
 history; quota warning text is never treated as a summary or successful worker result.
 
+Planner workers apply the implementation pool, skill restrictions and failed
+account exclusions before account priority. A confirmed cap costs no retry,
+so a later eligible account can continue the assignment. When all matching
+accounts are capped, workers pause or report exhaustion with waiting disabled.
+Team credit refusals cover the whole login. A Grok billing snapshot cannot
+clear that refusal. Accounts lacking both login material and an environment
+credential remain listed with routing unavailable.
+
 For watched planner workers, the first task output, thought or tool activity
 must arrive within `routers.planner.stuck_turn_secs` of the prompt. Titles,
 command lists and adapter notices do not extend startup. After task activity
