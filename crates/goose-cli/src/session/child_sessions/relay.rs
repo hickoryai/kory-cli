@@ -876,6 +876,16 @@ fn transcript_position(screen: &mut vt100::Screen) -> (usize, usize) {
     (scrollback + usize::from(row), col)
 }
 
+/// Whether a link from session output may be drawn. Any other scheme could start a program or
+/// open a local file from innocent-looking text.
+fn opens_a_web_page(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 impl Sink {
     fn close_link(&mut self, screen: &mut vt100::Screen) {
         let Some((start, url)) = self.open_link.take() else {
@@ -1034,7 +1044,7 @@ impl vt100::Callbacks for Sink {
                     .chars()
                     .filter(|c| !c.is_control())
                     .collect();
-                if !url.is_empty() && !screen.alternate_screen() {
+                if opens_a_web_page(&url) && !screen.alternate_screen() {
                     self.open_link = Some((transcript_position(screen), url));
                 }
             }
@@ -3030,6 +3040,36 @@ mod tests {
         assert_eq!(parts.concat(), "⚖️ Keep the review");
         view.resize((60, 8));
         assert_eq!(drawn_links(&view.transcript()), ["⚖️ Keep the review"]);
+    }
+
+    #[test]
+    fn a_link_that_is_not_a_plain_web_address_keeps_only_its_text() {
+        let links = |url: &str| {
+            let mut view = View::new(60, 8);
+            view.output(format!("\x1b]8;;{url}\x1b\\Open the page{LINK_END}\r\n").as_bytes());
+            let frame = view.frame(&pane());
+            assert!(screen(&frame, 60, 8)[0].contains("Open the page"), "{url}");
+            String::from_utf8_lossy(&frame).contains("]8;;") || {
+                String::from_utf8_lossy(&view.transcript()).contains("]8;;")
+            }
+        };
+        for url in [
+            "file:///etc/passwd",
+            "vscode://file/tmp/x",
+            "javascript:alert(1)",
+            "https://user:secret@source.example/x",
+            "https://user@source.example/x",
+            "https://",
+            "source.example/x",
+        ] {
+            assert!(!links(url), "{url}");
+        }
+        for url in [
+            "https://source.example/x?a=1;b=2",
+            "http://localhost:8080/x",
+        ] {
+            assert!(links(url), "{url}");
+        }
     }
 
     #[test]

@@ -2706,13 +2706,20 @@ impl Messaging {
     }
 
     async fn send(&self) -> Result<Value, String> {
-        let message = json!({"to": "s-peer", "message": "hi", "id": "n-1"});
+        self.send_id("n-1").await
+    }
+
+    async fn send_id(&self, id: &str) -> Result<Value, String> {
+        let message = json!({"to": "s-peer", "message": "hi", "id": id});
         self.call(SEND_TOOL_NAME, message).await
     }
 
     async fn status(&self) -> Result<Value, String> {
-        self.call(STATUS_TOOL_NAME, json!({"message_id": "n-1"}))
-            .await
+        self.status_of("n-1").await
+    }
+
+    async fn status_of(&self, id: &str) -> Result<Value, String> {
+        self.call(STATUS_TOOL_NAME, json!({"message_id": id})).await
     }
 
     /// The session's adapter reports `answer` as the result of its send call.
@@ -2777,4 +2784,25 @@ async fn a_failed_send_that_is_retried_reports_the_retry() {
     assert_eq!(session.send().await.unwrap()["status"], "queued");
     assert_eq!(session.status().await.unwrap()["status"], "queued");
     assert_eq!(session.sends(), 1);
+}
+
+#[tokio::test]
+async fn a_message_first_sent_on_a_proven_connection_keeps_its_source_id() {
+    let session = Messaging::new().await;
+    session.book().publish(Messaging::SID, &Messaging::lease());
+    let answer = session.send().await.unwrap();
+    session.answer_reaches_the_agent(&answer);
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+
+    let second = session.send_id("n-2").await.unwrap();
+    assert_eq!(second["message_id"], "m-2");
+    let asked = || {
+        let calls = session.fake.calls("get_agent_message_status");
+        calls.last().unwrap()["message_ids"].clone()
+    };
+    for id in ["n-2", "m-2"] {
+        assert_eq!(session.status_of(id).await.unwrap()["status"], "queued");
+        assert_eq!(asked(), json!(["m-2"]), "{id}");
+    }
+    assert_eq!(session.sends(), 2);
 }

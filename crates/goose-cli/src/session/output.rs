@@ -2305,23 +2305,24 @@ fn print_markdown(content: &str, theme: Theme) {
             }
             return;
         }
-        print_markdown_source(&source_links::plain_text(content), theme);
+        source_links::settle(content);
+        print_markdown_source(content, theme);
     } else {
         out!("{}", content);
     }
 }
 
-fn print_markdown_source(content: &str, theme: Theme) {
+pub(super) fn print_markdown_source(content: &str, theme: Theme) {
     if let Some((before, table, after)) = extract_markdown_table(content) {
         if !before.is_empty() {
-            print_markdown_raw(&before, theme);
+            print_markdown_raw(&source_links::plain_text(&before), theme);
         }
         print_table(&table, theme);
         if !after.is_empty() {
             print_markdown_source(after, theme);
         }
     } else {
-        print_markdown_raw(content, theme);
+        print_markdown_raw(&source_links::plain_text(content), theme);
     }
 }
 
@@ -2456,7 +2457,7 @@ fn print_table(table_lines: &[&str], theme: Theme) {
             .trim()
             .trim_matches('|')
             .split('|')
-            .map(|s| s.trim().to_string())
+            .map(|s| source_links::plain_text(s.trim()))
             .collect();
 
         let is_separator = cells.iter().all(|c| {

@@ -466,8 +466,12 @@ async fn get_or_create_session_id(
                 ));
             }
             if interactive && std::io::stdin().is_terminal() {
-                let chosen =
-                    crate::commands::session::prompt_resume_session_in_dir(&sessions, &cwd)?;
+                let chosen = crate::commands::session::prompt_resume_session_in_dir(
+                    &session_manager,
+                    &sessions,
+                    &cwd,
+                )
+                .await?;
                 return Ok(Some(chosen));
             }
             return Ok(Some(sessions[0].id.clone()));

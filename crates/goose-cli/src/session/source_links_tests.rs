@@ -17,7 +17,7 @@ const SITE: &str = "https://source.example";
 /// An address that carries Kory Source's name, which nothing has confirmed.
 const OWN: &str = "https://kory-source.go.example";
 pub(crate) const PERSON: &str = "dec_0123456789ab";
-const AGENT: &str = "dec_0123456789cd";
+pub(crate) const AGENT: &str = "dec_0123456789cd";
 const LEGACY: &str = "reg_0123456789ef";
 /// What the owner said: Kory Source has no page for it.
 const STATEMENT: &str = "own_8dfbf05d";
@@ -25,7 +25,7 @@ const HIDDEN: &str = "dec_ffffffffffff";
 const HIDDEN_LEGACY: &str = "reg_ffffffffffff";
 
 /// The router session that holds a messaging grant.
-const GRANTED: &str = "rtr-granted";
+pub(crate) const GRANTED: &str = "rtr-granted";
 
 enum Fake {
     Answers,
@@ -105,6 +105,16 @@ pub(crate) fn with_records<T>(labeled: bool, run: impl FnOnce() -> T) -> T {
     with_source(Fake::Answers, labeled, |_| run())
 }
 
+/// `with_records` for a terminal without labeled links, given what reads the ids asked for.
+pub(crate) fn with_calls(run: impl FnOnce(&dyn Fn() -> Vec<String>)) {
+    with_source(Fake::Answers, false, |calls| {
+        run(&|| {
+            let calls = calls.lock().unwrap();
+            calls.iter().flat_map(|(ids, _)| ids.clone()).collect()
+        })
+    });
+}
+
 fn with_source<T>(mode: Fake, labeled: bool, run: impl FnOnce(&Calls) -> T) -> T {
     let calls = Calls::default();
     let links = Links::new(
@@ -114,7 +124,7 @@ fn with_source<T>(mode: Fake, labeled: bool, run: impl FnOnce(&Calls) -> T) -> T
                 mode,
                 calls: calls.clone(),
             }),
-            holds_grant: Box::new(|session| session == GRANTED),
+            holds_grant: Box::new(|session, _| session == GRANTED),
         }),
         labeled,
         labeled,
@@ -437,7 +447,7 @@ fn an_owner_statement_is_neutral_and_never_looked_up(written: &str) {
                 assert_eq!(read.trim(), "🌿 Kory Source item", "{written}");
                 assert!(!shown.contains("http"), "{written}: {shown:?}");
             }
-            assert_no_raw_id(&label(&written, 60));
+            assert_no_raw_id(&row_label(&written, 60, true));
             assert!(list(&written).is_empty());
             assert!(calls.lock().unwrap().is_empty());
         };
@@ -695,7 +705,7 @@ fn names_settled_together_need_one_lookup() {
         assert_as_written(&names[0]);
         for name in &names[1..] {
             assert_no_raw_id(&text(name));
-            assert_no_raw_id(&label(name, 60));
+            assert_no_raw_id(&row_label(name, 60, true));
         }
         assert_eq!(calls.lock().unwrap().len(), 1);
     });
@@ -935,10 +945,10 @@ fn router_notices_and_handoffs_open_their_items() {
 #[test]
 fn a_list_label_is_cut_around_whole_references() {
     let long = format!("Look at {PERSON} {}", "and more ".repeat(20));
-    let cut = label("plain words that are much too long", 12);
+    let cut = row_label("plain words that are much too long", 12, true);
     assert_eq!(cut, "plain wor...");
     with_source(Fake::Answers, false, |_| {
-        let shown = label(&long, 40);
+        let shown = row_label(&long, 40, true);
         assert!(
             shown.starts_with(&format!(
                 "Look at ⚖️ Keep the review ({SITE}/decisions/{PERSON}) and"
@@ -947,7 +957,7 @@ fn a_list_label_is_cut_around_whole_references() {
         );
         assert!(shown.ends_with("..."), "{shown}");
         for max in 1..40 {
-            assert_no_raw_id(&label(&long, max));
+            assert_no_raw_id(&row_label(&long, max, true));
         }
     });
 }
@@ -994,6 +1004,138 @@ fn a_session_with_a_messaging_grant_looks_nothing_up() {
         assert!(text(PERSON).contains("Keep the review"));
         let expected = [(vec![], true), (vec![PERSON.to_string()], false)];
         assert_eq!(*calls.lock().unwrap(), expected);
+    });
+}
+
+#[test]
+fn a_session_with_a_messaging_grant_shows_nothing_another_one_read() {
+    let written = format!("{PERSON} [{PERSON}]({SITE}/decisions/{PERSON})");
+    let neutral = "🌿 Kory Source item 🌿 Kory Source item";
+    let assert_hidden = || {
+        for shown in [text(&written), markdown(&written), plain_text(&written)] {
+            assert_eq!(visible(&shown).trim(), neutral);
+            assert!(!shown.contains("http"), "{shown:?}");
+        }
+        assert!(list(&written).is_empty());
+    };
+    with_source(Fake::Answers, true, |_| {
+        begin_turn(Some("rtr-ordinary".into()));
+        assert!(text(PERSON).contains("Keep the review"));
+        begin_turn(Some(GRANTED.into()));
+        assert_hidden();
+        begin_turn(Some("rtr-ordinary".into()));
+        assert!(text(PERSON).contains("Keep the review"));
+    });
+    // The answer of the ordinary session arrives while the other one is shown.
+    with_source(Fake::Silent, true, |_| {
+        begin_turn(Some("rtr-ordinary".into()));
+        text(PERSON);
+        begin_turn(Some(GRANTED.into()));
+        let links = current().unwrap();
+        links.arrived(Answer::Site(Some(SITE.into())));
+        links.arrived(Answer::Items {
+            asked: vec![PERSON.into()],
+            found: known(),
+        });
+        assert_hidden();
+    });
+}
+
+#[test]
+fn a_turn_looks_up_a_bounded_number_of_ids() {
+    let many = |kind: &str| -> String { (0..3000).map(|n| format!("{kind}_{n:012x} ")).collect() };
+    let asked = |calls: &Calls, kind: &str| -> usize {
+        let calls = calls.lock().unwrap();
+        let ids = calls.iter().flat_map(|(ids, _)| ids);
+        ids.filter(|id| id.starts_with(kind)).count()
+    };
+    with_source(Fake::Answers, true, |calls| {
+        let words: String = (0..3000).map(|n| format!("word-{n} ")).collect();
+        let shown = text(&format!("{words}{}{}{PERSON}", many("reg"), many("dec")));
+        assert_no_raw_id(&shown);
+        assert_eq!(asked(calls, "reg_"), LEGACY_IDS_PER_TURN);
+        assert_eq!(asked(calls, ""), IDS_PER_TURN);
+        text(&many("reg"));
+        assert_eq!(asked(calls, ""), IDS_PER_TURN, "for the whole turn");
+        begin_turn(None);
+        assert!(text(PERSON).contains("Keep the review"));
+    });
+    // A server that never answers collects no more of them, turn after turn.
+    with_source(Fake::Silent, true, |calls| {
+        for _ in 0..3 {
+            begin_turn(None);
+            text(&many("reg"));
+        }
+        assert_eq!(asked(calls, "reg_"), LEGACY_IDS_PER_TURN);
+    });
+}
+
+#[test]
+fn only_a_few_lookups_run_at_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let queue = Queue::new(runtime);
+    let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (done, finished) = std::sync::mpsc::channel();
+    for _ in 0..40 {
+        let (running, most, done) = (running.clone(), most.clone(), done.clone());
+        queue.run(async move {
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            done.send(()).unwrap();
+        });
+    }
+    for _ in 0..40 {
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    assert_eq!(most.load(Ordering::SeqCst), REQUESTS_AT_ONCE);
+}
+
+#[test]
+fn ids_in_quoted_and_indented_code_are_not_looked_up() {
+    let quoted = format!("> ```\n> {PERSON}\n> ```\n");
+    let indented = format!("Example:\n\n    {AGENT}\n");
+    let nested = format!("- item\n\n  ~~~\n  {PERSON}\n  ~~~\n");
+    with_source(Fake::Answers, true, |calls| {
+        for (code, id) in [(&quoted, PERSON), (&indented, AGENT), (&nested, PERSON)] {
+            assert!(visible(&markdown(code)).contains(id), "{code}");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        let shown = markdown(&format!("{quoted}\nSee {AGENT}\n"));
+        assert!(visible(&shown).contains("🤖 Verify the build"));
+        assert_eq!(*calls.lock().unwrap(), [(vec![AGENT.to_string()], true)]);
+    });
+}
+
+#[test]
+fn a_vertical_bar_in_a_title_stays_in_its_table_cell() {
+    with_source(Fake::Silent, true, |_| {
+        let links = current().unwrap();
+        links.arrived(Answer::Site(Some(SITE.into())));
+        let item = Item {
+            id: PERSON.into(),
+            title: "Review | Deploy".into(),
+            author: Author::Person,
+        };
+        links.arrived(Answer::Items {
+            asked: vec![PERSON.into()],
+            found: HashMap::from([(PERSON.into(), item)]),
+        });
+        let table =
+            format!("Before\n\n| A | B |\n|---|---|\n| {PERSON} | second |\n\nAfter {PERSON}\n");
+        let shown = visible(&output::capture_output(|| {
+            output::print_markdown_source(&table, Theme::Dark)
+        }));
+        let row = shown.lines().find(|line| line.contains("second")).unwrap();
+        let bars = |line: &str| line.matches('|').count();
+        assert_eq!(bars(row), 4, "{shown}");
+        assert!(row.contains("⚖️ Review | Deploy"), "{shown}");
+        assert_eq!(shown.matches("Review | Deploy").count(), 2, "{shown}");
     });
 }
 
@@ -1180,6 +1322,33 @@ fn a_title_that_names_an_id_is_neutral_and_still_opens(named: &str) {
                 );
                 assert!(shown.contains(&address), "{shown:?}");
             }
+        });
+    }
+}
+
+#[test_case("Follow up on eng-42", true; "its own id")]
+#[test_case("Eng-42: follow up", true; "its own id in capitals")]
+#[test_case("Follow up on eng-421", false; "a longer id")]
+#[test_case("Use utf-8", false; "an ordinary word")]
+fn a_work_title_that_names_its_own_id_is_neutral_and_still_opens(title: &str, hidden: bool) {
+    let row = json!({"id": "eng-42", "kind": "work", "title": title});
+    let asked = ["eng-42".to_string()];
+    let found = found_items(&rows(json!([{"representative": row}])), &asked).unwrap();
+    for labeled in [true, false] {
+        with_source(Fake::Silent, labeled, |_| {
+            let links = current().unwrap();
+            links.arrived(Answer::Site(Some(SITE.into())));
+            links.arrived(Answer::Items {
+                asked: asked.to_vec(),
+                found: found.clone(),
+            });
+            let shown = text("eng-42");
+            let name = if hidden { ITEM } else { title };
+            assert!(
+                visible(&shown).starts_with(&format!("🌿 {name}")),
+                "{shown:?}"
+            );
+            assert!(shown.contains(&format!("{SITE}/work/eng-42")), "{shown:?}");
         });
     }
 }

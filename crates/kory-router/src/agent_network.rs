@@ -2125,11 +2125,9 @@ pub(crate) async fn call_session_tool(
                 .await
                 .map_err(|error| error.to_string()),
             SessionCall::Send(args) => {
-                let retry = caller.track_retry(&args.id);
+                let sending = caller.track_send(&args.id);
                 let result = send_as(shared, sid, &args).await;
-                if let Some(retry) = retry {
-                    retry.end(result.clone());
-                }
+                sending.end(result.clone());
                 result
             }
             SessionCall::Status(args) => {

@@ -20,8 +20,28 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 /// - `emit_raw_marks`: bracket transformed spans with private relay OSC markers
 ///   so copying from the TUI transcript recovers raw markdown.
 pub fn render_markdown(content: &str, theme: Theme, colored: bool, emit_raw_marks: bool) -> String {
-    source_links::settle(content);
+    source_links::settle(&without_code_blocks(content));
     render(content, theme, colored, emit_raw_marks, false)
+}
+
+/// `content` without its code blocks, whose ids stay as written.
+#[allow(clippy::string_slice)]
+fn without_code_blocks(content: &str) -> String {
+    let mut prose = String::with_capacity(content.len());
+    let mut at = 0;
+    for (event, range) in Parser::new_ext(content, options()).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::CodeBlock(_))) {
+            prose.push_str(&content[at..range.start]);
+            prose.push('\n');
+            at = range.end;
+        }
+    }
+    prose.push_str(&content[at..]);
+    prose
+}
+
+fn options() -> Options {
+    Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS
 }
 
 fn render(
@@ -56,8 +76,6 @@ fn render(
         0
     };
 
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut renderer = Renderer {
         src: content,
         theme,
@@ -88,7 +106,7 @@ fn render(
         renderer.at_line_start = false;
     }
 
-    let mut iter = Parser::new_ext(content, options)
+    let mut iter = Parser::new_ext(content, options())
         .into_offset_iter()
         .peekable();
     while let Some((mut event, mut range)) = iter.next() {

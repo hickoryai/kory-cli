@@ -23,8 +23,10 @@
 //! hides the id behind the neutral label; a title or a link still needs a confirmed record.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::IsTerminal;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,11 +35,17 @@ use goose::utils::safe_truncate;
 use kory_router::agent_network::{holds_grant, remote_source, Source};
 use regex::Regex;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 const ITEM: &str = "Kory Source item";
 /// Printed terminal text cannot be corrected later, so a reference waits this long for its title.
 const WAIT: Duration = Duration::from_secs(4);
 const IDS_PER_CALL: usize = 50;
+/// Text from anyone can name ids, so a turn looks up no more than this. The rest stay neutral.
+const IDS_PER_TURN: usize = 200;
+/// Each legacy id costs a request of its own.
+const LEGACY_IDS_PER_TURN: usize = 20;
+const REQUESTS_AT_ONCE: usize = 4;
 /// The Kory Source tools whose rows name its own records.
 const READS: [&str; 2] = ["get_live_decisions", "search_decisions"];
 
@@ -138,12 +146,18 @@ trait Lookup: Send + Sync {
 struct State {
     /// The router session being shown.
     session: Option<String>,
+    /// That session holds a messaging grant, so nothing the workstation's sign-in read may
+    /// show in it.
+    granted: bool,
     /// What Kory Source answered: `None` for an id the reader has no record of.
     items: HashMap<String, Option<Item>>,
     /// `Some(None)` once Kory Source answered without an address.
     site: Option<Option<String>>,
     asked: HashSet<String>,
     asked_site: bool,
+    /// Lookups this turn started: every id, and the legacy ones among them.
+    turn_ids: usize,
+    turn_legacy_ids: usize,
     /// A lookup failed or ran out of time, so the rest of the turn does not wait.
     failed: bool,
     /// The site could not be read, so the rest of the turn does without it.
@@ -163,16 +177,46 @@ impl State {
         self.asked_site |= needed;
         needed
     }
+
+    /// Those of `ids` to ask for now. Decisions go first: an ordinary word can look like a
+    /// work id. Ids still unanswered from earlier turns count, so a server that never answers
+    /// does not collect them.
+    fn take_missing(&mut self, ids: &[String]) -> Vec<String> {
+        let (work, decisions): (Vec<_>, Vec<_>) = ids.iter().partition(|id| WORK_ID.is_match(id));
+        let mut missing = Vec::new();
+        for id in decisions.into_iter().chain(work) {
+            let legacy = is_legacy(id);
+            if self.items.contains_key(id)
+                || self.asked.contains(id)
+                || self.turn_ids.max(self.asked.len()) >= IDS_PER_TURN
+                || (legacy && self.legacy_ids() >= LEGACY_IDS_PER_TURN)
+            {
+                continue;
+            }
+            self.turn_ids += 1;
+            self.turn_legacy_ids += usize::from(legacy);
+            self.asked.insert(id.clone());
+            missing.push(id.clone());
+        }
+        missing
+    }
+
+    fn legacy_ids(&self) -> usize {
+        let waiting = self.asked.iter().filter(|id| is_legacy(id)).count();
+        self.turn_legacy_ids.max(waiting)
+    }
 }
+
+type HoldsGrant = Box<dyn Fn(&str, Option<&Path>) -> bool + Send + Sync>;
 
 /// The checkout's Kory Source server.
 struct Network {
     /// The name the project gives the server, which its tool calls carry.
     server: String,
     lookup: Box<dyn Lookup>,
-    /// Whether a router session holds a messaging grant. The lookups use the workstation's
-    /// sign-in, which must not read for it.
-    holds_grant: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether a router session working in a directory holds a messaging grant. The lookups
+    /// use the workstation's sign-in, which must not read for it.
+    holds_grant: HoldsGrant,
 }
 
 struct Links {
@@ -481,7 +525,9 @@ impl Links {
     /// Whether the session shown may read Kory Source with the workstation's sign-in.
     fn may_read(&self, network: &Network) -> bool {
         let session = self.state.lock().unwrap().session.clone();
-        !session.is_some_and(|session| (network.holds_grant)(&session))
+        let granted = session.is_some_and(|session| (network.holds_grant)(&session, None));
+        self.state.lock().unwrap().granted = granted;
+        !granted
     }
 
     /// Reads the site ahead of the first reference, so a slow title can still be a link.
@@ -491,6 +537,8 @@ impl Links {
             state.session = session;
             state.failed = false;
             state.site_failed = false;
+            state.turn_ids = 0;
+            state.turn_legacy_ids = 0;
         }
         let Some(network) = &self.network else {
             return;
@@ -517,13 +565,7 @@ impl Links {
             if state.failed {
                 return;
             }
-            let mut missing = Vec::new();
-            for id in &ids {
-                if !state.items.contains_key(id) && state.asked.insert(id.clone()) {
-                    missing.push(id.clone());
-                }
-            }
-            (missing, state.needs_site())
+            (state.take_missing(&ids), state.needs_site())
         };
         if site || !missing.is_empty() {
             network.lookup.start(self, missing, site);
@@ -546,11 +588,15 @@ impl Links {
         }
     }
 
-    /// How `reference` reads now, or `None` when its text stays as written.
-    fn shown(&self, reference: &Reference) -> Option<Shown> {
+    /// How `reference` reads now, or `None` when its text stays as written. `readable` is
+    /// false for text of a session that may not show what the workstation's sign-in read.
+    fn shown(&self, reference: &Reference, readable: bool) -> Option<Shown> {
         let state = self.state.lock().unwrap();
-        let item = state.items.get(&reference.id).and_then(Option::as_ref);
-        let site = state.site.as_ref().and_then(Option::as_deref);
+        let readable = readable && !state.granted;
+        let item = state.items.get(&reference.id).filter(|_| readable);
+        let item = item.and_then(Option::as_ref);
+        let site = state.site.as_ref().filter(|_| readable);
+        let site = site.and_then(Option::as_deref);
         let shown = |icon: &str, title: &str, url: Option<String>, labeled: bool| Shown {
             text: format!("{icon} {title}"),
             url,
@@ -595,19 +641,21 @@ impl Links {
         }
     }
 
-    fn replace(self: &Arc<Self>, text: &str, form: Form, wait: bool) -> String {
+    fn replace(self: &Arc<Self>, text: &str, form: Form, wait: bool, readable: bool) -> String {
         let ids = self.read(text);
         if ids.is_empty() {
             return text.to_string();
         }
-        self.settle(ids, wait);
+        if readable {
+            self.settle(ids, wait);
+        }
         fenced_lines(text)
             .into_iter()
             .map(|(line, fenced)| {
                 if fenced {
                     return line.to_string();
                 }
-                self.pieces(line)
+                self.pieces(line, readable)
                     .into_iter()
                     .map(|(raw, shown)| shown.map_or(raw, |shown| shown.draw(form)))
                     .collect()
@@ -616,11 +664,11 @@ impl Links {
     }
 
     #[allow(clippy::string_slice)]
-    fn pieces(&self, text: &str) -> Vec<(String, Option<Shown>)> {
+    fn pieces(&self, text: &str, readable: bool) -> Vec<(String, Option<Shown>)> {
         let mut pieces = Vec::new();
         let mut at = 0;
         for (range, reference) in references(text) {
-            let Some(shown) = self.shown(&reference) else {
+            let Some(shown) = self.shown(&reference, readable) else {
                 continue;
             };
             if range.start > at {
@@ -720,10 +768,41 @@ pub fn row(text: &str, wait: bool) -> String {
     draw(text, Form::Row, wait)
 }
 
-/// `text` cut to `max` characters for a list label, with each reference whole.
-pub fn label(text: &str, max: usize) -> String {
-    settle(text);
-    let pieces = pieces(text);
+/// Whether a list row of `text` shows anything `row_readable` decides on.
+pub fn names_items(text: &str) -> bool {
+    current().is_some() && !references(text).is_empty()
+}
+
+/// Whether a list row of a stored session, which ran as the router sessions `ids` in `dir`,
+/// may show what the workstation's sign-in reads.
+pub fn row_readable(ids: &[String], dir: &Path) -> bool {
+    current().is_some_and(|links| {
+        links
+            .network
+            .as_ref()
+            .is_some_and(|network| !ids.iter().any(|id| (network.holds_grant)(id, Some(dir))))
+    })
+}
+
+/// `text` for the list row of a stored session.
+pub fn row_text(text: &str, readable: bool) -> String {
+    match current() {
+        Some(links) => links.replace(text, Form::Full, true, readable),
+        None => text.to_string(),
+    }
+}
+
+/// `text` cut to `max` characters for the list row of a stored session, with each reference
+/// whole.
+pub fn row_label(text: &str, max: usize, readable: bool) -> String {
+    let Some(links) = current() else {
+        return safe_truncate(text, max);
+    };
+    let ids = links.read(text);
+    if readable {
+        links.settle(ids, true);
+    }
+    let pieces = links.pieces(text, readable);
     if pieces.iter().all(|(_, shown)| shown.is_none()) {
         return safe_truncate(text, max);
     }
@@ -813,7 +892,7 @@ fn references_shown(text: &str) -> Vec<Shown> {
 
 fn draw(text: &str, form: Form, wait: bool) -> String {
     match current() {
-        Some(links) => links.replace(text, form, wait),
+        Some(links) => links.replace(text, form, wait, true),
         None => text.to_string(),
     }
 }
@@ -847,7 +926,7 @@ pub fn settle_all<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) {
 /// `text` split into plain runs and references, each with its original text.
 pub fn pieces(text: &str) -> Vec<(String, Option<Shown>)> {
     match current() {
-        Some(links) => links.pieces(text),
+        Some(links) => links.pieces(text, true),
         None => vec![(text.to_string(), None)],
     }
 }
@@ -865,7 +944,7 @@ pub fn link(raw: &str, dest: &str) -> Option<Shown> {
         .map_or("", |label| label.as_str());
     let reference = Reference::from_link(label, dest)?;
     links.settle(vec![reference.id.clone()], true);
-    links.shown(&reference)
+    links.shown(&reference, true)
 }
 
 /// Where the last word of streamed `text` starts when more of a reference may follow it.
@@ -1001,31 +1080,73 @@ fn network() -> Option<Network> {
         server,
         lookup: Box::new(Remote {
             source: Arc::new(source),
-            runtime,
+            queue: Queue::new(runtime),
         }),
-        holds_grant: Box::new(move |session| {
-            holds_grant(&config, &config.state_file, session, &cwd)
+        holds_grant: Box::new(move |session, dir| {
+            // A checkout that is gone names no network, so this one's counts for it too.
+            [dir, Some(&cwd)]
+                .into_iter()
+                .flatten()
+                .any(|dir| holds_grant(&config, &config.state_file, session, dir))
         }),
     })
 }
 
+/// Runs lookups in the background, a few at a time.
+struct Queue {
+    runtime: tokio::runtime::Runtime,
+    slots: Arc<Semaphore>,
+}
+
+impl Queue {
+    fn new(runtime: tokio::runtime::Runtime) -> Self {
+        Self {
+            runtime,
+            slots: Arc::new(Semaphore::new(REQUESTS_AT_ONCE)),
+        }
+    }
+
+    fn run(&self, lookup: impl Future<Output = ()> + Send + 'static) {
+        let slots = self.slots.clone();
+        self.runtime.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            lookup.await;
+        });
+    }
+}
+
 struct Remote {
     source: Arc<Source>,
-    runtime: tokio::runtime::Runtime,
+    queue: Queue,
+}
+
+fn is_legacy(id: &str) -> bool {
+    id.starts_with("reg_")
 }
 
 impl Lookup for Remote {
     fn start(&self, links: &Arc<Links>, ids: Vec<String>, site: bool) {
         // A legacy id answers as its current record, so each is asked alone to tell which.
-        let (legacy, current): (Vec<_>, Vec<_>) =
-            ids.into_iter().partition(|id| id.starts_with("reg_"));
+        let (legacy, current): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| is_legacy(id));
         let batches = current
             .chunks(IDS_PER_CALL)
             .map(<[String]>::to_vec)
             .chain(legacy.into_iter().map(|id| vec![id]));
+        // The site turns every other answer into a link, so it goes first.
+        if site {
+            let (source, links) = (self.source.clone(), links.clone());
+            self.queue.run(async move {
+                // Any row names the site. Kory Source ranks every match of a query, so none is sent.
+                let answer = source.call("search_decisions", json!({"limit": 1})).await;
+                links.arrived(match answer {
+                    Ok(payload) => Answer::Site(site_of(&payload)),
+                    Err(_) => Answer::Failed { asked: Vec::new() },
+                });
+            });
+        }
         for asked in batches {
             let (source, links) = (self.source.clone(), links.clone());
-            self.runtime.spawn(async move {
+            self.queue.run(async move {
                 let answer = source
                     .call("get_live_decisions", json!({ "ids": asked }))
                     .await
@@ -1034,17 +1155,6 @@ impl Lookup for Remote {
                 links.arrived(match answer {
                     Some(found) => Answer::Items { asked, found },
                     None => Answer::Failed { asked },
-                });
-            });
-        }
-        if site {
-            let (source, links) = (self.source.clone(), links.clone());
-            self.runtime.spawn(async move {
-                // Any row names the site. Kory Source ranks every match of a query, so none is sent.
-                let answer = source.call("search_decisions", json!({"limit": 1})).await;
-                links.arrived(match answer {
-                    Ok(payload) => Answer::Site(site_of(&payload)),
-                    Err(_) => Answer::Failed { asked: Vec::new() },
                 });
             });
         }
@@ -1083,7 +1193,7 @@ fn found_items(payload: &Value, asked: &[String]) -> Option<HashMap<String, Item
     );
 
     if let [legacy] = asked {
-        if legacy.starts_with("reg_") {
+        if is_legacy(legacy) {
             items.dedup();
             return Some(match <[Item; 1]>::try_from(items) {
                 Ok([item]) => HashMap::from([(legacy.clone(), item)]),
@@ -1124,7 +1234,10 @@ fn item(text: &Value, row: &Value) -> Option<Item> {
         _ => return None,
     };
     let title = field(text, "plain_title").or_else(|| field(text, "title"))?;
-    if RAW_ID.is_match(&title) {
+    let names_itself = references(&title.to_ascii_lowercase())
+        .iter()
+        .any(|(_, reference)| reference.id == id);
+    if names_itself || RAW_ID.is_match(&title) {
         // The record is real and opens its page, but its title would show an id.
         return Some(Item {
             id,

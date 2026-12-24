@@ -83,7 +83,7 @@ pub(crate) struct Caller {
     proven: watch::Sender<bool>,
     /// A receipt is out, so proof may be about to arrive.
     challenged: AtomicBool,
-    /// The sends that waited for a receipt, by message id.
+    /// The sends of this connection, by the id the agent chose.
     sends: Mutex<HashMap<String, watch::Sender<Sends>>>,
 }
 
@@ -104,12 +104,7 @@ impl Caller {
         Sending::start(self.sends.lock().unwrap().entry(id.into()).or_default())
     }
 
-    /// Track a send that waits for no receipt, if one of its id did here.
-    pub(super) fn track_retry(&self, id: &str) -> Option<Sending> {
-        self.sends.lock().unwrap().get(id).map(Sending::start)
-    }
-
-    /// How the send `id` ended, if it waited for a receipt here.
+    /// How the send `id` ended, if it was made here.
     pub(super) async fn send_result(&self, id: &str) -> Option<Ended> {
         let mut sends = self.sends.lock().unwrap().get(id)?.subscribe();
         sends.wait_for(Sends::settled).await.ok()?.ended.clone()

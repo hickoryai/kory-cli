@@ -499,6 +499,11 @@ impl SessionManager {
         self.storage.message_cursor(id, message_id).await
     }
 
+    /// The provider sessions the replies of session `id` came from, each with its provider.
+    pub async fn provider_sessions(&self, id: &str) -> Result<Vec<(String, String)>> {
+        self.storage.provider_sessions(id).await
+    }
+
     /// Whether `matches` holds for a message the user wrote (tool responses are not) before
     /// `before`. `words` narrow down, in the database, which ones are decoded.
     pub async fn any_user_text(
@@ -2192,6 +2197,19 @@ impl SessionStorage {
             .await?;
 
         Ok(Conversation::new_unvalidated(parse_messages(rows).await?))
+    }
+
+    async fn provider_sessions(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let sessions = sqlx::query_as::<_, (String, String)>(
+            "SELECT DISTINCT json_extract(metadata_json, '$.inference.provider'), \
+                 json_extract(metadata_json, '$.inference.providerSessionId') \
+             FROM messages WHERE session_id = ? \
+             AND json_extract(metadata_json, '$.inference.providerSessionId') IS NOT NULL",
+        )
+        .bind(session_id)
+        .fetch_all(self.pool().await?)
+        .await?;
+        Ok(sessions)
     }
 
     async fn messages_before(
