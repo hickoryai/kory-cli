@@ -42,6 +42,8 @@ pub struct SessionConfig {
     dispatch_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch_claim_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ticket_origin: Option<String>,
     #[serde(default)]
     history_hold: bool,
     #[serde(default)]
@@ -98,6 +100,7 @@ impl SessionConfig {
             config_pin: s.config_pin,
             dispatch_input_id: s.dispatch_input_id.clone(),
             dispatch_claim_id: s.dispatch_claim_id.clone(),
+            ticket_origin: s.ticket_origin.clone(),
             history_hold: s.history_hold,
             unclaimed_history: s.unclaimed_history,
             preclass_done: s.preclass_done,
@@ -138,6 +141,7 @@ impl SessionConfig {
     pub fn apply(self, s: &mut RouterSession) {
         s.dispatch_input_id = self.dispatch_input_id;
         s.dispatch_claim_id = self.dispatch_claim_id;
+        s.ticket_origin = self.ticket_origin;
         s.history_hold = self.history_hold;
         s.unclaimed_history = self.unclaimed_history;
         s.required_prompt_caps = self.required_prompt_caps;
@@ -437,6 +441,7 @@ pub fn restore_continued_config(
     s.unclaimed_history |= s.dispatch_input_id.is_some();
     s.dispatch_input_id = None;
     s.dispatch_claim_id = None;
+    s.ticket_origin = None;
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();
     s.automatic_model = None;
     if !s.pin_user_pick {

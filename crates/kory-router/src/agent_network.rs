@@ -81,6 +81,7 @@ use crate::config::{AgentNetworkConfig, Config, TicketRule};
 use crate::dispatch_authorization::{Guard, Step, check_live};
 use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
+use crate::repo_git::{Read, read};
 use crate::session::Shared;
 use crate::state::StateStore;
 
@@ -179,19 +180,6 @@ pub fn participates(network: &AgentNetworkConfig, repo: &str) -> bool {
     network.repositories.iter().any(|p| glob_match(p, repo))
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (output.status.success() && !text.is_empty()).then_some(text)
-}
-
 /// The network a checkout joins, its server and its repository.
 pub fn resolve(
     networks: &[AgentNetworkConfig],
@@ -200,7 +188,7 @@ pub fn resolve(
     if networks.is_empty() {
         return None;
     }
-    let repo = repo_slug(&git(cwd, &["remote", "get-url", "origin"])?)?;
+    let repo = repo_slug(&read(cwd, Read::OriginUrl)?)?;
     let legacy = std::cell::OnceCell::new();
     let project = std::cell::OnceCell::new();
     networks.iter().find_map(|network| {
@@ -235,7 +223,7 @@ pub fn resolve(
 /// The inner option represents confirmed absence. Inspection and read
 /// failures must never authorize a gateway fallback.
 fn gateway_project_servers(cwd: &Path) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
-    let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
+    let root = PathBuf::from(read(cwd, Read::Toplevel)?);
     let cwd = cwd.canonicalize().ok()?;
     let root = root.canonicalize().ok()?;
     cwd.strip_prefix(&root).ok()?;
@@ -1580,7 +1568,7 @@ impl Inbox for SessionInbox {
         let cwd = session.cwd;
         let branch = {
             let cwd = cwd.clone();
-            tokio::task::spawn_blocking(move || git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]))
+            tokio::task::spawn_blocking(move || read(&cwd, Read::Branch))
                 .await
                 .ok()
                 .flatten()

@@ -848,6 +848,31 @@ log. What this does not do:
 - Stop ends the turn, not the process. What an agent detached runs until its
   session closes.
 
+**The router never trusts a ticket's git configuration.** The ticket's agents
+can write their checkout and their planner workers' workspaces, `.git` included,
+and the router checks those from outside the sandbox. So it copies the commits
+into its own bare repository, `<state dir>/ticket-git/<session>/`, and checks
+HEAD, the clean tree, ancestry and release commits there. The remote is the
+origin URL the checkout had when the session was created. In the checkout itself
+it runs only `rev-parse` and `remote get-url`, which start no program. A
+workspace keeps this treatment when an ordinary session adopts its work.
+
+A check refuses by name:
+
+| Refusal | Cause |
+|---|---|
+| `nested-repository` | the work adds or moves a submodule, or something is in a submodule's folder |
+| `missing-object` | a commit or its history cannot be copied, also from a shallow clone |
+| `no-recorded-remote` | the checkout had no origin when the session was created |
+
+The host's git configuration does not apply to the clean-tree check, so files
+that only `info/exclude` or `core.excludesFile` ignores, sparse checkouts and
+Git LFS files read as uncommitted changes. The launcher must hide the state
+directory. The first planner worker waits while the repository's history is
+copied once for the session (25 s and 800 MB for this repository); later workers
+add only their own commits. The copy is removed when the session is deleted, not
+when it expires.
+
 **A ticket session has no client-run terminals.** The client would run them
 outside the sandbox. The router refuses every `terminal/*` request from the
 ticket's agents and their delegates, and `background_start`, which it neither

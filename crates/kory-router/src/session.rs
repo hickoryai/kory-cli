@@ -245,6 +245,9 @@ pub struct RouterSession {
     pub(crate) kickoff: KickoffProgress,
     /// The assignment the host's owner grant must name (`dispatch_authorization`).
     pub(crate) dispatch_claim_id: Option<String>,
+    /// The checkout's origin URL when a claimed session was created, before any
+    /// agent could change it (`repo_git`).
+    pub(crate) ticket_origin: Option<String>,
     /// Holds a ticket's history that no person has continued yet, so every step
     /// without one is refused (`restoration::release_history`).
     pub(crate) history_hold: bool,
@@ -572,6 +575,7 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
+            ticket_origin: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -703,6 +707,7 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
+            ticket_origin: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -4583,24 +4588,8 @@ pub fn close_downstream_session(shared: &Arc<Shared>, key: &ProcessKey, downstre
 /// Best-effort `(branch, sha)` for a working directory that is a git repo.
 /// Returns `(None, None)` when git is unavailable or `cwd` isn't a repo.
 fn git_head(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
-    let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .args(crate::planner_workflow::NO_FSMONITOR)
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    (
-        run(&["rev-parse", "--abbrev-ref", "HEAD"]),
-        run(&["rev-parse", "HEAD"]),
-    )
+    use crate::repo_git::{Read, read};
+    (read(cwd, Read::Branch), read(cwd, Read::Head))
 }
 
 /// Close any delegate sub-sessions kept open (`keep_open`) under a parent
@@ -13119,6 +13108,7 @@ fn on_session_new(
     };
     cx.spawn(async move {
         // A ticket keeps the real path of its checkout: an alias can be repointed.
+        let mut ticket_origin = None;
         if dispatch_claim_id.is_some() {
             match tokio::fs::canonicalize(&req.cwd).await {
                 Ok(checkout) => req.cwd = checkout,
@@ -13128,6 +13118,13 @@ fn on_session_new(
                     );
                 }
             }
+            let checkout = req.cwd.clone();
+            ticket_origin = tokio::task::spawn_blocking(move || {
+                crate::repo_git::read(&checkout, crate::repo_git::Read::OriginUrl)
+            })
+            .await
+            .ok()
+            .flatten();
         }
         crate::auth::refresh_before_selection(&shared).await;
         // Management commands must remain accessible when every login is
@@ -13174,6 +13171,7 @@ fn on_session_new(
             }
             session.dispatch_input_id = dispatch_input_id;
             session.dispatch_claim_id = dispatch_claim_id;
+            session.ticket_origin = ticket_origin;
             let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&shared, &session))
                 .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
             let state = shared.state.lock().unwrap();

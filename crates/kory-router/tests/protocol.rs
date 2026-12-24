@@ -10080,6 +10080,60 @@ async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
     .await;
 }
 
+/// The agent can rewrite its checkout's origin, so only the first one counts.
+#[tokio::test]
+async fn a_ticket_keeps_the_origin_its_checkout_had_before_any_agent() {
+    use agent_client_protocol::schema::v1::{DeleteSessionRequest, ResumeSessionRequest};
+    let host = GrantHost::new();
+    let log = temp_log("ticket-origin");
+    let repo = planner_wire_repository();
+    let checkout = repo.path().join("repo").canonicalize().unwrap();
+    let set_origin = |action: &str, url: &str| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(["remote", action, "origin", url])
+            .status();
+        assert!(status.unwrap().success());
+    };
+    set_origin("add", "https://example.invalid/first.git");
+    host.run(&log, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session_at(&cx, &checkout, ids).await?;
+        let saved = || {
+            let session = shared.state.lock().unwrap().get(&sid).unwrap();
+            session.session_config.unwrap()["ticket_origin"].clone()
+        };
+        assert_eq!(saved(), "https://example.invalid/first.git");
+
+        set_origin("set-url", "https://example.invalid/planted.git");
+        cx.send_request(CloseSessionRequest::new(sid.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(ResumeSessionRequest::new(sid.clone(), checkout.clone()))
+            .block_task()
+            .await?;
+        assert_eq!(saved(), "https://example.invalid/first.git");
+
+        // Deleting the session removes the router's copies of its commits.
+        let private = host.dir.path().join("ticket-git").join(&sid);
+        std::fs::create_dir_all(private.join("checkout.git")).unwrap();
+        let delete = DeleteSessionRequest::new(sid.clone());
+        cx.send_request(delete).block_task().await?;
+        for _ in 0..50 {
+            if !private.exists() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the private git folder outlived its session");
+    })
+    .await;
+}
+
 /// The agent process is shared, so closing the session does not end its start.
 #[tokio::test]
 async fn an_ordinary_session_closed_while_its_agent_starts_opens_nothing() {

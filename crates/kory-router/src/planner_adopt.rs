@@ -477,14 +477,11 @@ fn merge(
     if into.completed_guides_at_start.is_none() {
         into.completed_guides_at_start = from.completed_guides_at_start.clone();
     }
-    // Custody probes share one budget so adoption never holds a parent's start
-    // for minutes on a slow host; works past it reconcile as before.
     // No custody probe inside the merge: `adopt_at` reruns the merge in a save loop that
     // retries when the destination's revision moves, and the destination's own heartbeat
     // moves it. On Chordzy 2026-11-19, a 30 s probe per merge lost every save race, and
     // 867 works sat claimed but unadopted for over 10 minutes. Every markable work is
     // deferred at once, and `finish_deferred_custody` probes them after adoption.
-    let custody_deadline = std::time::Instant::now();
     for (id, work) in &from.works {
         if let Some(existing) = into.works.get(id) {
             if existing.child_id == work.child_id
@@ -495,7 +492,7 @@ fn merge(
                 // source was retired. Never overwrite its subsequent progress.
                 report.works.push((id.clone(), existing.status));
             } else if source_identity_wins(existing, work) {
-                let adopted = take_source_identity(existing, work, custody_deadline);
+                let adopted = take_source_identity(existing, work);
                 into.works.insert(id.clone(), adopted);
                 if let Some(recovery) = from.capacity.resumes.get(id) {
                     into.capacity.resumes.insert(id.clone(), recovery.clone());
@@ -506,10 +503,7 @@ fn merge(
             }
         } else {
             let mut adopted = work.clone();
-            crate::planner_workflow::mark_adopted_reconciliation_by(
-                &mut adopted,
-                Some(custody_deadline),
-            );
+            crate::planner_workflow::mark_adopted_reconciliation(&mut adopted);
             into.works.insert(id.clone(), adopted);
             if let Some(recovery) = from.capacity.resumes.get(id) {
                 into.capacity.resumes.insert(id.clone(), recovery.clone());
@@ -733,7 +727,6 @@ fn source_identity_wins(
 fn take_source_identity(
     existing: &crate::planner_workflow::Work,
     source: &crate::planner_workflow::Work,
-    custody_deadline: std::time::Instant,
 ) -> crate::planner_workflow::Work {
     let mut adopted = source.clone();
     if existing.spec != adopted.spec && !adopted.reconciliation.prior_specs.contains(&existing.spec)
@@ -743,7 +736,7 @@ fn take_source_identity(
             .prior_specs
             .push(existing.spec.clone());
     }
-    crate::planner_workflow::mark_adopted_reconciliation_by(&mut adopted, Some(custody_deadline));
+    crate::planner_workflow::mark_adopted_reconciliation(&mut adopted);
     adopted
 }
 
@@ -792,7 +785,6 @@ pub fn readopt_split_works(
         into: into_sid.into(),
         ..Default::default()
     };
-    let custody_deadline = std::time::Instant::now();
     let mut saved = false;
     for _ in 0..16 {
         let mut into = store
@@ -816,7 +808,7 @@ pub fn readopt_split_works(
                 // Moved by an earlier run of this command that died before retiring the source.
                 report.works.push((id.clone(), existing.status));
             } else if source_identity_wins(existing, work) {
-                let adopted = take_source_identity(existing, work, custody_deadline);
+                let adopted = take_source_identity(existing, work);
                 into.works.insert(id.clone(), adopted);
                 if let Some(recovery) = from.capacity.resumes.get(id) {
                     into.capacity.resumes.insert(id.clone(), recovery.clone());
