@@ -1,9 +1,10 @@
 //! The typed error for a turn no account can serve because of usage limits.
 //!
 //! `message` is the readable sentence and `data` is the machine-readable form:
-//! `{state: "seat_exhausted", retry_at, accounts: [{account, models, reason, retry_at}]}`.
-//! A caller that turned waiting off (`failover.pause: false`, `max_wait_secs: 0`)
-//! schedules its own retry from it.
+//! `{state: "seat_exhausted", retry_at, accounts: [{account, models, cause, reason, retry_at}]}`.
+//! `cause` is a `pause::Reason` slug, or null when waiting does not cure it.
+//! A caller that does not wait (`failover.on_usage_limit: fail`, or `pause: false`
+//! with `max_wait_secs: 0`) schedules its own retry from it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,6 +21,13 @@ use crate::session::{
 
 pub const STATE: &str = "seat_exhausted";
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct AccountRow {
+    account: String,
+    reason: String,
+    cause: Option<&'static str>,
+}
+
 /// `None` unless a usage limit is what keeps at least one candidate `admits`
 /// allows from serving.
 pub(crate) fn error(
@@ -30,9 +38,10 @@ pub(crate) fn error(
     // Copied first: `admits` takes other `Shared` locks.
     let candidates = shared.candidates.lock().unwrap().clone();
     let mut capped = false;
-    let mut accounts: BTreeMap<(String, String), (Vec<CandidateId>, Option<SystemTime>)> =
+    let mut accounts: BTreeMap<AccountRow, (Vec<CandidateId>, Option<SystemTime>)> =
         BTreeMap::new();
     for candidate in candidates.into_iter().filter(admits) {
+        let cause = crate::pause::cause(shared, &candidate).map(crate::pause::Reason::slug);
         let id = candidate.id;
         // Never "not signed in": callers read that phrase as an auth failure.
         let reason = match candidate_unavailable_reason(shared, &id, false) {
@@ -43,7 +52,13 @@ pub(crate) fn error(
         };
         capped |= crate::pause::recoverable(shared, &id) == Some(crate::pause::Reason::UsageCap);
         let retry_at = cordon_end(shared, &id, true);
-        let row = accounts.entry((id.agent.clone(), reason)).or_default();
+        let row = accounts
+            .entry(AccountRow {
+                account: id.agent.clone(),
+                reason,
+                cause,
+            })
+            .or_default();
         row.0.push(id);
         row.1 = [row.1, retry_at].into_iter().flatten().min();
     }
@@ -57,15 +72,16 @@ pub(crate) fn error(
         .map(rfc3339);
     let reasons: Vec<String> = accounts
         .iter()
-        .map(|((account, reason), (ids, _))| format!("{account}: {reason} [{}]", models(ids)))
+        .map(|(row, (ids, _))| format!("{}: {} [{}]", row.account, row.reason, models(ids)))
         .collect();
     let rows: Vec<Value> = accounts
         .iter()
-        .map(|((account, reason), (ids, at))| {
+        .map(|(row, (ids, at))| {
             json!({
-                "account": account,
+                "account": row.account,
                 "models": ids.iter().map(|id| &id.model).collect::<Vec<_>>(),
-                "reason": reason,
+                "cause": row.cause,
+                "reason": row.reason,
                 "retry_at": at.map(rfc3339),
             })
         })

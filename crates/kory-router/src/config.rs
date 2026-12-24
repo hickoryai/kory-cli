@@ -779,6 +779,14 @@ impl Default for PreClassifierConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnUsageLimit {
+    #[default]
+    Wait,
+    Fail,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailoverConfig {
@@ -818,6 +826,12 @@ pub struct FailoverConfig {
     /// turn fails as soon as `max_wait_secs` cannot cover the wait.
     #[serde(default = "default_true")]
     pub pause: bool,
+    /// What a turn does when usage limits are the only reason no account can
+    /// serve it. `fail` ends it at once with the `seat_exhausted` error, for a
+    /// caller that schedules its own retry. Any other cause among the accounts
+    /// (an outage, a model at capacity, a signed-out account) still waits.
+    #[serde(default)]
+    pub on_usage_limit: OnUsageLimit,
     /// `host:port` addresses that decide whether the network is gone: it is
     /// when none accepts a connection. Empty uses the configured providers.
     #[serde(default)]
@@ -855,6 +869,7 @@ impl Default for FailoverConfig {
             outage_cordon_secs: default_outage_cordon_secs(),
             max_wait_secs: default_max_wait_secs(),
             pause: true,
+            on_usage_limit: OnUsageLimit::default(),
             connectivity_probes: Vec::new(),
         }
     }
@@ -3453,6 +3468,25 @@ agents:
         display_name: Claude Sonnet
         cost_rank: 2
 "#
+    }
+
+    #[test]
+    fn on_usage_limit_waits_unless_told_to_fail() {
+        let parse = |failover: &str| {
+            Config::from_yaml(&format!("{}{failover}", minimal_yaml()))
+                .map(|config| config.failover.on_usage_limit)
+        };
+        assert_eq!(parse("").unwrap(), OnUsageLimit::Wait);
+        assert_eq!(parse("failover: {}").unwrap(), OnUsageLimit::Wait);
+        assert_eq!(
+            parse("failover: { on_usage_limit: wait }").unwrap(),
+            OnUsageLimit::Wait
+        );
+        assert_eq!(
+            parse("failover: { on_usage_limit: fail }").unwrap(),
+            OnUsageLimit::Fail
+        );
+        assert!(parse("failover: { on_usage_limit: retry }").is_err());
     }
 
     /// 2026-11-23 (operator): "`default_mode: auto` should be the router-acp default mode, and not

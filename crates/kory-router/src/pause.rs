@@ -26,7 +26,7 @@
 //! (`session::republish_session_title`). `label` is display text, so a host
 //! needs no list of reasons. Cancellation always ends a hold.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,7 +34,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::candidate::CandidateId;
-use crate::session::Shared;
+use crate::config::OnUsageLimit;
+use crate::session::{CandidateRuntime, CandidateStatus, Shared, candidate_unavailable_reason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -89,6 +90,8 @@ pub struct PauseState {
     ended: Mutex<HashMap<String, i64>>,
     /// What excluded every candidate at the session's last routing decision.
     unroutable: Mutex<HashMap<String, Reason>>,
+    /// Sessions whose last routing decision `ends_at_usage_limit` refused.
+    limited: Mutex<HashSet<String>>,
     offline: Mutex<Option<Loss>>,
     /// One measurement at a time; callers share its verdict.
     measuring: tokio::sync::Mutex<()>,
@@ -118,6 +121,20 @@ impl PauseState {
 
     pub fn unroutable(&self, sid: &str) -> Option<Reason> {
         self.unroutable.lock().unwrap().get(sid).copied()
+    }
+
+    pub fn set_limited(&self, sid: &str, limited: bool) {
+        let mut sessions = self.limited.lock().unwrap();
+        if limited {
+            sessions.insert(sid.to_string());
+        } else {
+            sessions.remove(sid);
+        }
+    }
+
+    /// The turn ends at its usage limits instead of waiting for them.
+    pub fn is_limited(&self, sid: &str) -> bool {
+        self.limited.lock().unwrap().contains(sid)
     }
 
     /// The `paused` value published for `sid`: null when it is not held.
@@ -357,6 +374,42 @@ pub(crate) fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
         .auth_rejection(&id.agent)
         .is_some()
         .then_some(Reason::SignedOut)
+}
+
+/// `recoverable`, and an account the router found signed out when it started,
+/// which has no rejection on record.
+pub(crate) fn cause(shared: &Shared, candidate: &CandidateRuntime) -> Option<Reason> {
+    if candidate.status == CandidateStatus::AuthPending {
+        return Some(Reason::SignedOut);
+    }
+    recoverable(shared, &candidate.id)
+}
+
+/// `failover.on_usage_limit: fail`: usage limits are the only reason no
+/// candidate `admits` allows can serve, so the turn ends instead of waiting.
+/// `tried` are the candidates this turn already failed on; one that is healthy
+/// again can still serve it.
+pub(crate) fn ends_at_usage_limit(
+    shared: &Arc<Shared>,
+    tried: &[CandidateId],
+    admits: impl Fn(&CandidateRuntime) -> bool,
+) -> bool {
+    if shared.cfg.failover.on_usage_limit != OnUsageLimit::Fail || shared.pause.is_offline() {
+        return false;
+    }
+    // Copied first: `admits` takes other `Shared` locks.
+    let candidates = shared.candidates.lock().unwrap().clone();
+    let admitted: Vec<CandidateRuntime> = candidates.into_iter().filter(admits).collect();
+    let causes: Vec<Reason> = admitted
+        .iter()
+        .filter_map(|candidate| cause(shared, candidate))
+        .collect();
+    !causes.is_empty()
+        && causes.iter().all(|cause| *cause == Reason::UsageCap)
+        && !admitted.iter().any(|candidate| {
+            tried.contains(&candidate.id)
+                && candidate_unavailable_reason(shared, &candidate.id, false).is_none()
+        })
 }
 
 /// The condition that excludes every candidate `admits` allows, if it is one

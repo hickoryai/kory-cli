@@ -2018,14 +2018,19 @@ async fn run_delegate_task_inner(
     if pool.is_empty() {
         // A planner worker, or any worker already under way, waits for a model
         // like its parent does; a fresh optional delegation is refused as before.
+        let allowed = |id: &CandidateId| {
+            admits(id) && (!exact || hinted.as_ref().is_none_or(|hint| id == hint))
+        };
+        let limited =
+            crate::pause::ends_at_usage_limit(shared, &args.resume.failed_candidates, |c| {
+                c.auto_eligible && allowed(&c.id)
+            });
         let waits = shared.cfg.failover.pause
+            && !limited
             && (args.planner_identity.is_some() || !args.resume.history.is_empty());
         let reason = waits
             .then(|| {
-                crate::pause::unroutable_reason(shared, |id| {
-                    admits(id) && (!exact || hinted.as_ref().is_none_or(|hint| id == hint))
-                })
-                .or_else(|| {
+                crate::pause::unroutable_reason(shared, allowed).or_else(|| {
                     (!args.resume.failed_candidates.is_empty())
                         .then_some(crate::pause::Reason::Outage)
                 })
@@ -2057,10 +2062,14 @@ async fn run_delegate_task_inner(
             }
             return Box::pin(run_delegate_task_inner(shared, router_sid, args)).await;
         }
-        if implementation
+        if (implementation || limited)
             && let Some(error) = crate::seat_exhausted::error(
                 shared,
-                "no implementation account is available",
+                if implementation {
+                    "no implementation account is available"
+                } else {
+                    "no account is available for this worker"
+                },
                 |c| c.auto_eligible && admits(&c.id),
             )
         {

@@ -6093,6 +6093,7 @@ fn plan_route(
     larger_context_than: Option<u64>,
     fresh_parent: bool,
 ) -> Result<RoutePlan, AcpError> {
+    shared.pause.set_limited(router_sid, false);
     let cfg = shared.runtime_config();
     let (
         strategy,
@@ -6287,13 +6288,16 @@ fn plan_route(
     {
         let why = seat_unavailable(shared, pin)
             .unwrap_or_else(|| "it failed on this account".to_string());
+        let same_model = |candidate: &CandidateRuntime| candidate.id.model == pin.model;
+        let limited = crate::pause::ends_at_usage_limit(shared, exclude, same_model);
+        shared.pause.set_limited(router_sid, limited);
         let exhausted = crate::seat_exhausted::error(
             shared,
             &format!(
                 "router.candidate `{pin}` cannot run and no other account serves {}",
                 pin.model
             ),
-            |candidate| candidate.id.model == pin.model,
+            same_model,
         );
         if let Some(error) = exhausted {
             return Err(error);
@@ -6412,29 +6416,35 @@ fn plan_route(
     }
     shared.pause.set_unroutable(router_sid, None);
     if pool.is_empty() {
-        let exhausted = (!coordinator && replaced_skill_route.is_none())
+        let could_serve = |candidate: &CandidateRuntime| {
+            let id = &candidate.id;
+            (candidate.auto_eligible || picked.as_ref() == Some(id))
+                && admits(id)
+                && !is_excluded(id, &excluded_patterns)
+                && configured_family
+                    .as_ref()
+                    .is_none_or(|family| family.contains(id))
+                && auto_effort.is_none_or(|effort| {
+                    shared
+                        .scores_for(router_sid, id)
+                        .effort_levels
+                        .contains(&effort)
+                })
+        };
+        let limited = crate::pause::ends_at_usage_limit(shared, exclude, could_serve);
+        shared.pause.set_limited(router_sid, limited);
+        let exhausted = (limited || (!coordinator && replaced_skill_route.is_none()))
             .then(|| {
                 crate::seat_exhausted::error(
                     shared,
                     "no available candidate; usage limits or capacity reserves reached",
-                    |candidate| {
-                        let id = &candidate.id;
-                        (candidate.auto_eligible || picked.as_ref() == Some(id))
-                            && admits(id)
-                            && !is_excluded(id, &excluded_patterns)
-                            && configured_family
-                                .as_ref()
-                                .is_none_or(|family| family.contains(id))
-                            && auto_effort.is_none_or(|effort| {
-                                shared
-                                    .scores_for(router_sid, id)
-                                    .effort_levels
-                                    .contains(&effort)
-                            })
-                    },
+                    could_serve,
                 )
             })
             .flatten();
+        if limited && let Some(error) = exhausted {
+            return Err(error);
+        }
         if configured_family.is_some()
             && let Some(name) = &config_model
         {
@@ -8489,6 +8499,7 @@ async fn replace_ineligible_pin(
                         continue;
                     }
                     Some(false) => break Ok(None),
+                    None if shared.pause.is_limited(router_sid) => break Err(error),
                     None => break Err(last_error.unwrap_or(error)),
                 }
             }
@@ -9789,7 +9800,7 @@ async fn run_primary_turn_inner(
                         let mut seen_available = HashSet::new();
                         let mut retry_mark = mark;
                         let mut guard = begin_hold(&shared, &router_sid);
-                        while let Some(until) = retry_wait_until(&shared, &candidate) {
+                        while let Some(until) = retry_wait_until(&shared, &router_sid, &candidate) {
                             if !wait_for_retry(
                                 &shared,
                                 &router_sid,
@@ -9976,7 +9987,7 @@ fn begin_hold(shared: &Arc<Shared>, router_sid: &str) -> Option<crate::pause::Gu
 /// A signed-out client is asked to sign in, unless a planner run is under way:
 /// there the work waits for the operator instead of failing.
 fn hold_reason(shared: &Arc<Shared>, router_sid: &str) -> Option<crate::pause::Reason> {
-    if !shared.cfg.failover.pause {
+    if !shared.cfg.failover.pause || shared.pause.is_limited(router_sid) {
         return None;
     }
     shared.pause.unroutable(router_sid).filter(|reason| {
@@ -10112,11 +10123,16 @@ pub(crate) fn cordon_end(
 }
 
 /// When `candidate` becomes routeable again, if a cordon with a known end is
-/// all that keeps it out and that end is within `failover.max_wait_secs`.
+/// all that keeps it out and that end is within `failover.max_wait_secs`. A turn
+/// that ends at its usage limits has no such wait.
 fn retry_wait_until(
     shared: &Arc<Shared>,
+    router_sid: &str,
     candidate: &CandidateId,
 ) -> Option<std::time::SystemTime> {
+    if shared.pause.is_limited(router_sid) {
+        return None;
+    }
     let until = cordon_end(shared, candidate, false)?;
     let wait = until
         .duration_since(std::time::SystemTime::now())
