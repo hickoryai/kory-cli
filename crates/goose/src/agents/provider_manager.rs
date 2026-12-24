@@ -82,7 +82,7 @@ impl ProviderManager {
     }
 
     /// Set before the session's provider is built. Other sessions, subagents
-    /// included, never see it.
+    /// included, get `MessagingGrant::unavailable` instead.
     pub fn set_messaging_grant(&self, session_id: &str, grant: MessagingGrant) {
         self.messaging_grants
             .lock()
@@ -91,11 +91,13 @@ impl ProviderManager {
     }
 
     fn messaging_grant(&self, session_id: &str) -> Option<MessagingGrant> {
-        self.messaging_grants
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .cloned()
+        let grants = self.messaging_grants.lock().unwrap();
+        if grants.is_empty() {
+            return None;
+        }
+        // With no grant at all, a subagent would use a personal sign-in.
+        let grant = grants.get(session_id).cloned();
+        Some(grant.unwrap_or_else(MessagingGrant::unavailable))
     }
 
     pub fn release(&self, session_id: &str) {
@@ -154,9 +156,13 @@ mod tests {
     #[test]
     fn only_the_session_it_was_given_to_holds_a_messaging_grant() {
         let providers = ProviderManager::default();
+        assert_eq!(providers.messaging_grant("run"), None);
         let grant = MessagingGrant::new("grant");
         providers.set_messaging_grant("run", grant.clone());
         assert_eq!(providers.messaging_grant("run"), Some(grant));
-        assert_eq!(providers.messaging_grant("subagent"), None);
+        assert_eq!(
+            providers.messaging_grant("subagent"),
+            Some(MessagingGrant::unavailable())
+        );
     }
 }

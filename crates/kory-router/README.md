@@ -1712,9 +1712,11 @@ on standard input with `--messaging-grant-stdin`:
 - The flag exits with status 2, before anything starts, with
   `--instructions -`, `--interactive`, `--resume`, `--session-id`, `--path`,
   `--explain` or `--render-recipe`.
-- The grant goes only to the run's own session, not to goose subagents. A
-  flagged run also keeps the protocol library's message logs out of every log
-  and trace export, whatever `RUST_LOG` says.
+- The grant goes only to the run's own session. Its goose subagents get
+  `unavailable`, so they work without messaging and never use a personal
+  sign-in.
+- A flagged run keeps the protocol library's message logs out of every log and
+  trace export, whatever `RUST_LOG` says.
 - The process exits when its turn ends. A message accepted during that turn is
   saved but may never reach the agent.
 
