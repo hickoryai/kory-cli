@@ -394,6 +394,8 @@ Clients with ACP form support show menus and Claude's code entry as forms. Other
 
 The provider's ACP adapter must be configured. The router validates and atomically saves membership in the selected configuration. It makes a new login available in the current router too. Deleting from a standalone configuration removes membership and the router-owned credential; deleting from a project overlay retains the shared credential. A deleted adapter template remains available for **Add Account**. Other router processes load configuration changes when they restart.
 
+`check-config` validates the full configuration and excludes disabled account templates from its agent count and candidate list. It still lists models for registered accounts with a full reserve or an expired login.
+
 A host that generates this configuration never opens the file. It uses router commands, which print JSON:
 
 - `router-acp config-show --config <path>` returns `{revision, config}`.
@@ -570,9 +572,9 @@ Per-class quality scores, coding tiers/percentiles, and context windows live on 
 
 ## Per-request LLM routing
 
-ACP routing normally sees one `session/prompt`; a coding agent may make hundreds of provider calls while executing it. The optional `llm_proxy` interposes those calls. router-acp binds a loopback-only HTTP listener before spawning adapters, replaces each configured adapter's inference base URL, and forwards the original method, path, application headers (including authorization), body, and streamed response. It requests an identity-encoded upstream response so usage can be accounted while streaming; only an inference request's top-level `model` field may change.
+ACP routing normally sees one `session/prompt`; a coding agent may make hundreds of provider calls while executing it. The optional `llm_proxy` interposes those calls. router-acp binds a loopback-only HTTP listener before spawning adapters, replaces each configured adapter's inference base URL, and forwards the original method, path, application headers (including authorization), body, and streamed response. For inference POSTs without a Range header, the proxy advertises gzip and decodes compressed responses incrementally before usage accounting and relay. Providers can still send plain responses. Other requests continue to ask for identity encoding.
 
-Large JSON inference requests use gzip for Claude (`ANTHROPIC_BASE_URL`), and zstd for Codex's ChatGPT provider and both Grok overrides (`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`), when compression reduces the body size. Bodies below 4 KiB, already-encoded bodies, and non-inference calls pass through without added compression. If an upstream rejects a compressed request with HTTP 400 or 415, the proxy retries the same body uncompressed once. Only a successful plain retry disables compression for that upstream base URL until the router restarts; other upstreams retain compression. This preserves compatibility with endpoints that do not accept the encoding, but those endpoints receive no compression savings. Response streaming remains unchanged.
+Large JSON inference requests use gzip level 6 for Claude (`ANTHROPIC_BASE_URL`), and zstd for Codex's ChatGPT provider and both Grok overrides (`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`), when compression reduces the body size. Bodies below 4 KiB, already-encoded bodies, and non-inference calls pass through without added compression. If an upstream rejects a compressed request with HTTP 400 or 415, the proxy retries the same body uncompressed once. Only a successful plain retry disables compression for that upstream base URL until the router restarts; other upstreams retain compression. This preserves compatibility with endpoints that do not accept the encoding, but those endpoints receive no compression savings. Compression runs on the blocking pool to keep other streams responsive.
 
 For transport verification, `RUST_LOG=off,router_acp::request_compression=debug` reports the agent, original and compressed byte counts, and upstream HTTP status for compressed attempts, without request content or credentials. Installing an updated binary affects newly started router processes; restart an existing client session to use it.
 
@@ -1050,6 +1052,9 @@ For **review → fix → re-review** loops, a delegated sub-session can be kept 
 
 For **parallel** subtasks there is a background mode: MCP clients execute tool calls one at a time, so N plain `delegate_task` calls run the subtasks serially no matter what the router allows. `delegate_task` with `background: true` instead returns a `b-…` job id immediately and runs the subtask on its own task; `delegate_await` collects results — it waits up to `timeout_seconds` (default 600, clamped to 5–1500) for the given ids (default: all pending), returns every finished job's output exactly once, and lists the ones still running so the caller polls with short, idle-timeout-safe calls. `background` composes with `keep_open` (the collected result carries the `delegate_id`), and `delegation.max_concurrent` still bounds how many jobs execute at once.
 
+Background job summaries and delegate session titles fit within 60 bytes and
+preserve UTF-8 character boundaries. The worker receives the full task.
+
 A background `delegate_followup` validates its recipient before returning a job ID.
 An unknown, closed, or foreign handle is rejected immediately, with no job created.
 A completed `b-…` job is a result handle; use the still-open `d-…` delegate handle
@@ -1082,6 +1087,13 @@ keep-open sessions never receive shutdown prompts. An adapter that declines the 
 is cancelled with its already recorded state preserved. Shutdown never asks for commits,
 pushes, builds or audits. The default child grace is 20 seconds; the parent's final update
 is bounded at 30 seconds and is cancelled if it overruns.
+
+Read shutdown progress after disconnect with
+`kory router state-query v1 logs --session <planner-id> --kind shutdown_progress`.
+Each row's `detail` holds the notification's phase, session, saved paths and worker
+state plus a `drainId` shared by that shutdown. Free-form messages stay out of the
+journal. Check for `saved` followed by `drained` under the same ID. A failed save
+can still end in `drained`.
 
 ### Automatic parent-context handoffs
 
@@ -2051,7 +2063,19 @@ and direct users to this single login flow.
 An adapter authentication error requests credential repair before the router
 marks an account auth-pending. A definitive refresh rejection for the current
 credential generation removes that account from routing. Unknown failures stay
-retryable. Successful login restores the account and hands existing sessions
+retryable. Fresh and kept-open delegate prompts can continue on another eligible
+candidate within the turn's failover budget. They retain the assignment and
+history lookup. After an authentication rejection, a delegate skips every
+model on that account for the rest of the turn. If repair is inconclusive,
+the running router prefers other eligible accounts for new delegate attempts
+for up to 15 minutes. A changed credential or a successful turn on the account
+ends that preference. It never overrides an exact pin or removes the last
+eligible account from a new attempt. When the proxy exhausts its temporary credential retries and
+Claude returns a managed-credential 503, the delegate skips all models on that
+account for the rest of the turn. The next turn can use the account again.
+An exact candidate hint still forbids substitution. If no
+alternative remains after a credential error, the worker reports the
+failure for reconciliation. Successful login restores the account and hands existing sessions
 back to its replacement adapter. Other accounts continue concurrently.
 
 Do not launch a provider CLI against canonical credentials outside the router.

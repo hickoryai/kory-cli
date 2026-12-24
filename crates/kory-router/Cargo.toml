@@ -53,7 +53,7 @@ regex = { workspace = true, features = ["default"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 sha2 = "0.10"
 axum = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
 async-stream = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
 base64 = "0.22"

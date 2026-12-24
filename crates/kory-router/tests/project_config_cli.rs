@@ -77,6 +77,37 @@ fn selected(output: Output) -> PathBuf {
 }
 
 #[test]
+fn check_config_excludes_removed_accounts_and_keeps_distinct_logins() {
+    let f = Fixture::new();
+    std::fs::write(
+        &f.user,
+        "agents:\n- name: grok@removed\n  account_disabled: true\n- name: grok@personal\n- name: grok@work\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &f.overlay,
+        "agents:\n- name: grok@work\n  reserve_capacity: {weekly: 100}\n",
+    )
+    .unwrap();
+
+    let status = parsed(f.command("account-status").output().unwrap());
+    let accounts = status["accounts"].as_array().unwrap();
+    let output = f.command("check-config").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing = String::from_utf8(output.stdout).unwrap();
+    assert!(!accounts.iter().any(|a| a["id"] == "grok@removed"));
+    assert!(!listing.contains("grok@removed/"), "{listing}");
+    for login in ["grok@personal", "grok@work"] {
+        assert!(accounts.iter().any(|a| a["id"] == login));
+        assert!(listing.contains(&format!("{login}/")), "{listing}");
+    }
+}
+
+#[test]
 fn discovery_prefers_explicit_then_environment_then_project_then_user() {
     let f = Fixture::new();
     assert_eq!(

@@ -4558,7 +4558,8 @@ async fn background_planner_failure_is_observable_without_a_child_session() {
         &f.shared,
         SID,
         "work-1",
-        "implement".into(),
+        // The GA dispatch failed after claiming the attempt, inside the en dash at bytes 55..58.
+        format!("{}– verify development", "x".repeat(55)),
     )
     .await
     .unwrap();
@@ -10648,6 +10649,139 @@ fn set_status(shared: &Arc<Shared>, status: RunStatus) {
 }
 
 #[tokio::test]
+async fn wake_acknowledgement_reconciles_concurrent_writes_without_repolling_the_host() {
+    use kory_router::planner_guard::{AuditSnapshot, Observation, ObservationState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests");
+    let hold = tmp.path().join("hold");
+    let f = fixture(|cfg| {
+        audit_host(
+            cfg,
+            format!(
+                "cat >> '{0}'; echo >> '{0}'; while test -f '{1}'; do sleep 0.01; done; echo '{{}}'",
+                log.display(),
+                hold.display()
+            ),
+        );
+    });
+    admit(&f.shared, work("repair"));
+    let (worker, workspace, _, _) = planner_workflow::begin_work(&f.shared, SID, "repair")
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(&f.shared, SID, &worker, None, "waiting".into(), true).unwrap();
+    let wake = "audit:release:due";
+    let ack = || Operation::AcknowledgeWake {
+        key: "ack-release".into(),
+        wake_id: wake.into(),
+    };
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.wakes
+            .insert(wake.into(), planner_workflow::Wake::default());
+        Ok(())
+    })
+    .unwrap();
+
+    let original = git(&f.repo, &["symbolic-ref", "HEAD"]);
+    git(&f.repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    let refused = planner_workflow::operate(&f.shared, SID, None, ack()).await;
+    git(&f.repo, &["symbolic-ref", "HEAD", &original]);
+    assert!(refused.is_err());
+    assert!(
+        !planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .wakes[wake]
+            .acknowledged
+    );
+
+    for change in [
+        "observation",
+        "blocker",
+        "unavailable",
+        "handoff",
+        "attempt",
+        "reason",
+        "parent-head",
+        "worker-head",
+        "heartbeat",
+    ] {
+        std::fs::write(&hold, "").unwrap();
+        let before = host_calls(&log).len();
+        let operation = planner_workflow::operate(&f.shared, SID, None, ack());
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => panic!("audit did not wait for concurrent update: {result:?}"),
+            _ = async {
+                while std::fs::read_to_string(&log).unwrap_or_default().lines().count() <= before {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        if matches!(change, "parent-head" | "worker-head") {
+            let path = if change == "parent-head" {
+                &f.repo
+            } else {
+                &workspace.path
+            };
+            git(
+                path,
+                &["commit", "--allow-empty", "-qm", "concurrent change"],
+            );
+        } else {
+            planner_workflow::mutate(&f.shared, SID, |run| {
+                let work = run.works.get_mut("repair").unwrap();
+                match change {
+                    "handoff" => {
+                        work.handoff = Some(kory_router::delegate_hook::Handoff {
+                            kind: "waiting".into(),
+                            message: "awaiting CI".into(),
+                        })
+                    }
+                    "attempt" => work.attempt.as_mut().unwrap().id = "replacement".into(),
+                    "reason" => run.wakes.get_mut(wake).unwrap().reason = "new duty".into(),
+                    "observation" => {
+                        run.observations.insert(
+                            "ci:production".into(),
+                            Observation {
+                                revision: "a".repeat(40),
+                                reference: "production".into(),
+                                state: ObservationState::Pending,
+                                evidence: "build 20736".into(),
+                            },
+                        );
+                    }
+                    "blocker" | "unavailable" => {
+                        let mut answer = json!({"at_ms": 1234, "ok": change == "blocker"});
+                        if change == "blocker" {
+                            answer["defects"] =
+                                json!([{"code":"RECONCILE_DUE", "blocks_acknowledgement":true}]);
+                        }
+                        run.capacity.audit =
+                            Some(serde_json::from_value::<AuditSnapshot>(answer).unwrap());
+                    }
+                    "heartbeat" => run.owner_heartbeat_at = 9876,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        std::fs::remove_file(&hold).unwrap();
+        let result = operation.await;
+        let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+        let accepted = change == "heartbeat";
+        assert_eq!(result.is_ok(), accepted, "{change}: {result:?}");
+        assert_eq!(run.wakes[wake].acknowledged, accepted);
+        assert_eq!(run.receipts.contains_key("ack-release"), accepted);
+        assert_eq!(host_calls(&log).len(), before + 1);
+        if accepted {
+            assert_eq!(run.owner_heartbeat_at, 9876);
+        }
+    }
+}
+
+#[tokio::test]
 async fn actionable_audit_cannot_be_acknowledged_until_fresh_evidence_clears_it() {
     let tmp = tempfile::tempdir().unwrap();
     let reply = tmp.path().join("reply");
@@ -11829,6 +11963,100 @@ async fn terminal_correction_reuses_identity_and_preserves_frozen_release_proof(
     }
 }
 
+#[tokio::test]
+async fn archived_proof_wait_resumes_dirty_source_only_at_the_pushed_pin() {
+    let fixture = trusted_finish_fixture();
+    let shared = &fixture.shared;
+    let (identity, revision) = prepared_work(shared, Some(2)).await;
+    finish_prepared_work(shared, &identity, &revision)
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(shared, SID, &identity, None, "finished".into(), false)
+        .unwrap();
+    let saved = planner_workflow::load(shared, SID).unwrap().unwrap();
+    let original = &saved.works["work-1"];
+    let path = &original.workspace.as_ref().unwrap().path;
+    git(path, &["push", "origin", "HEAD"]);
+    git(path, &["commit", "--allow-empty", "-m", "guide evidence"]);
+    let pin = current_revision(path);
+    let reconcile = |key: &str, scope: &str, source: &str| {
+        planner_workflow::operate(
+            shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work: WorkSpec {
+                    scope: scope.into(),
+                    ..original.spec.clone()
+                },
+                source_revision: source.into(),
+                evidence: vec!["guide.md#remaining-assets".into()],
+            },
+        )
+    };
+    reconcile("correction", "verify rollout", &pin)
+        .await
+        .unwrap();
+    planner_workflow::operate(
+        shared,
+        SID,
+        None,
+        Operation::Disposition {
+            key: "watch-rollout".into(),
+            work_id: "work-1".into(),
+            status: WorkStatus::Watching,
+            reason: "waiting for production rollout".into(),
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::write(path.join("README.md"), "uncommitted work").unwrap();
+    let scope = "complete local assets after rollout";
+    assert!(reconcile("unpushed", scope, &pin).await.is_err());
+    git(path, &["push", "origin", "HEAD"]);
+    assert!(reconcile("old-source", scope, &revision).await.is_err());
+    planner_workflow::mutate(shared, SID, |run| {
+        run.releases.insert(
+            "round".into(),
+            kory_router::planner_release::Release {
+                candidate: revision.clone(),
+                works: BTreeMap::from([("work-1".into(), revision.clone())]),
+                checkpoints: vec![],
+                superseded_by: None,
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(reconcile("frozen", scope, &pin).await.is_err());
+    planner_workflow::mutate(shared, SID, |run| {
+        run.releases.get_mut("round").unwrap().superseded_by = Some("later-round".into());
+        Ok(())
+    })
+    .unwrap();
+    reconcile("resume", scope, &pin).await.unwrap();
+    let (resumed, workspace, _, _) = planner_workflow::begin_work(shared, SID, "work-1")
+        .await
+        .unwrap();
+    assert_ne!(resumed.attempt_id, identity.attempt_id);
+    assert_eq!(&workspace.path, path);
+    assert_eq!(
+        std::fs::read_to_string(path.join("README.md")).unwrap(),
+        "uncommitted work"
+    );
+    let run = planner_workflow::load(shared, SID).unwrap().unwrap();
+    let current = &run.works["work-1"];
+    assert_eq!(run.releases["round"].works["work-1"], revision);
+    assert_eq!(current.child_id, original.child_id);
+    assert_eq!(current.spec.scope, scope);
+    assert!(current.artifact.is_none() && current.finish.is_none() && current.review.is_none());
+    let history = &current.reconciliation.prior_completions;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].finish.as_ref().unwrap().revision, revision);
+    assert!(history[0].review.as_ref().unwrap().accepted);
+}
+
 async fn terminal_correction_preserves_proof(version: Option<u32>) {
     let fixture = trusted_finish_fixture();
     let (identity, revision) = prepared_work(&fixture.shared, version).await;
@@ -12754,7 +12982,10 @@ async fn the_first_allocation_takes_over_an_active_native_run_and_reports_it() {
 /// Wait until the run reaches `status`.
 async fn run_reaches(shared: &Arc<Shared>, status: RunStatus) {
     for _ in 0..400 {
-        if planner_workflow::load(shared, SID).unwrap().unwrap().status == status {
+        if planner_workflow::load(shared, SID).unwrap().unwrap().status == status
+            && (status != RunStatus::Paused
+                || !kory_router::planner_shutdown::draining(shared, SID))
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -12825,6 +13056,24 @@ async fn shutdown_with_only_ended_attempts_never_restarts_them() {
     );
     let updates = kory_router::planner_shutdown::progress(shared, SID);
     assert!(updates.iter().all(|p| p["workersTotal"] == 0));
+    let first = shutdown_receipts(&fixture);
+    kory_router::planner_shutdown::request(shared, &json!({"sessionId":SID})).unwrap();
+    run_reaches(shared, RunStatus::Paused).await;
+    let both = shutdown_receipts(&fixture);
+    assert_ne!(
+        first.last().unwrap()["drainId"],
+        both.last().unwrap()["drainId"]
+    );
+}
+
+fn shutdown_receipts(fixture: &Fixture) -> Vec<serde_json::Value> {
+    StateStore::open_readonly(&fixture.state_path, Retention::default())
+        .unwrap()
+        .selected_logs(SID, 100, Some("shutdown_progress"))
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.detail.unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -12932,20 +13181,6 @@ async fn shutdown_saves_the_resume_state_stops_every_worker_and_pauses_the_run()
 
     run_reaches(shared, RunStatus::Paused).await;
     let progress = planner_shutdown::progress(shared, SID);
-    for update in &progress {
-        for key in [
-            "sessionId",
-            "phase",
-            "message",
-            "saved",
-            "workersTotal",
-            "workersStopped",
-            "workers",
-        ] {
-            assert!(update.get(key).is_some(), "{key} missing from {update}");
-        }
-        assert_eq!(update["sessionId"], SID);
-    }
     let phases = progress
         .iter()
         .map(|p| p["phase"].as_str().unwrap())
@@ -12954,6 +13189,25 @@ async fn shutdown_saves_the_resume_state_stops_every_worker_and_pauses_the_run()
     assert!(save_index > 0, "children stop before saving: {phases:?}");
     assert_eq!(phases[save_index + 1], "saved");
     assert_eq!(*phases.last().unwrap(), "drained", "{phases:?}");
+    let receipts = shutdown_receipts(&fixture);
+    assert_eq!(receipts.len(), progress.len());
+    let drain_id = receipts[0]["drainId"].as_str().unwrap();
+    for (receipt, update) in receipts.iter().zip(&progress) {
+        assert_eq!(receipt["drainId"], drain_id);
+        assert_eq!(update["sessionId"], SID);
+        assert!(update["message"].is_string());
+        for key in [
+            "sessionId",
+            "phase",
+            "saved",
+            "workersTotal",
+            "workersStopped",
+            "workers",
+        ] {
+            assert!(update.get(key).is_some(), "{key} missing from {update}");
+            assert_eq!(receipt[key], update[key]);
+        }
+    }
     assert_eq!(
         progress[save_index + 1]["saved"],
         json!([
@@ -13024,6 +13278,11 @@ async fn a_failed_resume_save_is_reported_and_the_drain_still_finishes() {
     let failed = progress.iter().find(|p| p["phase"] == "failed").unwrap();
     assert!(failed["message"].as_str().unwrap().contains("disk full"));
     assert_eq!(progress.last().unwrap()["phase"], "drained");
+    let receipts = shutdown_receipts(&fixture);
+    assert!(receipts.iter().any(|r| r["phase"] == "failed"));
+    assert!(!receipts.iter().any(|r| r["phase"] == "saved"));
+    assert_eq!(receipts.last().unwrap()["phase"], "drained");
+    assert!(!json!(receipts).to_string().contains("disk full"));
 }
 
 #[tokio::test]

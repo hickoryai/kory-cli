@@ -260,6 +260,8 @@ pub struct DelegateTaskArgs {
 pub struct DelegateResume {
     history: Vec<String>,
     failed_candidates: Vec<CandidateId>,
+    temporary_accounts: Vec<String>,
+    auth_failures: Vec<CandidateId>,
     delegate_id: Option<String>,
     worker_id: Option<String>,
     turns: u32,
@@ -1315,6 +1317,17 @@ struct BackgroundJobBinding {
     resume_of: Option<String>,
 }
 
+fn delegate_summary(task: &str) -> String {
+    let mut summary = task.replace('\n', " ");
+    // A background job can already own a planner attempt at this point.
+    // Keep the byte budget without splitting a UTF-8 character.
+    if summary.len() > 60 {
+        summary.truncate(summary.floor_char_boundary(57));
+        summary.push_str("...");
+    }
+    summary
+}
+
 /// Register a background job, run `job` on its own tokio task, and return
 /// its `b-…` id immediately. The semaphores inside the job still bound how
 /// many jobs execute at once.
@@ -1334,11 +1347,7 @@ fn start_background_job(
     if shared.with_session(router_sid, |_| ()).is_none() {
         return Err("parent session no longer exists".to_string());
     }
-    let mut summary = summary.replace('\n', " ");
-    if summary.len() > 60 {
-        summary.truncate(57);
-        summary.push_str("...");
-    }
+    let summary = delegate_summary(summary);
     shared.background_delegates.lock().unwrap().insert(
         job_id.clone(),
         crate::session::BackgroundDelegate {
@@ -1921,12 +1930,44 @@ async fn run_delegate_task_inner(
     if let Some(min_quality) = args.hints.min_quality {
         pool.retain(|v| v.quality >= min_quality);
     }
-    pool.retain(|v| !args.resume.failed_candidates.contains(&v.id));
+    pool.retain(|v| {
+        !args.resume.failed_candidates.contains(&v.id)
+            && !args.resume.temporary_accounts.contains(&v.id.agent)
+            && !args
+                .resume
+                .auth_failures
+                .iter()
+                .any(|id| id.agent == v.id.agent)
+    });
+    // A new assignment has a fresh failover budget. Prefer a peer over a
+    // recently rejected seat, but keep the last route and exact pins usable.
+    if pool.len() > 1 {
+        let recent = crate::auth::recent_delegate_failures(shared);
+        if pool.iter().any(|v| !recent.contains(&v.id.agent)) {
+            pool.retain(|v| !recent.contains(&v.id.agent));
+        }
+    }
     if let Some(hinted) = &hinted {
         // Honor the hint only when it survives the cost scoping.
         if pool.iter().any(|v| &v.id == hinted) {
             pool.retain(|v| &v.id == hinted);
         }
+    }
+    // Temporary and unconfirmed credential failures leave the account routable. Waiting for
+    // capacity would immediately clear the exclusions and retry forever.
+    if pool.is_empty()
+        && let Some(account) = args.resume.temporary_accounts.last()
+    {
+        return Err(format!(
+            "Managed credential temporarily unavailable on {account}; no eligible delegate alternative"
+        ));
+    }
+    if pool.is_empty()
+        && let Some(candidate) = args.resume.auth_failures.last()
+    {
+        return Err(format!(
+            "Authentication required on {candidate}; no eligible delegate alternative"
+        ));
     }
     if pool.is_empty() && exact && hinted.is_some() {
         return Err(format!(
@@ -2045,6 +2086,14 @@ async fn run_delegate_task_inner(
             }
         }
         let candidate = rc.candidate.clone();
+        if args
+            .resume
+            .auth_failures
+            .iter()
+            .any(|id| id.agent == candidate.agent)
+        {
+            continue;
+        }
         // `agents[].max_delegates`: skip a full agent while another ranked
         // candidate remains, otherwise wait for its next free slot. The permit
         // is held for as long as this turn runs.
@@ -2184,11 +2233,7 @@ async fn run_delegate_task_inner(
                 {
                     worker.sub_sid = Some(sub_sid.clone());
                 }
-                let mut task_summary = args.task.replace('\n', " ");
-                if task_summary.len() > 60 {
-                    task_summary.truncate(57);
-                    task_summary.push_str("...");
-                }
+                let task_summary = delegate_summary(&args.task);
                 // Record the sub-agent as its own state-DB row, linked to the
                 // parent, so the delegation tree is observable. It shares the
                 // parent's run_label for grouping. The row exists BEFORE the
@@ -2572,18 +2617,13 @@ async fn run_delegate_task_inner(
                         Ok(resp)
                     }
                 });
-                if result
-                    .as_ref()
-                    .is_err_and(crate::downstream::is_auth_required)
-                {
-                    crate::auth::note_auth_failure_for_request(
-                        shared,
-                        &candidate.agent,
-                        "Authentication unavailable",
-                        prompt_generation.as_deref(),
-                    )
-                    .await;
-                }
+                record_delegate_auth(
+                    shared,
+                    &candidate.agent,
+                    prompt_generation.as_deref(),
+                    &result,
+                )
+                .await;
                 shared
                     .state
                     .lock()
@@ -2726,13 +2766,13 @@ async fn run_delegate_task_inner(
                 drop_delegate_token(shared, worker_token.as_deref());
                 tracing::warn!(candidate = %candidate, error = %err, "delegate candidate failed");
                 if crate::downstream::is_auth_required(&err) {
-                    crate::auth::note_auth_failure_for_request(
+                    crate::auth::delegate_auth_failure(
                         shared,
                         &candidate.agent,
-                        format!("{} is not signed in", candidate.agent),
                         request_generation.as_deref(),
                     )
                     .await;
+                    args.resume.auth_failures.push(candidate.clone());
                 }
                 let class = crate::limits::classify_failure(&err);
                 let human = crate::session::apply_failure(shared, &candidate, &err, &class);
@@ -2749,6 +2789,27 @@ async fn run_delegate_task_inner(
         }
     }
     Err(last_err.unwrap_or_else(|| "no delegate candidate could open a session".to_string()))
+}
+
+async fn record_delegate_auth(
+    shared: &Arc<Shared>,
+    agent: &str,
+    generation: Option<&str>,
+    result: &Result<agent_client_protocol::schema::v1::PromptResponse, AcpError>,
+) {
+    match result {
+        Err(err) if crate::downstream::is_auth_required(err) => {
+            crate::auth::delegate_auth_failure(shared, agent, generation).await;
+        }
+        Ok(resp) if resp.stop_reason == StopReason::EndTurn => {
+            shared
+                .auth
+                .lock()
+                .unwrap()
+                .delegate_succeeded(agent, generation);
+        }
+        _ => {}
+    }
 }
 
 /// What `gate_turns` needs to continue one delegate session.
@@ -3189,6 +3250,20 @@ async fn renewed(shared: &Shared, router_sid: &str, proof: Proof) -> Result<Proo
     answer.map_err(|refusal| refusal.to_string())
 }
 
+// Claude reports the proxy's exhausted credential retries in the ACP error
+// message. Never scan assistant output or arbitrary error details for a 503.
+fn temporary_credential_error(error: &AcpError) -> bool {
+    const REPORT: &str = "API Error: 503 Managed credential temporarily unavailable";
+    let message = error
+        .message
+        .strip_prefix("Internal error: ")
+        .unwrap_or(&error.message);
+    error.code == AcpError::internal_error().code
+        && message.strip_prefix(REPORT).is_some_and(|suffix| {
+            matches!(suffix, "" | ".") || suffix.starts_with(". This is a server-side issue")
+        })
+}
+
 /// Apply only routing failures, never client cancellation or task errors.
 /// The retry carries the same durable child/attempt and exact workspace.
 fn delegate_failover(
@@ -3198,10 +3273,23 @@ fn delegate_failover(
     args: &DelegateTaskArgs,
     error: &AcpError,
 ) -> Option<DelegateTaskArgs> {
-    if parent_stops_delegate(shared, parent_sid, args.planner_identity.is_some()) {
+    if worker_stopped(shared, parent_sid, args.planner_identity.as_ref()) {
         return None;
     }
-    let reason = if error
+    let auth_required = crate::downstream::is_auth_required(error);
+    let temporary = temporary_credential_error(error);
+    let reason = if auth_required || temporary {
+        if shared.cfg.delegation.candidate_hints == CandidateHintMode::Exact
+            && args.hints.candidate.is_some()
+        {
+            return None;
+        }
+        if temporary {
+            "managed credential temporarily unavailable".to_string()
+        } else {
+            "authentication required".to_string()
+        }
+    } else if error
         .data
         .as_ref()
         .is_some_and(|d| d["router_delegate_unavailable"] == true)
@@ -3225,6 +3313,14 @@ fn delegate_failover(
     }
     let mut resumed = args.clone();
     resumed.resume.failed_candidates.push(candidate.clone());
+    if temporary {
+        resumed
+            .resume
+            .temporary_accounts
+            .push(candidate.agent.clone());
+    } else if auth_required {
+        resumed.resume.auth_failures.push(candidate.clone());
+    }
     crate::session::notify_user(
         shared,
         parent_sid,
@@ -4077,18 +4173,13 @@ async fn run_delegate_followup_inner(
             Ok(resp)
         }
     });
-    if result
-        .as_ref()
-        .is_err_and(crate::downstream::is_auth_required)
-    {
-        crate::auth::note_auth_failure_for_request(
-            shared,
-            &candidate.agent,
-            "Authentication unavailable",
-            request_generation.as_deref(),
-        )
-        .await;
-    }
+    record_delegate_auth(
+        shared,
+        &candidate.agent,
+        request_generation.as_deref(),
+        &result,
+    )
+    .await;
     if let Some(live) = shared
         .live_delegates
         .lock()
@@ -4109,6 +4200,8 @@ async fn run_delegate_followup_inner(
         resume_args.planner_receipt_ids = args.planner_receipt_ids.clone();
         // Each follow-up owns a new bounded retry budget.
         resume_args.resume.failed_candidates.clear();
+        resume_args.resume.temporary_accounts.clear();
+        resume_args.resume.auth_failures.clear();
         if let Some(mut resumed) =
             delegate_failover(shared, router_sid, &candidate, &resume_args, err)
         {

@@ -649,7 +649,20 @@ async fn proxy_request(
     let Some(target) = target else {
         return error_response(StatusCode::NOT_FOUND, "unknown proxy target");
     };
-    let (parts, incoming_body) = request.into_parts();
+    let (mut parts, incoming_body) = request.into_parts();
+    // Negotiate only what the proxy can decode before accounting and relay.
+    // All retries start from these headers, including the original-model retry.
+    let inference =
+        parts.method == Method::POST && is_inference_endpoint(target.config.protocol, &rest);
+    let accept = if inference && !parts.headers.contains_key("range") {
+        "gzip"
+    } else {
+        "identity"
+    };
+    parts.headers.insert(
+        "accept-encoding",
+        axum::http::HeaderValue::from_static(accept),
+    );
     let body = match to_bytes(incoming_body, state.shared.cfg.llm_proxy.max_request_bytes).await {
         Ok(body) => body,
         Err(err) => {
@@ -664,10 +677,7 @@ async fn proxy_request(
         .as_ref()
         .and_then(|value| state.runtime.attribute(&target.key, value));
     let mut decision = match (&parsed, &attributed) {
-        (Some(value), Some(active))
-            if parts.method == Method::POST
-                && is_inference_endpoint(target.config.protocol, &rest) =>
-        {
+        (Some(value), Some(active)) if inference => {
             Some(select_request_model(&state.shared, active, value))
         }
         _ => None,
@@ -745,17 +755,22 @@ async fn proxy_request(
             .lock()
             .unwrap()
             .contains(&target.config.upstream_base_url);
-    let compressed = compression_allowed
-        .then(|| {
-            compressed_request_body(
-                &target.config,
-                &parts.method,
-                &rest,
-                &outbound_headers,
-                &outbound_body,
-            )
-        })
-        .flatten();
+    let outbound_body = Bytes::from(outbound_body);
+    let compressed =
+        if compression_allowed && inference && outbound_body.len() >= COMPRESSION_MIN_BODY_BYTES {
+            // Multi-MB histories at gzip level 6 must not stall other sessions' streams.
+            let input = outbound_body.clone();
+            let config = target.config.clone();
+            let path = rest.clone();
+            let headers = outbound_headers.clone();
+            tokio::task::spawn_blocking(move || {
+                compressed_request_body(&config, &Method::POST, &path, &headers, &input)
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            None
+        };
     let mut sent_compressed = compressed.is_some();
     let sent_bytes = compressed
         .as_ref()
@@ -766,7 +781,7 @@ async fn proxy_request(
         &parts.method,
         upstream_url.clone(),
         &outbound_headers,
-        compressed.map_or_else(|| outbound_body.clone(), |body| body.bytes),
+        compressed.map_or_else(|| outbound_body.clone(), |body| body.bytes.into()),
         encoding,
     );
     let mut first_response = first_request.send().await;
@@ -1241,7 +1256,7 @@ fn compressed_request_body(
         zstd::bulk::compress(body, 3).ok()?
     } else {
         use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         encoder.write_all(body).ok()?;
         encoder.finish().ok()?
     };
@@ -1253,19 +1268,16 @@ fn build_upstream_request(
     method: &Method,
     url: reqwest::Url,
     headers: &HeaderMap,
-    body: Vec<u8>,
+    body: impl Into<reqwest::Body>,
     content_encoding: Option<&'static str>,
 ) -> reqwest::RequestBuilder {
-    let mut request = client
-        .request(method.clone(), url)
-        .header("accept-encoding", "identity")
-        .body(body);
+    let mut request = client.request(method.clone(), url).body(body);
     if let Some(encoding) = content_encoding {
         request = request.header("content-encoding", encoding);
     }
     for (name, value) in headers {
         if !is_hop_by_hop(name.as_str())
-            && !matches!(name.as_str(), "host" | "content-length" | "accept-encoding")
+            && !matches!(name.as_str(), "host" | "content-length")
             && !(content_encoding.is_some() && name.as_str() == "content-encoding")
         {
             request = request.header(name, value);
@@ -4465,7 +4477,10 @@ agents:
     #[tokio::test]
     async fn proxy_streams_rewrites_preserves_auth_and_accounts_requests() {
         #[derive(Clone)]
-        struct Seen(Arc<Mutex<Vec<(String, String, String)>>>);
+        struct Seen(
+            Arc<Mutex<Vec<(String, String, String)>>>,
+            Arc<tokio::sync::Notify>,
+        );
 
         async fn upstream(
             State(seen): State<Seen>,
@@ -4490,21 +4505,35 @@ agents:
             {
                 return error_response(StatusCode::BAD_REQUEST, "unsupported alternate model");
             }
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/event-stream")
-                .body(Body::from(
-                    "event: message_start\n\
-                     data: {\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":80}}}\n\n\
-                     event: message_delta\n\
-                     data: {\"usage\":{\"output_tokens\":20}}\n\n",
-                ))
+            let response = Response::builder().header("content-type", "text/event-stream");
+            let start = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":80}}}\n\n";
+            let end = "event: message_delta\ndata: {\"usage\":{\"output_tokens\":20}}\n\n";
+            if body["model"] == "opus" {
+                return response.body(Body::from(format!("{start}{end}"))).unwrap();
+            }
+            let stream = async_stream::stream! {
+                use std::io::Write;
+                let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(start.as_bytes()).unwrap();
+                gzip.flush().unwrap();
+                yield Ok::<_, std::io::Error>(std::mem::take(gzip.get_mut()));
+                // The adapter must see the first event while the provider is still generating.
+                seen.1.notified().await;
+                gzip.write_all(end.as_bytes()).unwrap();
+                yield Ok(gzip.finish().unwrap());
+            };
+            response
+                .header("content-encoding", "gzip")
+                .body(Body::from_stream(stream))
                 .unwrap()
         }
 
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
-        let seen = Seen(Arc::new(Mutex::new(Vec::new())));
+        let seen = Seen(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(tokio::sync::Notify::new()),
+        );
         let upstream_app = Router::new()
             .route("/v1/messages", axum::routing::post(upstream))
             .with_state(seen.clone());
@@ -4590,9 +4619,10 @@ agents:
         );
         cordon(&shared, &CandidateId::new("mock", "opus"));
 
-        let client = reqwest::Client::new();
-        let response = client
+        let client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let mut response = client
             .post(format!("{proxy_base}/messages"))
+            .header("accept-encoding", "identity")
             .header("authorization", "Bearer secret")
             .json(&json!({
                 "model": "opus",
@@ -4603,10 +4633,19 @@ agents:
             .send()
             .await
             .unwrap();
-        let status = response.status();
-        let response_text = response.text().await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{response_text}");
-        assert!(response_text.contains("message_start"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("content-encoding"));
+        let mut first = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !first.ends_with(b"\n\n") {
+                first.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+            }
+        })
+        .await
+        .expect("first event blocked on end of stream");
+        assert!(first.starts_with(b"event: message_start\n"));
+        seen.1.notify_one();
+        assert!(response.text().await.unwrap().contains("message_delta"));
 
         let response = client
             .post(format!("{proxy_base}/messages"))
@@ -4632,14 +4671,14 @@ agents:
                 (
                     "claude-haiku-test".into(),
                     "Bearer secret".into(),
-                    "identity".into(),
+                    "gzip".into(),
                 ),
                 (
                     "claude-haiku-test".into(),
                     "Bearer secret".into(),
-                    "identity".into(),
+                    "gzip".into(),
                 ),
-                ("opus".into(), "Bearer secret".into(), "identity".into()),
+                ("opus".into(), "Bearer secret".into(), "gzip".into()),
             ]
         );
         let db = rusqlite::Connection::open(&state_path).unwrap();

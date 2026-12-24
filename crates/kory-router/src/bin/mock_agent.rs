@@ -588,6 +588,11 @@ async fn run_prompt(
                 }
                 return responder.respond(PromptResponse::new(StopReason::EndTurn));
             }
+            if std::env::var("MOCK_FAIL_AS_MESSAGE").is_ok() {
+                let mut error = AcpError::internal_error();
+                error.message = format!("Internal error: {msg}");
+                return responder.respond_with_error(error);
+            }
             return responder.respond_with_error(AcpError::internal_error().data(msg.clone()));
         }
     }
