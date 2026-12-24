@@ -2677,6 +2677,7 @@ fn register(shared: &Arc<Shared>, agent: &AgentConfig) {
                 auth_pending: false,
                 dead: None,
                 last_respawn: None,
+                held_for_limit: false,
                 start_gate: Arc::default(),
                 stop: Default::default(),
                 stopped: Arc::default(),
