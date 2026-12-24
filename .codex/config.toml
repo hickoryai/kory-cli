@@ -1,0 +1,4 @@
+# kory-source:begin
+[mcp_servers.kory]
+url = "https://kory.hickory.ai/mcp"
+# kory-source:end
