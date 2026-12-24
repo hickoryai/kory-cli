@@ -29802,3 +29802,29 @@ async fn a_skipped_account_still_counts_in_what_a_session_is_offered() {
     })
     .await;
 }
+
+/// Adding an account locks `targets`, then `candidates`. Holding `candidates` while
+/// waiting for `targets` would hang both for good.
+#[tokio::test]
+async fn listing_held_accounts_never_blocks_an_account_being_added() {
+    let yaml = format!(
+        "state_file: {}\nagents:\n{}",
+        temp_state_file("limit-lock-order").display(),
+        agent_yaml("cheap", &[("haiku", 1)], &[]),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let targets = shared.targets.lock().unwrap();
+        let listing = std::thread::spawn({
+            let shared = shared.clone();
+            move || shared.routeable_or_held_candidates().len()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let free = shared.candidates.try_lock().is_ok();
+        drop(targets);
+        assert_eq!(listing.join().unwrap(), 1);
+        assert!(free, "`candidates` was held while waiting for `targets`");
+        Ok(())
+    })
+    .await;
+}

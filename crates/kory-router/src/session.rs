@@ -1432,16 +1432,20 @@ impl Shared {
     /// Routeable candidates and those whose adapter is only waiting for a usage
     /// limit to end, for decisions that outlast the limit.
     pub fn routeable_or_held_candidates(&self) -> Vec<CandidateRuntime> {
-        let candidates = self.candidates.lock().unwrap();
-        let targets = self.targets.lock().unwrap();
-        candidates
+        // Adding an account locks `targets`, then `candidates`: never hold both here.
+        let held: HashSet<ProcessKey> = self
+            .targets
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|c| {
-                c.status == CandidateStatus::Routeable
-                    || targets
-                        .get(&c.process_key)
-                        .is_some_and(|t| t.held_for_limit)
-            })
+            .filter(|(_, t)| t.held_for_limit)
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.candidates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.status == CandidateStatus::Routeable || held.contains(&c.process_key))
             .cloned()
             .collect()
     }
