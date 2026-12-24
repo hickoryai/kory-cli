@@ -2649,3 +2649,132 @@ fn a_chosen_account_conflicts_with_a_grant_and_neither_replaces_the_other() {
         );
     }
 }
+
+/// One tool connection of a session that messages with a grant.
+struct Messaging {
+    root: tempfile::TempDir,
+    fake: Fake,
+    shared: Arc<Shared>,
+    source: Arc<Source>,
+    caller: Arc<Caller>,
+}
+
+impl Messaging {
+    const SID: &str = "ada";
+
+    async fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let (fake, base) = fake_source(root.path(), "source").await;
+        let mut cfg = Config::from_yaml(
+            "agents:\n  - name: mock\n    command: { type: stdio, command: mock-agent }\n    \
+             model_selection: { type: config-option }\n    models:\n      - { id: m1, cost_rank: 1 }",
+        )
+        .unwrap();
+        cfg.state_file = root.path().join("state.db");
+        let shared = Shared::new(cfg).unwrap();
+        let source = granted(&base, root.path(), "ada");
+        shared.agent_network.joined.lock().unwrap().insert(
+            Self::SID.into(),
+            Joined::Running {
+                stop: watch::channel(false).0,
+                task: tokio::spawn(async {}),
+                source: source.clone(),
+            },
+        );
+        Self {
+            root,
+            fake,
+            shared,
+            source,
+            caller: Arc::default(),
+        }
+    }
+
+    fn lease() -> Lease {
+        Lease {
+            session_id: "s-ada".into(),
+            lease: "lease-ada".into(),
+        }
+    }
+
+    fn book(&self) -> AddressBook {
+        AddressBook::new(&self.root.path().join("state.db"), &self.source.key())
+    }
+
+    async fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
+        call_session_tool(&self.shared, &self.caller, Self::SID, tool, arguments).await
+    }
+
+    async fn send(&self) -> Result<Value, String> {
+        let message = json!({"to": "s-peer", "message": "hi", "id": "n-1"});
+        self.call(SEND_TOOL_NAME, message).await
+    }
+
+    async fn status(&self) -> Result<Value, String> {
+        self.call(STATUS_TOOL_NAME, json!({"message_id": "n-1"}))
+            .await
+    }
+
+    /// The session's adapter reports `answer` as the result of its send call.
+    fn answer_reaches_the_agent(&self, answer: &Value) {
+        let tool = format!(
+            "mcp__{}__{SEND_TOOL_NAME}",
+            crate::delegate_mcp::DELEGATE_SERVER_NAME
+        );
+        for (kind, status) in [("tool_call", "pending"), ("tool_call_update", "completed")] {
+            let update = json!({"sessionUpdate": kind, "toolCallId": "t", "status": status,
+                "_meta": {"claudeCode": {"toolName": tool}},
+                "rawOutput": [{"type": "text", "text": answer.to_string()}]});
+            self.shared.agent_network.receipts.note(Self::SID, &update);
+        }
+    }
+
+    fn sends(&self) -> usize {
+        self.fake.calls("send_agent_message").len()
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_send_whose_receipt_stays_out_never_hides_the_one_that_went() {
+    let session = Messaging::new().await;
+    session.book().publish(Messaging::SID, &Messaging::lease());
+    // The second call only waits for the first one's receipt.
+    tokio::time::pause();
+    let first = session.send().await.unwrap();
+    let second = session.send().await.unwrap();
+    tokio::time::resume();
+    assert_ne!(first["receipt"], second["receipt"]);
+    session.answer_reaches_the_agent(&first);
+    until("the send", || session.sends() == 1).await;
+    // While the second receipt is still out, and after its time is over.
+    let status = tokio::time::timeout(Duration::from_secs(20), session.status()).await;
+    assert_eq!(
+        status.expect("a prompt answer").unwrap()["status"],
+        "queued"
+    );
+    tokio::time::pause();
+    tokio::time::advance(RECEIPT_LIFE + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+    assert_eq!(session.sends(), 1);
+
+    session.book().retire(Messaging::SID, &Messaging::lease());
+    assert!(session.send().await.is_err());
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+}
+
+#[tokio::test]
+async fn a_failed_send_that_is_retried_reports_the_retry() {
+    let session = Messaging::new().await;
+    let answer = session.send().await.unwrap();
+    session.answer_reaches_the_agent(&answer);
+    let failed = session.status().await.unwrap_err();
+    assert!(failed.contains("not registered"), "{failed}");
+    assert_eq!(session.sends(), 0);
+
+    session.book().publish(Messaging::SID, &Messaging::lease());
+    assert_eq!(session.send().await.unwrap()["status"], "queued");
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+    assert_eq!(session.sends(), 1);
+}

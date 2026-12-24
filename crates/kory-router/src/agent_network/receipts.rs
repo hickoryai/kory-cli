@@ -29,7 +29,53 @@ pub(super) const RECEIPT_LIFE: Duration = Duration::from_secs(60);
 const OVERTAKE_WAIT: Duration = Duration::from_secs(3);
 
 /// How a send ended: Source's answer, or why nothing was sent.
-type Ended = Option<Result<Value, String>>;
+type Ended = Result<Value, String>;
+
+/// The calls that sent one message id, which share one result.
+#[derive(Default)]
+struct Sends {
+    running: usize,
+    ended: Option<Ended>,
+}
+
+impl Sends {
+    /// A message that went stays sent. A failure stands once no call is left
+    /// that may still send it.
+    fn settled(&self) -> bool {
+        matches!(self.ended, Some(Ok(_))) || self.running == 0
+    }
+}
+
+/// One call that may send a tracked message. Dropped early, it was interrupted.
+pub(super) struct Sending {
+    sends: watch::Sender<Sends>,
+    ended: Ended,
+}
+
+impl Sending {
+    fn start(sends: &watch::Sender<Sends>) -> Self {
+        sends.send_modify(|sends| sends.running += 1);
+        Self {
+            sends: sends.clone(),
+            ended: Err("the send was interrupted".into()),
+        }
+    }
+
+    pub(super) fn end(mut self, ended: Ended) {
+        self.ended = ended;
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.sends.send_modify(|sends| {
+            sends.running -= 1;
+            if !matches!(sends.ended, Some(Ok(_))) {
+                sends.ended = Some(self.ended.clone());
+            }
+        });
+    }
+}
 
 /// One tool connection.
 #[derive(Default)]
@@ -38,7 +84,7 @@ pub(crate) struct Caller {
     /// A receipt is out, so proof may be about to arrive.
     challenged: AtomicBool,
     /// The sends that waited for a receipt, by message id.
-    sends: Mutex<HashMap<String, watch::Receiver<Ended>>>,
+    sends: Mutex<HashMap<String, watch::Sender<Sends>>>,
 }
 
 impl Caller {
@@ -54,20 +100,19 @@ impl Caller {
         *proven.borrow()
     }
 
-    pub(super) fn track_send(&self, id: &str) -> watch::Sender<Ended> {
-        let (ended, receiver) = watch::channel(None);
-        self.sends.lock().unwrap().insert(id.to_string(), receiver);
-        ended
+    pub(super) fn track_send(&self, id: &str) -> Sending {
+        Sending::start(self.sends.lock().unwrap().entry(id.into()).or_default())
+    }
+
+    /// Track a send that waits for no receipt, if one of its id did here.
+    pub(super) fn track_retry(&self, id: &str) -> Option<Sending> {
+        self.sends.lock().unwrap().get(id).map(Sending::start)
     }
 
     /// How the send `id` ended, if it waited for a receipt here.
-    pub(super) async fn send_result(&self, id: &str) -> Ended {
-        let mut receiver = self.sends.lock().unwrap().get(id).cloned()?;
-        let ended = receiver.wait_for(Option::is_some).await;
-        ended.map_or_else(
-            |_| Some(Err("the send was interrupted".into())),
-            |ended| ended.clone(),
-        )
+    pub(super) async fn send_result(&self, id: &str) -> Option<Ended> {
+        let mut sends = self.sends.lock().unwrap().get(id)?.subscribe();
+        sends.wait_for(Sends::settled).await.ok()?.ended.clone()
     }
 }
 

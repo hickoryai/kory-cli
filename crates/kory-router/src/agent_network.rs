@@ -2124,10 +2124,17 @@ pub(crate) async fn call_session_tool(
                 .call("find_agent_sessions", json!(args))
                 .await
                 .map_err(|error| error.to_string()),
-            SessionCall::Send(args) => send_as(shared, sid, &args).await,
+            SessionCall::Send(args) => {
+                let retry = caller.track_retry(&args.id);
+                let result = send_as(shared, sid, &args).await;
+                if let Some(retry) = retry {
+                    retry.end(result.clone());
+                }
+                result
+            }
             SessionCall::Status(args) => {
                 let id = match caller.send_result(&args.message_id).await {
-                    Some(sent) => sent?["id"].as_str().map(str::to_string),
+                    Some(sent) => sent?["message_id"].as_str().map(str::to_string),
                     None => None,
                 };
                 status_via(&source, "", id.as_deref().unwrap_or(&args.message_id)).await
@@ -2160,7 +2167,7 @@ pub(crate) async fn call_session_tool(
         if proven {
             caller.prove();
         }
-        if let Some((ended, args)) = sending {
+        if let Some((sending, args)) = sending {
             let result = if proven {
                 send_as(&shared, &sid, &args).await
             } else {
@@ -2169,7 +2176,7 @@ pub(crate) async fn call_session_tool(
             if let Err(error) = &result {
                 tracing::warn!(sid, error, "an agent message was not sent");
             }
-            ended.send_replace(Some(result));
+            sending.end(result);
         }
     });
     Ok(answer)
