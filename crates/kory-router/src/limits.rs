@@ -64,7 +64,10 @@ pub fn classify_failure(err: &AcpError) -> FailureClass {
     if is_rate_limit_text(&text) {
         return FailureClass::RateLimited {
             retry_after: parse_reset_delay_at(&text, SystemTime::now()),
-            spend_scoped: is_spend_limit_text(&text),
+            // A team-wide credit refusal applies to every model on this login.
+            spend_scoped: is_spend_limit_text(&text)
+                && !(text.contains("team")
+                    && text.contains("has either used all available credits or reached its monthly spending limit")),
         };
     }
     if is_outage_text(&text) {

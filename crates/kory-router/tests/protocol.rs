@@ -4247,12 +4247,11 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
         let session = new_session(&cx).await?;
         let sid = session.session_id.0.to_string();
 
-        let resp = prompt_text(
-            &cx,
-            &sid,
-            "hard integration work\nDELEGATE:fix button color",
-        )
-        .await?;
+        // Only the session title is shortened, even when the cut falls inside a character.
+        let task = format!("{}🎹 fix button color", "x".repeat(56));
+        let echo = format!("echo:haiku:{task}");
+        let prompt = format!("hard integration work\nDELEGATE:{task}");
+        let resp = prompt_text(&cx, &sid, &prompt).await?;
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
         let text = agent_text(&observed, &sid);
         assert!(
@@ -4260,7 +4259,7 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
             "tool result names the lower-cost candidate: {text}"
         );
         assert!(
-            text.contains("echo:haiku:fix button color"),
+            text.contains(&echo),
             "sub-agent output captured into the tool result: {text}"
         );
         // The sub-agent transcript must not stream into the parent transcript
@@ -4298,7 +4297,7 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
         let entries = db.log_for(&delegate.0, 50);
         assert!(entries.iter().any(|e| {
             e.kind == "delegate_task"
-                && e.detail.as_ref().and_then(|d| d["task"].as_str()) == Some("fix button color")
+                && e.detail.as_ref().and_then(|d| d["task"].as_str()) == Some(task.as_str())
         }));
         assert!(entries.iter().any(|e| e.kind == "agent_progress"));
         assert!(entries.iter().any(|e| {
@@ -4306,7 +4305,7 @@ async fn delegate_task_routes_to_lower_cost_candidate() {
                 && e.detail
                     .as_ref()
                     .and_then(|d| d["text"].as_str())
-                    .is_some_and(|text| text.contains("echo:haiku:fix button color"))
+                    .is_some_and(|text| text.contains(&echo))
         }));
         Ok(())
     })
@@ -5181,18 +5180,36 @@ async fn auxiliary_quota_summary_uses_history_and_leaves_the_new_seat_available(
     }
 }
 
+const MANAGED_503: &str = "API Error: 503 Managed credential temporarily unavailable. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:58650).";
+
 #[tokio::test]
-async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
+async fn delegate_routing_failures_continue_fresh_and_followup_work() {
     use kory_router::delegate_mcp::{
         DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
     };
-    for (waiting, followup) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (notice, waiting, followup) in [
+        (NATIVE_QUOTA_NOTICE, false, false),
+        (NATIVE_QUOTA_NOTICE, true, false),
+        (NATIVE_QUOTA_NOTICE, false, true),
+        (NATIVE_QUOTA_NOTICE, true, true),
+        ("Authentication required", false, false),
+        ("Authentication required", false, true),
+        (MANAGED_503, false, false),
+        (MANAGED_503, false, true),
+    ] {
         let state = temp_state_file("delegate-quota");
         let peer_log = temp_log("delegate-quota-peer");
         let mut fault = vec![
-            ("MOCK_FAIL_PROMPT_MSG", NATIVE_QUOTA_NOTICE),
+            ("MOCK_FAIL_PROMPT_MSG", notice),
             ("MOCK_FAIL_PROMPT_AFTER", if followup { "1" } else { "0" }),
-            ("MOCK_FAIL_AS_TEXT", "1"),
+            (
+                if notice == MANAGED_503 {
+                    "MOCK_FAIL_AS_MESSAGE"
+                } else {
+                    "MOCK_FAIL_AS_TEXT"
+                },
+                "1",
+            ),
         ];
         if waiting {
             fault.push(("MOCK_FAIL_WAIT_CANCEL", "1"));
@@ -5228,10 +5245,11 @@ async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
                     delegate_id: id.clone(), message: "continue this assignment".into(), ..Default::default()
                 }).await.unwrap();
                 (result, Some((id, sub)))
-            }).await.expect("delegate quota interruption must settle");
+            }).await.expect("delegate interruption must settle");
             assert!(result.contains("b/haiku"));
-            assert!(!result.contains("Individual quota reached"));
-            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            assert!(!result.contains(notice.trim()));
+            assert_eq!(shared.headroom.lock().unwrap().cordon_active("a").is_some(), notice == NATIVE_QUOTA_NOTICE);
+            assert!(shared.auth_rejection("a").is_none());
             assert_eq!(pinned(&shared, &sid), CandidateId::new("parent", "opus"));
             let (id, sub) = {
                 let live = shared.live_delegates.lock().unwrap();
@@ -5248,7 +5266,7 @@ async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
             let continuation = events.iter().find(|e| e["event"] == "prompt").unwrap()["text"].as_str().unwrap();
             assert!(continuation.contains("transcript --state"));
             if let Some((_, old_sub)) = &retained { assert!(continuation.contains(old_sub)); }
-            let quoted = format!("The warning was: {}", NATIVE_QUOTA_NOTICE.trim());
+            let quoted = format!("The warning was: {}", notice.trim());
             let healthy = run_delegate_followup(&shared, &sid, DelegateFollowupArgs {
                 delegate_id: id.clone(), message: format!("TEXT:{quoted}"), ..Default::default()
             }).await.unwrap();
@@ -5258,6 +5276,173 @@ async fn auxiliary_quota_delegates_continue_fresh_and_followup_work() {
             Ok(())
         }).await;
     }
+}
+
+#[tokio::test]
+async fn delegate_503_respects_account_scope_exact_hints_and_unrelated_errors() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+
+    for (notice, hints, peer) in [
+        (MANAGED_503, "prefer", false),
+        (MANAGED_503, "exact", true),
+        ("API Error: 503 upstream unavailable", "prefer", true),
+    ] {
+        let state = temp_state_file("delegate-503");
+        let yaml = format!(
+            "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true, candidate_hints: {hints}}}\nfailover: {{pause: true, max_attempts: 3}}\nagents:\n{}{}{}",
+            state.display(),
+            agent_yaml("parent", &[("opus", 4)], &[]),
+            agent_yaml(
+                "a",
+                &[("haiku", 1), ("sonnet", 2)],
+                &[
+                    ("MOCK_FAIL_PROMPT_MSG", notice),
+                    ("MOCK_FAIL_AS_MESSAGE", "1"),
+                    ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                ]
+            ),
+            if peer {
+                agent_yaml("b", &[("haiku", 1)], &[])
+            } else {
+                String::new()
+            },
+        );
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+            let args: DelegateTaskArgs = serde_json::from_value(serde_json::json!({
+                "task": "inspect", "hints": {"candidate": "a/haiku"}
+            }))
+            .unwrap();
+            // Only the first prompt fails. Reopening the pool, trying another
+            // model on a, or substituting b would incorrectly return success.
+            let error = run_delegate_task(&shared, &sid, args.clone())
+                .await
+                .unwrap_err();
+            let cause = if notice == MANAGED_503 {
+                "Managed credential temporarily unavailable"
+            } else {
+                "503 upstream unavailable"
+            };
+            assert!(error.contains(cause), "{error}");
+            let next = run_delegate_task(&shared, &sid, args).await.unwrap();
+            assert!(next.contains("a/haiku"));
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn delegate_auth_retry_prefers_a_peer_without_overriding_exact_hints() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+
+    for mode in ["prefer", "exact"] {
+        let state = temp_state_file("delegate-auth-retry");
+        let log = temp_log("delegate-auth-retry");
+        let yaml = format!(
+            "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true, candidate_hints: {mode}}}\nfailover: {{max_attempts: 1}}\nagents:\n{}{}{}",
+            state.display(),
+            agent_yaml("parent", &[("opus", 4)], &[]),
+            agent_yaml(
+                "a",
+                &[("haiku", 1), ("sonnet", 2)],
+                &[
+                    ("MOCK_LOG", &log.display().to_string()),
+                    ("MOCK_FAIL_PROMPT_MSG", "Authentication required"),
+                    ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                    ("MOCK_FAIL_AS_TEXT", "1"),
+                ]
+            ),
+            agent_yaml("b", &[("haiku", 1)], &[]),
+        );
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+            let task = |model: &str| {
+                serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+                    "task": "same assignment", "hints": {"candidate": format!("a/{model}")}
+                }))
+                .unwrap()
+            };
+            // One attempt per dispatch isolates the fresh retry from in-turn failover.
+            let error = run_delegate_task(&shared, &sid, task("haiku"))
+                .await
+                .unwrap_err();
+            assert!(error.contains("Authentication required"), "{error}");
+            assert!(shared.auth_rejection("a").is_none());
+            let retry = run_delegate_task(&shared, &sid, task("haiku"))
+                .await
+                .unwrap();
+            if mode == "exact" {
+                assert!(retry.contains("a/haiku"), "{retry}");
+            } else {
+                assert!(retry.contains("b/haiku"), "{retry}");
+                let sibling = run_delegate_task(&shared, &sid, task("sonnet"))
+                    .await
+                    .unwrap();
+                assert!(sibling.contains("b/haiku"), "{sibling}");
+                assert_eq!(
+                    read_log(&log)
+                        .iter()
+                        .filter(|e| e["event"] == "prompt")
+                        .count(),
+                    1
+                );
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn delegate_auth_exhaustion_does_not_reopen_the_failed_pool() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+
+    let state = temp_state_file("delegate-auth-exhausted");
+    let log = temp_log("delegate-auth-exhausted");
+    let yaml = format!(
+        "state_file: {}\nauto_upgrade: {{enabled: false}}\ndelegation: {{enabled: true}}\nfailover: {{pause: true, max_attempts: 3}}\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("parent", &[("opus", 4)], &[]),
+        agent_yaml(
+            "a",
+            &[("haiku", 1), ("sonnet", 2)],
+            &[
+                ("MOCK_LOG", &log.display().to_string()),
+                ("MOCK_FAIL_PROMPT_MSG", "Authentication required"),
+                ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                ("MOCK_FAIL_AS_TEXT", "1"),
+            ],
+        ),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+        let args: DelegateTaskArgs = serde_json::from_value(serde_json::json!({
+            "task": "attempt once", "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        let error = run_delegate_task(&shared, &sid, args.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("Authentication required"), "{error}");
+        assert_eq!(
+            read_log(&log)
+                .iter()
+                .filter(|e| e["event"] == "prompt")
+                .count(),
+            1
+        );
+        let next = run_delegate_task(&shared, &sid, args).await.unwrap();
+        assert!(next.contains("a/haiku"));
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -8146,7 +8331,13 @@ async fn dispatch_authorization_holds_a_kickoff_until_the_exact_grant_exists() {
             assert_eq!(request["claim_id"], "claim-1");
             assert_eq!(request["session"], sid);
             assert_eq!(request["input_id"], "kickoff-1");
-            assert_eq!(request["checkout"], std::env::temp_dir().to_str().unwrap());
+            assert_eq!(
+                request["checkout"],
+                std::fs::canonicalize(std::env::temp_dir())
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            );
         }
 
         // Nothing the agent received names the grant, its host or the claim.
@@ -10046,7 +10237,10 @@ async fn a_ticket_starts_only_in_a_process_its_launcher_confirmed() {
         let [launch] = &launches[tried..] else {
             panic!("one launch: {launches:?}");
         };
-        let checkout = std::env::temp_dir().display().to_string();
+        let checkout = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .display()
+            .to_string();
         for (field, value) in [
             ("event", "ticket_launch"),
             ("claim_id", "claim-1"),
@@ -19324,12 +19518,21 @@ async fn planner_child_streaming_failure_fences_initial_and_followup_receipts() 
 
 #[tokio::test]
 async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
+    check_planner_continuation(false).await;
+}
+
+#[tokio::test]
+async fn planner_startup_cancellation_moves_the_same_attempt_to_a_peer_once() {
+    check_planner_continuation(true).await;
+}
+
+async fn check_planner_continuation(startup: bool) {
     use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
     let state = temp_state_file("planner-child-hot-reserve");
     let log = temp_log("planner-child-hot-reserve");
     let peer_log = temp_log("planner-child-hot-peer");
     let repo = planner_wire_repository();
-    let yaml = planner_wire_yaml(&state, &log).replace(
+    let mut yaml = planner_wire_yaml(&state, &log).replace(
         "implementation_candidates: [\"planner/sol\"]",
         "implementation_candidates: [\"planner/sol\", \"peer/sol\"]",
     ) + &agent_yaml(
@@ -19340,6 +19543,9 @@ async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
             ("MOCK_CAPS_IMAGE", "1"),
         ],
     );
+    if startup {
+        yaml = yaml.replace("  planner:\n", "  planner:\n    stuck_turn_secs: 2\n");
+    }
     run_test_shared(yaml, async |cx, _observed, shared| {
         init(&cx).await?;
         let sid = cx
@@ -19369,8 +19575,14 @@ async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
         // Candidate hints are advisory. Make the first seat deterministic, then
         // make the spare eligible at the exact observed mid-turn transition.
         cordon_seat("peer");
+        let release = repo.path().join("release-peer");
+        let assignment = if startup {
+            format!("WAIT_FILE:{}\nTEXT:durable-reserve-task", release.display())
+        } else {
+            "durable-reserve-task\nTOOL:edit\nSLEEP:1500".to_owned()
+        };
         let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
-            "work_id": "work-1", "task": "durable-reserve-task\nTOOL:edit\nSLEEP:1500",
+            "work_id": "work-1", "task": assignment,
             "hints": {"candidate": "planner/sol"}
         }))
         .unwrap();
@@ -19382,7 +19594,19 @@ async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
                 .unwrap()
                 .works["work-1"]
                 .clone();
-            cordon_seat("planner");
+            if startup {
+                // Both seats are eligible. Only a confirmed silent cancellation
+                // can move this assignment, and only the peer can release it.
+                shared
+                    .headroom
+                    .lock()
+                    .unwrap()
+                    .set_usage_cordons(Default::default());
+                wait_for_mock_prompt(&peer_log, "durable-reserve-task").await;
+                std::fs::write(&release, b"ready").unwrap();
+            } else {
+                cordon_seat("planner");
+            }
             before
         };
         let (result, before) = tokio::join!(task, cordon);
@@ -24711,11 +24935,9 @@ async fn a_turn_resuming_from_a_long_background_wait_is_not_a_stall() {
     let state = temp_state_file("park-not-stall");
     let log = temp_log("park-not-stall");
     let repo = planner_wire_repository();
-    // SAFETY: every helper-enabled test uses the same executable.
-    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     run_test_shared(
         planner_watchdog_yaml(&state, &log, 1, 1),
-        async |cx, observed, _shared| {
+        async |cx, observed, shared| {
             init_with_terminals(&cx).await?;
             let sid = cx
                 .send_request(NewSessionRequest::new(repo.path().join("repo")))
@@ -24725,6 +24947,13 @@ async fn a_turn_resuming_from_a_long_background_wait_is_not_a_stall() {
                 .0
                 .to_string();
             prompt_text(&cx, &sid, "/implement prepare the assignment").await?;
+            // Start with an outstanding terminal. Spawning the mock MCP helper
+            // can itself take a full watchdog window before the turn parks.
+            shared
+                .managed_backgrounds
+                .lock()
+                .unwrap()
+                .insert(sid.clone(), vec!["managed-terminal-1".into()]);
             // Parked three times the stuck limit.
             // Like a real adapter, the resumed turn's first frame comes a
             // moment after its prompt: here 600 ms, inside the 1 s limit.
@@ -24735,7 +24964,7 @@ async fn a_turn_resuming_from_a_long_background_wait_is_not_a_stall() {
             }
             let resp = tokio::time::timeout(
                 Duration::from_secs(20),
-                prompt_text(&cx, &sid, "BACKGROUND_START:sleep 3"),
+                prompt_text(&cx, &sid, "wait for the managed terminal"),
             )
             .await
             .expect("the parked turn finishes")?;
@@ -25800,6 +26029,178 @@ async fn with_pausing_off_an_unroutable_turn_fails_at_once() {
 
 const TEAM_LIMIT: &str = "HTTP 403: Your team has either used all available credits or reached \
                           its monthly spending limit";
+
+#[tokio::test]
+async fn planner_delegate_reconsiders_siblings_before_account_priority() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    let state = temp_state_file("delegate-priority");
+    let log = temp_log("delegate-priority");
+    let rejected = temp_log("delegate-priority-auth");
+    let repo = planner_wire_repository();
+    let mut yaml = planner_wire_yaml(&state, &log).replace(
+        "implementation_candidates: [\"planner/sol\"]",
+        "implementation_candidates: [\"worker@*/sol\", \"worker@*/opus\"]",
+    );
+    for (priority, name, model, fault) in [
+        (0, "worker@other", "haiku", vec![]),
+        (
+            1,
+            "worker@out",
+            "sol",
+            vec![
+                ("MOCK_LOG", rejected.to_str().unwrap()),
+                ("MOCK_FAIL_PROMPT_MSG", "Authentication required"),
+                ("MOCK_FAIL_AS_TEXT", "1"),
+            ],
+        ),
+        (2, "worker@ready", "opus", vec![]),
+    ] {
+        yaml += &agent_yaml(name, &[(model, 3)], &fault);
+        yaml += &format!("    account_priority: {priority}\n");
+    }
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(repo.path().join("repo")))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "/implement prepare the assignment").await?;
+        prompt_text(&cx, &sid, planner_admit_wire_prompt()).await?;
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "work_id":"work-1", "task":"continue on the signed-in account"
+        }))
+        .unwrap();
+        let result = run_delegate_task(&shared, &sid, args).await.unwrap();
+        assert!(result.contains("worker@ready/opus"), "{result}");
+        assert_eq!(
+            mock_prompts(&rejected, "continue on the signed-in account").len(),
+            1
+        );
+        assert!(shared.auth_rejection("worker@out").is_none());
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn planner_delegate_team_caps_leave_the_retry_budget_for_a_healthy_seat() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    for healthy in [true, false] {
+        let state = temp_state_file("delegate-team-limit");
+        let log = temp_log("delegate-team-limit");
+        let repo = planner_wire_repository();
+        let mut yaml = planner_wire_yaml(&state, &log)
+            .replace(
+                "implementation_candidates: [\"planner/sol\"]",
+                "implementation_candidates: [\"worker@*/sol\", \"worker@*/opus\"]",
+            )
+            .replace(
+                "router: planner",
+                "router: planner\nfailover: {pause: false, max_attempts: 1, max_wait_secs: 0}",
+            );
+        for (priority, name) in ["worker@one", "worker@two", "worker@three"]
+            .iter()
+            .enumerate()
+        {
+            let fault = if healthy && priority == 2 {
+                vec![]
+            } else {
+                vec![("MOCK_FAIL_PROMPT_MSG", TEAM_LIMIT)]
+            };
+            yaml += &agent_yaml(name, &[("sol", 3), ("opus", 4)], &fault);
+            yaml += &format!("    account_priority: {priority}\n");
+        }
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.path().join("repo")))
+                .block_task()
+                .await?
+                .session_id
+                .0
+                .to_string();
+            prompt_text(&cx, &sid, "/implement prepare the assignment").await?;
+            prompt_text(&cx, &sid, planner_admit_wire_prompt()).await?;
+            let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+                "work_id":"work-1", "task":"finish this assignment"
+            }))
+            .unwrap();
+            let result = run_delegate_task(&shared, &sid, args).await;
+            if healthy {
+                let answer = result.unwrap();
+                assert!(answer.contains("worker@three/"), "{answer}");
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("seat exhausted") && error.contains("earliest retry"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("worker@three") && !error.contains("planner/sol"),
+                    "{error}"
+                );
+            }
+            let mut headroom = shared.headroom.lock().unwrap();
+            for name in ["worker@one", "worker@two"] {
+                assert!(headroom.cordon_active(name).is_some(), "{name}");
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn planner_delegate_waits_for_implementation_capacity_with_a_healthy_planner() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    let state = temp_state_file("delegate-cap-wait");
+    let log = temp_log("delegate-cap-wait");
+    let repo = planner_wire_repository();
+    let yaml = planner_wire_yaml(&state, &log).replace(
+        "implementation_candidates: [\"planner/sol\"]",
+        "implementation_candidates: [\"worker/opus\"]",
+    ) + &agent_yaml("worker", &[("opus", 3)], &[]);
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = cx
+            .send_request(NewSessionRequest::new(repo.path().join("repo")))
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "/implement prepare the assignment").await?;
+        prompt_text(&cx, &sid, planner_admit_wire_prompt()).await?;
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("worker", "opus"), far_cordon())].into());
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "work_id":"work-1", "task":"wait for the permitted worker"
+        }))
+        .unwrap();
+        let assignment = run_delegate_task(&shared, &sid, args);
+        tokio::pin!(assignment);
+        tokio::select! {
+            early = &mut assignment => panic!("lost assignment while capped: {early:?}"),
+            _ = until("worker quota hold", || shared.pause.is_held(&sid)) => {}
+        }
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons(Default::default());
+        let result = assignment.await.unwrap();
+        assert!(result.contains("worker/opus"), "{result}");
+        assert!(!shared.pause.is_held(&sid));
+        Ok(())
+    })
+    .await;
+}
 
 fn capped_accounts_yaml(label: &str, failover: &str, capped: &[&str], rest: &str) -> String {
     let accounts: String = capped

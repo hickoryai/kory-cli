@@ -1471,21 +1471,16 @@ impl Shared {
         self.candidate_runtime(id).map(|c| c.status)
     }
 
-    /// Managed credentials use shared, generation-bound evidence on every
-    /// decision. A process-local probe or stale success cannot lift rejection.
     /// A provider account with no saved credential and no API key in its
     /// environment: nothing could authenticate it except `/login`.
     pub fn never_signed_in(&self, name: &str) -> bool {
-        self.agent_configs().into_iter().any(|agent| {
-            agent.name == name
-                && crate::accounts::provider(&agent).is_some()
-                && !crate::credentials::present(&agent)
-                && !crate::accounts::AUTH_ENV
-                    .iter()
-                    .any(|var| agent.env_var(var).is_some_and(|v| !v.is_empty()))
-        })
+        self.agent_configs()
+            .into_iter()
+            .any(|agent| agent.name == name && crate::credentials::missing_login(&agent))
     }
 
+    /// Managed credentials use shared, generation-bound evidence on every
+    /// decision. A process-local probe or stale success cannot lift rejection.
     pub fn auth_rejection(&self, name: &str) -> Option<String> {
         let agent = self.agent_configs().into_iter().find(|a| a.name == name)?;
         let state = if crate::accounts::provider(&agent).is_some() {

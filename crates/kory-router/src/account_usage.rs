@@ -121,12 +121,18 @@ fn routing_status(
     if crate::accounts::routing_disabled(agent) {
         return serde_json::json!({"available":false,"reason":"disabled","resetsAt":null});
     }
-    if matches!(auth, AuthAvailability::Unauthenticated { .. }) {
+    if matches!(auth, AuthAvailability::Unauthenticated { .. })
+        || (matches!(auth, AuthAvailability::Unknown) && crate::credentials::missing_login(agent))
+    {
         return serde_json::json!({"available":false,"reason":"authentication","resetsAt":null});
     }
     if cordon_enabled && let Some(saved) = crate::usage_cache::saved_cordon(agent, now) {
         let superseded = snapshot.is_some_and(|snap| {
-            snap.last_error.is_none()
+            // Grok billing is display-only and cannot lift an access denial.
+            !matches!(
+                agent.usage_source,
+                Some(crate::config::UsageSourceConfig::GrokBilling)
+            ) && snap.last_error.is_none()
                 && snap.payload.is_some()
                 && snap.fetched_at > saved.recorded_at
         });
@@ -1518,32 +1524,76 @@ mod tests {
     }
 
     #[test]
-    fn a_full_grok_allowance_never_cordons_the_seat() {
-        let agent: AgentConfig = serde_yaml::from_str(
-            "name: grok@one\ncommand: {type: stdio, command: /opt/bin/grok}\nmodel_selection: {type: config-option}\nusage_source: {type: grok-billing}\nmodels: [{id: grok-4.7, cost_rank: 5}]\n",
-        )
+    fn only_a_seats_own_provider_key_counts_as_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = |key: &str| {
+            let blank: String = crate::accounts::AUTH_ENV
+                .iter()
+                .filter(|var| **var != key)
+                .map(|var| format!(", {{name: {var}, value: \"\"}}"))
+                .collect();
+            let agent: AgentConfig = serde_yaml::from_str(&format!(
+                "name: claude@one\ncommand: {{type: stdio, command: claude-agent-acp, env: [{{name: CLAUDE_CONFIG_DIR, value: {}}}, {{name: {key}, value: synthetic}}{blank}]}}\nmodel_selection: {{type: config-option}}\nusage_source: {{type: anthropic-oauth}}\nmodels: [{{id: opus, cost_rank: 3}}]\n",
+                dir.path().display()
+            ))
+            .unwrap();
+            routing_status(
+                &agent,
+                None,
+                &AuthAvailability::Unknown,
+                true,
+                SystemTime::now(),
+            )
+        };
+        for foreign in ["OPENAI_API_KEY", "XAI_API_KEY", "KIMI_API_KEY"] {
+            assert_eq!(status(foreign)["reason"], "authentication", "{foreign}");
+        }
+        for own in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert_eq!(status(own)["available"], true, "{own}");
+        }
+    }
+
+    #[test]
+    fn grok_billing_neither_cordons_nor_reopens_a_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent: AgentConfig = serde_yaml::from_str(&format!(
+            "name: grok@one\ncommand: {{type: stdio, command: /opt/bin/grok, env: [{{name: GROK_HOME, value: {}}}, {{name: XAI_API_KEY, value: \"\"}}, {{name: OPENAI_API_KEY, value: other-provider}}]}}\nmodel_selection: {{type: config-option}}\nusage_source: {{type: grok-billing}}\nmodels: [{{id: grok-4.7, cost_rank: 5}}]\n",
+            dir.path().display()
+        ))
         .unwrap();
         let now = SystemTime::now();
+        let status =
+            |snapshot| routing_status(&agent, snapshot, &AuthAvailability::Unknown, true, now);
+        assert_eq!(status(None)["reason"], "authentication");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"https://auth.x.ai::test":{"key":"test"}}"#,
+        )
+        .unwrap();
         let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let spent = Snapshot {
             source: "grok-billing".to_string(),
             account: "acct".to_string(),
             access_generation: None,
-            fetched_at: now_secs,
+            fetched_at: now_secs + 60,
             attempted_at: now_secs,
             consecutive_failures: 0,
             last_error: None,
             payload: Some(json!({"creditUsagePercent": 100,
                 "currentPeriod": {"start": "2026-12-14T00:00:00Z", "end": "2026-12-21T00:00:00Z"}})),
         };
-        let status = routing_status(
+        assert_eq!(status(Some(&spent))["available"], true);
+        crate::usage_cache::save_cordon(
             &agent,
-            Some(&spent),
-            &AuthAvailability::Authenticated,
-            true,
-            now,
-        );
-        assert_eq!(status["available"], true, "{status}");
+            now + std::time::Duration::from_secs(300),
+            "team limit",
+        )
+        .unwrap();
+        assert_eq!(status(Some(&spent))["reason"], "capacity");
     }
 
     #[test]

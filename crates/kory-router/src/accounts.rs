@@ -1638,6 +1638,18 @@ pub(crate) const AUTH_ENV: [&str; 6] = [
     "KIMI_API_KEY",
 ];
 
+/// The variables that can sign in one provider's seat. Another provider's key
+/// proves nothing about it.
+pub(crate) fn login_env(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &AUTH_ENV[..3],
+        "codex" => &AUTH_ENV[3..4],
+        "grok" => &AUTH_ENV[4..5],
+        "kimi" => &AUTH_ENV[5..],
+        _ => &[],
+    }
+}
+
 /// Variables that point an adapter at a provider credential store.
 /// `ANTIGRAVITY_GEMINI_DIR` is the router's own name: `agy` has no directory
 /// variable, so every spawn passes it as `--gemini-dir` instead
