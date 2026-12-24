@@ -197,6 +197,7 @@ impl Connection for AcpProviderConnection {
                 })
                 .collect(),
             terminal: config.terminal.is_some(),
+            messaging_grant: None,
             notification_callback: Some(Arc::new(move |n| {
                 sink_clone.lock().unwrap().push(n.update.clone());
             })),

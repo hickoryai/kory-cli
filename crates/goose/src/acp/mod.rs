@@ -3,6 +3,7 @@ pub(crate) mod fs;
 mod handoff;
 #[cfg(feature = "acp-http")]
 mod mcp_app_proxy;
+mod messaging_grant;
 mod provider;
 mod response_builder;
 pub mod server;
@@ -17,6 +18,7 @@ pub mod transport;
 
 pub use common::{map_permission_response, PermissionDecision};
 pub use goose_sdk_types::{custom_notifications, custom_requests};
+pub use messaging_grant::MessagingGrant;
 pub use provider::{
     extension_configs_to_mcp_servers, plan_tasks_from_tool_input, AcpProvider, AcpProviderConfig,
     ACP_CURRENT_MODEL,

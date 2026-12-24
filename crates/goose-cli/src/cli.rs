@@ -409,6 +409,15 @@ pub struct RunBehavior {
         hide = true
     )]
     pub scheduled_job_id: Option<String>,
+
+    /// Read this run's messaging grant from the first line of standard input
+    #[arg(
+        long = "messaging-grant-stdin",
+        help = "Read this run's agent-messaging grant from the first line of standard input",
+        long_help = "Read this run's agent-messaging grant from standard input: one line of 1 to 1024 visible ASCII characters, within 10 seconds. If no usable line arrives, the run prints a warning and continues without agent messaging.",
+        conflicts_with_all = ["interactive", "resume", "session_id", "path", "explain", "render_recipe"]
+    )]
+    pub messaging_grant_stdin: bool,
 }
 
 async fn resolve_explicit_session_id(
@@ -2186,6 +2195,7 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         output_format: "text".to_string(),
         container: session_opts.container.map(Container::new),
         stats: false,
+        messaging_grant: None,
     })
     .await;
 
@@ -2353,6 +2363,20 @@ async fn handle_run_command(
         configure_telemetry_consent_dialog()?;
     }
 
+    if run_behavior.messaging_grant_stdin && input_opts.instructions.as_deref() == Some("-") {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--messaging-grant-stdin cannot be used with '--instructions -': both read standard input",
+            )
+            .exit();
+    }
+    let messaging_grant = if run_behavior.messaging_grant_stdin {
+        Some(crate::messaging_grant::from_stdin().await)
+    } else {
+        None
+    };
+
     let parsed = parse_run_input(&input_opts, output_opts.quiet)?;
 
     let Some((mut input_config, recipe)) = parsed else {
@@ -2424,6 +2448,7 @@ async fn handle_run_command(
         output_format: output_opts.output_format,
         container: session_opts.container.map(Container::new),
         stats: run_behavior.stats,
+        messaging_grant,
     })
     .await;
 
@@ -2910,6 +2935,7 @@ async fn handle_default_session(resume: Option<String>) -> Result<()> {
         output_format: "text".to_string(),
         container: None,
         stats: false,
+        messaging_grant: None,
     })
     .await;
     session.interactive(None).await

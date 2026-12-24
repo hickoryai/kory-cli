@@ -99,6 +99,7 @@ impl ProviderDef for ClaudeAcpProvider {
                 mode_mapping,
                 terminal: true,
                 notification_callback: None,
+                messaging_grant: None,
             };
 
             let metadata = Self::metadata();
