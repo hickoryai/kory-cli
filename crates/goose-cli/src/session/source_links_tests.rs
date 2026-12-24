@@ -563,6 +563,12 @@ fn a_structured_result_marks_its_records() {
         failed.is_error = Some(true);
         agent_result("kory: search_decisions", failed);
         assert_as_written("eng-42");
+        let inner = json!({"content": [], "structuredContent": payload, "isError": true});
+        agent_read(
+            "kory: search_decisions",
+            &json!({"result": inner, "error": null}),
+        );
+        assert_as_written("eng-42");
     });
 }
 

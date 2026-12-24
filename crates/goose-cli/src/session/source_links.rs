@@ -600,6 +600,7 @@ fn records(value: &Value, record: &mut impl FnMut(&Value)) {
             }
         }
         Value::Array(blocks) => blocks.iter().for_each(|block| records(block, record)),
+        Value::Object(fields) if fields.get("isError") == Some(&Value::Bool(true)) => {}
         Value::Object(fields) if fields.contains_key("items") || fields.contains_key("groups") => {
             listed(value, "items").iter().for_each(&mut *record);
             for group in listed(value, "groups") {
