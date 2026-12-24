@@ -31,6 +31,7 @@ use crate::classifier::{
     ClassifyInput, TaskProfile, automatic_effort_with_evidence, classify, cwd_language_fingerprint,
 };
 use crate::config::{ActWhen, Config, PreClassifierConfig};
+use crate::dispatch_authorization::Proof;
 use crate::session::{
     DownstreamRoute, OpenedSession, Shared, close_downstream_session, first_eligible_candidate,
     open_downstream_session,
@@ -733,6 +734,7 @@ pub async fn evaluate(
     router_sid: &str,
     prompt: &[ContentBlock],
     cancel: &RequestCancellation,
+    proof: Proof,
 ) -> PreClassResult {
     let started = Instant::now();
     let cfg = shared.cfg.clone();
@@ -839,6 +841,7 @@ pub async fn evaluate(
             &cfg,
             started,
             cancel,
+            proof,
         )
         .await;
         if outcome
@@ -868,6 +871,7 @@ pub async fn evaluate(
                 &cfg,
                 started,
                 cancel,
+                proof,
             )
             .await;
         }
@@ -1037,10 +1041,16 @@ async fn evaluate_on_candidate(
     cfg: &Config,
     started: Instant,
     cancel: &RequestCancellation,
+    proof: Proof,
 ) -> Result<PreClassResult, AcpError> {
     let cand_str = candidate.to_string();
     let capture = Arc::new(Mutex::new(String::new()));
     let violation = Arc::new(AtomicBool::new(false));
+
+    let stopped = || fail_open("stopped", Some(cand_str.clone()), 0, "");
+    if !proof.current(shared, router_sid) {
+        return Ok(stopped());
+    }
 
     // Phase 1 — spawn + session/new + explicit preclass mode. This is connection
     // ESTABLISHMENT (process spawn + handshake), not the classifier LLM call, so
@@ -1108,6 +1118,10 @@ async fn evaluate_on_candidate(
         vec![ContentBlock::from(eval_prompt.to_string())],
     );
     let stall_timeout_ms = cfg.pre_classifier.stall_timeout_ms;
+    if !proof.current(shared, router_sid) {
+        close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
+        return Ok(stopped());
+    }
     shared.with_session(router_sid, |s| s.kickoff.evaluated = true);
     let turn = cancel
         .run_until_cancelled(guard_turn(

@@ -26,7 +26,7 @@ fn lookup_persisted(shared: &Arc<Shared>, router_sid: &str) -> Result<PersistedS
 fn restore(
     shared: &Arc<Shared>,
     sid: &str,
-    cwd: std::path::PathBuf,
+    mut cwd: std::path::PathBuf,
     mcp_servers: Vec<McpServer>,
     meta: Option<&Meta>,
 ) -> Result<(), AcpError> {
@@ -39,10 +39,13 @@ fn restore(
         return Err(AcpError::invalid_request().data(crate::dispatch_authorization::UNCONFIGURED));
     }
     // The grant and every launch name the checkout this ticket was claimed for.
-    let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    if session.dispatch_claim_id.is_some() && real(&cwd) != real(&persisted.cwd) {
-        return Err(AcpError::invalid_request()
-            .data("a ticket session can only be restored in its own checkout"));
+    // Its real path was saved, so an alias pointed elsewhere later changes nothing.
+    if session.dispatch_claim_id.is_some() {
+        if cwd.canonicalize().ok().as_ref() != Some(&persisted.cwd) {
+            return Err(AcpError::invalid_request()
+                .data("a ticket session can only be restored in its own checkout"));
+        }
+        cwd = persisted.cwd.clone();
     }
     if let Some(input_id) = &session.dispatch_input_id {
         let shard = crate::state_layout::StateLayout::new(&shared.cfg.state_file).session_path(sid);

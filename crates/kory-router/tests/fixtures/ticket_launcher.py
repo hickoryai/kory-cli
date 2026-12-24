@@ -38,6 +38,9 @@ elif mode == "exits" or (mode == "once" and earlier):
     sys.exit(3)
 elif mode == "silent":
     time.sleep(60)
+elif mode == "wait":
+    while not os.path.exists(directory + "/release"):
+        time.sleep(0.05)
 elif mode == "noisy":
     # More than a pipe holds, before the confirmation.
     sys.stderr.write(("x" * 1000 + "\n") * 300)

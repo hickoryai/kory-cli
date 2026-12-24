@@ -40,6 +40,31 @@ impl Step {
     }
 }
 
+/// What stays with admitted work until it is sent: the attachment and cancel
+/// count its answer was given for. Test it at the send itself, after the last
+/// await. Work nobody has to ask about carries `Proof::NONE`, which always holds.
+#[derive(Debug, Clone, Copy)]
+pub struct Proof(Option<Asked>);
+
+impl Proof {
+    pub(crate) const NONE: Self = Self(None);
+
+    pub(crate) fn stands(&self, session: &RouterSession) -> bool {
+        self.0.is_none_or(|before| asked(session) == before)
+    }
+
+    /// Whether no Stop, close or resume happened since the host was asked.
+    pub(crate) fn current(&self, shared: &Shared, sid: &str) -> bool {
+        self.0.is_none() || shared.with_session(sid, |s| self.stands(s)) == Some(true)
+    }
+
+    pub(crate) fn require(&self, shared: &Shared, sid: &str) -> Result<(), String> {
+        self.current(shared, sid)
+            .then_some(())
+            .ok_or_else(|| Refusal::new("stopped").to_string())
+    }
+}
+
 /// Proof that one router-started step may proceed. Each step consumes its own.
 pub(crate) struct Authorized(Basis);
 
@@ -75,17 +100,13 @@ impl Authorized {
 
     /// Whether no Stop, close or resume happened since the host was asked.
     pub(crate) fn current(&self, shared: &Shared, sid: &str) -> bool {
-        match self.0 {
-            Basis::Exempt | Basis::Human => true,
-            Basis::Checked { .. } => shared.with_session(sid, |s| self.stands(s)) == Some(true),
-        }
+        self.proof().current(shared, sid)
     }
 
-    /// `current`, for a caller that already holds the session.
-    pub(crate) fn stands(&self, session: &RouterSession) -> bool {
+    pub(crate) fn proof(&self) -> Proof {
         match self.0 {
-            Basis::Exempt | Basis::Human => true,
-            Basis::Checked { asked: before, .. } => asked(session) == before,
+            Basis::Exempt | Basis::Human => Proof::NONE,
+            Basis::Checked { asked, .. } => Proof(Some(asked)),
         }
     }
 
@@ -137,7 +158,15 @@ impl From<Refusal> for AcpError {
     }
 }
 
-/// One outstanding background check per session, and when a refused one may
+/// Whose pending input a background check is for. Each has its own backoff, so
+/// a refused message to a delegate does not hold the session's own steps.
+#[derive(Clone, Copy)]
+pub(crate) enum Queue {
+    Session,
+    Delegates,
+}
+
+/// One outstanding background check per queue, and when a refused one may
 /// be repeated.
 #[derive(Default)]
 pub(crate) struct Deferred {
@@ -318,12 +347,10 @@ async fn ask_and_record(
 
 /// Ask before the router starts a delegate of `sid` or hands one an agent's
 /// message: a delegate acts for the ticket session under the same claim.
-pub(crate) async fn check_delegate(shared: &Shared, sid: &str) -> Result<(), String> {
-    match check(shared, sid, Step::Message).await {
-        Ok(authorized) if authorized.current(shared, sid) => Ok(()),
-        Ok(_) => Err(Refusal::new("stopped").to_string()),
-        Err(refusal) => Err(refusal.to_string()),
-    }
+pub(crate) async fn check_delegate(shared: &Shared, sid: &str) -> Result<Proof, String> {
+    let answer = check(shared, sid, Step::Message).await;
+    let proof = answer.map_err(|refusal| refusal.to_string())?.proof();
+    proof.require(shared, sid).map(|()| proof)
 }
 
 /// One exact brokered tool call: `mcp_broker::ticket_request` builds it.
@@ -377,12 +404,13 @@ pub(crate) fn tool_gate(shared: &Arc<Shared>, sid: &str) -> Option<ToolGate> {
 pub(crate) fn defer(
     shared: &Arc<Shared>,
     sid: &str,
+    queue: Queue,
     step: Step,
     resume: fn(&Arc<Shared>, &str, Authorized),
 ) {
     let now = chrono::Utc::now().timestamp();
     let claimed = shared.with_session(sid, |s| {
-        let deferred = &mut s.dispatch_check;
+        let deferred = &mut s.dispatch_checks[queue as usize];
         if deferred.in_flight || deferred.retry_at > now {
             return None;
         }
@@ -395,6 +423,10 @@ pub(crate) fn defer(
     let shared = shared.clone();
     let sid = sid.to_string();
     crate::planner_wake::spawn_task(async move {
+        // Queued by an attachment that has closed since: nothing to ask.
+        if shared.with_session(&sid, |s| s.instance) != Some(instance) {
+            return;
+        }
         let answer = check(&shared, &sid, step).await;
         let first_refusal = shared
             .with_session(&sid, |s| {
@@ -402,7 +434,7 @@ pub(crate) fn defer(
                 if s.instance != instance {
                     return false;
                 }
-                let deferred = &mut s.dispatch_check;
+                let deferred = &mut s.dispatch_checks[queue as usize];
                 deferred.in_flight = false;
                 if answer.is_ok() {
                     *deferred = Deferred::default();
@@ -508,6 +540,52 @@ mod tests {
                 assert_eq!(judged(body), Err(Refusal::new("malformed-answer")), "{key}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_check_queued_before_a_close_asks_nothing_for_the_resumed_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().display();
+        let yaml = format!(
+            "state_file: {at}/state.db\nticket_dispatch:\n  \
+             authorization: {{ command: /bin/sh, args: ['-c', 'echo asked >> {at}/asked'] }}\n  \
+             launcher: {{ command: /bin/true }}\nagents:\n  - name: a\n    \
+             command: {{ type: stdio, command: /bin/true }}\n    \
+             model_selection: {{ type: config-option }}\n    \
+             models: [{{ id: m, cost_rank: 1 }}]\n"
+        );
+        let cfg = crate::config::Config::from_yaml(&yaml).unwrap();
+        let shared = Shared::new(cfg).unwrap();
+        let attach = || {
+            let saved = crate::state::PersistedSession::default();
+            let mut session = RouterSession::rehydrated(&shared.cfg, &saved, vec![]);
+            session.dispatch_claim_id = Some("claim-1".into());
+            shared
+                .sessions
+                .lock()
+                .unwrap()
+                .insert("rtr-1".into(), session);
+        };
+        let asked = || std::fs::read_to_string(dir.path().join("asked")).unwrap_or_default();
+        let queue = || {
+            defer(
+                &shared,
+                "rtr-1",
+                Queue::Session,
+                Step::Message,
+                |_, _, _| {},
+            )
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(500));
+        attach();
+        queue();
+        // Not run yet: this test has one thread and has not awaited.
+        attach();
+        settle().await;
+        assert_eq!(asked(), "");
+        queue();
+        settle().await;
+        assert_eq!(asked(), "asked\n", "the resumed session asks for itself");
     }
 
     #[tokio::test]

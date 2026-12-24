@@ -6,7 +6,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest};
 use serde_json::{Value, json};
 
-use crate::dispatch_authorization::{Authorized, Step};
+use crate::dispatch_authorization::{Authorized, Queue, Step};
 use crate::planner_guard::{ACTIONABLE_GATE, AuditSnapshot};
 use crate::planner_skills::PlannerRole;
 use crate::planner_workflow::{self, RunStatus, WorkerIdentity};
@@ -382,7 +382,7 @@ fn covers(authorized: &Option<Authorized>, shared: &Shared, sid: &str, step: Ste
 }
 
 fn ask_first(shared: &Arc<Shared>, sid: &str, step: Step) {
-    crate::dispatch_authorization::defer(shared, sid, step, |shared, sid, ok| {
+    crate::dispatch_authorization::defer(shared, sid, Queue::Session, step, |shared, sid, ok| {
         if let Ok(Some(run)) = planner_workflow::load(shared, sid)
             && !run.stopped_by_client()
         {

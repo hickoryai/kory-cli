@@ -25,6 +25,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::CancelNotification;
 use serde_json::{Value, json};
 
+use crate::dispatch_authorization::Proof;
 use crate::session::Shared;
 
 pub const METHOD: &str = "_router/delegate_message";
@@ -145,7 +146,7 @@ pub async fn send(shared: &Arc<Shared>, params: &Value) -> Result<Value, String>
         .and_then(Value::as_str)
         .ok_or("exact delegateSessionId required")?;
     let text = text(params)?;
-    deliver_text(shared, parent, child, text, true).await
+    deliver_text(shared, parent, child, text, Sender::Person).await
 }
 
 fn log(shared: &Shared, child: &str, text: &str, delivery: &str) {
@@ -162,23 +163,40 @@ fn log(shared: &Shared, child: &str, text: &str, delivery: &str) {
     );
 }
 
+/// Who sends a child its text: a person, who may steer its running turn, or
+/// `tick_delegates` with a pending `send-input` and why it may be delivered.
+#[derive(Clone, Copy)]
+pub(crate) enum Sender<'a> {
+    Person,
+    Queue(&'a str, Proof),
+}
+
+impl Sender<'_> {
+    fn proof(self) -> Proof {
+        match self {
+            Self::Person => Proof::NONE,
+            Self::Queue(_, proof) => proof,
+        }
+    }
+}
+
 /// Deliver `text` as durable planner input or a background follow-up turn.
-/// Only interrupting callers may first steer the running adapter.
+/// Only a person's message may first steer the running adapter.
 pub(crate) async fn deliver_text(
     shared: &Arc<Shared>,
     parent: &str,
     child: &str,
     text: &str,
-    interrupt: bool,
+    sender: Sender<'_>,
 ) -> Result<Value, String> {
     let target = target(shared, parent, child)
         .ok_or("this child is not running in this router, so it takes no messages")?;
-    if interrupt && steer(shared, child, &target, text).await {
+    if matches!(sender, Sender::Person) && steer(shared, child, &target, text).await {
         log(shared, child, text, "steered");
         return Ok(json!({"delivery": "steered"}));
     }
     if let Some(work_id) = &target.work_id {
-        let reply = worker_input(shared, parent, work_id, text).await?;
+        let reply = worker_input(shared, parent, work_id, text, sender.proof()).await?;
         log(shared, child, text, "input");
         return Ok(json!({"delivery": "input", "reply": reply}));
     }
@@ -189,8 +207,11 @@ pub(crate) async fn deliver_text(
         delegate_id,
         message: text.to_string(),
         background: true,
-        // A person typed it, or `tick_delegates` asked about this input.
-        admitted: true,
+        proof: Some(sender.proof()),
+        queued_input: match sender {
+            Sender::Person => None,
+            Sender::Queue(id, _) => Some(id.to_string()),
+        },
         ..Default::default()
     };
     let job = crate::delegate_mcp::start_background_followup(shared, parent, args)?;
@@ -206,6 +227,7 @@ pub(crate) async fn worker_input(
     parent: &str,
     work_id: &str,
     text: &str,
+    proof: Proof,
 ) -> Result<Value, String> {
     let run =
         crate::planner_workflow::load(shared, parent)?.ok_or("planner parent is not loaded")?;
@@ -223,6 +245,7 @@ pub(crate) async fn worker_input(
             "prompt": [{"type": "text", "text": text}],
             "_meta": {"router_acp": {"input_id": uuid::Uuid::new_v4().to_string()}},
         }),
+        Some(proof),
     )
     .await
 }

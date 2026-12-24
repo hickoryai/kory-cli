@@ -20,7 +20,7 @@ use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, StopReason}
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::dispatch_authorization::{Authorized, Step};
+use crate::dispatch_authorization::{Authorized, Proof, Queue, Step};
 use crate::planner_workflow::{self, Attempt, InputWithdrawal};
 use crate::session::Shared;
 use crate::state::StateStore;
@@ -433,9 +433,15 @@ fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorize
                         .any(|(_, input)| steer_due(input, candidate.as_deref(), now)))
         });
         if usable == Some(true) {
-            crate::dispatch_authorization::defer(shared, sid, Step::Message, |shared, sid, ok| {
-                tick_authorized(shared, sid, Some(ok));
-            });
+            crate::dispatch_authorization::defer(
+                shared,
+                sid,
+                Queue::Session,
+                Step::Message,
+                |shared, sid, ok| {
+                    tick_authorized(shared, sid, Some(ok));
+                },
+            );
         }
         return;
     };
@@ -658,12 +664,13 @@ pub(crate) trait DelegatePort {
         &self,
         parent: &str,
         child: &str,
+        id: &str,
         work_id: Option<&str>,
         text: &str,
     ) -> Result<String, String>;
 }
 
-struct RouterPort(Arc<Shared>);
+struct RouterPort(Arc<Shared>, Proof);
 
 impl DelegatePort for RouterPort {
     fn runs(&self, parent: &str, child: &str) -> bool {
@@ -685,15 +692,17 @@ impl DelegatePort for RouterPort {
         &self,
         parent: &str,
         child: &str,
+        id: &str,
         work_id: Option<&str>,
         text: &str,
     ) -> Result<String, String> {
         if let Some(work_id) = work_id {
-            crate::delegate_message::worker_input(&self.0, parent, work_id, text).await?;
+            crate::delegate_message::worker_input(&self.0, parent, work_id, text, self.1).await?;
             return Ok("input".into());
         }
+        let sender = crate::delegate_message::Sender::Queue(id, self.1);
         let reply =
-            crate::delegate_message::deliver_text(&self.0, parent, child, text, false).await?;
+            crate::delegate_message::deliver_text(&self.0, parent, child, text, sender).await?;
         Ok(reply["delivery"].as_str().unwrap_or("turn").to_string())
     }
 }
@@ -733,6 +742,19 @@ fn update(
     let mut current = load(&state, sid, id)?.ok_or("session input vanished")?;
     change(&mut current);
     save(&state, sid, id, &mut current)
+}
+
+/// A Stop came between scheduling the delivery and the send: pending again.
+/// Clearing the claim keeps the scheduler from recording a delivery afterwards.
+pub(crate) fn requeue(shared: &Shared, sid: &str, id: &str) {
+    if let Err(error) = update(shared, sid, id, |current| {
+        current.claim_pid = 0;
+        current.delivered_at_ms = None;
+        current.acknowledged_at_ms = None;
+        current.delivery = None;
+    }) {
+        tracing::warn!(session = sid, %error, "undelivered delegate input not kept pending");
+    }
 }
 
 fn note(shared: &Shared, sid: &str, kind: &str, summary: String) {
@@ -859,7 +881,7 @@ pub(crate) async fn step_delegate<P: DelegatePort>(
             }
             release();
             let work_id = if runs { None } else { input.worker.as_deref() };
-            let result = port.deliver(parent, child, work_id, &text).await;
+            let result = port.deliver(parent, child, &id, work_id, &text).await;
             let at = chrono::Utc::now().timestamp_millis();
             let interrupted = input.cancelled_turn;
             let outcome = result.as_ref().map(|how| {
@@ -923,7 +945,10 @@ fn tick_delegates_authorized(shared: &Arc<Shared>, parent: &str, authorized: Opt
     };
     // A delegate of a ticket session takes one input per answer of the grant's owner.
     if crate::dispatch_authorization::required(shared, parent) {
-        let (port, now) = (RouterPort(shared.clone()), chrono::Utc::now().timestamp());
+        let (port, now) = (
+            RouterPort(shared.clone(), Proof::NONE),
+            chrono::Utc::now().timestamp(),
+        );
         children.retain(|child| due_step(shared, &port, parent, child, now).is_some());
         children.truncate(1);
     }
@@ -931,9 +956,15 @@ fn tick_delegates_authorized(shared: &Arc<Shared>, parent: &str, authorized: Opt
         return;
     }
     let Some(authorized) = authorized.map(Arc::new) else {
-        crate::dispatch_authorization::defer(shared, parent, Step::Message, |shared, sid, ok| {
-            tick_delegates_authorized(shared, sid, Some(ok));
-        });
+        crate::dispatch_authorization::defer(
+            shared,
+            parent,
+            Queue::Delegates,
+            Step::Message,
+            |shared, sid, ok| {
+                tick_delegates_authorized(shared, sid, Some(ok));
+            },
+        );
         return;
     };
     for child in children {
@@ -949,7 +980,7 @@ fn tick_delegates_authorized(shared: &Arc<Shared>, parent: &str, authorized: Opt
         let parent = parent.to_string();
         let authorized = authorized.clone();
         crate::planner_wake::spawn_task(async move {
-            let port = RouterPort(shared.clone());
+            let port = RouterPort(shared.clone(), authorized.proof());
             let release = || {
                 shared
                     .delegate_inputs_in_flight
@@ -1089,6 +1120,7 @@ mod tests {
             &self,
             parent: &str,
             child: &str,
+            _id: &str,
             work_id: Option<&str>,
             text: &str,
         ) -> Result<String, String> {
@@ -1167,16 +1199,19 @@ mod tests {
         tick_authorized(&shared, PARENT, yes());
         assert!(read().steer_attempted, "scheduled");
         shared.with_session(PARENT, |s| s.cancels += 1);
-        while read().steer_attempted {
+        // Bounded: a delivery that ignored the Stop leaves the attempt set.
+        for _ in 0..1000 {
             tokio::task::yield_now().await;
         }
+        assert!(!read().steer_attempted, "the attempt was undone");
         assert!(receiver.try_recv().is_err(), "nothing reached the agent");
         assert!(!read().resolved());
 
         tick_authorized(&shared, PARENT, yes());
-        while !read().resolved() {
+        for _ in 0..1000 {
             tokio::task::yield_now().await;
         }
+        assert!(read().resolved());
         assert!(receiver.try_recv().is_ok(), "a new answer delivers it");
     }
 

@@ -10,6 +10,7 @@ use agent_client_protocol::schema::v1::{
 use serde_json::{Value, json};
 
 use crate::candidate::CandidateId;
+use crate::dispatch_authorization::Proof;
 use crate::downstream::ProcessKey;
 use crate::planner_workflow::{self, WorkerIdentity};
 use crate::session::{DownstreamRoute, OpenedSession, Shared};
@@ -44,6 +45,7 @@ pub(crate) async fn open_child(
     dirs: Vec<PathBuf>,
     mut servers: Vec<McpServer>,
     capture: Arc<Mutex<String>>,
+    proof: Proof,
 ) -> Result<OpenedSession, agent_client_protocol::schema::v1::Error> {
     use agent_client_protocol::schema::v1::Error;
     let run = planner_workflow::load(shared, sid)
@@ -109,6 +111,7 @@ pub(crate) async fn open_child(
             parent_router_sid: sid.into(),
             capture,
             diagnostics: Arc::default(),
+            proof,
         },
     )
     .await;
@@ -405,12 +408,16 @@ pub async fn control(shared: &Arc<Shared>, params: Value) -> Result<Value, Strin
     if !supported(shared) {
         return Err("client did not negotiate planner children".into());
     }
-    act(shared, params).await
+    act(shared, params, None).await
 }
 
 /// A child control, for a caller that already knows the client may act on the child (the
 /// operator typing into a child's input box: `crate::delegate_message`).
-pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, String> {
+pub(crate) async fn act(
+    shared: &Arc<Shared>,
+    params: Value,
+    proof: Option<Proof>,
+) -> Result<Value, String> {
     let sid = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -497,6 +504,7 @@ pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, St
         return Err("stable original input_id required for child prompt retries".into());
     }
     let human = planner_workflow::human_prompt(&request);
+    let proof = proof.or(human.then_some(Proof::NONE));
     planner_workflow::observe_input(shared, sid, &request)?;
     let input_id = planner_workflow::prompt_input_id(&request)
         .unwrap()
@@ -552,17 +560,11 @@ pub(crate) async fn act(shared: &Arc<Shared>, params: Value) -> Result<Value, St
     };
     if let Some(delegate_id) = live_id {
         let args: crate::delegate_mcp::DelegateFollowupArgs = serde_json::from_value(json!({"delegate_id":delegate_id,"message":"Reconcile the original client input receipt.","input_ids":[input_id]})).map_err(|e| e.to_string())?;
-        let args = crate::delegate_mcp::DelegateFollowupArgs {
-            admitted: human,
-            ..args
-        };
+        let args = crate::delegate_mcp::DelegateFollowupArgs { proof, ..args };
         crate::delegate_mcp::run_delegate_followup(shared, sid, args).await?;
     } else {
         let args: crate::delegate_mcp::DelegateTaskArgs = serde_json::from_value(json!({"work_id":work_id,"task":"Resume the same durable assignment and reconcile original input.","input_ids":[input_id],"keep_open":true})).map_err(|e| e.to_string())?;
-        let args = crate::delegate_mcp::DelegateTaskArgs {
-            admitted: human,
-            ..args
-        };
+        let args = crate::delegate_mcp::DelegateTaskArgs { proof, ..args };
         crate::delegate_mcp::run_delegate_task(shared, sid, args).await?;
     }
     Ok(json!({"stopReason":"end_turn","input_id":input_id}))

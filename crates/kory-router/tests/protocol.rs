@@ -9292,9 +9292,12 @@ async fn dispatch_authorization_covers_a_tickets_delegates_but_not_a_persons_wor
         let args = serde_json::json!({"delegate_id": delegate, "message": "agent follow-up"});
         let call = format!("MCP_CALL:router-delegate delegate_followup {args}");
         prompt_text(&cx, &sid, &call).await?;
-        queue_input(&shared, &child, "to-child", "queued for the child");
         let asked = host.requests().len();
+        queue_input(&shared, &child, "to-child", "queued for the child");
         host.wait_for_step(asked + 1).await;
+        // The delegate's backoff does not hold the session's own message.
+        queue_input(&shared, &sid, "to-parent", "queued for the parent");
+        host.wait_for_step(asked + 2).await;
         let message = agent_client_protocol::UntypedMessage::new(
             "_router/delegate_message",
             serde_json::json!({
@@ -9329,6 +9332,155 @@ async fn dispatch_authorization_covers_a_tickets_delegates_but_not_a_persons_wor
     .await;
 }
 
+async fn wait_for_launch(host: &GrantHost, count: usize) {
+    for _ in 0..200 {
+        if host.launches().len() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("launches: {:?}", host.launches());
+}
+
+/// Each step is allowed, then waits for its launcher while the person stops it
+/// and says something else, which starts a new turn and clears the old Stop.
+#[tokio::test]
+async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for step in ["prompt", "delegate", "evaluator"] {
+        let host = GrantHost::new();
+        let log = temp_log("grant-stop-launch");
+        host.set("granted");
+        let mut yaml = with_helper(&host, &log).replace("timeout_ms: 3000", "timeout_ms: 30000");
+        if step == "evaluator" {
+            yaml += "pre_classifier:\n  enabled: true\n  evaluator: [\"*m2*\"]\n";
+        }
+        run_test_shared(yaml, async |cx, _, shared| {
+            init(&cx).await?;
+            let sid = new_ticket(&cx).await?;
+            let kickoff = "[router: candidate=mock/m1] assigned work";
+            prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
+            let sessions = || {
+                let events = read_log(&log);
+                events
+                    .iter()
+                    .filter(|e| e["event"] == "session_new")
+                    .count()
+            };
+            let (launched, opened) = (host.launches().len(), sessions());
+            host.launcher("wait");
+            let args = serde_json::json!({"task": "stopped words", "background": true});
+            let turn = match step {
+                "prompt" => {
+                    send_agent_prompt(&cx, &sid, "[router: switch=helper/m2] stopped words")
+                }
+                "evaluator" => send_agent_prompt(&cx, &sid, "stopped words"),
+                _ => {
+                    let call = format!("MCP_CALL:router-delegate delegate_task {args}");
+                    let (cx, sid) = (cx.clone(), sid.clone());
+                    tokio::spawn(async move { prompt_text(&cx, &sid, &call).await })
+                }
+            };
+            wait_for_launch(&host, launched + 1).await;
+            cx.send_notification(CancelNotification::new(sid.clone()))?;
+            let person = {
+                let (cx, sid) = (cx.clone(), sid.clone());
+                let text = "[router: candidate=mock/m1] a person continues";
+                tokio::spawn(async move { prompt_text(&cx, &sid, text).await })
+            };
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                shared.with_session(&sid, |s| s.cancelled),
+                Some(false),
+                "{step}: the person's turn cleared the Stop"
+            );
+            host.launcher("ok");
+            std::fs::write(host.dir.path().join("release"), "").unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(20), turn)
+                .await
+                .expect("the stopped turn ends")
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(20), person)
+                .await
+                .expect("the person's turn ends")
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let leaked: Vec<_> = read_log(&log)
+                .into_iter()
+                .filter(|e| e["event"] == "prompt")
+                .filter_map(|e| e["text"].as_str().map(str::to_owned))
+                .filter(|text| text.contains("stopped words") && !text.contains("MCP_CALL:"))
+                .collect();
+            assert!(leaked.is_empty(), "{step}: {leaked:?}");
+            if step == "delegate" {
+                // The launched process is probed once for its models.
+                assert_eq!(sessions(), opened + 1, "the delegate opened no session");
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The follow-up is scheduled and waits for a delegate slot when Stop comes.
+#[tokio::test]
+async fn a_tickets_queued_delegate_input_stays_pending_after_a_stop() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("grant-stop-delegate-input");
+    host.set("granted");
+    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        let args = serde_json::json!({"task": "child work", "keep_open": true});
+        let work = format!(
+            "[router: candidate=mock/m1] ticket work\nMCP_CALL:router-delegate delegate_task {args}"
+        );
+        prompt_with_input_id(&cx, &sid, "kickoff-1", &work).await?;
+        let child = {
+            let live = shared.live_delegates.lock().unwrap();
+            live.values()
+                .next()
+                .expect("the delegate is open")
+                .sub_sid
+                .clone()
+        };
+        let free = shared.delegate_semaphore.available_permits() as u32;
+        let slots = shared.delegate_semaphore.acquire_many(free).await.unwrap();
+        queue_input(&shared, &child, "to-child", "queued for the child");
+        for _ in 0..200 {
+            if input_delivered(&shared, &child, "to-child") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(input_delivered(&shared, &child, "to-child"), "scheduled");
+        cx.send_notification(CancelNotification::new(sid.clone()))?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        prompt_text(&cx, &sid, "a person continues").await?;
+        let asked = host.requests().len();
+        drop(slots);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !input_delivered(&shared, &child, "to-child"),
+            "pending again"
+        );
+        assert!(mock_prompts(&log, "queued for the child").is_empty());
+
+        // The next delivery needs an answer of its own.
+        for _ in 0..450 {
+            if !mock_prompts(&log, "queued for the child").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(mock_prompts(&log, "queued for the child").len(), 1);
+        assert_eq!(host.requests().len(), asked + 1);
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
     use agent_client_protocol::schema::v1::{LoadSessionRequest, ResumeSessionRequest};
@@ -9354,12 +9506,29 @@ async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
             let close = agent_client_protocol::schema::v1::CloseSessionRequest::new(sid.clone());
             cx.send_request(close).block_task().await?;
         }
-        let resume = ResumeSessionRequest::new(sid.clone(), std::env::temp_dir());
+        // An alias of the checkout works, and pointing it elsewhere changes nothing.
+        let checkout = std::env::temp_dir().canonicalize().unwrap();
+        let alias = host.dir.path().join("alias");
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        let resume = ResumeSessionRequest::new(sid.clone(), alias.clone());
         cx.send_request(resume).block_task().await?;
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(other.path(), &alias).unwrap();
         prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
-        let checkout = std::env::temp_dir().display().to_string();
+        let checkout = checkout.display().to_string();
         assert_eq!(host.launches()[0]["checkout"], checkout);
+        assert_eq!(host.launches()[0]["cwd"], checkout);
         assert_eq!(host.requests()[0]["checkout"], checkout);
+        let close = agent_client_protocol::schema::v1::CloseSessionRequest::new(sid.clone());
+        cx.send_request(close).block_task().await?;
+        let resume = ResumeSessionRequest::new(sid.clone(), alias);
+        let refused = cx.send_request(resume).block_task().await.map(|_| ());
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("its own checkout")
+        );
 
         let moved = ResumeSessionRequest::new(ordinary, other.path());
         cx.send_request(moved).block_task().await?;

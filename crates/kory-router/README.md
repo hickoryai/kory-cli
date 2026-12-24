@@ -835,8 +835,8 @@ one.
 `ticket_dispatch.launcher`. If either is missing, the router refuses to create,
 load or resume it. The saved session and its unused first prompt are not
 changed, so it can be resumed once both are configured. Loading or resuming it
-with another checkout is refused too: the grant and every launch name the one
-it was created in. Without
+with another checkout is refused too: the grant and every launch name the real
+path of the one it was created in, whatever alias a client uses. Without
 `ticket_dispatch`, a `dispatch_input_id` alone still only reserves the first
 prompt, and other sessions are not affected.
 
