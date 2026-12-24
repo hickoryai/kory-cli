@@ -942,7 +942,8 @@ leaves sends nothing. The host sees neither recipient nor text.
 `kory send-input --to-agent` refuses to send for a ticket session or its
 delegate, because a separate process has no live session to bind an answer to.
 A session saved with only a `dispatch_input_id` counts as a ticket session there
-when `ticket_dispatch` is configured, as it does while it is live.
+when `ticket_dispatch` is configured, as it does while it is live. It also refuses
+for a session that holds a ticket's history (below), and for its delegates.
 
 The same step is asked about again before each fallback launch or mid-turn
 escalation, and after a wait for an account or the network. Input queued for a session or a delegate counts

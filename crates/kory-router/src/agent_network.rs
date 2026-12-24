@@ -2285,16 +2285,23 @@ fn refuse_granted_sender(
 }
 
 /// This command never speaks for a ticket session or its delegate: a separate
-/// process has no live session to bind the grant owner's answer to.
+/// process has no live session to bind the grant owner's answer to. Nor for one
+/// that holds a ticket's history, which only a person continues.
 fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<(), String> {
     if StateStore::state_absent(state_file) {
         return Ok(());
     }
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    let (has_input, has_claim) = StateStore::open_readonly(state_file, cfg.retention())
-        .and_then(|store| store.has_dispatch_ids(holder))
+    let marks = StateStore::open_readonly(state_file, cfg.retention())
+        .and_then(|store| store.ticket_marks(holder))
         .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?;
-    if crate::dispatch_authorization::is_ticket(cfg, has_input, has_claim) {
+    if marks.held {
+        return Err(format!(
+            "session {sid} holds a ticket's history (ticket-history): a person must continue it \
+             before it sends agent messages"
+        ));
+    }
+    if crate::dispatch_authorization::is_ticket(cfg, marks.input, marks.claim) {
         return Err(format!(
             "session {sid} is a ticket session: it sends agent messages only through its own \
              router tool `{SEND_TOOL_NAME}`"

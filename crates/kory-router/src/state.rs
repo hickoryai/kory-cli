@@ -230,6 +230,14 @@ impl std::fmt::Debug for StateStore {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TicketMarks {
+    pub(crate) input: bool,
+    pub(crate) claim: bool,
+    /// It holds a ticket's history no person has continued yet.
+    pub(crate) held: bool,
+}
+
 impl StateStore {
     /// Open durable state for router reads and writes. Every id resolves by
     /// its shape: legacy `rtr-<uuid>` ids in `path`, tagged ids in shards.
@@ -583,20 +591,24 @@ impl StateStore {
             .flatten()
     }
 
-    /// Whether the session was saved with a workstation ticket's input ID, and
-    /// with its claim. An unreadable row is an error, not an ordinary session.
-    pub(crate) fn has_dispatch_ids(
-        &self,
-        router_session_id: &str,
-    ) -> rusqlite::Result<(bool, bool)> {
+    /// What the session was saved with that ties it to a workstation ticket. An
+    /// unreadable row is an error, not an ordinary session.
+    pub(crate) fn ticket_marks(&self, router_session_id: &str) -> rusqlite::Result<TicketMarks> {
         let saved = self.with_file(router_session_id, |file| {
             file.conn
                 .query_row(
                     "SELECT json_extract(session_config, '$.dispatch_input_id') IS NOT NULL, \
-                     json_extract(session_config, '$.dispatch_claim_id') IS NOT NULL \
+                     json_extract(session_config, '$.dispatch_claim_id') IS NOT NULL, \
+                     COALESCE(json_extract(session_config, '$.history_hold'), 0) \
                      FROM sessions WHERE router_session_id = ?1",
                     params![router_session_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| {
+                        Ok(TicketMarks {
+                            input: row.get(0)?,
+                            claim: row.get(1)?,
+                            held: row.get(2)?,
+                        })
+                    },
                 )
                 .optional()
         })?;

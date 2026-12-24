@@ -27559,18 +27559,28 @@ async fn the_send_command_never_speaks_for_a_ticket() {
     run_test_shared(yaml, async |cx, _, shared| {
         init(&cx).await?;
         let ticket = new_ticket(&cx).await?;
+        let ids = serde_json::json!({"continue_from": ticket});
+        let continued = new_claimed_session(&cx, ids.clone()).await?;
+        let released = new_claimed_session(&cx, ids).await?;
+        prompt_text(&cx, &released, "a person continues").await?;
         let ordinary = new_session(&cx).await?.session_id.to_string();
         let cwd = joined.path();
         let mut without_dispatch = shared.cfg.clone();
         without_dispatch.ticket_dispatch = None;
-        for (cfg, sid, refused) in [
-            (&shared.cfg, ticket.clone(), true),
-            (&shared.cfg, format!("{ticket}::delegate-d1"), true),
-            (&shared.cfg, unclaimed.clone(), true),
-            (&shared.cfg, format!("{unclaimed}::delegate-d1"), true),
-            (&shared.cfg, ordinary, false),
-            (&without_dispatch, ticket, true),
-            (&without_dispatch, unclaimed, false),
+        let is_ticket = Some("is a ticket session");
+        let held = Some("ticket-history");
+        for (cfg, sid, refusal) in [
+            (&shared.cfg, ticket.clone(), is_ticket),
+            (&shared.cfg, format!("{ticket}::delegate-d1"), is_ticket),
+            (&shared.cfg, unclaimed.clone(), is_ticket),
+            (&shared.cfg, format!("{unclaimed}::delegate-d1"), is_ticket),
+            (&shared.cfg, continued.clone(), held),
+            (&shared.cfg, format!("{continued}::delegate-d1"), held),
+            (&shared.cfg, released, None),
+            (&shared.cfg, ordinary, None),
+            (&without_dispatch, ticket, is_ticket),
+            (&without_dispatch, unclaimed, None),
+            (&without_dispatch, continued, held),
         ] {
             let send = kory_router::agent_network::send_remote(
                 cfg,
@@ -27583,11 +27593,10 @@ async fn the_send_command_never_speaks_for_a_ticket() {
                 false,
             );
             let error = send.await.err().unwrap_or_default();
-            assert_eq!(
-                error.contains("is a ticket session"),
-                refused,
-                "{sid}: {error}"
-            );
+            for reason in [is_ticket, held] {
+                let given = error.contains(reason.unwrap());
+                assert_eq!(given, reason == refusal, "{sid}: {error}");
+            }
             let status = kory_router::agent_network::remote_status(
                 cfg,
                 &cfg.state_file,
@@ -27597,7 +27606,9 @@ async fn the_send_command_never_speaks_for_a_ticket() {
                 "n-1",
             );
             let error = status.await.err().unwrap_or_default();
-            assert!(!error.contains("is a ticket session"), "{sid}: {error}");
+            for reason in [is_ticket, held] {
+                assert!(!error.contains(reason.unwrap()), "{sid}: {error}");
+            }
         }
         Ok(())
     })
