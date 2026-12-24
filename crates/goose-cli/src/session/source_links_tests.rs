@@ -19,6 +19,8 @@ const OWN: &str = "https://kory-source.go.example";
 pub(crate) const PERSON: &str = "dec_0123456789ab";
 const AGENT: &str = "dec_0123456789cd";
 const LEGACY: &str = "reg_0123456789ef";
+/// What the owner said: Kory Source has no page for it.
+const STATEMENT: &str = "own_8dfbf05d";
 const HIDDEN: &str = "dec_ffffffffffff";
 const HIDDEN_LEGACY: &str = "reg_ffffffffffff";
 
@@ -102,12 +104,14 @@ pub(crate) fn with_records<T>(labeled: bool, run: impl FnOnce() -> T) -> T {
 fn with_source<T>(mode: Fake, labeled: bool, run: impl FnOnce(&Calls) -> T) -> T {
     let calls = Calls::default();
     let links = Links::new(
-        "kory",
-        Box::new(FakeSource {
-            mode,
-            calls: calls.clone(),
+        Some(Network {
+            server: "kory".into(),
+            lookup: Box::new(FakeSource {
+                mode,
+                calls: calls.clone(),
+            }),
+            holds_grant: Box::new(|session| session == GRANTED),
         }),
-        Box::new(|session| session == GRANTED),
         labeled,
         labeled,
         Duration::from_millis(50),
@@ -116,6 +120,14 @@ fn with_source<T>(mode: Fake, labeled: bool, run: impl FnOnce(&Calls) -> T) -> T
     let result = run(&calls);
     LINKS.with(|current| *current.borrow_mut() = outer);
     result
+}
+
+/// Runs `run` as in a checkout that joins no network, so nothing can be looked up.
+fn without_source(run: impl FnOnce()) {
+    let links = Links::new(None, true, true, Duration::from_millis(50));
+    let outer = LINKS.with(|current| current.replace(Some(links)));
+    run();
+    LINKS.with(|current| *current.borrow_mut() = outer);
 }
 
 fn visible(text: &str) -> String {
@@ -132,7 +144,7 @@ fn outside_addresses(text: &str) -> String {
 
 pub(crate) fn assert_no_raw_id(text: &str) {
     let read = outside_addresses(text);
-    let raw = Regex::new(r"(?:dec|reg)_[0-9a-f]*|eng-42").unwrap();
+    let raw = Regex::new(r"(?:dec|reg|own)_[0-9a-f]*|eng-42").unwrap();
     assert!(!raw.is_match(&read), "{read:?}");
 }
 
@@ -329,6 +341,98 @@ fn a_reference_with_no_record_is_neutral_and_promises_no_page() {
             });
         }
     }
+}
+
+#[test_case("ID"; "bare")]
+#[test_case("`ID`"; "a code span")]
+#[test_case("**ID**"; "bold")]
+#[test_case("[ID](https://elsewhere.example/x)"; "a label")]
+#[test_case("[`ID`](SITE/decisions/PERSON2)"; "a label on another site")]
+#[test_case("[Mine](SITE/decisions/ID)"; "an invented address behind a label")]
+#[test_case("SITE/decisions/ID"; "an invented address")]
+#[test_case("https://other.example/decisions/ID"; "an address on another site")]
+fn an_owner_statement_is_neutral_and_never_looked_up(written: &str) {
+    let written = written
+        .replace(
+            "SITE/decisions/PERSON2",
+            "https://other.example/decisions/ID",
+        )
+        .replace("SITE", SITE)
+        .replace("ID", STATEMENT);
+    for links in [
+        Some(Fake::Answers),
+        Some(Fake::NoSite),
+        Some(Fake::Fails),
+        None,
+    ] {
+        let check = |calls: &Calls| {
+            for shown in [text(&written), markdown(&written), plain_text(&written)] {
+                let read = visible(&shown).replace(['`', '*'], "");
+                assert_eq!(read.trim(), "🌿 Kory Source item", "{written}");
+                assert!(!shown.contains("http"), "{written}: {shown:?}");
+            }
+            assert_no_raw_id(&label(&written, 60));
+            assert!(list(&written).is_empty());
+            assert!(calls.lock().unwrap().is_empty());
+        };
+        match links {
+            Some(mode) => with_source(mode, true, check),
+            None => without_source(|| check(&Calls::default())),
+        }
+    }
+}
+
+#[test]
+fn an_owner_statement_stays_in_fenced_code_and_out_of_titles() {
+    with_source(Fake::Answers, true, |calls| {
+        assert_as_written(&format!("```json\n[\"{STATEMENT}\"]\n```\n"));
+        assert_as_written("own_8dfbf05 own_8dfbf05d1 down_8dfbf05d");
+        let shown = text(&format!("{PERSON} from {STATEMENT}"));
+        assert_eq!(
+            visible(&shown),
+            "⚖️ Keep the review from 🌿 Kory Source item"
+        );
+        assert_eq!(calls.lock().unwrap()[0].0, [PERSON]);
+    });
+    let row = json!({"id": PERSON, "kind": "decision", "title": format!("From {STATEMENT}")});
+    assert!(item(&row, &row).is_none());
+}
+
+#[test]
+fn an_id_inside_a_longer_label_is_hidden() {
+    without_source(|| {
+        for id in [PERSON, STATEMENT] {
+            let written = format!("[see {id} here](https://elsewhere.example/x)");
+            for shown in [text(&written), markdown(&written), plain_text(&written)] {
+                assert_no_raw_id(&shown);
+                assert!(visible(&shown).contains("see 🌿 Kory Source item here"));
+            }
+        }
+    });
+}
+
+#[test]
+fn without_a_kory_source_server_ids_are_neutral_and_addresses_still_open() {
+    without_source(|| {
+        for (surface, shown) in surfaces(&format!("See {PERSON}, {LEGACY} and {STATEMENT}.")) {
+            assert_no_raw_id(&shown);
+            assert!(shown.contains("🌿"), "{surface}: {shown:?}");
+        }
+        assert_neutral(
+            &format!("[{PERSON}]({SITE}/decisions/{PERSON})"),
+            "🌿 Kory Source item",
+        );
+        for written in [
+            format!("{SITE}/decisions/{PERSON}"),
+            format!("[Keep the review]({SITE}/decisions/{PERSON})"),
+            format!("{OWN}/work/eng-42"),
+            "Fix eng-42, then utf-8.".into(),
+            TRACKER.into(),
+            format!("```\n{PERSON}\n```\n"),
+        ] {
+            assert_as_written(&written);
+        }
+    });
 }
 
 #[test]
@@ -838,7 +942,7 @@ fn each_item_is_read_once_and_only_ids_are_sent() {
 fn a_streamed_id_never_shows_in_part() {
     with_source(Fake::Answers, true, |_| {
         let reply = format!(
-            "See {PERSON}, `compare {AGENT}` and [Hidden]({SITE}/decisions/{AGENT}) or {SITE}/work/eng-42 now.\n\n- eng-42\n"
+            "See {PERSON}, `compare {AGENT}` and [Hidden]({SITE}/decisions/{AGENT}) or {SITE}/work/eng-42 now, `said {STATEMENT}`.\n\n- eng-42 {STATEMENT}\n"
         );
         for size in [1, 3, 7] {
             let mut buffer = crate::session::streaming_buffer::MarkdownBuffer::new();

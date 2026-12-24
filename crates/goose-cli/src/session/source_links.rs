@@ -8,7 +8,10 @@
 //! Titles come from the Kory Source server of the checkout's agent network
 //! (`agent_networks` in the router configuration), over the sign-in the router already holds.
 //! The page address comes from the `url` Kory Source puts on its own search rows, so no
-//! address is compiled in. A checkout without that server is shown as before.
+//! address is compiled in. A checkout without that server looks nothing up: its ids read
+//! "Kory Source item", and its addresses stay as written.
+//!
+//! An owner statement (`own_…`) has no page, so it always reads "Kory Source item".
 //!
 //! `eng-42` and `/work/eng-42` are common elsewhere, so while Kory Source cannot be read they
 //! change only when something marks them as its own: a result it gave the agent in this session,
@@ -35,18 +38,20 @@ const IDS_PER_CALL: usize = 50;
 const READS: [&str; 2] = ["get_live_decisions", "search_decisions"];
 
 const DECISION: &str = "(?:dec|reg)_[a-f0-9]{12}";
+/// An owner statement, which has no page and cannot be looked up.
+const STATEMENT: &str = "own_[a-f0-9]{8}";
 const WORK: &str = r"[a-z][a-z0-9]*-\d+";
 const NOUN: &str = "(?:work|items?|tickets?|issues?|tasks?|records?|references?|ids?)";
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?P<link>!?\[(?P<label>[^\]\n]*)\]\((?P<dest>[^)\s]*)[^)\n]*\))|(?P<url>https?://[^\s<>]+)|\b(?P<id>{DECISION}|{WORK})\b"
+        r"(?P<link>!?\[(?P<label>[^\]\n]*)\]\((?P<dest>[^)\s]*)[^)\n]*\))|(?P<url>https?://[^\s<>]+)|\b(?P<id>{DECISION}|{STATEMENT}|{WORK})\b"
     ))
     .expect("reference pattern")
 });
 static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?P<site>https?://[^\s<>?#]+)/(?:decisions/(?P<decision>{DECISION})|work/(?P<work>{WORK}))/?(?:[?#]\S*)?$"
+        r"^(?P<site>https?://[^\s<>?#]+)/(?:decisions/(?P<decision>{DECISION}|{STATEMENT})|work/(?P<work>{WORK}))/?(?:[?#]\S*)?$"
     ))
     .expect("address pattern")
 });
@@ -74,10 +79,13 @@ static NAMED_WORK_OPEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DECISION_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("^{DECISION}$")).expect("decision pattern"));
+static STATEMENT_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{STATEMENT}$")).expect("statement pattern"));
 static WORK_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("^{WORK}$")).expect("work pattern"));
-static RAW_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:dec|reg)_[a-f0-9]{12}\b").expect("id pattern"));
+static RAW_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?i)\b(?:{DECISION}|{STATEMENT})\b")).expect("id pattern")
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Author {
@@ -143,13 +151,19 @@ struct State {
     reads: HashSet<String>,
 }
 
-struct Links {
-    /// The name the project gives the Kory Source server, which its tool calls carry.
+/// The checkout's Kory Source server.
+struct Network {
+    /// The name the project gives the server, which its tool calls carry.
     server: String,
     lookup: Box<dyn Lookup>,
     /// Whether a router session holds a messaging grant. The lookups use the workstation's
     /// sign-in, which must not read for it.
     holds_grant: Box<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
+struct Links {
+    /// None in a checkout that joins no network: ids are hidden there, never looked up.
+    network: Option<Network>,
     labeled: bool,
     underline: bool,
     wait: Duration,
@@ -240,6 +254,8 @@ struct Reference {
     id: String,
     /// The site of the address as written, for a reference that is an address.
     site: Option<String>,
+    /// Left as written, the reference would show a person an id outside a real address.
+    bare: bool,
 }
 
 impl Reference {
@@ -249,16 +265,20 @@ impl Reference {
         Some(Self {
             id: id.as_str().to_string(),
             site: Some(parts["site"].to_string()),
+            bare: STATEMENT_ID.is_match(id.as_str()),
         })
     }
 
     fn from_link(label: &str, dest: &str) -> Option<Self> {
         let label = label.trim_matches(['`', ' ']);
-        Self::from_address(dest).or_else(|| {
-            DECISION_ID.is_match(label).then(|| Self {
-                id: label.to_string(),
-                site: None,
-            })
+        if let Some(address) = Self::from_address(dest) {
+            let bare = address.bare || RAW_ID.is_match(label);
+            return Some(Self { bare, ..address });
+        }
+        (DECISION_ID.is_match(label) || STATEMENT_ID.is_match(label)).then(|| Self {
+            id: label.to_string(),
+            site: None,
+            bare: true,
         })
     }
 
@@ -277,7 +297,20 @@ fn references(text: &str) -> Vec<(Range<usize>, Reference)> {
         if captures.name("link").is_some() {
             if let Some(reference) = Reference::from_link(&captures["label"], &captures["dest"]) {
                 found.push((whole.range(), reference));
+                continue;
             }
+            let label = captures.name("label").expect("a link's label");
+            found.extend(RAW_ID.find_iter(label.as_str()).map(|id| {
+                let reference = Reference {
+                    id: id.as_str().to_string(),
+                    site: None,
+                    bare: true,
+                };
+                (
+                    label.start() + id.start()..label.start() + id.end(),
+                    reference,
+                )
+            }));
         } else if let Some(url) = captures.name("url") {
             let address = url.as_str().trim_end_matches([
                 '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '`', '*', '_',
@@ -289,6 +322,7 @@ fn references(text: &str) -> Vec<(Range<usize>, Reference)> {
             let reference = Reference {
                 id: id.as_str().to_string(),
                 site: None,
+                bare: true,
             };
             if !reference.is_candidate() || stands_alone(text, id.range()) {
                 found.push((id.range(), reference));
@@ -336,18 +370,9 @@ fn fenced_lines(text: &str) -> Vec<(&str, bool)> {
 }
 
 impl Links {
-    fn new(
-        server: &str,
-        lookup: Box<dyn Lookup>,
-        holds_grant: Box<dyn Fn(&str) -> bool + Send + Sync>,
-        labeled: bool,
-        underline: bool,
-        wait: Duration,
-    ) -> Arc<Self> {
+    fn new(network: Option<Network>, labeled: bool, underline: bool, wait: Duration) -> Arc<Self> {
         Arc::new(Self {
-            server: server.to_string(),
-            lookup,
-            holds_grant,
+            network,
             labeled,
             underline,
             wait,
@@ -401,10 +426,13 @@ impl Links {
     }
 
     fn call(&self, id: &str, title: &str) {
+        let Some(network) = &self.network else {
+            return;
+        };
         // Claude and Codex over ACP, goose, and Claude's own tool name.
         let read = READS.iter().any(|tool| {
             [": ", "__"].iter().any(|join| {
-                title.trim_start_matches("mcp__") == format!("{}{join}{tool}", self.server)
+                title.trim_start_matches("mcp__") == format!("{}{join}{tool}", network.server)
             })
         });
         if read {
@@ -437,12 +465,16 @@ impl Links {
     }
 
     /// Looks up what `ids` still need and, when `wait`, gives the answers time to arrive.
-    fn settle(self: &Arc<Self>, ids: Vec<String>, wait: bool) {
+    fn settle(self: &Arc<Self>, mut ids: Vec<String>, wait: bool) {
+        let Some(network) = &self.network else {
+            return;
+        };
+        ids.retain(|id| !STATEMENT_ID.is_match(id));
         if ids.is_empty() {
             return;
         }
         let session = self.state.lock().unwrap().session.clone();
-        if session.is_some_and(|session| (self.holds_grant)(&session)) {
+        if session.is_some_and(|session| (network.holds_grant)(&session)) {
             return;
         }
         let (missing, site) = {
@@ -461,7 +493,7 @@ impl Links {
             (missing, site)
         };
         if site || !missing.is_empty() {
-            self.lookup.start(self, missing, site);
+            network.lookup.start(self, missing, site);
         }
         if !wait {
             return;
@@ -496,8 +528,10 @@ impl Links {
         let unverified = || shown(Author::Other.icon(), ITEM, None, false);
         if let Some(written) = &reference.site {
             match site {
-                Some(site) if site != written => return None,
+                Some(site) if site != written => return reference.bare.then(unverified),
                 Some(_) => {}
+                // Nothing here can name the record, and the address is the way to it.
+                None if self.network.is_none() => return reference.bare.then(unverified),
                 // Nothing vouches for the address, so neither it nor its label is shown as
                 // Kory Source's. Other trackers use `/work/` and the same ids, so knowing the
                 // item does not make the address Kory Source's either.
@@ -505,7 +539,7 @@ impl Links {
                     && !state.marked_sites.contains(written)
                     && !names_kory_source(written) =>
                 {
-                    return None
+                    return reference.bare.then(unverified)
                 }
                 None => return Some(unverified()),
             }
@@ -898,12 +932,24 @@ fn labels_links(env: impl Fn(&str) -> Option<String>) -> bool {
 
 #[cfg_attr(test, allow(dead_code))]
 fn connect() -> Option<Arc<Links>> {
-    use goose::providers::router_acp::{load_router_config, resolve_router_config};
-
     let stdout = std::io::stdout();
     if !stdout.is_terminal() {
         return None;
     }
+    // With color off the output layer removes every escape sequence, links included.
+    let escapes = anstream::AutoStream::choice(&stdout) != anstream::ColorChoice::Never;
+    Some(Links::new(
+        network(),
+        escapes && labels_links(|name| std::env::var(name).ok()),
+        escapes,
+        WAIT,
+    ))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn network() -> Option<Network> {
+    use goose::providers::router_acp::{load_router_config, resolve_router_config};
+
     let cwd = std::env::current_dir().ok()?;
     let (path, explicit) = resolve_router_config(goose::config::Config::global(), &cwd).ok()?;
     let config = load_router_config(&path, explicit).ok()?;
@@ -915,19 +961,16 @@ fn connect() -> Option<Arc<Links>> {
         .enable_all()
         .build()
         .ok()?;
-    // With color off the output layer removes every escape sequence, links included.
-    let escapes = anstream::AutoStream::choice(&stdout) != anstream::ColorChoice::Never;
-    Some(Links::new(
-        &server,
-        Box::new(Remote {
+    Some(Network {
+        server,
+        lookup: Box::new(Remote {
             source: Arc::new(source),
             runtime,
         }),
-        Box::new(move |session| holds_grant(&config, &config.state_file, session, &cwd)),
-        escapes && labels_links(|name| std::env::var(name).ok()),
-        escapes,
-        WAIT,
-    ))
+        holds_grant: Box::new(move |session| {
+            holds_grant(&config, &config.state_file, session, &cwd)
+        }),
+    })
 }
 
 struct Remote {
