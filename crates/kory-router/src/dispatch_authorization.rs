@@ -9,10 +9,11 @@
 //! Unlike the router's usual fail-open reads, every unknown answer refuses.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{Error as AcpError, PromptRequest};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::config::PlannerHostConfig;
 use crate::session::{RouterSession, Shared};
@@ -22,7 +23,7 @@ const LOG_KIND: &str = "dispatch_authorization";
 const MAX_REASON: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     Kickoff,
     Message,
     Continuation,
@@ -40,17 +41,18 @@ impl Step {
     }
 }
 
-/// What stays with admitted work until it is sent: the attachment and cancel
-/// count its answer was given for. Test it at the send itself, after the last
-/// await. Work nobody has to ask about carries `Proof::NONE`, which always holds.
-#[derive(Debug, Clone, Copy)]
-pub struct Proof(Option<Asked>);
+/// What stays with admitted work until it is sent: the step that was asked about,
+/// and the attachment and cancel count its answer was given for. Every prompt and
+/// `session/new` goes out through `send`, or repeats its test under the same lock.
+/// The default is `NONE`, for work nobody has to ask about: it always holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Proof(Option<(Step, Asked)>);
 
 impl Proof {
     pub(crate) const NONE: Self = Self(None);
 
     pub(crate) fn stands(&self, session: &RouterSession) -> bool {
-        self.0.is_none_or(|before| asked(session) == before)
+        self.0.is_none_or(|(_, before)| asked(session) == before)
     }
 
     /// Whether no Stop, close or resume happened since the host was asked.
@@ -58,11 +60,63 @@ impl Proof {
         self.0.is_none() || shared.with_session(sid, |s| self.stands(s)) == Some(true)
     }
 
-    pub(crate) fn require(&self, shared: &Shared, sid: &str) -> Result<(), String> {
+    pub(crate) fn require(&self, shared: &Shared, sid: &str) -> Result<(), Refusal> {
         self.current(shared, sid)
             .then_some(())
-            .ok_or_else(|| Refusal::new("stopped").to_string())
+            .ok_or(Refusal::STOPPED)
     }
+
+    /// Send while the proof stands. Stop, close and resume take the same lock, so
+    /// none of them can come between the test and the send.
+    pub(crate) fn send<T>(
+        &self,
+        shared: &Shared,
+        sid: &str,
+        send: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if self.0.is_none() {
+            return Some(send());
+        }
+        let sessions = shared.sessions.lock().unwrap();
+        sessions
+            .get(sid)
+            .is_some_and(|session| self.stands(session))
+            .then(send)
+    }
+
+    /// Ask again about the same step: before a fallback, and after a wait for an
+    /// account or the network, which can outlive the grant. Never after a Stop.
+    pub(crate) async fn renew(self, shared: &Shared, sid: &str) -> Result<Self, Refusal> {
+        let Some((step, _)) = self.0 else {
+            return Ok(self);
+        };
+        self.require(shared, sid)?;
+        let proof = check(shared, sid, step).await?.proof();
+        proof.require(shared, sid).map(|()| proof)
+    }
+}
+
+/// Tells whoever queued a piece of work that its prompt left for the agent. If the
+/// turn ends in any other way, this is dropped and the work is still pending.
+#[derive(Debug, Clone, Default)]
+pub struct Sent(Option<Arc<Mutex<Option<oneshot::Sender<()>>>>>);
+
+impl Sent {
+    pub(crate) fn watch() -> (Self, oneshot::Receiver<()>) {
+        let (sent, left) = oneshot::channel();
+        (Self(Some(Arc::new(Mutex::new(Some(sent))))), left)
+    }
+
+    pub(crate) fn fire(&self) {
+        if let Some(sent) = self.0.as_ref().and_then(|sent| sent.lock().unwrap().take()) {
+            let _ = sent.send(());
+        }
+    }
+}
+
+/// The error of a send that found its proof void. Nothing was sent.
+pub(crate) fn is_stopped(error: &AcpError) -> bool {
+    error.data.as_ref().and_then(Value::as_str) == Some(&Refusal::STOPPED.to_string())
 }
 
 /// Proof that one router-started step may proceed. Each step consumes its own.
@@ -106,7 +160,7 @@ impl Authorized {
     pub(crate) fn proof(&self) -> Proof {
         match self.0 {
             Basis::Exempt | Basis::Human => Proof::NONE,
-            Basis::Checked { asked, .. } => Proof(Some(asked)),
+            Basis::Checked { step, asked } => Proof(Some((step, asked))),
         }
     }
 
@@ -127,13 +181,18 @@ impl Authorized {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Refusal {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
     outcome: &'static str,
     reason: Option<String>,
 }
 
 impl Refusal {
+    pub(crate) const STOPPED: Self = Self {
+        outcome: "stopped",
+        reason: None,
+    };
+
     fn new(outcome: &'static str) -> Self {
         Self {
             outcome,
@@ -347,9 +406,8 @@ async fn ask_and_record(
 
 /// Ask before the router starts a delegate of `sid` or hands one an agent's
 /// message: a delegate acts for the ticket session under the same claim.
-pub(crate) async fn check_delegate(shared: &Shared, sid: &str) -> Result<Proof, String> {
-    let answer = check(shared, sid, Step::Message).await;
-    let proof = answer.map_err(|refusal| refusal.to_string())?.proof();
+pub async fn check_delegate(shared: &Shared, sid: &str) -> Result<Proof, Refusal> {
+    let proof = check(shared, sid, Step::Message).await?.proof();
     proof.require(shared, sid).map(|()| proof)
 }
 
@@ -391,7 +449,7 @@ pub(crate) fn tool_gate(shared: &Arc<Shared>, sid: &str) -> Option<ToolGate> {
             };
             match ask_and_record(&shared, &sid, Step::ToolCall, Some(action)).await {
                 Ok(authorized) if authorized.current(&shared, &sid) => Ok(()),
-                Ok(_) => refused(Refusal::new("stopped")),
+                Ok(_) => refused(Refusal::STOPPED),
                 Err(refusal) => refused(refusal),
             }
         })
@@ -540,6 +598,45 @@ mod tests {
                 assert_eq!(judged(body), Err(Refusal::new("malformed-answer")), "{key}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_send_is_tested_under_the_lock_that_stop_and_close_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "state_file: {}/state.db\nagents:\n  - name: a\n    \
+             command: {{ type: stdio, command: /bin/true }}\n    \
+             model_selection: {{ type: config-option }}\n    \
+             models: [{{ id: m, cost_rank: 1 }}]\n",
+            dir.path().display()
+        );
+        let shared = Shared::new(crate::config::Config::from_yaml(&yaml).unwrap()).unwrap();
+        let attach = || {
+            let saved = crate::state::PersistedSession::default();
+            let session = RouterSession::rehydrated(&shared.cfg, &saved, vec![]);
+            shared
+                .sessions
+                .lock()
+                .unwrap()
+                .insert("rtr-1".into(), session);
+            Authorized::checked(&shared, "rtr-1", Step::Message).proof()
+        };
+        let sends = |proof: Proof| {
+            let held = proof.send(&shared, "rtr-1", || shared.sessions.try_lock().is_err());
+            assert_ne!(held, Some(false), "a Stop could come in between");
+            held.is_some()
+        };
+        let proof = attach();
+        assert!(sends(proof));
+        shared.with_session("rtr-1", |s| s.cancels += 1);
+        assert!(!sends(proof), "stopped");
+        let proof = attach();
+        attach();
+        assert!(!sends(proof), "resumed");
+        let proof = attach();
+        shared.sessions.lock().unwrap().remove("rtr-1");
+        assert!(!sends(proof), "closed");
+        assert_eq!(Proof::NONE.send(&shared, "rtr-1", || 1), Some(1));
     }
 
     #[tokio::test]

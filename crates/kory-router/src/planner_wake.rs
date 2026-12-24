@@ -659,6 +659,7 @@ fn steer_pending(
             });
             return;
         }
+        let proof = authorized.as_ref().map(|a| a.proof()).unwrap_or_default();
         let blocks = vec![ContentBlock::from(text.clone())];
         // Agent-origin corrections redirect the parent, not its already-owned
         // proof or install. A parked parent can read them immediately through
@@ -670,10 +671,13 @@ fn steer_pending(
             &sid,
             &blocks,
             Some((&key, ordinary)),
-        ) {
+            proof,
+        )
+        .await
+        {
             true
         } else if interrupt {
-            crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
+            crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks, proof).await
         } else {
             // If the parked wait settled after selection, do not fall through
             // to adapter steering or cancellation of the newly active turn.

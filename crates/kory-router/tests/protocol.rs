@@ -9412,70 +9412,285 @@ async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched
                 .filter(|text| text.contains("stopped words") && !text.contains("MCP_CALL:"))
                 .collect();
             assert!(leaked.is_empty(), "{step}: {leaked:?}");
-            if step == "delegate" {
-                // The launched process is probed once for its models.
-                assert_eq!(sessions(), opened + 1, "the delegate opened no session");
-            }
+            // The launched process is probed once for its models.
+            assert_eq!(sessions(), opened + 1, "{step}: opened no session");
             Ok(())
         })
         .await;
     }
 }
 
-/// The follow-up is scheduled and waits for a delegate slot when Stop comes.
+/// The follow-up is scheduled and waits for a delegate slot when it is overtaken.
 #[tokio::test]
-async fn a_tickets_queued_delegate_input_stays_pending_after_a_stop() {
+async fn a_tickets_queued_delegate_input_stays_pending_until_it_is_sent() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for overtaken_by in ["stop", "closed child", "closed ticket"] {
+        let host = GrantHost::new();
+        let log = temp_log("grant-delegate-input");
+        host.set("granted");
+        run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
+            init(&cx).await?;
+            let sid = new_ticket(&cx).await?;
+            let args = serde_json::json!({"task": "child work", "keep_open": true});
+            let work = format!(
+                "[router: candidate=mock/m1] ticket work\nMCP_CALL:router-delegate delegate_task {args}"
+            );
+            prompt_with_input_id(&cx, &sid, "kickoff-1", &work).await?;
+            let (delegate, child) = {
+                let live = shared.live_delegates.lock().unwrap();
+                let (id, live) = live.iter().next().expect("the delegate is open");
+                (id.clone(), live.sub_sid.clone())
+            };
+            let free = shared.delegate_semaphore.available_permits() as u32;
+            let slots = shared.delegate_semaphore.acquire_many(free).await.unwrap();
+            let asked = host.requests().len();
+            queue_input(&shared, &child, "to-child", "queued for the child");
+            host.wait_for_step(asked + 1).await;
+            for _ in 0..200 {
+                if !shared.background_delegates.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!shared.background_delegates.lock().unwrap().is_empty());
+            assert!(!input_delivered(&shared, &child, "to-child"), "only scheduled");
+            match overtaken_by {
+                "stop" => {
+                    cx.send_notification(CancelNotification::new(sid.clone()))?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    prompt_text(&cx, &sid, "a person continues").await?;
+                }
+                "closed child" => {
+                    let args = serde_json::json!({"delegate_id": delegate});
+                    let call = format!("MCP_CALL:router-delegate delegate_close {args}");
+                    prompt_text(&cx, &sid, &call).await?;
+                    assert!(shared.live_delegates.lock().unwrap().is_empty());
+                }
+                _ => {
+                    let close =
+                        agent_client_protocol::schema::v1::CloseSessionRequest::new(sid.clone());
+                    cx.send_request(close).block_task().await?;
+                }
+            }
+            drop(slots);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!input_delivered(&shared, &child, "to-child"), "{overtaken_by}");
+            assert!(mock_prompts(&log, "queued for the child").is_empty());
+            if overtaken_by != "stop" {
+                return Ok(());
+            }
+            // The next delivery needs an answer of its own.
+            for _ in 0..600 {
+                if input_delivered(&shared, &child, "to-child") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(input_delivered(&shared, &child, "to-child"));
+            assert_eq!(mock_prompts(&log, "queued for the child").len(), 1);
+            assert_eq!(host.requests().len(), asked + 2);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The grant ends while the first launch fails, so the next is not tried.
+#[tokio::test]
+async fn dispatch_authorization_is_asked_again_before_a_fallback_launch() {
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     let host = GrantHost::new();
-    let log = temp_log("grant-stop-delegate-input");
+    let log = temp_log("grant-fallback");
     host.set("granted");
-    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
+    let yaml = with_helper(&host, &log) + &agent_yaml("spare", &[("m3", 1)], &[]);
+    run_test_shared(yaml, async |cx, _, shared| {
         init(&cx).await?;
         let sid = new_ticket(&cx).await?;
-        let args = serde_json::json!({"task": "child work", "keep_open": true});
-        let work = format!(
-            "[router: candidate=mock/m1] ticket work\nMCP_CALL:router-delegate delegate_task {args}"
-        );
-        prompt_with_input_id(&cx, &sid, "kickoff-1", &work).await?;
-        let child = {
-            let live = shared.live_delegates.lock().unwrap();
-            live.values()
-                .next()
-                .expect("the delegate is open")
-                .sub_sid
-                .clone()
-        };
-        let free = shared.delegate_semaphore.available_permits() as u32;
-        let slots = shared.delegate_semaphore.acquire_many(free).await.unwrap();
-        queue_input(&shared, &child, "to-child", "queued for the child");
-        for _ in 0..200 {
-            if input_delivered(&shared, &child, "to-child") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(input_delivered(&shared, &child, "to-child"), "scheduled");
-        cx.send_notification(CancelNotification::new(sid.clone()))?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        prompt_text(&cx, &sid, "a person continues").await?;
-        let asked = host.requests().len();
-        drop(slots);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            !input_delivered(&shared, &child, "to-child"),
-            "pending again"
-        );
-        assert!(mock_prompts(&log, "queued for the child").is_empty());
+        let kickoff = "[router: candidate=mock/m1] assigned work";
+        prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
 
-        // The next delivery needs an answer of its own.
-        for _ in 0..450 {
-            if !mock_prompts(&log, "queued for the child").is_empty() {
-                break;
+        // As queued input brings it: the answer is already there.
+        let answer = kory_router::delegate_mcp::check_delegate(&shared, &sid).await;
+        let args = kory_router::delegate_mcp::DelegateTaskArgs {
+            task: "fallback words".into(),
+            proof: Some(answer.unwrap()),
+            ..Default::default()
+        };
+        host.launcher("revokes");
+        let before = host.launches().len();
+        let refused = kory_router::delegate_mcp::run_delegate_task(&shared, &sid, args).await;
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("revoked"), "{refused}");
+        assert_eq!(host.launches().len(), before + 1, "no second launch");
+
+        // A person's words to a delegate are not asked about, and try both.
+        let args = kory_router::delegate_mcp::DelegateTaskArgs {
+            task: "fallback words".into(),
+            proof: Some(Default::default()),
+            ..Default::default()
+        };
+        let (before, asked) = (host.launches().len(), host.requests().len());
+        kory_router::delegate_mcp::run_delegate_task(&shared, &sid, args)
+            .await
+            .expect_err("no launch works");
+        assert_eq!(host.launches().len(), before + 2);
+        assert_eq!(host.requests().len(), asked);
+
+        // A kickoff may use any model, one after the other.
+        host.set("granted");
+        let sid = new_ticket(&cx).await?;
+        let (before, asked) = (host.launches().len(), host.requests().len());
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "fallback words")
+            .await
+            .expect_err("the grant ended");
+        assert_eq!(host.launches().len(), before + 1, "no second launch");
+        assert_eq!(host.steps()[asked..], ["kickoff", "kickoff"]);
+        assert!(mock_prompts(&log, "fallback words").is_empty());
+        Ok(())
+    })
+    .await;
+}
+
+/// No account can serve for a while, and the grant ends meanwhile.
+#[tokio::test]
+async fn dispatch_authorization_is_asked_again_after_a_wait_for_an_account() {
+    let host = GrantHost::new();
+    let log = temp_log("grant-wait");
+    host.set("granted");
+    host.run(&log, async |cx, _, shared| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
+        close_and_resume(&cx, &sid).await?;
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("mock", "m1"), far_cordon())].into());
+        let turn = send_agent_prompt(&cx, &sid, "words that waited");
+        host.wait_for_step(2).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!turn.is_finished(), "it waits for the account");
+        host.set("revoked");
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons(Default::default());
+        let ended = tokio::time::timeout(Duration::from_secs(30), turn).await;
+        let refused = ended.expect("the wait ends").unwrap().unwrap_err();
+        assert!(refused.to_string().contains("revoked"), "{refused}");
+        assert!(mock_prompts(&log, "words that waited").is_empty());
+        Ok(())
+    })
+    .await;
+}
+
+/// The switch waits for its target to start, before it asks the old model.
+#[tokio::test]
+async fn a_stop_during_a_model_switch_sends_no_summary_request() {
+    use std::os::unix::fs::PermissionsExt;
+    for stop in [false, true] {
+        let host = GrantHost::new();
+        let log = temp_log("grant-switch-summary");
+        host.set("granted");
+        let (hold, held) = (host.dir.path().join("hold"), host.dir.path().join("held"));
+        let slow = host.dir.path().join("agent.sh");
+        let script = format!(
+            "#!/bin/sh\nwhile [ -e '{}' ]; do touch '{}'; sleep 0.05; done\nexec '{}' \"$@\"\n",
+            hold.display(),
+            held.display(),
+            mock_agent_exe()
+        );
+        std::fs::write(&slow, script).unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let yaml = with_helper(&host, &log);
+        let at = yaml.find("name: helper").unwrap();
+        let helper = yaml[at..].replace(mock_agent_exe(), slow.to_str().unwrap());
+        let yaml = format!(
+            "failover: {{ respawn_cooldown_secs: 3600 }}
+{}{helper}",
+            &yaml[..at]
+        );
+        run_test_shared(yaml, async |cx, _, shared| {
+            init(&cx).await?;
+            let sid = new_ticket(&cx).await?;
+            let kickoff = "[router: candidate=mock/m1] assigned work";
+            prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
+            let helper = kory_router::downstream::ProcessKey("helper".into());
+            // Only the switch itself may start it again.
+            {
+                let mut targets = shared.targets.lock().unwrap();
+                let target = targets.get_mut(&helper).unwrap();
+                target.last_respawn = Some(std::time::Instant::now());
+                target.stop.cancel();
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert_eq!(mock_prompts(&log, "queued for the child").len(), 1);
-        assert_eq!(host.requests().len(), asked + 1);
+            for _ in 0..100 {
+                if shared.targets.lock().unwrap()[&helper].conn.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            std::fs::write(&hold, "").unwrap();
+            let turn = send_agent_prompt(&cx, &sid, "[router: switch=helper/m2] stopped words");
+            for _ in 0..200 {
+                if held.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(held.exists(), "the switch waits for its target");
+            if stop {
+                cx.send_notification(CancelNotification::new(sid.clone()))?;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::remove_file(&hold).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(30), turn).await;
+            let ended = ended.expect("the stopped turn ends").unwrap();
+            let completed = matches!(&ended, Ok(r) if r.stop_reason == StopReason::EndTurn);
+            assert_eq!(completed, !stop, "{ended:?}");
+            let prompts: Vec<_> = read_log(&log)
+                .into_iter()
+                .filter(|e| e["event"] == "prompt")
+                .map(|e| e["text"].as_str().unwrap().to_owned())
+                .collect();
+            // The kickoff, the old model's summary, and the words themselves.
+            assert_eq!(prompts.len(), if stop { 1 } else { 3 }, "{prompts:?}");
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The host sends the delegate back to work, but the grant ended with its turn.
+#[tokio::test]
+async fn dispatch_authorization_is_asked_before_a_delegates_next_turn() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("grant-delegate-continue");
+    host.set("granted");
+    let script = format!(
+        "case $(cat) in *delegate_turn_end*) echo revoked > '{}/grant'; \
+         echo 'finish your work' >&2; exit 2;; esac",
+        host.dir.path().display()
+    );
+    let hook = format!(
+        "delegation: {{ enabled: true, lifecycle_hook: {{ command: /bin/sh, args: [\"-c\", {}] }} }}",
+        serde_json::to_string(&script).unwrap()
+    );
+    let yaml = with_helper(&host, &log).replace("delegation: { enabled: true }", &hook);
+    run_test_shared(yaml, async |cx, _, _| {
+        init(&cx).await?;
+        let sid = new_ticket(&cx).await?;
+        let work = "[router: candidate=mock/m1] ticket work\nDELEGATE:child work";
+        prompt_with_input_id(&cx, &sid, "kickoff-1", work).await?;
+        assert_eq!(
+            mock_prompts(&log, "child work").len(),
+            2,
+            "both had a grant"
+        );
+        assert!(mock_prompts(&log, "finish your work").is_empty());
+        assert_eq!(host.steps(), ["kickoff", "message", "message"]);
         Ok(())
     })
     .await;
@@ -9593,7 +9808,10 @@ async fn an_ordinary_session_closed_while_its_agent_starts_opens_nothing() {
         let opening = {
             let (shared, router_sid) = (shared.clone(), second.clone());
             tokio::spawn(async move {
-                let route = kory_router::session::DownstreamRoute::Primary { router_sid };
+                let route = kory_router::session::DownstreamRoute::Primary {
+                    router_sid,
+                    proof: Default::default(),
+                };
                 let candidate = CandidateId::new("mock", "m1");
                 let cwd = std::env::temp_dir();
                 open_downstream_session(&shared, &candidate, cwd, vec![], vec![], route)

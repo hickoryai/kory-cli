@@ -41,6 +41,11 @@ elif mode == "silent":
 elif mode == "wait":
     while not os.path.exists(directory + "/release"):
         time.sleep(0.05)
+elif mode == "revokes":
+    # The grant ends while this launch fails.
+    with open(directory + "/grant", "w") as f:
+        f.write("revoked")
+    sys.exit(3)
 elif mode == "noisy":
     # More than a pipe holds, before the confirmation.
     sys.stderr.write(("x" * 1000 + "\n") * 300)

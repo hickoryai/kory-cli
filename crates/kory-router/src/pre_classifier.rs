@@ -1067,6 +1067,7 @@ async fn evaluate_on_candidate(
             dirs,
             capture.clone(),
             violation.clone(),
+            proof,
         ),
     )
     .await
@@ -1132,6 +1133,7 @@ async fn evaluate_on_candidate(
             &capture,
             request,
             stall_timeout_ms,
+            proof,
         ))
         .await;
     close_downstream_session(shared, &opened.process_key, &opened.downstream_sid);
@@ -1219,6 +1221,7 @@ async fn evaluate_on_candidate(
 /// elapsed time, so an evaluator that is slow but still emitting tokens is
 /// never cut off. An adapter that streams nothing until its final chunk gets
 /// the whole budget as one window, which is why the default is generous.
+#[allow(clippy::too_many_arguments)]
 async fn guard_turn(
     shared: &Arc<Shared>,
     router_sid: &str,
@@ -1227,8 +1230,12 @@ async fn guard_turn(
     capture: &Arc<Mutex<String>>,
     request: PromptRequest,
     stall_timeout_ms: u64,
+    proof: Proof,
 ) -> Result<agent_client_protocol::schema::v1::PromptResponse, AcpError> {
-    let turn = opened.conn.send_request(request).block_task();
+    let turn = proof
+        .send(shared, router_sid, || opened.conn.send_request(request))
+        .ok_or(crate::dispatch_authorization::Refusal::STOPPED)?
+        .block_task();
     tokio::pin!(turn);
 
     let mut last_len = capture.lock().unwrap().len();
@@ -1296,6 +1303,7 @@ fn strip_mock_echo(raw: &str) -> String {
 /// `mode_map.preclass` safe mode. Agents that advertise no modes have no
 /// permission gate to arm and proceed without a `set_mode` request.
 /// Caller owns closing the returned session.
+#[allow(clippy::too_many_arguments)]
 async fn open_evaluator_session(
     shared: &Arc<Shared>,
     router_sid: &str,
@@ -1304,6 +1312,7 @@ async fn open_evaluator_session(
     dirs: Vec<std::path::PathBuf>,
     capture: Arc<Mutex<String>>,
     violation: Arc<AtomicBool>,
+    proof: Proof,
 ) -> Result<OpenedSession, AcpError> {
     let opened = open_downstream_session(
         shared,
@@ -1315,6 +1324,7 @@ async fn open_evaluator_session(
             router_sid: router_sid.to_string(),
             capture,
             violation,
+            proof,
         },
     )
     .await?;
@@ -1387,6 +1397,7 @@ pub(crate) async fn receive_originals(
     sid: &str,
     candidate: &CandidateId,
     blocks: Vec<ContentBlock>,
+    proof: Proof,
 ) -> Result<String, String> {
     use agent_client_protocol::schema::v1::{CancelNotification, StopReason};
 
@@ -1424,6 +1435,7 @@ pub(crate) async fn receive_originals(
                 router_sid: sid.to_string(),
                 capture: capture.clone(),
                 violation: violation.clone(),
+                proof,
             },
         ),
     )
@@ -1500,6 +1512,7 @@ pub(crate) async fn receive_originals(
             &capture,
             request,
             shared.cfg.pre_classifier.stall_timeout_ms,
+            proof,
         )
         .await
         .map_err(|e| e.to_string())?;

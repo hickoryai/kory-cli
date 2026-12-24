@@ -25,7 +25,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::CancelNotification;
 use serde_json::{Value, json};
 
-use crate::dispatch_authorization::Proof;
+use crate::dispatch_authorization::{Proof, Sent};
 use crate::session::Shared;
 
 pub const METHOD: &str = "_router/delegate_message";
@@ -196,25 +196,28 @@ pub(crate) async fn deliver_text(
         return Ok(json!({"delivery": "steered"}));
     }
     if let Some(work_id) = &target.work_id {
-        let reply = worker_input(shared, parent, work_id, text, sender.proof()).await?;
+        let reply = worker_input(shared, parent, child, work_id, text, sender).await?;
         log(shared, child, text, "input");
         return Ok(json!({"delivery": "input", "reply": reply}));
     }
     let delegate_id = target
         .delegate_id
         .ok_or("this child is in its first turn and declined the message")?;
+    let (sent, left) = Sent::watch();
     let args = crate::delegate_mcp::DelegateFollowupArgs {
         delegate_id,
         message: text.to_string(),
         background: true,
         proof: Some(sender.proof()),
-        queued_input: match sender {
-            Sender::Person => None,
-            Sender::Queue(id, _) => Some(id.to_string()),
-        },
+        sent,
         ..Default::default()
     };
     let job = crate::delegate_mcp::start_background_followup(shared, parent, args)?;
+    // A queued input counts as delivered once it has left, however long the job
+    // waits for its turn. Otherwise it is still pending.
+    if matches!(sender, Sender::Queue(..)) && left.await.is_err() {
+        return Err("the delegate's turn ended before this input was sent".into());
+    }
     log(shared, child, text, "turn");
     Ok(json!({"delivery": "turn", "job": job}))
 }
@@ -225,10 +228,19 @@ pub(crate) async fn deliver_text(
 pub(crate) async fn worker_input(
     shared: &Arc<Shared>,
     parent: &str,
+    child: &str,
     work_id: &str,
     text: &str,
-    proof: Proof,
+    sender: Sender<'_>,
 ) -> Result<Value, String> {
+    // A retry of a queued input is the same input to the planner run.
+    let input_id = match sender {
+        Sender::Person => uuid::Uuid::new_v4().to_string(),
+        Sender::Queue(id, _) => {
+            let hash = crate::planner_skills::content_hash(&format!("{child}\0{id}"));
+            format!("send-input:{hash}")
+        }
+    };
     let run =
         crate::planner_workflow::load(shared, parent)?.ok_or("planner parent is not loaded")?;
     let child_id = run
@@ -243,9 +255,9 @@ pub(crate) async fn worker_input(
             "child_id": child_id,
             "action": "prompt",
             "prompt": [{"type": "text", "text": text}],
-            "_meta": {"router_acp": {"input_id": uuid::Uuid::new_v4().to_string()}},
+            "_meta": {"router_acp": {"input_id": input_id}},
         }),
-        Some(proof),
+        Some(sender.proof()),
     )
     .await
 }
@@ -299,6 +311,86 @@ async fn steer(shared: &Shared, child: &str, target: &Target, text: &str) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_retried_queue_item_is_one_planner_input_and_a_persons_words_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "router: planner\nstate_file: {}/state.db\nagents:\n  - name: a\n    \
+             command: {{ type: stdio, command: /bin/true }}\n    \
+             model_selection: {{ type: config-option }}\n    \
+             models: [{{ id: m, cost_rank: 1 }}]\n",
+            dir.path().display()
+        );
+        let cfg = crate::config::Config::from_yaml(&yaml).unwrap();
+        let shared = Shared::new(cfg).unwrap();
+        let saved = crate::state::PersistedSession {
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        let parent = "rtr-parent";
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .upsert(parent.into(), saved.clone());
+        let session = crate::session::RouterSession::rehydrated(&shared.cfg, &saved, vec![]);
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(parent.into(), session);
+        crate::planner_workflow::ensure(&shared, parent).unwrap();
+        crate::planner_workflow::mutate(&shared, parent, |run| {
+            for (id, child) in [("w-1", "c-1"), ("w-2", "c-2")] {
+                let work = serde_json::from_value(json!({
+                    "spec": {"work_id": id, "plan_id": "p", "scope": "s", "external_id": null},
+                    "child_id": child, "status": "running", "workspace": null,
+                    "attempt": {"id": "a", "router_pid": 1, "router_started_at_ms": 1,
+                        "delegate_id": null, "ended": false},
+                    "artifact": null, "review": null, "finish": null, "integration": null,
+                    "reason": null, "last_output": null
+                }));
+                run.works.insert(id.into(), work.unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let send = async |child: &str, work: &str, sender: Sender<'_>| {
+            worker_input(&shared, parent, child, work, "the same words", sender)
+                .await
+                .unwrap();
+            let run = crate::planner_workflow::load(&shared, parent)
+                .unwrap()
+                .unwrap();
+            run.inputs.len()
+        };
+        let queued = |id| Sender::Queue(id, Proof::NONE);
+        assert_eq!(
+            send("rtr-parent::delegate-1", "w-1", queued("i-1")).await,
+            1
+        );
+        assert_eq!(
+            send("rtr-parent::delegate-1", "w-1", queued("i-1")).await,
+            1
+        );
+        assert_eq!(
+            send("rtr-parent::delegate-1", "w-1", queued("i-2")).await,
+            2
+        );
+        assert_eq!(
+            send("rtr-parent::delegate-2", "w-2", queued("i-1")).await,
+            3
+        );
+        assert_eq!(
+            send("rtr-parent::delegate-1", "w-1", Sender::Person).await,
+            4
+        );
+        assert_eq!(
+            send("rtr-parent::delegate-1", "w-1", Sender::Person).await,
+            5
+        );
+    }
 
     #[test]
     fn a_message_must_have_text_within_the_limit() {

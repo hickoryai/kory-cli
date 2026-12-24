@@ -494,9 +494,22 @@ fn tick_authorized(shared: &Arc<Shared>, sid: &str, authorized: Option<Authorize
             let injected = if switches {
                 false
             } else if input.interrupt {
-                crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
+                crate::planner_preempt::steer_interrupting(
+                    &shared,
+                    &sid,
+                    &blocks,
+                    authorized.proof(),
+                )
+                .await
             } else {
-                crate::planner_preempt::wake_background(&shared, &sid, &blocks, None)
+                crate::planner_preempt::wake_background(
+                    &shared,
+                    &sid,
+                    &blocks,
+                    None,
+                    authorized.proof(),
+                )
+                .await
             };
             shared.state.lock().unwrap().log(
                 &sid,
@@ -686,7 +699,8 @@ impl DelegatePort for RouterPort {
         crate::delegate_message::steer_into(&self.0, parent, child, text).await
     }
     fn cancel(&self, parent: &str, child: &str) -> bool {
-        crate::delegate_message::cancel_turn(&self.0, parent, child)
+        self.1.current(&self.0, parent)
+            && crate::delegate_message::cancel_turn(&self.0, parent, child)
     }
     async fn deliver(
         &self,
@@ -696,11 +710,12 @@ impl DelegatePort for RouterPort {
         work_id: Option<&str>,
         text: &str,
     ) -> Result<String, String> {
+        let sender = crate::delegate_message::Sender::Queue(id, self.1);
         if let Some(work_id) = work_id {
-            crate::delegate_message::worker_input(&self.0, parent, work_id, text, self.1).await?;
+            crate::delegate_message::worker_input(&self.0, parent, child, work_id, text, sender)
+                .await?;
             return Ok("input".into());
         }
-        let sender = crate::delegate_message::Sender::Queue(id, self.1);
         let reply =
             crate::delegate_message::deliver_text(&self.0, parent, child, text, sender).await?;
         Ok(reply["delivery"].as_str().unwrap_or("turn").to_string())
@@ -742,19 +757,6 @@ fn update(
     let mut current = load(&state, sid, id)?.ok_or("session input vanished")?;
     change(&mut current);
     save(&state, sid, id, &mut current)
-}
-
-/// A Stop came between scheduling the delivery and the send: pending again.
-/// Clearing the claim keeps the scheduler from recording a delivery afterwards.
-pub(crate) fn requeue(shared: &Shared, sid: &str, id: &str) {
-    if let Err(error) = update(shared, sid, id, |current| {
-        current.claim_pid = 0;
-        current.delivered_at_ms = None;
-        current.acknowledged_at_ms = None;
-        current.delivery = None;
-    }) {
-        tracing::warn!(session = sid, %error, "undelivered delegate input not kept pending");
-    }
 }
 
 fn note(shared: &Shared, sid: &str, kind: &str, summary: String) {
@@ -1207,12 +1209,39 @@ mod tests {
         assert!(receiver.try_recv().is_err(), "nothing reached the agent");
         assert!(!read().resolved());
 
-        tick_authorized(&shared, PARENT, yes());
-        for _ in 0..1000 {
-            tokio::task::yield_now().await;
+        // Handed to the parked turn is not sent yet: the turn can still end.
+        for leaves in [false, true] {
+            update(&shared, PARENT, "i-1", |input| {
+                input.steer_attempted = false
+            })
+            .unwrap();
+            let (parked, receiver) = tokio::sync::oneshot::channel();
+            shared
+                .background_interrupts
+                .lock()
+                .unwrap()
+                .insert(PARENT.into(), parked);
+            tick_authorized(&shared, PARENT, yes());
+            let Ok(crate::session::BackgroundInterrupt::Wake(_, _, by)) = receiver.await else {
+                panic!("a new answer hands it over");
+            };
+            assert!(!read().resolved());
+            if leaves {
+                by.sent.fire();
+            } else {
+                assert!(by.proof.current(&shared, PARENT));
+                shared.with_session(PARENT, |s| s.cancels += 1);
+                assert!(
+                    !by.proof.current(&shared, PARENT),
+                    "it brings its own proof"
+                );
+                drop(by);
+            }
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(read().resolved(), leaves);
         }
-        assert!(read().resolved());
-        assert!(receiver.try_recv().is_ok(), "a new answer delivers it");
     }
 
     #[test]

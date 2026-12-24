@@ -74,7 +74,9 @@ pub(crate) async fn prompt(
     conn: &ConnectionTo<Agent>,
     request: PromptRequest,
     cancellation: Option<RequestCancellation>,
-    kickoff: Option<crate::session::DispatchKickoff>,
+    admission: crate::session::Admission,
+    // The router session the prompt works for: a delegate's parent.
+    owner: &str,
 ) -> Result<PromptResponse, Error> {
     let id = Arc::new(());
     let registered = {
@@ -95,11 +97,19 @@ pub(crate) async fn prompt(
         sid,
         id,
     });
-    let mut sent = conn.send_request(request);
+    let crate::session::Admission {
+        proof,
+        kickoff,
+        sent,
+    } = admission;
+    let Some(mut reply) = proof.send(shared, owner, || conn.send_request(request)) else {
+        return Err(crate::dispatch_authorization::Refusal::STOPPED.into());
+    };
+    sent.fire();
     if let Some(cancellation) = cancellation {
-        sent = sent.forward_cancellation_from(cancellation);
+        reply = reply.forward_cancellation_from(cancellation);
     }
-    let mut result = sent.block_task().await;
+    let mut result = reply.block_task().await;
     // Only a reply to this request confirms delivery. Enqueue and session
     // notifications cannot establish that the adapter handled this prompt.
     if let Some(kickoff) = kickoff
