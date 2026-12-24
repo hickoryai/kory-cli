@@ -19509,12 +19509,21 @@ async fn planner_child_streaming_failure_fences_initial_and_followup_receipts() 
 
 #[tokio::test]
 async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
+    check_planner_continuation(false).await;
+}
+
+#[tokio::test]
+async fn planner_startup_cancellation_moves_the_same_attempt_to_a_peer_once() {
+    check_planner_continuation(true).await;
+}
+
+async fn check_planner_continuation(startup: bool) {
     use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
     let state = temp_state_file("planner-child-hot-reserve");
     let log = temp_log("planner-child-hot-reserve");
     let peer_log = temp_log("planner-child-hot-peer");
     let repo = planner_wire_repository();
-    let yaml = planner_wire_yaml(&state, &log).replace(
+    let mut yaml = planner_wire_yaml(&state, &log).replace(
         "implementation_candidates: [\"planner/sol\"]",
         "implementation_candidates: [\"planner/sol\", \"peer/sol\"]",
     ) + &agent_yaml(
@@ -19525,6 +19534,9 @@ async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
             ("MOCK_CAPS_IMAGE", "1"),
         ],
     );
+    if startup {
+        yaml = yaml.replace("  planner:\n", "  planner:\n    stuck_turn_secs: 2\n");
+    }
     run_test_shared(yaml, async |cx, _observed, shared| {
         init(&cx).await?;
         let sid = cx
@@ -19554,8 +19566,14 @@ async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
         // Candidate hints are advisory. Make the first seat deterministic, then
         // make the spare eligible at the exact observed mid-turn transition.
         cordon_seat("peer");
+        let release = repo.path().join("release-peer");
+        let assignment = if startup {
+            format!("WAIT_FILE:{}\nTEXT:durable-reserve-task", release.display())
+        } else {
+            "durable-reserve-task\nTOOL:edit\nSLEEP:1500".to_owned()
+        };
         let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
-            "work_id": "work-1", "task": "durable-reserve-task\nTOOL:edit\nSLEEP:1500",
+            "work_id": "work-1", "task": assignment,
             "hints": {"candidate": "planner/sol"}
         }))
         .unwrap();
@@ -19567,7 +19585,19 @@ async fn reserve_cordon_preserves_planner_child_attempt_and_workspace() {
                 .unwrap()
                 .works["work-1"]
                 .clone();
-            cordon_seat("planner");
+            if startup {
+                // Both seats are eligible. Only a confirmed silent cancellation
+                // can move this assignment, and only the peer can release it.
+                shared
+                    .headroom
+                    .lock()
+                    .unwrap()
+                    .set_usage_cordons(Default::default());
+                wait_for_mock_prompt(&peer_log, "durable-reserve-task").await;
+                std::fs::write(&release, b"ready").unwrap();
+            } else {
+                cordon_seat("planner");
+            }
             before
         };
         let (result, before) = tokio::join!(task, cordon);

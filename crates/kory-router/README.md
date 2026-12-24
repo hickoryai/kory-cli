@@ -28,6 +28,15 @@ A failed checkpoint or cancelled initial route releases its pin reservation so t
 delegates use the existing account failover route and preserve their continuation
 history; quota warning text is never treated as a summary or successful worker result.
 
+For watched planner workers, the first task output, thought or tool activity
+must arrive within `routers.planner.stuck_turn_secs` of the prompt. Titles,
+command lists and adapter notices do not extend startup. After task activity
+the ordinary silence and foreground-command checks apply. Among eligible
+routes, the router prefers accounts with fewer prompts still starting and
+keeps the configured ranking for ties. A startup timeout can continue the
+same assignment on another account only after the adapter confirms cancellation
+without task activity. Exact pins and failover limits still apply.
+
 Machine-local credential, MCP, configuration and runtime-allocation locks use
 the selected state root. A workstation with only `router-acp` keeps using that
 root, and a fresh installation uses `kory`. When both roots exist, the router

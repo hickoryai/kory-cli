@@ -261,6 +261,7 @@ pub struct DelegateResume {
     history: Vec<String>,
     failed_candidates: Vec<CandidateId>,
     temporary_accounts: Vec<String>,
+    stalled_accounts: Vec<String>,
     auth_failures: Vec<CandidateId>,
     delegate_id: Option<String>,
     worker_id: Option<String>,
@@ -1933,6 +1934,7 @@ async fn run_delegate_task_inner(
     pool.retain(|v| {
         !args.resume.failed_candidates.contains(&v.id)
             && !args.resume.temporary_accounts.contains(&v.id.agent)
+            && !args.resume.stalled_accounts.contains(&v.id.agent)
             && !args
                 .resume
                 .auth_failures
@@ -1952,6 +1954,13 @@ async fn run_delegate_task_inner(
         if pool.iter().any(|v| &v.id == hinted) {
             pool.retain(|v| &v.id == hinted);
         }
+    }
+    if pool.is_empty()
+        && let Some(account) = args.resume.stalled_accounts.last()
+    {
+        return Err(format!(
+            "No task activity on {account}; no eligible delegate alternative"
+        ));
     }
     // Temporary and unconfirmed credential failures leave the account routable. Waiting for
     // capacity would immediately clear the exclusions and retry forever.
@@ -2038,9 +2047,15 @@ async fn run_delegate_task_inner(
         planner_difficulty: None,
         planner_explicit: false,
     };
-    let ranked = make_strategy(strategy_kind, &shared.cfg)
+    let mut ranked = make_strategy(strategy_kind, &shared.cfg)
         .rank(&ctx, &pool)
         .map_err(|e| format!("delegate routing failed: {e}"))?;
+    if args.planner_identity.is_some() && ranked.len() > 1 {
+        // Keep the strategy's order for ties and never add a route outside
+        // the selected pool. A burst should not all wait on one silent seat.
+        let pending = crate::planner_watchdog::pending_starts(shared);
+        ranked.sort_by_key(|rc| pending.get(&rc.candidate.agent).copied().unwrap_or(0));
+    }
 
     // Depth cap 1: the ephemeral session gets the client's MCP servers
     // without the router delegate entry, plus only explicitly requested
@@ -3210,6 +3225,13 @@ async fn prompt_once(
     {
         return Err(unavailable(reason));
     }
+    let watched =
+        planner_parent.is_some() && crate::planner_watchdog::stuck_limit(shared).is_some();
+    crate::planner_watchdog::begin_turn(
+        shared,
+        sub_sid,
+        watched.then_some(candidate.agent.as_str()),
+    );
     let reply = prompt_unless_stalled_inner(
         shared,
         conn,
@@ -3278,13 +3300,20 @@ fn delegate_failover(
     }
     let auth_required = crate::downstream::is_auth_required(error);
     let temporary = temporary_credential_error(error);
-    let reason = if auth_required || temporary {
+    let stalled = args.planner_identity.is_some()
+        && error
+            .data
+            .as_ref()
+            .is_some_and(|data| data["router_startup_cancelled"] == true);
+    let reason = if auth_required || temporary || stalled {
         if shared.cfg.delegation.candidate_hints == CandidateHintMode::Exact
             && args.hints.candidate.is_some()
         {
             return None;
         }
-        if temporary {
+        if stalled {
+            "no task activity before startup cancellation".to_string()
+        } else if temporary {
             "managed credential temporarily unavailable".to_string()
         } else {
             "authentication required".to_string()
@@ -3313,7 +3342,12 @@ fn delegate_failover(
     }
     let mut resumed = args.clone();
     resumed.resume.failed_candidates.push(candidate.clone());
-    if temporary {
+    if stalled {
+        resumed
+            .resume
+            .stalled_accounts
+            .push(candidate.agent.clone());
+    } else if temporary {
         resumed
             .resume
             .temporary_accounts
@@ -3342,7 +3376,6 @@ async fn prompt_unless_stalled_inner(
 ) -> Result<agent_client_protocol::schema::v1::PromptResponse, AcpError> {
     let downstream_sid = prompt.session_id.clone();
     let sent_at = std::time::Instant::now();
-    crate::planner_watchdog::begin(shared, sub_sid);
     let reply = crate::steering::prompt(shared, sub_sid, conn, prompt, None, admission, parent_sid);
     tokio::pin!(reply);
     // A planner child runs under the stuck-turn watchdog: silence for
@@ -3395,12 +3428,14 @@ async fn prompt_unless_stalled_inner(
             format!("kory · worker turn stalled {span}: cancelling ({sub_sid})"),
         );
         let _ = conn.send_notification(CancelNotification::new(downstream_sid.clone()));
-        if let Ok(Ok(resp)) =
-            tokio::time::timeout(crate::planner_watchdog::cancel_grace(shared), &mut reply).await
-            && resp.stop_reason != StopReason::Cancelled
-        {
-            return Ok(resp);
-        }
+        let cancelled =
+            match tokio::time::timeout(crate::planner_watchdog::cancel_grace(shared), &mut reply)
+                .await
+            {
+                Ok(Ok(resp)) if resp.stop_reason != StopReason::Cancelled => return Ok(resp),
+                Ok(Ok(_)) => true,
+                _ => false,
+            };
         let reason = format!(
             "worker turn stalled: no downstream progress for {span}; the router cancelled and released it"
         );
@@ -3413,6 +3448,13 @@ async fn prompt_unless_stalled_inner(
                 ..Default::default()
             },
         );
+        // A dropped reply is not evidence that the adapter stopped. Never
+        // start a replacement over an uncertain or already productive turn.
+        if cancelled && !crate::planner_watchdog::had_agent_activity(shared, sub_sid) {
+            return Err(AcpError::internal_error().data(json!({
+                "router_startup_cancelled": true, "reason": reason
+            })));
+        }
         return Err(AcpError::internal_error().data(reason));
     }
     let started = chrono::Utc::now().timestamp();
@@ -4201,6 +4243,7 @@ async fn run_delegate_followup_inner(
         // Each follow-up owns a new bounded retry budget.
         resume_args.resume.failed_candidates.clear();
         resume_args.resume.temporary_accounts.clear();
+        resume_args.resume.stalled_accounts.clear();
         resume_args.resume.auth_failures.clear();
         if let Some(mut resumed) =
             delegate_failover(shared, router_sid, &candidate, &resume_args, err)
