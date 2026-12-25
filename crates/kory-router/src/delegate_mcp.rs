@@ -2134,6 +2134,7 @@ async fn run_delegate_task_inner(
 
     let mut last_err = None;
     let (mut proof, mut launched) = (args.proof, false);
+    let mut trial_taken = false;
     let ranked_len = ranked.len();
     for (index, rc) in ranked.into_iter().enumerate() {
         if let Some(identity) = &args.planner_identity {
@@ -2224,6 +2225,21 @@ async fn run_delegate_task_inner(
             None => check_delegate(shared, router_sid).await,
         }
         .map_err(|refusal| refusal.to_string())?;
+        // Workers held together all see the hold end; one of them is the trial.
+        if !shared
+            .headroom
+            .lock()
+            .unwrap()
+            .claim_launch_at(&candidate.agent, std::time::Instant::now())
+        {
+            drop_delegate_token(shared, worker_token.as_deref());
+            proof = Some(asked);
+            trial_taken = true;
+            last_err = Some(format!(
+                "{candidate}: launches are held until its adapter answers session/new"
+            ));
+            continue;
+        }
         (proof, launched) = (Some(asked), true);
         let opening = if let Some(identity) = &args.planner_identity {
             crate::planner_client::open_child(
@@ -2867,6 +2883,12 @@ async fn run_delegate_task_inner(
                 last_err = Some(format!("{candidate}: {err}"));
             }
         }
+    }
+    if trial_taken && !launched {
+        // Nothing was tried: choose again, which waits when no other model serves.
+        drop(_permit);
+        args.proof = proof;
+        return Box::pin(run_delegate_task_inner(shared, router_sid, args)).await;
     }
     Err(last_err.unwrap_or_else(|| "no delegate candidate could open a session".to_string()))
 }

@@ -1532,7 +1532,12 @@ impl Shared {
         else {
             return false;
         };
-        self.sid_map.lock().unwrap().keys().any(|(k, _)| *k == key)
+        self.process_has_sessions(&key)
+    }
+
+    /// True when the process under `key` still has a live routed session.
+    pub fn process_has_sessions(&self, key: &ProcessKey) -> bool {
+        self.sid_map.lock().unwrap().keys().any(|(k, _)| k == key)
     }
 
     pub fn unregister_route(&self, key: &ProcessKey, downstream_sid: &str) {
@@ -2045,6 +2050,11 @@ impl Shared {
                 Some("capabilities")
             } else if !explicit_pick && headroom.is_quarantined(&c.id) {
                 Some("quarantined")
+            } else if !explicit_pick
+                && serving != Some(&c.id)
+                && headroom.launch_hold(&c.id.agent).is_some()
+            {
+                Some("launch-hold")
             } else if headroom.cordon_active(&c.id.agent).is_some() {
                 Some("agent-cordon")
             } else if let Some(cordon) = headroom.usage_cordon(&c.id) {
@@ -4462,8 +4472,17 @@ async fn open_on_target(
             }
         })?;
     let timeout = std::time::Duration::from_millis(shared.cfg.probe_timeout_ms);
-    let result = tokio::time::timeout(timeout, rx)
-        .await
+    let result = tokio::time::timeout(timeout, rx).await;
+    let timed_out = result.is_err();
+    // A dead adapter also resolves the request, with a transport error.
+    let answered = match &result {
+        Ok(Ok(Ok(_))) => true,
+        Ok(Ok(Err(error))) => {
+            !crate::limits::is_local_adapter_failure(&error.to_string().to_lowercase())
+        }
+        _ => false,
+    };
+    let result = result
         .map_err(|_| {
             AcpError::internal_error().data(format!("session/new on {candidate} timed out"))
         })
@@ -4471,6 +4490,20 @@ async fn open_on_target(
             r.map_err(|_| AcpError::internal_error().data("downstream connection closed"))
         })
         .and_then(|r| r);
+    if answered {
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .record_answered_launch(&candidate.agent);
+    } else if timed_out && !shared.process_has_sessions(&key) {
+        // A process serving other sessions is busy, not hung.
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .record_unanswered_launch_at(&candidate.agent, std::time::Instant::now());
+    }
     let resp = match result {
         Ok(resp) => resp,
         Err(error) => {
@@ -5619,7 +5652,19 @@ pub(crate) fn apply_failure(
                 shared.cordon_model_outage(candidate, &format!("provider outage ({msg})"));
             }
             shared.publish_config_options();
-            format!("outage ({msg})")
+            let hold = shared
+                .headroom
+                .lock()
+                .unwrap()
+                .launch_hold(&candidate.agent);
+            match hold {
+                Some((launches, left)) if is_session_new_timeout(&msg) => format!(
+                    "its adapter did not answer session/new on this computer, {launches} launches \
+                     in a row. New launches are held; one trial goes in {}",
+                    humanize(left)
+                ),
+                _ => format!("outage ({msg})"),
+            }
         }
         FailureClass::ModelAtCapacity if shared.cfg.failover.on_model_capacity => {
             // Only this model is full: the account and its other models still

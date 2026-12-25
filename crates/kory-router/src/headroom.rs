@@ -152,6 +152,15 @@ struct AgentWindow {
     exhausted_at: Option<Instant>,
 }
 
+/// Launches of one agent whose adapter never answered `session/new`.
+#[derive(Debug, Default)]
+struct UnansweredLaunches {
+    in_a_row: u32,
+    /// Set once the run reached `quarantine_failures`. It passes, but stays set
+    /// until an adapter answers: past it, one trial launch goes at a time.
+    held_until: Option<Instant>,
+}
+
 #[derive(Debug, Default)]
 struct CandidateFailures {
     pre_prompt_failures: VecDeque<Instant>,
@@ -168,6 +177,7 @@ pub struct HeadroomTracker {
     budgets: HashMap<String, u32>,
     agents: HashMap<String, AgentWindow>,
     candidates: HashMap<CandidateId, CandidateFailures>,
+    unanswered_launches: HashMap<String, UnansweredLaunches>,
     /// Hard per-agent cordons (token/usage limits): the agent is excluded
     /// from routing until the stored instant, with a human-readable reason
     /// and the wall-clock time the cordon was recorded.
@@ -209,6 +219,7 @@ impl HeadroomTracker {
             budgets,
             agents: HashMap::new(),
             candidates: HashMap::new(),
+            unanswered_launches: HashMap::new(),
             cordons: HashMap::new(),
             usage_cordons: HashMap::new(),
             candidate_cordons: HashMap::new(),
@@ -350,6 +361,7 @@ impl HeadroomTracker {
         if let Some(cutoff) = cutoff {
             self.model_outages.retain(|_, c| c.resets_at < cutoff);
         }
+        self.unanswered_launches.clear();
         let since = Instant::now().checked_sub(lost_for);
         for failures in self.candidates.values_mut() {
             let before = failures.pre_prompt_failures.len();
@@ -714,6 +726,58 @@ impl HeadroomTracker {
         }
     }
 
+    /// `agent`'s adapter gave no answer to `session/new` before the deadline.
+    /// Quarantine alone forgets its strikes when it ends, so a computer that
+    /// hangs every adapter start got a full set of workers each time (2026-12-24:
+    /// 23 launches lost over three hours). This hold ends only with an answer.
+    pub fn record_unanswered_launch_at(&mut self, agent: &str, now: Instant) {
+        let launches = self
+            .unanswered_launches
+            .entry(agent.to_string())
+            .or_default();
+        launches.in_a_row += 1;
+        if launches.in_a_row >= self.quarantine_failures {
+            launches.held_until = Some(now + self.quarantine_cooloff);
+            tracing::warn!(
+                agent,
+                unanswered = launches.in_a_row,
+                retry_secs = self.quarantine_cooloff.as_secs(),
+                "launches held: the adapter does not answer session/new on this computer"
+            );
+        }
+    }
+
+    /// `agent`'s adapter answered `session/new`, with a session or an error.
+    pub fn record_answered_launch(&mut self, agent: &str) {
+        self.unanswered_launches.remove(agent);
+    }
+
+    /// How many launches in a row went unanswered, and the time until the next
+    /// trial, while `agent`'s launches are held.
+    pub fn launch_hold_at(&self, agent: &str, now: Instant) -> Option<(u32, Duration)> {
+        let launches = self.unanswered_launches.get(agent)?;
+        let left = launches.held_until?.checked_duration_since(now)?;
+        (!left.is_zero()).then_some((launches.in_a_row, left))
+    }
+
+    pub fn launch_hold(&self, agent: &str) -> Option<(u32, Duration)> {
+        self.launch_hold_at(agent, Instant::now())
+    }
+
+    /// Whether a worker may launch on `agent` now. Past the end of a hold the
+    /// first caller becomes the trial and renews the hold for everyone else.
+    pub fn claim_launch_at(&mut self, agent: &str, now: Instant) -> bool {
+        if self.launch_hold_at(agent, now).is_some() {
+            return false;
+        }
+        if let Some(launches) = self.unanswered_launches.get_mut(agent)
+            && launches.held_until.is_some()
+        {
+            launches.held_until = Some(now + self.quarantine_cooloff);
+        }
+        true
+    }
+
     pub fn is_quarantined(&mut self, candidate: &CandidateId) -> bool {
         self.is_quarantined_at(candidate, Instant::now())
     }
@@ -745,6 +809,45 @@ mod tests {
             &HeadroomConfig::default(),
             HashMap::from([("claude".to_string(), budget)]),
         )
+    }
+
+    #[test]
+    fn a_hold_on_unanswered_launches_lets_one_trial_through_until_an_answer() {
+        let mut t = tracker(10);
+        let now = Instant::now();
+        let cooloff = Duration::from_secs(HeadroomConfig::default().quarantine_cooloff_secs);
+        t.record_unanswered_launch_at("claude", now);
+        t.record_unanswered_launch_at("claude", now);
+        assert!(t.claim_launch_at("claude", now) && t.claim_launch_at("claude", now));
+        t.record_unanswered_launch_at("claude", now);
+        assert_eq!(t.launch_hold_at("claude", now), Some((3, cooloff)));
+        assert!(!t.claim_launch_at("claude", now));
+        assert!(t.claim_launch_at("codex", now), "another account is free");
+
+        // The hold passed: one trial, not the whole set of waiting workers.
+        let later = now + cooloff;
+        assert!(t.launch_hold_at("claude", later).is_none());
+        assert!(t.claim_launch_at("claude", later));
+        assert!(!t.claim_launch_at("claude", later));
+        // One unanswered trial is enough to hold again.
+        let failed = later + Duration::from_secs(120);
+        t.record_unanswered_launch_at("claude", failed);
+        assert_eq!(t.launch_hold_at("claude", failed), Some((4, cooloff)));
+
+        t.record_answered_launch("claude");
+        assert!(t.claim_launch_at("claude", failed) && t.claim_launch_at("claude", failed));
+    }
+
+    #[test]
+    fn an_answer_between_unanswered_launches_starts_the_count_again() {
+        let mut t = tracker(10);
+        let now = Instant::now();
+        for _ in 0..3 {
+            t.record_unanswered_launch_at("claude", now);
+            t.record_unanswered_launch_at("claude", now);
+            t.record_answered_launch("claude");
+        }
+        assert!(t.launch_hold_at("claude", now).is_none());
     }
 
     #[test]

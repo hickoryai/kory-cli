@@ -541,7 +541,7 @@ When all eligible models are unavailable, the bounded retry wait also watches fo
 
 ### Headroom, quarantine, and availability-aware preference
 
-Without provider usage data, headroom falls back to a per-agent sliding-window counter (default 5 h) of prompts and sessions, normalized against `budget_prompts_5h`. A rate-limit/auth/quota error before the first prompt zeroes an agent's headroom; a candidate that keeps failing to open sessions is quarantined for a cool-off (`headroom.quarantine_*`). Limit, authentication and outage failures on a pinned session trigger hot failover when enabled. Other task errors are surfaced to the client.
+Without provider usage data, headroom falls back to a per-agent sliding-window counter (default 5 h) of prompts and sessions, normalized against `budget_prompts_5h`. A rate-limit/auth/quota error before the first prompt zeroes an agent's headroom; a candidate that keeps failing to open sessions is quarantined for a cool-off (`headroom.quarantine_*`). When an account's adapter leaves `headroom.quarantine_failures` launches in a row without any answer to `session/new`, it is hanging on this computer: its launches are held for the same cool-off, then one worker at a time tries it until an adapter answers. Planner workers wait during the hold instead of failing. Limit, authentication and outage failures on a pinned session trigger hot failover when enabled. Other task errors are surfaced to the client.
 
 `agents[].preference` is a static tie-break ("this seat has the bigger plan"). With `availability_preference` (on by default) it tracks reality instead of staying frozen:
 

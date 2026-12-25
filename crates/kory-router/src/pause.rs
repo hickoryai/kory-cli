@@ -369,7 +369,10 @@ pub(crate) fn recoverable(shared: &Shared, id: &CandidateId) -> Option<Reason> {
         if headroom.cordon_active(&id.agent).is_some() || headroom.seat_exhausted(id) {
             return Some(Reason::UsageCap);
         }
-        if headroom.model_outage(&lineage, &id.model).is_some() || headroom.is_quarantined(id) {
+        if headroom.model_outage(&lineage, &id.model).is_some()
+            || headroom.is_quarantined(id)
+            || headroom.launch_hold(&id.agent).is_some()
+        {
             return Some(Reason::Outage);
         }
     }

@@ -27285,6 +27285,89 @@ async fn a_turn_that_ended_at_a_network_error_continues_on_its_own_pin() {
     .await;
 }
 
+/// A computer whose adapters hang while starting (2026-12-24: a stuck macOS
+/// file-event service) lost a full set of workers every time quarantine ended.
+#[tokio::test]
+async fn workers_send_one_trial_at_a_time_while_adapters_hang_at_startup() {
+    let state = temp_state_file("launch-hold");
+    let log = temp_log("launch-hold");
+    let dir = tempfile::tempdir().unwrap();
+    let hang = dir.path().join("hang");
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let cheap = agent_yaml(
+        "cheap",
+        &[("haiku", 1)],
+        &[
+            ("MOCK_LOG", &log.display().to_string()),
+            ("MOCK_HANG_NEW_WHILE", &hang.display().to_string()),
+        ],
+    );
+    let yaml = format!(
+        "state_file: {}\nprobe_timeout_ms: 2000\ndelegation: {{ enabled: true, max_concurrent: 3 }}\n\
+         headroom: {{ quarantine_failures: 2, quarantine_cooloff_secs: 3 }}\n\
+         routers:\n  auto: {{ cost_quality_tradeoff: 0 }}\nagents:\n{}{}",
+        state.display(),
+        cheap,
+        agent_yaml("fancy", &[("opus", 3)], &[])
+    );
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "hard integration work").await?;
+        let hung = || {
+            read_log(&log)
+                .iter()
+                .filter(|e| e["event"] == "session_new_hung")
+                .count()
+        };
+        let launch = || {
+            kory_router::delegate_mcp::run_delegate_task(
+                &shared,
+                &sid,
+                kory_router::delegate_mcp::DelegateTaskArgs {
+                    task: "fix button color".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let held = || shared.headroom.lock().unwrap().launch_hold("cheap");
+        // Quarantine starts a moment after the hold and lasts as long.
+        let released = || {
+            held().is_none()
+                && !shared
+                    .headroom
+                    .lock()
+                    .unwrap()
+                    .is_quarantined(&CandidateId::new("cheap", "haiku"))
+        };
+
+        std::fs::write(&hang, "").unwrap();
+        let (first, second) = tokio::join!(launch(), launch());
+        assert!(first.is_err() && second.is_err());
+        assert_eq!(hung(), 2);
+        assert!(held().is_some(), "two unanswered launches hold the account");
+        assert!(launch().await.is_err());
+        assert_eq!(hung(), 2, "a held account gets no launch");
+
+        until("the hold to pass", released).await;
+        let (a, b, c) = tokio::join!(launch(), launch(), launch());
+        assert!(a.is_err() && b.is_err() && c.is_err());
+        assert_eq!(hung(), 3, "one trial, not one launch per worker");
+        assert!(held().is_some());
+
+        std::fs::remove_file(&hang).unwrap();
+        until("the second hold to pass", released).await;
+        launch().await.expect("the trial is answered");
+        let (a, b) = tokio::join!(launch(), launch());
+        assert!(
+            a.is_ok() && b.is_ok(),
+            "an answer frees every worker: {a:?} {b:?}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_worker_the_network_interrupted_continues_in_its_own_session() {
     // The cheap worker's first prompt fails like a lost network; no provider

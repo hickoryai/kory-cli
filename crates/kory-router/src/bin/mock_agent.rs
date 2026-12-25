@@ -11,6 +11,8 @@
 //!   an adapter waiting on an interactive sign-in
 //! - `MOCK_FAIL_NEW_AFTER=<n>`: `session/new` fails after the first n
 //!   successes (probe succeeds, pin-time creation fails)
+//! - `MOCK_HANG_NEW_WHILE=<path>`: `session/new` is logged and never answered
+//!   while that file exists
 //! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
@@ -1679,6 +1681,14 @@ async fn main() {
             move |req: NewSessionRequest, responder: Responder<NewSessionResponse>, _cx| {
                 let mock = m_new.clone();
                 async move {
+                    if std::env::var("MOCK_HANG_NEW_WHILE")
+                        .is_ok_and(|path| std::path::Path::new(&path).exists())
+                    {
+                        mock.log(json!({"event": "session_new_hung"}));
+                        // Unanswered, but the dispatch loop goes on serving.
+                        std::mem::forget(responder);
+                        return Ok(());
+                    }
                     let (result, count) = {
                         let mut state = mock.state.lock().unwrap();
                         if mock.auth_required && !state.authed {
