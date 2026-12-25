@@ -821,6 +821,32 @@ fn an_unproven_match_keeps_the_distrust_but_not_the_origin() {
     let nested = f.checkout.join("nested");
     repository(&nested);
     assert!(unproven(recorded.clone().continued(&f.checkout, &nested)));
+    let linked = linked_worktree(&nested, f.tmp.path().join("nested-linked"));
+    assert!(unproven(recorded.clone().continued(&f.checkout, &linked)));
+
+    // A `.git` too large to load, though it starts with a good path.
+    let vast = linked_worktree(&f.checkout, f.tmp.path().join("vast"));
+    assert_eq!(
+        recorded.clone().continued(&f.checkout, &vast).as_ref(),
+        Some(&recorded)
+    );
+    let file = std::fs::File::options()
+        .append(true)
+        .open(vast.join(".git"));
+    file.unwrap().set_len(1 << 40).unwrap();
+    assert_eq!(git_dir_of(&vast), None);
+    assert!(unproven(recorded.clone().continued(&f.checkout, &vast)));
+
+    // A repository around the ticket's, which asks the ones inside it.
+    let (outer, beside) = (f.tmp.path().join("outer"), f.tmp.path().join("outer/src"));
+    repository(&outer);
+    std::fs::create_dir(&beside).unwrap();
+    let embedded = outer.join("embedded");
+    repository(&embedded);
+    let inner = TicketRepository::record(&embedded);
+    for to in [&outer, &beside] {
+        assert!(unproven(inner.clone().continued(&embedded, to)), "{to:?}");
+    }
 
     // A `.git` that leads nowhere.
     let lost = f.tmp.path().join("lost");

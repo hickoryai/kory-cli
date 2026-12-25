@@ -102,22 +102,36 @@ impl TicketRepository {
     /// is surely this one: workers push there.
     pub(crate) fn continued(self, from: &Path, to: &Path) -> Option<Self> {
         let (from, to) = (real(from), real(to));
-        let found = git_dirs(&to);
-        let same = match (&self.common_dir, found.first()) {
-            (Some(ours), Some(Some(dir))) => dir == ours || dir.starts_with(ours.join("worktrees")),
-            _ => false,
-        };
-        if same || from == to {
+        if from == to {
             return Some(self);
         }
-        let within = |folder: &Path| to.starts_with(folder);
-        let related = |dir: &Option<PathBuf>| match (&self.common_dir, dir) {
-            (Some(ours), Some(dir)) => dir.starts_with(ours) || ours.starts_with(dir),
-            _ => true,
+        let found = git_dirs(&to);
+        let same = match (&self.common_dir, found.first()) {
+            (Some(ours), Some((_, Some(dir)))) => {
+                dir == ours || dir.starts_with(ours.join("worktrees"))
+            }
+            _ => false,
         };
-        let unsure = within(&self.folder)
-            || within(&from)
-            || self.common_dir.as_deref().is_some_and(within)
+        if same {
+            return Some(self);
+        }
+        let written = |path: &Path| path.starts_with(&self.folder) || path.starts_with(&from);
+        let related = |(root, dir): &(PathBuf, Option<PathBuf>)| {
+            // `status` in an outer repository also runs in the ones it holds.
+            let encloses = self.folder.starts_with(root) || from.starts_with(root);
+            encloses
+                || match (&self.common_dir, dir) {
+                    (Some(ours), Some(dir)) => {
+                        written(dir) || dir.starts_with(ours) || ours.starts_with(dir)
+                    }
+                    _ => true,
+                }
+        };
+        let unsure = written(&to)
+            || self
+                .common_dir
+                .as_ref()
+                .is_some_and(|ours| to.starts_with(ours))
             || found.iter().any(related);
         unsure.then_some(Self {
             origin: None,
@@ -130,34 +144,48 @@ fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Where each `.git` in `path` and above it leads, nearest first; `None` for one
-/// that cannot be followed. Starts no git: broken configuration would silence it
+/// Each folder with a `.git`, from `path` upwards, and where that leads; `None` for
+/// one that cannot be followed. Starts no git: broken configuration would silence it
 /// and a planted FIFO would hang it.
-fn git_dirs(path: &Path) -> Vec<Option<PathBuf>> {
-    let entries = path.ancestors().map(|dir| dir.join(".git"));
-    let present = entries.filter(|entry| match std::fs::symlink_metadata(entry) {
-        Ok(_) => true,
-        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
-    });
+fn git_dirs(path: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let present =
+        path.ancestors()
+            .filter(|root| match std::fs::symlink_metadata(root.join(".git")) {
+                Ok(_) => true,
+                Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+            });
     present
-        .map(|entry| {
-            if entry.is_dir() {
-                return std::fs::canonicalize(entry).ok();
-            }
-            let mut file = std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&entry)
-                .ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
-            let mut text = String::new();
-            file.read_to_string(&mut text).ok()?;
-            let target = text.strip_prefix("gitdir:")?.trim();
-            std::fs::canonicalize(entry.parent()?.join(target)).ok()
-        })
+        .map(|root| (root.to_owned(), git_dir_of(root)))
         .collect()
+}
+
+/// A `.git` file holds one path. An agent can make it any size.
+const GIT_FILE_LIMIT: u64 = 16 * 1024;
+
+fn git_dir_of(root: &Path) -> Option<PathBuf> {
+    let entry = root.join(".git");
+    if entry.is_dir() {
+        return std::fs::canonicalize(entry).ok();
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(entry)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    if !found.is_file() || found.len() > GIT_FILE_LIMIT {
+        return None;
+    }
+    // It can grow after the check.
+    let mut text = String::new();
+    file.take(GIT_FILE_LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > GIT_FILE_LIMIT {
+        return None;
+    }
+    let target = text.strip_prefix("gitdir:")?.trim();
+    std::fs::canonicalize(root.join(target)).ok()
 }
 
 #[cfg(test)]
