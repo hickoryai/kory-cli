@@ -1883,6 +1883,9 @@ acknowledged as `accepted`. A message withdrawn by a person is acknowledged as
 `rejected`. When the run ends, the router acknowledges what was read, withdraws
 the rest from the session's inbox and closes the registration; Source expires
 the rest with "the recipient session ended". This takes at most 5 seconds.
+If that close never reaches Source and the session is resumed first, the
+message is acknowledged as `rejected`, because the resumed session does not show
+it.
 
 A `queue` message waits for an idle session, so it usually expires. A run that
 is killed acknowledges nothing more: Source expires its messages after about 90

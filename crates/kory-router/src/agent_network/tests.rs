@@ -57,6 +57,8 @@ struct FakeState {
     ignore_acks: bool,
     /// Answer the acknowledgement of this message with a server error.
     fail_ack: Option<String>,
+    /// Never answer an acknowledgement; count them here.
+    hang_acks: Option<usize>,
     /// Stream acknowledgements received, applied or not.
     stream_acks: usize,
     /// Close every open stream with this code (0 drops it without a frame).
@@ -372,6 +374,18 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, body: String) -> Resp
         .into_response(),
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
+            let hangs = name == "ack_agent_message"
+                && fake
+                    .state
+                    .lock()
+                    .unwrap()
+                    .hang_acks
+                    .as_mut()
+                    .map(|hung| *hung += 1)
+                    .is_some();
+            if hangs {
+                std::future::pending::<()>().await;
+            }
             let mut state = fake.state.lock().unwrap();
             state.params.push(message["params"].clone());
             state.tool_auth.push(bearer.clone());

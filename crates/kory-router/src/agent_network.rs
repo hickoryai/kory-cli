@@ -82,6 +82,7 @@ use crate::config::{AgentNetworkConfig, Config, TicketRule};
 use crate::dispatch_authorization::{Guard, Step, check_live};
 use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
+use crate::planner_workflow::InputWithdrawal;
 use crate::repo_git::{Read, Trust, read};
 use crate::session::Shared;
 use crate::state::StateStore;
@@ -766,10 +767,15 @@ pub trait Inbox: Send + Sync + 'static {
     fn metadata(&self) -> impl Future<Output = Option<Metadata>> + Send;
     /// Take one received message, durably. Must be idempotent by message id.
     fn accept(&self, message: &Value) -> Result<(), Refusal>;
-    /// What to acknowledge for a message `accept` took; none until its agent
-    /// has read it. By default, taking it is enough.
+    /// Whether the session ends with the turn its host opened it for. Taking
+    /// a message is then not enough to acknowledge it: `outcome` decides.
+    fn one_turn(&self) -> bool {
+        false
+    }
+    /// What to acknowledge for a message a one-turn session took; none until
+    /// its agent has read it.
     fn outcome(&self, _message_id: &str) -> Option<(&'static str, String)> {
-        Some(("accepted", String::new()))
+        None
     }
     /// The registration is ending: these messages are never delivered now,
     /// unless their agent read them already.
@@ -887,6 +893,9 @@ pub fn queue_message(
         .filter(|b| !b.trim().is_empty())
         .ok_or_else(|| Refusal::Rejected("the message has no body".into()))?;
     let input_id = format!("{INPUT_PREFIX}{id}");
+    if ended_unread(store, sid, id) {
+        return Err(Refusal::Rejected(SESSION_ENDED.into()));
+    }
     let interrupt = message.get("mode").and_then(Value::as_str) == Some("interrupt");
     let session = store
         .get(sid)
@@ -1213,16 +1222,16 @@ impl<I: Inbox> Link<I> {
     fn deliver(&self, message: &Value) -> Option<(String, &'static str, String)> {
         let id = message.get("id").and_then(Value::as_str)?.to_string();
         match self.inbox.accept(message) {
-            // Delivered again: `settle` acknowledges it.
-            Ok(()) if self.held.lock().unwrap().contains(&id) => None,
-            Ok(()) => match self.inbox.outcome(&id) {
-                Some((outcome, reason)) => Some((id, outcome, reason)),
-                None => {
-                    self.held.lock().unwrap().insert(id);
-                    None
-                }
-            },
-            Err(Refusal::Rejected(why)) => Some((id, "rejected", why)),
+            // `settle` acknowledges it, now or on the last pass.
+            Ok(()) if self.inbox.one_turn() => {
+                self.held.lock().unwrap().insert(id);
+                None
+            }
+            Ok(()) => Some((id, "accepted", String::new())),
+            Err(Refusal::Rejected(why)) => {
+                self.held.lock().unwrap().remove(&id);
+                Some((id, "rejected", why))
+            }
             Err(Refusal::Later(why)) => {
                 tracing::warn!(sid = self.sid, %why, "agent network message left queued");
                 None
@@ -1516,13 +1525,22 @@ impl<I: Inbox> Link<I> {
                     continue;
                 }
             };
-            let exit = self.connected(&lease, &mut meta, &mut stop).await;
+            // A request in progress must not use up the time a one-turn
+            // session has to close. Every message it took is held by then;
+            // another session's link would leave one saved, unacknowledged.
+            let mut ending = stop.clone();
+            let exit = tokio::select! {
+                _ = stopped(&mut ending), if self.inbox.one_turn() => Exit::Stop,
+                exit = self.connected(&lease, &mut meta, &mut stop) => exit,
+            };
             self.registration.lock().unwrap().take();
             self.book.retire(&self.sid, &lease);
             match exit {
                 Exit::Stop => {
                     self.end_unread();
-                    let _ = tokio::time::timeout(self.timing.close, self.settle(&lease)).await;
+                    // `shutdown` allows `close` in all: keep half to close.
+                    let last_pass = self.timing.close / 2;
+                    let _ = tokio::time::timeout(last_pass, self.settle(&lease)).await;
                     self.close(&lease).await;
                     return;
                 }
@@ -1586,20 +1604,35 @@ struct SessionInbox {
     one_turn: bool,
 }
 
-/// Why a one-turn session's unread message is withdrawn. Source then expires
-/// it, so this withdrawal is never acknowledged.
+/// Why a one-turn session's unread message is withdrawn. Closing the
+/// registration expires it at Source, so this is acknowledged only when a
+/// close was lost and a later registration receives the message again.
 const SESSION_ENDED: &str = "the session ended before its agent read this message";
+
+/// Whether the agent of `sid` read a message `queue_message` saved, and why
+/// the message was withdrawn.
+fn saved_message(
+    store: &StateStore,
+    sid: &str,
+    message_id: &str,
+) -> Option<(bool, Option<InputWithdrawal>)> {
+    let id = format!("{INPUT_PREFIX}{message_id}");
+    if let Ok(input) = crate::session_input::status(store, sid, &id) {
+        return Some((input.acknowledged, input.withdrawn));
+    }
+    let input = crate::planner_input::status(store, sid, &id).ok()?;
+    Some((input.delivered || input.acknowledged, input.withdrawn))
+}
+
+/// Whether an earlier one-turn run of `sid` ended before its agent read this.
+fn ended_unread(store: &StateStore, sid: &str, message_id: &str) -> bool {
+    matches!(saved_message(store, sid, message_id),
+        Some((false, Some(withdrawn))) if withdrawn.reason == SESSION_ENDED)
+}
 
 /// What became of a message `queue_message` saved for `sid`.
 fn read_outcome(store: &StateStore, sid: &str, message_id: &str) -> Option<(&'static str, String)> {
-    let id = format!("{INPUT_PREFIX}{message_id}");
-    let (read, withdrawn) = match crate::session_input::status(store, sid, &id) {
-        Ok(input) => (input.acknowledged, input.withdrawn),
-        Err(_) => {
-            let input = crate::planner_input::status(store, sid, &id).ok()?;
-            (input.delivered || input.acknowledged, input.withdrawn)
-        }
-    };
+    let (read, withdrawn) = saved_message(store, sid, message_id)?;
     match withdrawn {
         _ if read => Some(("accepted", String::new())),
         Some(withdrawn) if withdrawn.reason != SESSION_ENDED => {
@@ -1749,10 +1782,11 @@ impl Inbox for SessionInbox {
         )
     }
 
+    fn one_turn(&self) -> bool {
+        self.one_turn
+    }
+
     fn outcome(&self, message_id: &str) -> Option<(&'static str, String)> {
-        if !self.one_turn {
-            return Some(("accepted", String::new()));
-        }
         read_outcome(&self.shared.state.lock().unwrap(), &self.sid, message_id)
     }
 

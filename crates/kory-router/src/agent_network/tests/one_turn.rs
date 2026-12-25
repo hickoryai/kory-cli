@@ -14,6 +14,10 @@ impl Inbox for OneTurn {
         self.0.accept(message)
     }
 
+    fn one_turn(&self) -> bool {
+        true
+    }
+
     fn outcome(&self, message_id: &str) -> Option<(&'static str, String)> {
         read_outcome(&self.0.store.lock().unwrap(), &self.0.sid, message_id)
     }
@@ -26,6 +30,7 @@ impl Inbox for OneTurn {
 struct Job {
     _root: tempfile::TempDir,
     fake: Fake,
+    source: Arc<Source>,
     session: Session,
     address: String,
     stop: watch::Sender<bool>,
@@ -53,6 +58,7 @@ impl Job {
         Self {
             _root: root,
             fake,
+            source,
             session,
             address,
             stop,
@@ -240,4 +246,38 @@ async fn one_failed_acknowledgement_does_not_cost_the_other_read_messages_theirs
     for id in &others {
         assert_eq!(fake.status(id), "accepted");
     }
+}
+
+/// `shutdown` allows as long as `Timing::close` for everything a link does.
+#[tokio::test]
+async fn a_hung_acknowledgement_leaves_time_to_close_the_registration() {
+    let job = Job::start(false).await;
+    let id = job.send("please rebase", 1).await;
+    job.fake.state.lock().unwrap().hang_acks = Some(0);
+    job.read(&id);
+    until("the acknowledgement to hang", || {
+        job.fake.state.lock().unwrap().hang_acks > Some(0)
+    })
+    .await;
+    job.stop.send(true).unwrap();
+    let ended = tokio::time::timeout(fast().close, job.task).await;
+    assert_eq!(job.fake.calls("close_agent_session").len(), 1);
+    ended.unwrap().unwrap();
+}
+
+/// The job's close was lost, so Source still has the message queued.
+#[tokio::test]
+async fn an_ordinary_resume_rejects_a_message_the_one_turn_run_withdrew() {
+    let job = Job::start(false).await;
+    let id = job.send("please rebase", 1).await;
+    job.stop.send(true).unwrap();
+    job.task.await.unwrap();
+    assert_eq!(job.fake.status(&id), "queued");
+
+    let (stop, task) = job.session.start(&job.source);
+    until("an outcome", || job.fake.status(&id) != "queued").await;
+    assert_eq!(job.fake.status(&id), "rejected");
+    assert_eq!(job.session.inputs().len(), 1);
+    stop.send(true).unwrap();
+    task.await.unwrap();
 }
