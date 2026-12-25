@@ -855,7 +855,19 @@ into its own bare repository, `<state dir>/ticket-git/<session>/`, and checks
 HEAD, the clean tree, ancestry and release commits there. The remote is the
 origin URL the checkout had when the session was created. In the checkout itself
 it runs only `rev-parse` and `remote get-url`, which start no program. A
-workspace keeps this treatment when an ordinary session adopts its work.
+workspace keeps this treatment when an ordinary session adopts its work. Each
+check copies HEAD once and decides everything about that commit.
+
+The host's git configuration, and with it the host's sign-in, is used by one
+command only: `ls-remote` of the recorded URL, run in the private folder. An
+agent network's `pr_command` does not run for a ticket session, its delegates or
+its planner workers, so they register without a pull request number.
+
+This relies on git's `upload-pack` never fetching an object the workspace lacks,
+which would run a program the workspace names. `upload-pack` sets
+`GIT_NO_LAZY_FETCH` for this since the May 2024 security releases (2.39.4 and
+2.45.1, not 2.45.0; distributions backport it, such as Ubuntu's
+2.34.1-1ubuntu1.20). Do not run ticket sessions with a git that lacks it.
 
 A check refuses by name:
 
@@ -864,14 +876,22 @@ A check refuses by name:
 | `nested-repository` | the work adds or moves a submodule, or something is in a submodule's folder |
 | `missing-object` | a commit or its history cannot be copied, also from a shallow clone |
 | `no-recorded-remote` | the checkout had no origin when the session was created |
+| `unsupported-remote` | that origin is not an `https://`, `ssh://` or `user@host:path` address |
+| `unsafe-folder` | a session or work id is not a plain name, or part of the private folder is a link |
 
 The host's git configuration does not apply to the clean-tree check, so files
 that only `info/exclude` or `core.excludesFile` ignores, sparse checkouts and
 Git LFS files read as uncommitted changes. The launcher must hide the state
-directory. The first planner worker waits while the repository's history is
-copied once for the session (25 s and 800 MB for this repository); later workers
-add only their own commits. The copy is removed when the session is deleted, not
-when it expires.
+directory. The first check waits while the repository's history is copied once
+for the session; each planner worker then adds only its own commits and an index.
+Expect one full history per ticket session: about 800 MB for this repository and
+470 MB for one with 28,000 files, where the first check took one to two minutes.
+
+Closing the session removes the copies, except those of work whose custody is
+still owed (not integrated or retired) and the history they borrow. Those go when
+another session adopts the work or the session is deleted. A later check copies
+again. A router that ends without closing its sessions leaves their copies until
+they are next closed or deleted.
 
 **A ticket session has no client-run terminals.** The client would run them
 outside the sandbox. The router refuses every `terminal/*` request from the
@@ -1901,7 +1921,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
 | `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset refuses every session with a `dispatch_claim_id` and checks nothing else. See [Ticket authorization](#ticket-authorization). |
 | `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch. Unset refuses every session with a `dispatch_claim_id`; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
-| `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. In a participating checkout the terminal also shows Kory Source ids and addresses as the item's title, linked to its page (`goose-cli` `session/source_links.rs`): titles are read with `get_live_decisions` and the page address with one `search_decisions` row, over this same server and sign-in. |
+| `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run in the session's folder, again when the branch changes and once a minute while it does not; never for a ticket session) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. In a participating checkout the terminal also shows Kory Source ids and addresses as the item's title, linked to its page (`goose-cli` `session/source_links.rs`): titles are read with `get_live_decisions` and the page address with one `search_decisions` row, over this same server and sign-in. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |
 | `classifier.backend` | `heuristic` | `heuristic` or `local-model`. |

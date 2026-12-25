@@ -9,9 +9,10 @@
 //! (`<state dir>/ticket-git/<session>/<work>.git`) and asks its questions there.
 //! The workspace is only a source of objects and, for the clean-tree check, a
 //! directory of files. The remote is the URL saved when the session was created,
-//! before any agent ran. Ordinary sessions run git in their repository.
+//! before any agent ran, and only the command that asks it reads the host's git
+//! configuration, for its sign-in. Ordinary sessions run git in their repository.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::planner_workflow::Workspace;
+use crate::planner_workflow::{PlannerRun, WorkStatus, Workspace};
 use crate::session::Shared;
 
 /// Every router git call runs without fsmonitor. Chordzy 2026-11-19: a host-wide
@@ -38,12 +39,15 @@ const MISSING_OBJECT: &str = "missing-object";
 const NESTED_REPOSITORY: &str = "nested-repository";
 const NO_RECORDED_REMOTE: &str = "no-recorded-remote: this ticket session has no origin URL \
      saved from before its agent started";
+const UNSUPPORTED_REMOTE: &str = "unsupported-remote: the origin URL saved for this ticket session \
+     is not an https or ssh address";
+const UNSAFE_FOLDER: &str = "unsafe-folder";
 const HEAD_CHANGED: &str = "workspace HEAD changed; submit its current artifact for fresh review";
 const DIRTY: &str =
     "workspace has uncommitted changes; reviewed artifact is not the current workspace";
 
 /// The private folder for the session's own checkout.
-const CHECKOUT: &str = "checkout.git";
+const CHECKOUT: &str = "checkout";
 const HEAD_REF: &str = "refs/ticket/head";
 
 /// Saved with a workspace allocated for a ticket session, so its repository stays
@@ -85,6 +89,39 @@ pub(crate) enum Read {
     OriginUrl,
 }
 
+/// Whether git may read the host's own configuration as well. Never in a folder a
+/// ticket's agents write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trust {
+    Host,
+    Ticket,
+}
+
+impl Trust {
+    /// How the router may treat `cwd`, where session or delegate `sid` works. An
+    /// ordinary session's planner child can work in a workspace adopted from a ticket.
+    pub(crate) fn of(shared: &Shared, sid: &str, cwd: &Path) -> Self {
+        let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+        let ordinary = shared
+            .with_session(owner, |s| {
+                !crate::dispatch_authorization::protected(shared, s)
+            })
+            .unwrap_or_default();
+        let adopted = || match crate::planner_workflow::load(shared, owner) {
+            Ok(run) => run.is_some_and(|run| {
+                let mut workspaces = run.works.values().filter_map(|w| w.workspace.as_ref());
+                workspaces.any(|w| w.ticket.is_some() && w.path == cwd)
+            }),
+            Err(_) => true,
+        };
+        if ordinary && !adopted() {
+            Self::Host
+        } else {
+            Self::Ticket
+        }
+    }
+}
+
 impl Read {
     fn args(self) -> &'static [&'static str] {
         match self {
@@ -96,18 +133,21 @@ impl Read {
     }
 }
 
-pub(crate) fn read(cwd: &Path, what: Read) -> Option<String> {
-    let output = in_repository(cwd, what.args())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+pub(crate) fn read(cwd: &Path, what: Read, trust: Trust) -> Option<String> {
+    let mut command = in_repository(cwd, what.args());
+    if trust == Trust::Ticket {
+        isolate(&mut command);
+    }
+    let output = command.stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
 /// How the router may use the repositories of one session.
 pub(crate) struct Access {
-    root: PathBuf,
+    /// `<state dir>/ticket-git`
+    base: PathBuf,
+    session: String,
     ticket: bool,
     origin: Option<String>,
 }
@@ -116,7 +156,8 @@ impl Access {
     #[cfg(test)]
     pub(crate) fn ordinary() -> Self {
         Self {
-            root: PathBuf::new(),
+            base: PathBuf::new(),
+            session: String::new(),
             ticket: false,
             origin: None,
         }
@@ -133,17 +174,26 @@ impl Access {
             })
             .ok_or("the session is closed, so the router runs no git for it")?;
         Ok(Self {
-            root: private_root(shared, sid)?,
+            base: private_base(shared)?,
+            session: sid.to_owned(),
             ticket,
             origin,
         })
     }
 
+    fn folder(&self, name: &str) -> Folder {
+        Folder {
+            base: self.base.clone(),
+            session: self.session.clone(),
+            name: name.to_owned(),
+        }
+    }
+
     pub(crate) fn workspace(&self, child_id: &str, workspace: &Workspace) -> Repo {
         let source = workspace.ticket.as_ref();
         let private = (self.ticket || source.is_some()).then(|| Private {
-            dir: self.root.join(format!("{child_id}.git")),
-            lender: Some(self.root.join(CHECKOUT)),
+            folder: self.folder(child_id),
+            lender: Some(self.folder(CHECKOUT)),
             origin: match source {
                 Some(source) => source.origin.clone(),
                 None => self.origin.clone(),
@@ -162,7 +212,7 @@ impl Access {
             path: cwd.to_owned(),
             limit: Some(CHECKOUT_TIMEOUT),
             private: self.ticket.then(|| Private {
-                dir: self.root.join(CHECKOUT),
+                folder: self.folder(CHECKOUT),
                 lender: None,
                 origin: self.origin.clone(),
                 base: None,
@@ -190,8 +240,8 @@ impl Access {
             let _ = self.checkout(checkout).head().await;
         }
         let private = Private {
-            dir: self.root.join(format!("{child_id}.git")),
-            lender: Some(self.root.join(CHECKOUT)),
+            folder: self.folder(child_id),
+            lender: Some(self.folder(CHECKOUT)),
             origin: None,
             base: None,
         };
@@ -202,9 +252,10 @@ impl Access {
         })))
     }
 
-    /// The commit a worktree is on, by its own account.
-    pub(crate) async fn named_head(&self, path: &Path) -> Result<String, String> {
-        if !self.ticket {
+    /// The commit a worktree is on, by its own account. `adopted`: a ticket's
+    /// workspace, whichever session holds it now.
+    pub(crate) async fn named_head(&self, path: &Path, adopted: bool) -> Result<String, String> {
+        if !self.ticket && !adopted {
             return host(path, &["rev-parse", "--verify", "HEAD"], None).await;
         }
         let listed = list_workspace_head(path).await?;
@@ -216,52 +267,232 @@ impl Access {
     }
 }
 
-/// Clone a session's checkout for a worker that has not started, and give it the
-/// checkout's upstream: pushing must never target the parent's non-bare checkout.
-pub(crate) async fn clone(cwd: &Path, path: &Path) -> Result<(), String> {
-    let args: [&OsStr; 5] = [
-        "clone".as_ref(),
-        "--no-hardlinks".as_ref(),
-        "--quiet".as_ref(),
-        cwd.as_ref(),
-        path.as_ref(),
-    ];
-    let output = tokio::process::Command::from(command(args))
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "cannot allocate isolated clone: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+impl Access {
+    /// Clone a session's checkout for a worker that has not started, and give it the
+    /// checkout's upstream: pushing must never target the parent's non-bare checkout.
+    pub(crate) async fn clone(&self, cwd: &Path, path: &Path) -> Result<(), String> {
+        let args: [&OsStr; 5] = [
+            "clone".as_ref(),
+            "--no-hardlinks".as_ref(),
+            "--quiet".as_ref(),
+            cwd.as_ref(),
+            path.as_ref(),
+        ];
+        let mut command = command(args);
+        let output = if self.ticket {
+            isolate(&mut command);
+            contained(command, PRIVATE_TIMEOUT, &["clone"]).await?
+        } else {
+            let mut command = tokio::process::Command::from(command);
+            command.output().await.map_err(|e| e.to_string())?
+        };
+        if !output.status.success() {
+            return Err(format!(
+                "cannot allocate isolated clone: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let origin = if self.ticket {
+            self.origin.clone()
+        } else {
+            host(cwd, &["remote", "get-url", "origin"], None).await.ok()
+        };
+        let args = match &origin {
+            Some(origin) => vec!["remote", "set-url", "--", "origin", origin],
+            None => vec!["remote", "remove", "origin"],
+        };
+        if self.ticket {
+            let mut command = in_repository(path, &args);
+            isolate(&mut command);
+            text(&args, contained(command, PRIVATE_TIMEOUT, &args).await?)?;
+        } else {
+            host(path, &args, None).await?;
+        }
+        Ok(())
     }
-    match host(cwd, &["remote", "get-url", "origin"], None).await {
-        Ok(origin) => host(path, &["remote", "set-url", "origin", &origin], None).await?,
-        Err(_) => host(path, &["remote", "remove", "origin"], None).await?,
-    };
-    Ok(())
 }
 
-fn private_root(shared: &Shared, sid: &str) -> Result<PathBuf, String> {
+fn private_base(shared: &Shared) -> Result<PathBuf, String> {
     let state = std::path::absolute(&shared.cfg.state_file).map_err(|e| e.to_string())?;
     let parent = state
         .parent()
         .ok_or("state DB requires a parent directory")?;
-    Ok(parent.join("ticket-git").join(sid))
+    Ok(parent.join("ticket-git"))
+}
+
+/// A folder of the router's own: `<base>/<session>/<name>.git`.
+struct Folder {
+    base: PathBuf,
+    session: String,
+    name: String,
+}
+
+impl Folder {
+    /// Its path, once no id and no link in it can lead git elsewhere.
+    fn path(&self) -> Result<PathBuf, String> {
+        let mut path = session_folder(&self.base, &self.session)?;
+        if !is_path_part(&self.name) {
+            return Err(unsafe_folder("the work id is not a plain name"));
+        }
+        path.push(format!("{}.git", self.name));
+        own_directory(&path)?;
+        own_directory(&path.join("objects"))?;
+        Ok(path)
+    }
+}
+
+fn session_folder(base: &Path, sid: &str) -> Result<PathBuf, String> {
+    if !is_path_part(sid) {
+        return Err(unsafe_folder("the session id is not a plain name"));
+    }
+    own_directory(base)?;
+    let path = base.join(sid);
+    own_directory(&path)?;
+    Ok(path)
+}
+
+/// Never `.`, `..`, hidden, nested or absolute.
+fn is_path_part(id: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    (1..=128).contains(&id.len()) && !id.starts_with('.') && id.bytes().all(plain)
+}
+
+/// A real directory, or nothing yet.
+fn own_directory(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(unsafe_folder(&format!(
+            "{} is not a directory of the router's own",
+            path.display()
+        ))),
+    }
+}
+
+fn unsafe_folder(why: &str) -> String {
+    format!("{UNSAFE_FOLDER}: {why}")
+}
+
+/// What a session that is no longer live still needs: the copies of work whose
+/// custody is owed, and the history they borrow. Everything else is rebuilt by
+/// the next check.
+fn owed(run: &PlannerRun) -> HashSet<String> {
+    let mut owed: HashSet<String> = run
+        .works
+        .values()
+        .filter(|work| {
+            !matches!(work.status, WorkStatus::Integrated | WorkStatus::Retired)
+                || work.reconciliation.required
+                || work.attempt.as_ref().is_some_and(|attempt| !attempt.ended)
+        })
+        .map(|work| format!("{}.git", work.child_id))
+        .collect();
+    let releasing = run.releases.values();
+    if !owed.is_empty()
+        || releasing
+            .into_iter()
+            .any(crate::planner_adopt::release_in_flight)
+    {
+        owed.insert(format!("{CHECKOUT}.git"));
+    }
+    owed
+}
+
+/// Remove the private folders a closed session owes nobody.
+pub(crate) fn tidy(shared: &Arc<Shared>, sid: &str) {
+    let (shared, sid) = (shared.clone(), sid.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let live = || shared.sessions.lock().unwrap().contains_key(&sid);
+        if live() {
+            return;
+        }
+        match crate::planner_workflow::load(shared.as_ref(), &sid) {
+            Ok(run) => discard(&shared, &sid, &run.as_ref().map(owed).unwrap_or_default()),
+            Err(error) => tracing::warn!(%error, "kept a closed ticket session's git folders"),
+        }
+    });
 }
 
 /// Remove a deleted session's private folders.
-pub(crate) fn forget(shared: &Shared, sid: &str) {
-    if let Ok(root) = private_root(shared, sid)
-        && root.exists()
-    {
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = std::fs::remove_dir_all(&root) {
-                tracing::warn!(%error, "cannot remove a deleted ticket session's git folder");
-            }
-        });
+pub(crate) fn forget(shared: &Arc<Shared>, sid: &str) {
+    let (shared, sid) = (shared.clone(), sid.to_owned());
+    tokio::task::spawn_blocking(move || discard(&shared, &sid, &HashSet::new()));
+}
+
+fn discard(shared: &Shared, sid: &str, keep: &HashSet<String>) {
+    if let Err(error) = try_discard(shared, sid, keep) {
+        tracing::warn!(%error, "cannot remove a ticket session's git folders");
     }
+}
+
+fn try_discard(shared: &Shared, sid: &str, keep: &HashSet<String>) -> Result<(), String> {
+    const REMOVED: &str = ".removed-";
+    let base = private_base(shared)?;
+    let root = session_folder(&base, sid)?;
+    if !root.exists() {
+        return Ok(());
+    }
+    let error = |e: std::io::Error| e.to_string();
+    let removed = base.join(format!("{REMOVED}{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&removed).map_err(error)?;
+    {
+        // Moved first, under the lock a resume needs: a resumed session finds a
+        // whole folder or none.
+        let sessions = shared.sessions.lock().unwrap();
+        if !sessions.contains_key(sid) {
+            for entry in std::fs::read_dir(&root).map_err(error)?.flatten() {
+                if !entry.file_name().to_str().is_some_and(|n| keep.contains(n)) {
+                    std::fs::rename(entry.path(), removed.join(entry.file_name()))
+                        .map_err(error)?;
+                }
+            }
+            // Refused while something is kept.
+            let _ = std::fs::remove_dir(&root);
+        }
+    }
+    // Also what a router that ended during its removal left.
+    for entry in std::fs::read_dir(&base).map_err(error)?.flatten() {
+        let left = entry.file_name().to_string_lossy().starts_with(REMOVED);
+        if left && let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::debug!(%error, "a removed git folder is left for the next removal");
+        }
+    }
+    Ok(())
+}
+
+/// The protocols git may use for the recorded origin, which must be an https or
+/// ssh address. Git also takes a path, an option or `ext::<command>` there.
+fn remote_protocols(url: &str) -> Result<&'static str, String> {
+    #[cfg(test)]
+    if tests::LOCAL_REMOTES.lock().unwrap().contains(url) {
+        return Ok("file:http");
+    }
+    if is_remote_address(url) {
+        Ok("https:ssh")
+    } else {
+        Err(UNSUPPORTED_REMOTE.into())
+    }
+}
+
+fn is_remote_address(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://"));
+    let host = match (scheme, url.split_once(':')) {
+        (Some(rest), _) => rest.split('/').next().unwrap_or_default(),
+        // `user@host:path`. A slash before the colon makes it a path.
+        (None, Some((host, path)))
+            if !host.contains('/') && !path.starts_with(':') && !path.starts_with("//") =>
+        {
+            host
+        }
+        _ => return false,
+    };
+    let name = host.rsplit('@').next().unwrap_or_default();
+    !name.is_empty() && !name.starts_with([':', '-']) && !host.starts_with('-')
 }
 
 /// One repository, asked in the way its session allows.
@@ -272,9 +503,9 @@ pub(crate) struct Repo {
 }
 
 struct Private {
-    dir: PathBuf,
+    folder: Folder,
     /// Another folder of the router's own, to read objects from.
-    lender: Option<PathBuf>,
+    lender: Option<Folder>,
     origin: Option<String>,
     base: Option<String>,
 }
@@ -308,7 +539,14 @@ impl Repo {
     }
 
     pub(crate) async fn verify_revision(&self, revision: &str) -> Result<(), String> {
-        if self.head().await? != revision {
+        let head = self.head().await?;
+        self.verify_head(&head, revision).await
+    }
+
+    /// `verify_revision` for a HEAD already read. The agent can move HEAD at any
+    /// time, so everything one check decides must be about one reading of it.
+    pub(crate) async fn verify_head(&self, head: &str, revision: &str) -> Result<(), String> {
+        if head != revision {
             return Err(HEAD_CHANGED.into());
         }
         self.verify_clean(revision).await
@@ -351,16 +589,6 @@ impl Repo {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(missing(ancestor)),
-        }
-    }
-
-    pub(crate) async fn head_carries(&self, revision: &str) -> Result<bool, String> {
-        match &self.private {
-            Some(private) => {
-                let head = private.head(&self.path).await?;
-                self.is_ancestor(revision, &head).await
-            }
-            None => self.is_ancestor(revision, "HEAD").await,
         }
     }
 
@@ -448,9 +676,15 @@ fn missing(what: &str) -> String {
 
 /// Whether the error is a ticket session's own refusal.
 pub(crate) fn is_named(error: &str) -> bool {
-    [MISSING_OBJECT, NESTED_REPOSITORY, NO_RECORDED_REMOTE]
-        .iter()
-        .any(|name| error.starts_with(name))
+    [
+        MISSING_OBJECT,
+        NESTED_REPOSITORY,
+        NO_RECORDED_REMOTE,
+        UNSUPPORTED_REMOTE,
+        UNSAFE_FOLDER,
+    ]
+    .iter()
+    .any(|name| error.starts_with(name))
 }
 
 pub(crate) fn full_sha(sha: &str) -> bool {
@@ -522,35 +756,39 @@ fn folder_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 impl Private {
-    fn command<S: AsRef<OsStr>>(&self, args: &[S]) -> std::process::Command {
-        let mut all = vec![OsStr::new("--git-dir"), self.dir.as_os_str()];
+    fn command<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<std::process::Command, String> {
+        let dir = self.folder.path()?;
+        let mut all = vec![OsStr::new("--git-dir"), dir.as_os_str()];
         all.extend(args.iter().map(AsRef::as_ref));
         let mut command = command(all);
         isolate(&mut command);
-        command.current_dir(&self.dir);
-        command
+        command.current_dir(&dir);
+        Ok(command)
     }
 
     async fn output(&self, args: &[&str]) -> Result<std::process::Output, String> {
-        contained(self.command(args), PRIVATE_TIMEOUT, args).await
+        contained(self.command(args)?, PRIVATE_TIMEOUT, args).await
     }
 
     async fn text(&self, args: &[&str]) -> Result<String, String> {
         text(args, self.output(args).await?)
     }
 
+    /// Under the folder's lock: `init` and the lender's line collide with a fetch.
     async fn create(&self) -> Result<(), String> {
+        let dir = self.folder.path()?;
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.dir).map_err(|e| e.to_string())?;
+        builder.create(&dir).map_err(|e| e.to_string())?;
         self.text(&["init", "--quiet", "--bare", "--template="])
             .await?;
-        if let Some(objects) = self.lender.as_ref().map(|dir| dir.join("objects"))
+        if let Some(lender) = &self.lender
+            && let objects = lender.path()?.join("objects")
             && objects.is_dir()
         {
-            let info = self.dir.join("objects/info");
+            let info = dir.join("objects/info");
             std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
             let line = [objects.as_os_str().as_encoded_bytes(), b"\n"].concat();
             std::fs::write(info.join("alternates"), line).map_err(|e| e.to_string())?;
@@ -577,7 +815,7 @@ impl Private {
             source.as_ref(),
             refspec.as_ref(),
         ];
-        let output = contained(self.command(&args), PRIVATE_TIMEOUT, &["fetch"]).await?;
+        let output = contained(self.command(&args)?, PRIVATE_TIMEOUT, &["fetch"]).await?;
         if !output.status.success() {
             return Err(missing(what));
         }
@@ -585,7 +823,7 @@ impl Private {
     }
 
     async fn head(&self, source: &Path) -> Result<String, String> {
-        let lock = folder_lock(&self.dir);
+        let lock = folder_lock(&self.folder.path()?);
         let _held = lock.lock().await;
         self.create().await?;
         self.fetch(source, "HEAD", HEAD_REF).await?;
@@ -597,7 +835,7 @@ impl Private {
         if !full_sha(revision) {
             return Err(missing("a revision that is not a full commit SHA"));
         }
-        let lock = folder_lock(&self.dir);
+        let lock = folder_lock(&self.folder.path()?);
         let _held = lock.lock().await;
         self.create().await?;
         let commit = format!("{revision}^{{commit}}");
@@ -612,7 +850,7 @@ impl Private {
     /// configuration defines no filter, so `.gitattributes` has none to start.
     async fn changes(&self, tree: &Path, head: &str) -> Result<String, String> {
         self.refuse_nested(tree, head).await?;
-        let lock = folder_lock(&self.dir);
+        let lock = folder_lock(&self.folder.path()?);
         let _held = lock.lock().await;
         // `status` also compares the index with this folder's HEAD.
         self.text(&["update-ref", "--no-deref", "HEAD", head])
@@ -629,7 +867,7 @@ impl Private {
             "--reset".as_ref(),
             head.as_ref(),
         ];
-        let output = contained(self.command(&args), PRIVATE_TIMEOUT, &name).await?;
+        let output = contained(self.command(&args)?, PRIVATE_TIMEOUT, &name).await?;
         text(&name, output)?;
         let args: [&OsStr; 5] = [
             &work_tree,
@@ -639,7 +877,7 @@ impl Private {
             "--ignore-submodules=all".as_ref(),
         ];
         let name = ["status"];
-        let output = contained(self.command(&args), PRIVATE_TIMEOUT, &name).await?;
+        let output = contained(self.command(&args)?, PRIVATE_TIMEOUT, &name).await?;
         text(&name, output)
     }
 
@@ -685,10 +923,16 @@ impl Private {
     /// With the host's configuration, which holds its credentials for the remote.
     async fn list_remote(&self, branch: &str) -> Result<String, String> {
         let origin = self.origin.as_deref().ok_or(NO_RECORDED_REMOTE)?;
-        self.create().await?;
+        let protocols = remote_protocols(origin)?;
+        let dir = self.folder.path()?;
+        {
+            let lock = folder_lock(&dir);
+            let _held = lock.lock().await;
+            self.create().await?;
+        }
         let mut command = command([
             OsStr::new("--git-dir"),
-            self.dir.as_os_str(),
+            dir.as_os_str(),
             "ls-remote".as_ref(),
             "--exit-code".as_ref(),
             "--refs".as_ref(),
@@ -697,12 +941,11 @@ impl Private {
             branch.as_ref(),
         ]);
         command
-            .current_dir(&self.dir)
+            .current_dir(&dir)
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_TERMINAL_PROMPT", "0")
-            // Never `ext::`, which is a command line.
-            .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
+            .env("GIT_ALLOW_PROTOCOL", protocols);
         let output = contained(command, REMOTE_TIMEOUT, &["ls-remote"]).await?;
         if !output.status.success() {
             return Err("the recorded remote did not answer for this branch".into());

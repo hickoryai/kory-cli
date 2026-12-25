@@ -1016,7 +1016,7 @@ pub fn adopt_at(
 
 /// A release still moving toward production; finished ones (passed, failed, abandoned,
 /// disposed or superseded) are history.
-fn release_in_flight(release: &crate::planner_release::Release) -> bool {
+pub(crate) fn release_in_flight(release: &crate::planner_release::Release) -> bool {
     use crate::planner_release::Stage;
     release.active() && release.stage() < Stage::ProductionPassed
 }

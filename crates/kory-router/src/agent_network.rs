@@ -81,7 +81,7 @@ use crate::config::{AgentNetworkConfig, Config, TicketRule};
 use crate::dispatch_authorization::{Guard, Step, check_live};
 use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
-use crate::repo_git::{Read, read};
+use crate::repo_git::{Read, Trust, read};
 use crate::session::Shared;
 use crate::state::StateStore;
 
@@ -185,10 +185,18 @@ pub fn resolve(
     networks: &[AgentNetworkConfig],
     cwd: &Path,
 ) -> Option<(AgentNetworkConfig, RemoteServer, String)> {
+    resolve_as(networks, cwd, Trust::Host)
+}
+
+fn resolve_as(
+    networks: &[AgentNetworkConfig],
+    cwd: &Path,
+    trust: Trust,
+) -> Option<(AgentNetworkConfig, RemoteServer, String)> {
     if networks.is_empty() {
         return None;
     }
-    let repo = repo_slug(&read(cwd, Read::OriginUrl)?)?;
+    let repo = repo_slug(&read(cwd, Read::OriginUrl, trust)?)?;
     let legacy = std::cell::OnceCell::new();
     let project = std::cell::OnceCell::new();
     networks.iter().find_map(|network| {
@@ -197,7 +205,7 @@ pub fn resolve(
         }
         let server = if let Some(url) = &network.gateway_url {
             let mut server = match project
-                .get_or_init(|| gateway_project_servers(cwd))
+                .get_or_init(|| gateway_project_servers(cwd, trust))
                 .as_ref()?
             {
                 Some(servers) => servers
@@ -222,8 +230,11 @@ pub fn resolve(
 
 /// The inner option represents confirmed absence. Inspection and read
 /// failures must never authorize a gateway fallback.
-fn gateway_project_servers(cwd: &Path) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
-    let root = PathBuf::from(read(cwd, Read::Toplevel)?);
+fn gateway_project_servers(
+    cwd: &Path,
+    trust: Trust,
+) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
+    let root = PathBuf::from(read(cwd, Read::Toplevel, trust)?);
     let cwd = cwd.canonicalize().ok()?;
     let root = root.canonicalize().ok()?;
     cwd.strip_prefix(&root).ok()?;
@@ -1483,7 +1494,10 @@ struct SessionInbox {
     parent_address: ParentAddress,
     repo: String,
     workstation: String,
-    pr: PrLookup,
+    trust: Trust,
+    /// None in a ticket's folder: the command runs outside its isolation, and
+    /// `gh` obeys the git configuration it finds there.
+    pr: Option<PrLookup>,
     association_file: Option<PathBuf>,
     reply: Reply,
 }
@@ -1567,13 +1581,16 @@ impl Inbox for SessionInbox {
         let task = session.title.unwrap_or_default();
         let cwd = session.cwd;
         let branch = {
-            let cwd = cwd.clone();
-            tokio::task::spawn_blocking(move || read(&cwd, Read::Branch))
+            let (cwd, trust) = (cwd.clone(), self.trust);
+            tokio::task::spawn_blocking(move || read(&cwd, Read::Branch, trust))
                 .await
                 .ok()
                 .flatten()
         };
-        let pr = self.pr.number(branch.as_deref(), &cwd).await;
+        let pr = match &self.pr {
+            Some(lookup) => lookup.number(branch.as_deref(), &cwd).await,
+            None => String::new(),
+        };
         let parent_session = self
             .parent_address
             .current(&self.book, self.parent.as_deref());
@@ -1673,8 +1690,8 @@ impl Route {
     }
 }
 
-fn route(networks: &[AgentNetworkConfig], cwd: &Path) -> Option<Route> {
-    let (network, server, repo) = resolve(networks, cwd)?;
+fn route(networks: &[AgentNetworkConfig], cwd: &Path, trust: Trust) -> Option<Route> {
+    let (network, server, repo) = resolve_as(networks, cwd, trust)?;
     let grants = if network.messaging_credential_command.is_none() {
         Grants::Ignored
     } else if crate::mcp_oauth::account_chosen(cwd, &server) {
@@ -1795,6 +1812,7 @@ fn start(
     grant: Option<Arc<str>>,
     parent_joins: bool,
     cwd: PathBuf,
+    trust: Trust,
 ) -> Joined {
     let parent = crate::session_input::delegate_parent(sid);
     let mut source = Source::new(shared.mcp_broker.clone(), server.clone(), &network);
@@ -1822,7 +1840,8 @@ fn start(
         parent_address: ParentAddress::default(),
         repo,
         workstation: network.workstation.clone().unwrap_or_else(hostname),
-        pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
+        trust,
+        pr: (trust == Trust::Host).then(|| PrLookup::new(network.pr_command.clone(), PR_EVERY)),
         association_file: network.workstation_association_file.clone(),
         reply,
     };
@@ -1876,12 +1895,16 @@ async fn reconcile(shared: &Arc<Shared>) {
         let parent = crate::session_input::delegate_parent(&sid);
         let grant = shared.agent_network.grant(parent.unwrap_or(&sid));
         let parent_granted = parent.and_then(|parent| shared.agent_network.granted(parent));
+        let trust = Trust::of(shared, &sid, &cwd);
         let parent_cwd = parent
             .and_then(|parent| shared.state.lock().unwrap().get(parent))
             .map(|s| s.cwd);
+        let parent_checkout = parent
+            .zip(parent_cwd)
+            .map(|(parent, cwd)| (Trust::of(shared, parent, &cwd), cwd));
         let networks = shared.cfg.agent_networks.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            let own = route(&networks, &cwd)?;
+            let own = route(&networks, &cwd, trust)?;
             let has_grant = grant.is_some();
             let Some(granted) = own.joins_with(has_grant) else {
                 tracing::warn!(
@@ -1892,8 +1915,8 @@ async fn reconcile(shared: &Arc<Shared>) {
                 return None;
             };
             let grant = grant.filter(|_| granted);
-            let parent_joins = parent_cwd
-                .and_then(|cwd| route(&networks, &cwd))
+            let parent_joins = parent_checkout
+                .and_then(|(trust, cwd)| route(&networks, &cwd, trust))
                 .is_some_and(|parent| {
                     parent.server.store_key() == own.server.store_key()
                         && parent_granted.or_else(|| parent.joins_with(has_grant)) == Some(granted)
@@ -1904,7 +1927,7 @@ async fn reconcile(shared: &Arc<Shared>) {
         .ok()
         .flatten();
         if let Some((resolved, grant, parent_joins, cwd)) = resolved {
-            let link = start(shared, &sid, resolved, grant, parent_joins, cwd);
+            let link = start(shared, &sid, resolved, grant, parent_joins, cwd, trust);
             let mut joined = shared.agent_network.joined.lock().unwrap();
             match joined.get_mut(&sid) {
                 Some(slot) => *slot = link,
@@ -2002,7 +2025,8 @@ pub(crate) const SESSION_TOOLS: [&str; 3] = [SEND_TOOL_NAME, STATUS_TOOL_NAME, F
 /// `cwd`: its router connection then carries the tools.
 pub(crate) fn sends_with_grant(shared: &Shared, sid: &str, cwd: &Path) -> bool {
     shared.agent_network.grant(sid).is_some()
-        && route(&shared.cfg.agent_networks, cwd).is_some_and(|route| route.grants == Grants::Used)
+        && route(&shared.cfg.agent_networks, cwd, Trust::of(shared, sid, cwd))
+            .is_some_and(|route| route.grants == Grants::Used)
 }
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
@@ -2252,7 +2276,8 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
 pub fn holds_grant(cfg: &Config, state_file: &Path, sid: &str, cwd: &Path) -> bool {
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
     grant_mark(state_file, holder).exists()
-        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
+        && route(&cfg.agent_networks, cwd, Trust::Host)
+            .is_some_and(|route| route.grants != Grants::Ignored)
 }
 
 /// This command's caller names the sender, so it never speaks for a session

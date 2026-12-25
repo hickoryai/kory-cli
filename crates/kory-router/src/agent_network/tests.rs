@@ -2620,7 +2620,8 @@ async fn a_granted_registration_reports_registered_without_a_workstation() {
 #[test]
 fn a_chosen_account_conflicts_with_a_grant_and_neither_replaces_the_other() {
     let checkout = git_checkout("git@github.com:example/app.git", None);
-    let routed = |network: AgentNetworkConfig| route(&[network], checkout.path()).unwrap();
+    let routed =
+        |network: AgentNetworkConfig| route(&[network], checkout.path(), Trust::Host).unwrap();
     let with_command = || AgentNetworkConfig {
         messaging_credential_command: Some(grant_helper(checkout.path())),
         ..configured_network()

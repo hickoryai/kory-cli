@@ -1229,7 +1229,8 @@ pub(crate) struct CheckedWake {
 struct WakeTarget {
     attempt: Option<String>,
     handoff: Option<crate::delegate_hook::Handoff>,
-    workspace: Option<(std::path::PathBuf, String)>,
+    /// Path, lease and whether a ticket's agents wrote it.
+    workspace: Option<(std::path::PathBuf, String, bool)>,
 }
 
 fn unavailable_wake_audit(error: &str) -> String {
@@ -1246,8 +1247,9 @@ async fn audit_heads(
     let mut heads = BTreeMap::new();
     let workspaces = targets
         .values()
-        .filter_map(|target| target.workspace.as_ref().map(|(path, _)| path.as_path()));
-    for path in std::iter::once(cwd).chain(workspaces) {
+        .filter_map(|target| target.workspace.as_ref())
+        .map(|(path, _, adopted)| (path.as_path(), *adopted));
+    for (path, adopted) in std::iter::once((cwd, false)).chain(workspaces) {
         if !heads.contains_key(path)
             && path
                 .join(".git")
@@ -1255,7 +1257,7 @@ async fn audit_heads(
                 .map_err(|_| unavailable_wake_audit("cannot inspect worktree"))?
         {
             let head = access
-                .named_head(path)
+                .named_head(path, adopted)
                 .await
                 .map_err(|_| unavailable_wake_audit("cannot resolve worktree HEAD"))?;
             heads.insert(path.to_owned(), head);
@@ -1313,7 +1315,7 @@ pub(crate) async fn check_wake_for_save(
                     workspace: work
                         .workspace
                         .as_ref()
-                        .map(|w| (w.path.clone(), w.lease.clone())),
+                        .map(|w| (w.path.clone(), w.lease.clone(), w.ticket.is_some())),
                 },
             )
         })

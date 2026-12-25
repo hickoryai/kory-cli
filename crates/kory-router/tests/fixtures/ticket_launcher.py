@@ -30,6 +30,13 @@ for name in ("launch_id", "claim_id", "session", "checkout", "cwd"):
     answer[name] = request[name]
 if mode == "not-isolated":
     answer["isolated"] = False
+elif mode == "planner-workspace":
+    # As a launcher that mounts the checkout or one planner workspace.
+    workspaces = os.path.realpath(directory + "/planner-workspaces")
+    answer["isolated"] = os.path.isdir(request["cwd"]) and (
+        request["cwd"] == request["checkout"]
+        or os.path.dirname(request["cwd"]) == workspaces
+    )
 elif mode.startswith("other-"):
     answer[mode[len("other-") :]] = "another"
 elif mode == "missing-id":

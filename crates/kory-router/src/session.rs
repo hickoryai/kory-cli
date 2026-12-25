@@ -4587,9 +4587,12 @@ pub fn close_downstream_session(shared: &Arc<Shared>, key: &ProcessKey, downstre
 
 /// Best-effort `(branch, sha)` for a working directory that is a git repo.
 /// Returns `(None, None)` when git is unavailable or `cwd` isn't a repo.
-fn git_head(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
+fn git_head(
+    cwd: &std::path::Path,
+    trust: crate::repo_git::Trust,
+) -> (Option<String>, Option<String>) {
     use crate::repo_git::{Read, read};
-    (read(cwd, Read::Branch), read(cwd, Read::Head))
+    (read(cwd, Read::Branch, trust), read(cwd, Read::Head, trust))
 }
 
 /// Close any delegate sub-sessions kept open (`keep_open`) under a parent
@@ -7111,7 +7114,8 @@ async fn pin_ranked(
 
                 // Tag the run with its git branch/HEAD (best-effort) so it can be
                 // joined to a CI/merge outcome later.
-                let (branch, sha) = git_head(&cwd);
+                let (branch, sha) =
+                    git_head(&cwd, crate::repo_git::Trust::of(shared, router_sid, &cwd));
                 if branch.is_some() || sha.is_some() {
                     shared.state.lock().unwrap().set_git(
                         router_sid,
@@ -13120,7 +13124,8 @@ fn on_session_new(
             }
             let checkout = req.cwd.clone();
             ticket_origin = tokio::task::spawn_blocking(move || {
-                crate::repo_git::read(&checkout, crate::repo_git::Read::OriginUrl)
+                use crate::repo_git::{Read, Trust, read};
+                read(&checkout, Read::OriginUrl, Trust::Ticket)
             })
             .await
             .ok()
@@ -14972,6 +14977,7 @@ fn prepare_parent_prompt_inner(
                     && let Some(report) =
                         crate::planner_adopt::adopt_on_implement(shared.as_ref(), &router_sid)
                 {
+                    crate::repo_git::tidy(&shared, &report.from);
                     // The first shaping saw an empty destination. Replay only
                     // that admitted command's shaping against the adopted state,
                     // retaining its input identity and authentic scope. Otherwise

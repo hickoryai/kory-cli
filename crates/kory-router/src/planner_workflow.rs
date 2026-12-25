@@ -2575,7 +2575,7 @@ async fn operate_once(
                     );
                 }
                 if let Some(artifact) = older_artifact.filter(|_| deployed) {
-                    verify_source_revision(&repo, artifact).await.map_err(|error| {
+                    verify_carried(&repo, artifact, &source_revision).await.map_err(|error| {
                         named_or(
                             error,
                             "historical release custody would drop the released artifact revision",
@@ -2583,7 +2583,7 @@ async fn operate_once(
                     })?;
                 }
                 for revision in shipped.values() {
-                    verify_source_revision(&repo, revision).await.map_err(|error| {
+                    verify_carried(&repo, revision, &source_revision).await.map_err(|error| {
                         named_or(
                             error,
                             "reconciled source must carry its production-passed release revision",
@@ -2649,11 +2649,11 @@ async fn operate_once(
                     allocate_workspace(shared, sid, &allocation, &run.policy).await?
                 }
             };
-            verify_source_revision(
-                &access.workspace(&existing.child_id, &workspace),
-                &source_revision,
-            )
-            .await?;
+            // The other two already found HEAD at exactly this revision.
+            if !historical_custody && !archived_watch {
+                let repo = access.workspace(&existing.child_id, &workspace);
+                verify_source_revision(&repo, &source_revision).await?;
+            }
             let changed = work != existing.spec
                 || existing
                     .artifact
@@ -2802,7 +2802,7 @@ async fn operate_once(
             let repo = Access::of(shared, sid)?.workspace(&work.child_id, workspace);
             repo.verify_revision(&artifact.revision).await?;
             if let Some(source) = &work.reconciliation.source_revision {
-                verify_source_revision(&repo, source).await?;
+                verify_carried(&repo, source, &artifact.revision).await?;
             }
             if artifact.evidence.is_empty() || artifact.evidence.iter().any(|v| !valid_evidence(v))
             {
@@ -3579,12 +3579,21 @@ pub(crate) fn mark_reconciliation_required(work: &mut Work) {
     }
 }
 
-async fn verify_source_revision(repo: &Repo, revision: &str) -> Result<(), String> {
-    const NOT_CARRIED: &str = "reconciled source is not carried in workspace HEAD; preserve and integrate it before proceeding";
+const NOT_CARRIED: &str = "reconciled source is not carried in workspace HEAD; preserve and integrate it before proceeding";
+
+/// Returns the HEAD that carries `revision`.
+async fn verify_source_revision(repo: &Repo, revision: &str) -> Result<String, String> {
+    let head = repo.head().await;
+    let head = head.map_err(|error| named_or(error, NOT_CARRIED))?;
+    verify_carried(repo, revision, &head).await?;
+    Ok(head)
+}
+
+async fn verify_carried(repo: &Repo, revision: &str, head: &str) -> Result<(), String> {
     if !crate::repo_git::full_sha(revision) {
         return Err("reconciliation source_revision must be a full commit SHA".into());
     }
-    match repo.head_carries(revision).await {
+    match repo.is_ancestor(revision, head).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(NOT_CARRIED.into()),
         Err(error) => Err(named_or(error, NOT_CARRIED)),
@@ -3715,11 +3724,12 @@ async fn begin_work_once(
         return Err("assignment is waiting for parent review or integration, not another implementation attempt".into());
     }
     let access = Access::of(shared, sid)?;
+    let mut head = None;
     if let Some(workspace) = &snapshot.workspace {
         workspace_available(workspace)?;
         if let Some(source) = &snapshot.reconciliation.source_revision {
-            verify_source_revision(&access.workspace(&snapshot.child_id, workspace), source)
-                .await?;
+            let repo = access.workspace(&snapshot.child_id, workspace);
+            head = Some(verify_source_revision(&repo, source).await?);
         }
     }
     let role = continuation_role(&snapshot);
@@ -3728,7 +3738,13 @@ async fn begin_work_once(
             .artifact
             .as_ref()
             .ok_or("accepted artifact missing")?;
-        verify_revision(&access, &snapshot, &artifact.revision).await?;
+        match (&head, &snapshot.workspace) {
+            (Some(head), Some(workspace)) => {
+                let repo = access.workspace(&snapshot.child_id, workspace);
+                repo.verify_head(head, &artifact.revision).await?;
+            }
+            _ => verify_revision(&access, &snapshot, &artifact.revision).await?,
+        }
     }
     let (router_pid, router_started_at_ms) = process_identity();
     let attempt_id = uuid::Uuid::new_v4().to_string();
@@ -3940,7 +3956,7 @@ async fn allocate_workspace(
             .await
             .map_err(|e| e.to_string())?;
         if !path.exists() {
-            crate::repo_git::clone(&cwd, &path).await?;
+            access.clone(&cwd, &path).await?;
         }
         Workspace {
             path,

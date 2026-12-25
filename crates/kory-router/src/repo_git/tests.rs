@@ -14,6 +14,9 @@ use crate::state::PersistedSession;
 
 const SID: &str = "ticket-session";
 
+/// The origins that stand in for a real remote. A shipped router has no such list.
+pub(super) static LOCAL_REMOTES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
 struct Fixture {
     tmp: TempDir,
     checkout: PathBuf,
@@ -97,6 +100,7 @@ impl Fixture {
             checkout,
             shared,
         };
+        LOCAL_REMOTES.lock().unwrap().insert(url.to_owned());
         fixture.open(SID, ticket.then(|| url.to_owned()));
         fixture
     }
@@ -289,6 +293,21 @@ impl Fixture {
         .await
     }
 
+    /// How often the router asked an agent's repository for its HEAD.
+    fn head_reads(&self) -> usize {
+        let commands = COMMANDS.lock().unwrap();
+        let here = |arg: &OsString| Path::new(arg).starts_with(self.tmp.path());
+        let reads = |args: &&Vec<OsString>| {
+            args.iter().any(|arg| arg == "+HEAD:refs/ticket/head") && args.iter().any(here)
+        };
+        commands.iter().filter(reads).count()
+    }
+
+    fn work(&self) -> workflow::Work {
+        let run = workflow::load(self.shared.as_ref(), SID).unwrap().unwrap();
+        run.works["work-1"].clone()
+    }
+
     /// Whether any git ran *in* `repo`, rather than reading it by path.
     fn ran_git_in(&self, repo: &Path) -> Vec<Vec<OsString>> {
         let commands = COMMANDS.lock().unwrap();
@@ -419,7 +438,7 @@ fn the_reads_allowed_in_any_checkout_run_nothing_planted() {
         let f = Fixture::new(true);
         f.plant(&f.checkout, how);
         for what in [Read::Branch, Read::Head, Read::Toplevel, Read::OriginUrl] {
-            assert!(read(&f.checkout, what).is_some(), "{what:?}");
+            assert!(read(&f.checkout, what, Trust::Ticket).is_some(), "{what:?}");
         }
         assert_eq!(f.ran(), "", "{how:?}");
     }
@@ -483,27 +502,44 @@ async fn a_changed_or_new_file_reads_as_uncommitted() {
 }
 
 #[tokio::test]
-async fn a_missing_object_is_refused_by_name_and_never_fetched() {
+async fn an_unknown_commit_is_refused_by_name() {
     let f = Fixture::new(true);
-    let (identity, workspace) = f.start().await.unwrap();
-    let absent = "1".repeat(40);
-    let access = Access::of(&f.shared, SID).unwrap();
-    let revision = commit(&workspace, "work.txt", "done\n");
-    let last = commit(&workspace, "more.txt", "more\n");
+    let (_, workspace) = f.start().await.unwrap();
+    let last = commit(&workspace, "work.txt", "done\n");
     f.plant(&workspace, Plant::Config);
-    let run = workflow::load(&f.shared, SID).unwrap().unwrap();
-    let work = &run.works["work-1"];
+    let access = Access::of(&f.shared, SID).unwrap();
+    let work = f.work();
     let repo = access.workspace(&work.child_id, work.workspace.as_ref().unwrap());
-    let refused = repo.is_ancestor(&absent, &last).await.unwrap_err();
-    assert!(refused.starts_with("missing-object"), "{refused}");
-
-    let object = format!(".git/objects/{}/{}", &revision[..2], &revision[2..]);
-    std::fs::remove_file(workspace.join(object)).unwrap();
-    // Not the copy an earlier check already made.
-    std::fs::remove_dir_all(&access.root).unwrap();
-    let refused = f.submit(&identity, &last).await.unwrap_err();
+    let refused = repo.is_ancestor(&"1".repeat(40), &last).await.unwrap_err();
     assert!(refused.starts_with("missing-object"), "{refused}");
     assert_eq!(f.ran(), "");
+}
+
+/// The workspace names a promisor remote whose `uploadpack` is a program, so git
+/// that filled the gap itself would run it.
+#[tokio::test]
+async fn a_missing_object_is_refused_by_name_and_never_fetched() {
+    for missing in ["", "^{tree}", ":work.txt"] {
+        let f = Fixture::new(true);
+        let (identity, workspace) = f.start().await.unwrap();
+        let revision = commit(&workspace, "work.txt", "done\n");
+        let last = commit(&workspace, "more.txt", "more\n");
+        let object = setup(&workspace, &["rev-parse", &format!("{revision}{missing}")]);
+        f.plant(&workspace, Plant::Config);
+        let file = format!(".git/objects/{}/{}", &object[..2], &object[2..]);
+        std::fs::remove_file(workspace.join(file)).unwrap();
+        let refused = f.submit(&identity, &last).await.unwrap_err();
+        assert!(
+            refused.starts_with("missing-object"),
+            "{missing}: {refused}"
+        );
+        assert_eq!(f.ran(), "", "{missing}");
+
+        // Git run in the workspace does fetch it.
+        let lazy = in_repository(&workspace, &["cat-file", "-p", &object]);
+        let _ = contained(lazy, Duration::from_secs(3), &["cat-file"]).await;
+        assert!(f.ran().contains("uploadpack"), "{missing}: {}", f.ran());
+    }
 }
 
 /// A commit no ref names, as after a worker's reset, is still found by its id.
@@ -546,7 +582,7 @@ async fn the_remote_is_the_recorded_one_whatever_the_agent_configures() {
         (None, "no-recorded-remote"),
         (
             Some("ext::sh -c touch% planted".to_owned()),
-            "the recorded remote",
+            "unsupported-remote",
         ),
     ] {
         f.shared.with_session(SID, |s| s.ticket_origin = origin);
@@ -651,10 +687,10 @@ async fn a_work_borrows_the_checkouts_history_instead_of_copying_it() {
     let work = format!("{}.git", run.works["work-1"].child_id);
     let holds = |folder: &str, sha: &str| {
         let object = format!("{folder}/objects/{}/{}", &sha[..2], &sha[2..]);
-        access.root.join(object).exists()
+        access.base.join(SID).join(object).exists()
     };
-    assert!(holds(CHECKOUT, &base) && !holds(&work, &base));
-    assert!(holds(&work, &revision) && !holds(CHECKOUT, &revision));
+    assert!(holds("checkout.git", &base) && !holds(&work, &base));
+    assert!(holds(&work, &revision) && !holds("checkout.git", &revision));
 }
 
 /// Ordinary sessions keep running git where they always did.
@@ -731,4 +767,308 @@ fn only_this_module_starts_git() {
         starts.extend(std::iter::repeat_n(path, count));
     }
     assert_eq!(starts, [root.join("repo_git.rs")]);
+}
+
+#[test]
+fn only_https_and_ssh_origins_are_asked() {
+    for url in [
+        "https://github.com/example/app.git",
+        "https://user@example.invalid:8443/app",
+        "ssh://git@example.invalid:22/app.git",
+        "git@github.com:example/app.git",
+        "example.invalid:app",
+    ] {
+        assert_eq!(remote_protocols(url), Ok("https:ssh"), "{url}");
+    }
+    for url in [
+        "",
+        "ext::sh -c touch% planted",
+        "ext::planted",
+        "https::planted",
+        "/srv/app.git",
+        "./app:x",
+        "../app",
+        "app",
+        "file:///srv/app.git",
+        "http://example.invalid/app",
+        "git://example.invalid/app",
+        "HTTPS://example.invalid/app",
+        "-oProxyCommand=planted:app",
+        "--upload-pack=planted",
+        "ssh://-oProxyCommand=planted/app",
+        "git@-oProxyCommand=planted:app",
+        "https:///app",
+        ":app",
+        "https://example.invalid/app\n",
+    ] {
+        let refused = remote_protocols(url).unwrap_err();
+        assert!(refused.starts_with("unsupported-remote"), "{url}");
+        assert!(is_named(&refused));
+    }
+}
+
+/// One HEAD is read for one decision, so a HEAD moved meanwhile decides nothing.
+#[tokio::test]
+async fn a_check_is_about_the_one_commit_it_copied() {
+    let f = Fixture::new(true);
+    let base = setup(&f.checkout, &["rev-parse", "HEAD"]);
+    let (identity, workspace) = f.start().await.unwrap();
+    let revision = commit(&workspace, "work.txt", "done\n");
+    workflow::mutate(&f.shared, SID, |run| {
+        let work = run.works.get_mut("work-1").unwrap();
+        work.reconciliation.source_revision = Some(base.clone());
+        Ok(())
+    })
+    .unwrap();
+    let before = f.head_reads();
+    f.submit(&identity, &revision).await.unwrap();
+    assert_eq!(f.head_reads(), before + 1);
+    f.accept(&revision).await.unwrap();
+    assert_eq!(f.head_reads(), before + 2);
+
+    let access = Access::of(&f.shared, SID).unwrap();
+    let work = f.work();
+    let repo = access.workspace(&work.child_id, work.workspace.as_ref().unwrap());
+    let read = repo.head().await.unwrap();
+    setup(
+        &workspace,
+        &["commit", "--quiet", "--allow-empty", "-m", "moved"],
+    );
+    let moved = setup(&workspace, &["rev-parse", "HEAD"]);
+    repo.verify_head(&read, &revision).await.unwrap();
+    assert!(repo.verify_head(&read, &moved).await.is_err());
+    assert_eq!(f.head_reads(), before + 3);
+}
+
+#[tokio::test]
+async fn a_closed_session_keeps_only_the_copies_custody_needs() {
+    let f = Fixture::new(true);
+    let (identity, workspace) = f.start().await.unwrap();
+    let revision = commit(&workspace, "work.txt", "done\n");
+    f.submit(&identity, &revision).await.unwrap();
+    f.end(&identity);
+    let root = f.tmp.path().join("state/ticket-git").join(SID);
+    let work = root.join(format!("{}.git", f.work().child_id));
+    let settled = root.join("child-settled.git");
+    std::fs::create_dir(&settled).unwrap();
+    let load = || workflow::load(f.shared.as_ref(), SID).unwrap().unwrap();
+
+    // A live session's folders are in use.
+    discard(&f.shared, SID, &owed(&load()));
+    assert!(settled.exists());
+
+    let session = f.shared.sessions.lock().unwrap().remove(SID).unwrap();
+    discard(&f.shared, SID, &owed(&load()));
+    assert!(!settled.exists());
+    assert!(work.exists() && root.join("checkout.git").exists());
+
+    workflow::mutate(&f.shared, SID, |run| {
+        run.works.get_mut("work-1").unwrap().status = WorkStatus::Integrated;
+        Ok(())
+    })
+    .unwrap();
+    tidy(&f.shared, SID);
+    for _ in 0..100 {
+        if !root.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let left = std::fs::read_dir(root.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 0);
+
+    // The next check of a resumed session copies again.
+    f.shared
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(SID.into(), session);
+    let access = Access::of(&f.shared, SID).unwrap();
+    let work = f.work();
+    let repo = access.workspace(&work.child_id, work.workspace.as_ref().unwrap());
+    assert_eq!(repo.clean_head().await, Ok(revision));
+}
+
+#[tokio::test]
+async fn an_id_or_link_that_leads_elsewhere_is_refused() {
+    let f = Fixture::new(true);
+    let base = f.tmp.path().join("state/ticket-git");
+    let elsewhere = f.tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let folder = |session: &str, name: &str| Folder {
+        base: base.clone(),
+        session: session.into(),
+        name: name.into(),
+    };
+    for id in [
+        "", ".", "..", "../up", "a/b", "/abs", ".hidden", "a\nb", "a b",
+    ] {
+        for refused in [folder(id, "work"), folder("session", id)] {
+            let refused = refused.path().unwrap_err();
+            assert!(refused.starts_with("unsafe-folder"), "{id:?}: {refused}");
+        }
+    }
+    assert!(folder(SID, "child-0123").path().is_ok());
+
+    let session = base.join(SID);
+    let work = session.join("checkout.git");
+    for link in [base.clone(), session, work.clone(), work.join("objects")] {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let access = Access::of(&f.shared, SID).unwrap();
+        let checkout = access.checkout(&f.checkout);
+        let staging = checkout.remote_tip("refs/heads/staging").await;
+        for refused in [checkout.head().await, staging] {
+            let refused = refused.unwrap_err();
+            assert!(refused.starts_with("unsafe-folder"), "{refused}");
+        }
+        discard(&f.shared, SID, &HashSet::new());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(elsewhere.exists());
+        std::fs::remove_dir_all(&base)
+            .or_else(|_| std::fs::remove_file(&base))
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn asking_the_remote_does_not_disturb_a_copy() {
+    let f = Fixture::new(true);
+    let head = commit(&f.checkout, "work.txt", "done\n");
+    let access = Access::of(&f.shared, SID).unwrap();
+    let checkout = access.checkout(&f.checkout);
+    let asks =
+        futures::future::join_all((0..12).map(|_| checkout.remote_tip("refs/heads/staging")));
+    let copies = futures::future::join_all((0..12).map(|_| checkout.head()));
+    let (asked, copied) = tokio::join!(asks, copies);
+    assert!(asked.iter().all(Result::is_ok), "{asked:?}");
+    assert!(copied.iter().all(|c| c.as_ref() == Ok(&head)), "{copied:?}");
+}
+
+/// A remote that names one branch, only to who signs in as the host's helper says.
+fn guarded_remote(sha: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let line = format!("{sha} refs/heads/staging\0agent=test\n");
+    let refs = format!(
+        "001e# service=git-upload-pack\n0000{:04x}{line}0000",
+        line.len() + 4
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/app.git", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut request, mut buffer) = (Vec::new(), [0; 1024]);
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(read) if read > 0 => request.extend(&buffer[..read]),
+                    _ => break,
+                }
+            }
+            // `host:secret`
+            let signed_in = String::from_utf8_lossy(&request).contains("Basic aG9zdDpzZWNyZXQ=");
+            let (status, body) = if signed_in {
+                ("200 OK", refs.as_str())
+            } else {
+                (
+                    "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"",
+                    "",
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\
+                 Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// Runs itself again under a home folder of its own, because the host's git
+/// configuration belongs to the whole process.
+#[tokio::test]
+async fn only_the_remote_question_uses_the_hosts_sign_in() {
+    const HOME: &str = "TICKET_GIT_TEST_HOME";
+    if std::env::var_os(HOME).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let program = |name: &str, then: &str| {
+            let path = home.path().join(name);
+            let log = home.path().join("ran");
+            let script = format!("#!/bin/sh\necho {name} >> '{}'\n{then}\n", log.display());
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let config = format!(
+            "[credential]\n\thelper = {}\n[filter \"x\"]\n\tclean = {}\n\tsmudge = {}\n",
+            program("host-helper", "echo username=host; echo password=secret"),
+            program("host-clean", "cat"),
+            program("host-smudge", "cat"),
+        );
+        std::fs::write(home.path().join(".gitconfig"), config).unwrap();
+        let name = "repo_git::tests::only_the_remote_question_uses_the_hosts_sign_in";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(HOME, "1")
+            .env("HOME", home.path())
+            .env("NO_PROXY", "127.0.0.1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let ran = std::fs::read_to_string(home.path().join("ran")).unwrap();
+        assert!(ran.lines().all(|line| line == "host-helper"), "{ran}");
+        return;
+    }
+    let f = Fixture::new(true);
+    commit(&f.checkout, ".gitattributes", "* filter=x\n");
+    let head = setup(&f.checkout, &["rev-parse", "HEAD"]);
+    let url = guarded_remote(&head);
+    LOCAL_REMOTES.lock().unwrap().insert(url.clone());
+    f.shared
+        .with_session(SID, |s| s.ticket_origin = Some(url.clone()));
+    let (identity, workspace) = f.start().await.unwrap();
+    f.plant(&f.checkout, Plant::Config);
+    f.plant(&workspace, Plant::Config);
+    let access = Access::of(&f.shared, SID).unwrap();
+    let checkout = access.checkout(&f.checkout);
+    assert_eq!(checkout.clean_head().await.as_ref(), Ok(&head));
+    f.submit(&identity, &head).await.unwrap();
+    let work = f.work();
+    let work = access.workspace(&work.child_id, work.workspace.as_ref().unwrap());
+    for repo in [&checkout, &work] {
+        assert_eq!(
+            repo.remote_tip("refs/heads/staging").await.as_ref(),
+            Ok(&head)
+        );
+    }
+    assert_eq!(f.ran(), "");
+}
+
+/// Reads a real checkout and asks its real remote, changing neither.
+#[tokio::test]
+#[ignore = "names a checkout in TICKET_GIT_CHECKOUT and uses this host's git sign-in"]
+async fn the_first_check_of_a_real_checkout() {
+    let mut f = Fixture::new(true);
+    f.checkout = std::env::var_os("TICKET_GIT_CHECKOUT").unwrap().into();
+    let origin = read(&f.checkout, Read::OriginUrl, Trust::Ticket);
+    f.shared.with_session(SID, |s| s.ticket_origin = origin);
+    let checkout = Access::of(&f.shared, SID).unwrap().checkout(&f.checkout);
+    for what in ["first", "second"] {
+        let at = std::time::Instant::now();
+        let checked = checkout.clean_head().await;
+        println!("{what} check: {:?} {checked:?}", at.elapsed());
+    }
+    let at = std::time::Instant::now();
+    let tip = checkout.remote_tip("refs/heads/main").await;
+    println!("remote tip: {:?} {tip:?}", at.elapsed());
+    let size = std::process::Command::new("du")
+        .arg("-sh")
+        .arg(f.tmp.path().join("state/ticket-git"))
+        .output();
+    println!("{}", String::from_utf8_lossy(&size.unwrap().stdout));
+    assert!(tip.is_ok());
 }

@@ -309,5 +309,6 @@ pub fn on_session_close(
         return responder.respond_with_error(err);
     }
     close(&shared, &sid);
+    crate::repo_git::tidy(&shared, &sid);
     responder.respond(CloseSessionResponse::new())
 }
