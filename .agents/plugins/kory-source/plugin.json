@@ -1,0 +1,5 @@
+{
+  "name": "kory-source",
+  "version": "1.0.0",
+  "description": "Runs the shared Kory Source checks in the kory CLI."
+}

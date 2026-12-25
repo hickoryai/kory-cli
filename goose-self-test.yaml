@@ -37,7 +37,7 @@ parameters:
     input_type: string
     requirement: optional
     default: "all"
-    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, source-links, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, nightly-parity, advanced"
+    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, source-links, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, ticket-sandbox, nightly-parity, advanced"
 
   - key: test_depth
     input_type: string
@@ -249,6 +249,13 @@ prompt: |
   then finish. Do not execute the initialization or other phases below, delegate, edit source,
   or call external services. The tests must cover validator success, failure, missing executable,
   timeout, literal arguments, and invalid metadata.
+  {% endif %}
+
+  {% if test_phases == "ticket-sandbox" %}
+  Run only `KORY_REQUIRE_PROCESS_ISOLATION=1 cargo test -p goose-cli --test ticket_launcher`
+  on Linux with slirp4netns installed. Report its actual exit status and test counts, then
+  finish. Do not execute the initialization or other phases below, delegate, or edit source.
+  The tests use synthetic credentials and a probe adapter, and need public DNS at 8.8.8.8.
   {% endif %}
 
   ## 🚀 INITIALIZATION

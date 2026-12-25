@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kory": {
+      "type": "http",
+      "url": "https://kory.hickory.ai/mcp"
+    }
+  }
+}

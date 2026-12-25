@@ -1,0 +1,61 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/../../hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" SessionStart",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/../../hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" UserPromptSubmit",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/../../hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/../../hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/../../hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" Stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -120,6 +120,18 @@ jobs:
           RUST_MIN_STACK: 8388608
           GOOSE_DISABLE_KEYRING: 1
 
+      - name: Test the ticket sandbox
+        run: |
+          export CARGO_INCREMENTAL=0
+          sudo apt install -y slirp4netns iproute2
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo test --locked -p goose-cli --test ticket_launcher
+        working-directory: crates
+        env:
+          RUST_MIN_STACK: 8388608
+          GOOSE_DISABLE_KEYRING: 1
+          KORY_REQUIRE_PROCESS_ISOLATION: 1
+
   rust-build-lean:
     name: Build Lean ACP Binary
     runs-on: ubuntu-latest
