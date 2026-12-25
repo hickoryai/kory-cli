@@ -254,12 +254,17 @@ SDK traps below, which were all discovered the hard way.
   account is `Unverified`, has no `conn` or `init`, and still counts as
   selectable, so a gate that reads any of those must also ask `waits_for_pick`.
   `ensure_target_ready` makes the first start (`start_for_pick`), and
-  `pin_session` ranks again after a failed one. `usage::first_check` holds the
+  `pin_session` ranks again after a failed one. `start_for_pick` gives up before
+  the probe's own deadline, so it counts a hung start toward the launch hold
+  itself; an account never started has no count. A title is no pick: only a
+  running account writes it, else `title_from_request` does. It never waits for
+  the pick, because goose holds the real prompt until the title is answered.
+  `usage::first_check` holds the
   first pick for the limits (5 s). `revive_dead_targets` and
   `refresh_signed_in_targets` return an account to waiting and never start it.
   `model_discovery::shared_cache` reads the user store's list
   (`Config::shared_state_file`) and never writes it. Tests: `*on_pick*`,
-  `a_picked_*`, `the_sweep_*`, `an_account_the_first_usage_check_*`,
+  `a_picked_*`, `a_title_*`, `the_sweep_*`, `an_account_the_first_usage_check_*`,
   `a_version_in_the_shared_*`.
 - **Proactive usage cordons** (`cordon.*` + per-agent `usage_source`;
   `src/usage.rs`): a periodic poll (`spawn_usage_poller` in `serve_shared`,

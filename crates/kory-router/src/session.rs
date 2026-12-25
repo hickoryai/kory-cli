@@ -1345,6 +1345,13 @@ impl Shared {
             .is_some_and(|t| t.waits_for_pick)
     }
 
+    /// `id`'s adapter is up and confirmed, so a session on it starts nothing.
+    fn already_running(&self, id: &CandidateId) -> bool {
+        self.candidate_runtime(id).is_some_and(|c| {
+            self.target_conn(&c.process_key).is_some() && !self.target_waits(&c.process_key)
+        })
+    }
+
     fn agent_cordoned(&self, agent: &str) -> bool {
         self.headroom.lock().unwrap().cordon_active(agent).is_some()
     }
@@ -5950,8 +5957,14 @@ async fn start_for_pick(
         }
         Ok(started) => started,
         Err(_) => {
-            let reason = format!("its adapter was not ready within {}s", limit.as_secs());
+            let reason = crate::downstream::not_ready_in_time(limit);
             shared.set_target_failed(key, &reason);
+            // This limit ends the start before the probe's own can count it.
+            shared
+                .headroom
+                .lock()
+                .unwrap()
+                .record_unanswered_launch_at(&candidate.agent, std::time::Instant::now());
             Err(AcpError::internal_error().data(format!("cannot start {candidate}: {reason}")))
         }
     };
@@ -12667,11 +12680,27 @@ pub fn is_title_generation(prompt: &[ContentBlock]) -> bool {
         || text.contains("short title for the above")
 }
 
+/// The opening words of the messages a title request quotes.
+fn title_from_request(prompt: &[ContentBlock]) -> Option<String> {
+    let text = prompt_display_text(prompt);
+    let quoted = text
+        .split_once("---BEGIN USER MESSAGES---")
+        .map_or(text.as_str(), |(_, rest)| rest);
+    let quoted = quoted
+        .rsplit_once("---END USER MESSAGES---")
+        .map_or(quoted, |(messages, _)| messages);
+    placeholder_title(&[ContentBlock::from(quoted.to_string())])
+}
+
 /// Answer a meta prompt (e.g. goose's title generation) on the cheapest
 /// routeable candidate in a throwaway downstream session, WITHOUT pinning the
 /// router session. The real first prompt then pins normally with its
 /// directive intact. Falls back to a trivial synthesized reply if no
 /// candidate can serve it, so goose never blocks on a title.
+///
+/// With `adapter_start: on-pick` only an account already running writes it. A
+/// title is no pick, and it cannot wait for one: goose holds the real prompt
+/// until the title is answered. The user's own words are the title then.
 async fn handle_meta_prompt(
     shared: Arc<Shared>,
     router_sid: String,
@@ -12685,13 +12714,7 @@ async fn handle_meta_prompt(
     if !crate::planner_workflow::human_prompt(&req) {
         pool.retain(|view| !shared.interactive_only(&view.id));
     }
-    // A title is no reason to start another account's adapter.
-    pool.sort_by_key(|view| {
-        let waits = shared
-            .candidate_runtime(&view.id)
-            .is_some_and(|c| shared.target_waits(&c.process_key));
-        (waits, view.cost_rank, view.config_index)
-    });
+    pool.sort_by_key(|view| (view.cost_rank, view.config_index));
     let (cwd, dirs) = shared
         .with_session(&router_sid, |s| {
             (s.cwd.clone(), s.additional_directories.clone())
@@ -12699,6 +12722,9 @@ async fn handle_meta_prompt(
         .unwrap_or_default();
 
     for view in pool {
+        if shared.starts_on_pick() && !shared.already_running(&view.id) {
+            continue;
+        }
         match open_downstream_session(
             &shared,
             &view.id,
@@ -12742,6 +12768,15 @@ async fn handle_meta_prompt(
                 tracing::debug!(candidate = %view.id, %err, "meta prompt candidate failed");
             }
         }
+    }
+    if shared.starts_on_pick()
+        && let Some(title) = title_from_request(&req.prompt)
+        && let Some(upstream) = shared.upstream()
+    {
+        upstream.send_notification(SessionNotification::new(
+            router_sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(title))),
+        ))?;
     }
     // No candidate served it: end the turn cleanly so goose just skips the
     // auto-title (harmless) rather than blocking.

@@ -32246,6 +32246,98 @@ async fn a_title_is_written_by_the_account_already_running() {
     .await;
 }
 
+const TITLE_REQUEST: &str = "---BEGIN USER MESSAGES---\nfix the login page\n---END USER MESSAGES---\n\n\
+     Generate a short title for the above messages.";
+
+/// goose sends the title first and holds the real prompt until it is answered, so
+/// the title may neither start an account of its own nor wait for the pick.
+#[tokio::test]
+async fn a_title_before_the_pick_starts_no_account_and_is_still_answered() {
+    let accounts = Accounts::new(
+        "start-title-first",
+        ON_PICK,
+        &[("cheap", "m1", 1, &[]), ("picked", "m2", 9, &[])],
+    );
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let titled = prompt_text(&cx, &sid, TITLE_REQUEST).await?;
+        assert_eq!(titled.stop_reason, StopReason::EndTurn);
+        assert_eq!(agent_text(&observed, &sid), "fix the login page");
+        assert_eq!(accounts.starts(), [0, 0]);
+        prompt_text(&cx, &sid, "[router: candidate=picked/m2]\nreview this").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:m2:"));
+        assert_eq!(accounts.starts(), [0, 1]);
+        Ok(())
+    })
+    .await;
+}
+
+/// An account whose every start hangs is held after `quarantine_failures` of them,
+/// also when its other models have processes that never ran. Its later trial is the
+/// account a session picked, and an account no session picked is neither started
+/// nor held.
+#[tokio::test]
+async fn on_pick_a_hanging_account_is_held_and_its_trial_starts_no_other_account() {
+    let mut accounts = Accounts::new(
+        "start-hold",
+        &format!(
+            "{ON_PICK}\nprobe_timeout_ms: 1500\n\
+             headroom: {{ quarantine_failures: 2, quarantine_cooloff_secs: 6 }}"
+        ),
+        &[("other", "m8", 5, &[]), ("idle", "m9", 9, &[])],
+    );
+    let slow = temp_log("start-hold-slow");
+    accounts.yaml.push_str(&format!(
+        r#"  - name: slow
+    command:
+      type: stdio
+      command: {}
+      env:
+        - {{ name: MOCK_NAME, value: slow }}
+        - {{ name: MOCK_LOG, value: "{}" }}
+        - {{ name: MOCK_HANG_INIT, value: "1" }}
+    model_selection:
+      type: spawn-config
+      process_template:
+        env:
+          MOCK_MODELS: "${{model_id}}"
+    models:
+      - {{ id: a, cost_rank: 1 }}
+      - {{ id: b, cost_rank: 2 }}
+      - {{ id: c, cost_rank: 3 }}
+"#,
+        mock_agent_exe(),
+        slow.display(),
+    ));
+    run_test_shared(accounts.yaml.clone(), async |cx, observed, shared| {
+        init(&cx).await?;
+        let held = |agent: &str| shared.headroom.lock().unwrap().launch_hold(agent);
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: prefer=slow/a]\nreview this").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m8:"), "{text}");
+        assert_eq!(adapter_starts(&slow), 2, "the third model is held: {text}");
+        assert!(text.contains("2 launches in a row"), "{text}");
+        assert!(held("slow").is_some());
+        assert!(held("other").is_none() && held("idle").is_none());
+
+        until("the hold to pass", || held("slow").is_none()).await;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: prefer=slow/c]\nreview this").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:m8:"));
+        assert_eq!(adapter_starts(&slow), 3, "the picked account is the trial");
+        assert!(
+            held("slow").is_some(),
+            "one unanswered trial holds it again"
+        );
+        assert!(held("idle").is_none());
+        assert_eq!(accounts.starts(), [1, 0]);
+        Ok(())
+    })
+    .await;
+}
+
 /// A Codex account whose usage answer arrives `after` seconds, at its weekly limit.
 fn limited_codex(after: u32) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
