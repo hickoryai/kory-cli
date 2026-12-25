@@ -396,6 +396,8 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
 pub enum ProbeOutcome {
     Routeable,
     AuthPending,
+    /// No answer before the deadline.
+    TimedOut(String),
     Failed(String),
 }
 
@@ -612,6 +614,11 @@ pub(crate) async fn restart_after_repair(
     }
 }
 
+/// True for the reason [`ProbeOutcome::TimedOut`] carries.
+pub(crate) fn is_probe_timeout(msg: &str) -> bool {
+    msg.contains("did not finish initialize/probe within")
+}
+
 async fn probe_target_once(shared: &Arc<Shared>, key: &ProcessKey) -> ProbeOutcome {
     let timeout = Duration::from_millis(shared.cfg.probe_timeout_ms);
     match tokio::time::timeout(timeout, probe_target_inner(shared, key)).await {
@@ -622,7 +629,7 @@ async fn probe_target_once(shared: &Arc<Shared>, key: &ProcessKey) -> ProbeOutco
                 shared.cfg.probe_timeout_ms
             );
             shared.set_target_failed(key, &reason);
-            ProbeOutcome::Failed(reason)
+            ProbeOutcome::TimedOut(reason)
         }
     }
 }
