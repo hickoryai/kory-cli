@@ -47,7 +47,9 @@
 //!    while a release was due). It must have used no CPU and started or ended
 //!    no process for a whole quiet window, and be seen reading its own terminal
 //!    or pipe. A silent wait on a timer, lock, socket or remote job is running,
-//!    and so is every command on macOS, which does not show what it waits for.
+//!    and so is a reader of a named pipe or of a job that detached from the
+//!    command. macOS does not show what a command waits for, so there every
+//!    command is running.
 //! 3. **Adapter without its tools** (every planner parent turn): grok-1.0.70 can
 //!    leave a session with an MCP catalog that stays empty for good (`search_tool`
 //!    answers "still connecting" and `use_tool` answers "Tool not found", for an
@@ -334,7 +336,9 @@ impl CommandWatch {
 
     fn waiting_for_input(&self) -> bool {
         self.last.as_ref().is_some_and(|commands| {
-            crate::resource_guard::waiting_for_input(commands.keys().map(|(pid, _)| *pid))
+            crate::resource_guard::waiting_for_input(
+                &commands.keys().map(|(pid, _)| *pid).collect(),
+            )
         })
     }
 
@@ -888,6 +892,12 @@ mod tests {
         assert!(!idle_after("sleep 30; echo done"));
         assert!(!idle_after("sleep 30 | cat; echo done"));
         assert!(!idle_after("cat | sleep 30; echo done"));
+        assert!(!idle_after("(sleep 5 &) | cat; echo done"));
+        let fifo = std::env::temp_dir().join(format!("kory-watchdog-{}", std::process::id()));
+        let fifo = fifo.to_str().unwrap();
+        assert!(!idle_after(&format!(
+            "rm -f {fifo}; mkfifo {fifo}; exec 3<>{fifo}; rm {fifo}; cat <&3; echo done"
+        )));
         assert!(!idle_after(
             "(while :; do sleep 0.05; done) & wait; echo done"
         ));
