@@ -11,6 +11,7 @@
 //!   an adapter waiting on an interactive sign-in
 //! - `MOCK_FAIL_NEW_AFTER=<n>`: `session/new` fails after the first n
 //!   successes (probe succeeds, pin-time creation fails)
+//! - `MOCK_FAIL_NEW_AFTER_MSG=<text>`: what those failures say
 //! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
@@ -1704,7 +1705,11 @@ async fn main() {
                         {
                             (
                                 Err(AcpError::internal_error()
-                                    .data("mock: session creation disabled")),
+                                    .data(
+                                        std::env::var("MOCK_FAIL_NEW_AFTER_MSG").unwrap_or_else(
+                                            |_| "mock: session creation disabled".into(),
+                                        ),
+                                    )),
                                 state.new_successes,
                             )
                         } else {

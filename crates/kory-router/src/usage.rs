@@ -167,17 +167,49 @@ pub(crate) fn begin_first_check(shared: &Arc<Shared>) -> bool {
     tokio::spawn(async move {
         let agents = shared.agent_configs();
         futures::future::join_all(agents.iter().map(|agent| async {
-            refresh_account(&shared, agent).await;
-            // Another router's answer is about to arrive in the shared snapshot.
-            while crate::usage_cache::fetch_in_progress(agent) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                refresh_account(&shared, agent).await;
-            }
+            read_until_settled(
+                || crate::usage_cache::fetch_in_progress(agent),
+                || refresh_account(&shared, agent),
+            )
+            .await;
         }))
         .await;
         finished.send_replace(true);
     });
     true
+}
+
+/// Read an account's usage again for as long as another router is fetching it.
+async fn read_until_settled<F: std::future::Future<Output = ()>>(
+    fetching: impl Fn() -> bool,
+    read: impl Fn() -> F,
+) {
+    loop {
+        // A fetch that ends during the read may publish what the read missed.
+        let before = fetching();
+        read().await;
+        if !before && !fetching() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A fetch that ends while the snapshot is being read published an answer the
+/// read may have missed.
+#[tokio::test]
+async fn usage_published_during_a_read_is_read_again() {
+    let (fetching, reads) = (std::cell::Cell::new(true), std::cell::Cell::new(0));
+    read_until_settled(
+        || fetching.get(),
+        || {
+            reads.set(reads.get() + 1);
+            fetching.set(false);
+            std::future::ready(())
+        },
+    )
+    .await;
+    assert_eq!(reads.get(), 2);
 }
 
 /// Wait for the first usage check, up to `FIRST_CHECK_WAIT` for all picks together.

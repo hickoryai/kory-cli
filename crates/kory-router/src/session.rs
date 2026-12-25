@@ -6118,13 +6118,14 @@ async fn pin_session(
             },
         )
         .await?;
-        let (failed, error) = match walked {
+        let error = match walked {
             Walk::Ended(outcome) => return Ok(outcome),
-            Walk::FirstStartFailed(failed, error) => (failed, error),
+            Walk::FirstStartFailed(error) => error,
         };
         // The ranking counted on this account. Without it another account of the
-        // same provider may come first, which account order had left out.
-        excluded.push(failed);
+        // same provider may come first, which account order had left out. Nothing
+        // that failed in this pin is opened twice.
+        excluded.extend(skipped.iter().map(|(failed, _)| failed.clone()));
         plan = match route(&excluded) {
             Ok(plan) => plan,
             Err(refused) => {
@@ -6147,7 +6148,7 @@ async fn pin_session(
 enum Walk {
     Ended(PinOutcome),
     /// An account that waited for a pick could not serve after all.
-    FirstStartFailed(CandidateId, AcpError),
+    FirstStartFailed(AcpError),
 }
 
 /// Even total failure is disclosed: the user needs to know every candidate was
@@ -6169,27 +6170,41 @@ fn disclose_no_candidate(
 
 /// What `prompt_caps` asks for, checked on the adapter that just opened: an
 /// account waiting for its pick was ranked before its features were known.
-fn confirm_features(
+pub(crate) fn confirm_features(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
     opened: OpenedSession,
     prompt_caps: &RequiredCaps,
 ) -> Result<OpenedSession, AcpError> {
-    let supported = shared
-        .target_init(&opened.process_key)
-        .is_some_and(|init| prompt_caps.satisfied_by(&init.agent_capabilities.prompt_capabilities));
-    if supported {
-        return Ok(opened);
+    match require_features(shared, candidate, &opened.process_key, prompt_caps) {
+        Ok(()) => Ok(opened),
+        Err(error) => {
+            cleanup_failed_session(
+                shared,
+                &opened.process_key,
+                &opened.conn,
+                &opened.downstream_sid,
+            );
+            Err(error)
+        }
     }
-    cleanup_failed_session(
-        shared,
-        &opened.process_key,
-        &opened.conn,
-        &opened.downstream_sid,
-    );
-    Err(AcpError::invalid_params().data(format!(
-        "{candidate} does not support the content this prompt carries"
-    )))
+}
+
+fn require_features(
+    shared: &Shared,
+    candidate: &CandidateId,
+    key: &ProcessKey,
+    prompt_caps: &RequiredCaps,
+) -> Result<(), AcpError> {
+    shared
+        .target_init(key)
+        .is_some_and(|init| prompt_caps.satisfied_by(&init.agent_capabilities.prompt_capabilities))
+        .then_some(())
+        .ok_or_else(|| {
+            AcpError::invalid_params().data(format!(
+                "{candidate} does not support the content this prompt carries"
+            ))
+        })
 }
 
 /// The session's routing decision, before any candidate is opened.
@@ -7489,9 +7504,9 @@ async fn pin_ranked(
                     let class = crate::limits::classify_failure(&err);
                     apply_failure(shared, &candidate, &err, &class)
                 };
-                skipped.push((candidate.clone(), why));
+                skipped.push((candidate, why));
                 if first_start {
-                    return Ok(Walk::FirstStartFailed(candidate, err));
+                    return Ok(Walk::FirstStartFailed(err));
                 }
                 last_err = Some(err);
             }
@@ -12126,6 +12141,10 @@ async fn handoff_pin(
     // could never succeed and the session stayed on the model it was leaving.
     if let Some(key) = shared.candidate_runtime(target).map(|r| r.process_key) {
         ensure_target_ready(shared, target, &key).await?;
+        if shared.starts_on_pick() {
+            let required = turn_caps(shared, router_sid, RequiredCaps::default());
+            require_features(shared, target, &key, &required)?;
+        }
     }
     if shared
         .candidate_view_serving(target, TaskClass::CodingGeneral)
@@ -12590,10 +12609,12 @@ async fn handle_meta_prompt(
     if !crate::planner_workflow::human_prompt(&req) {
         pool.retain(|view| !shared.interactive_only(&view.id));
     }
-    pool.sort_by(|a, b| {
-        a.cost_rank
-            .cmp(&b.cost_rank)
-            .then_with(|| a.config_index.cmp(&b.config_index))
+    // A title is no reason to start another account's adapter.
+    pool.sort_by_key(|view| {
+        let waits = shared
+            .candidate_runtime(&view.id)
+            .is_some_and(|c| shared.target_waits(&c.process_key));
+        (waits, view.cost_rank, view.config_index)
     });
     let (cwd, dirs) = shared
         .with_session(&router_sid, |s| {

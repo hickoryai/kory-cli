@@ -31992,6 +31992,96 @@ async fn sessions_that_pick_an_account_while_it_starts_share_the_start() {
     .await;
 }
 
+#[tokio::test]
+async fn a_running_account_that_failed_is_not_opened_again_after_a_failed_start() {
+    let accounts = Accounts::new(
+        "start-once-each",
+        &format!("{ON_PICK}\nrouters: {{ auto: {{ cost_quality_tradeoff: 10 }} }}"),
+        &[
+            (
+                "a",
+                "m1",
+                1,
+                &[
+                    ("MOCK_FAIL_NEW_AFTER", "2"),
+                    ("MOCK_FAIL_NEW_AFTER_MSG", "unknown setting"),
+                ],
+            ),
+            ("b", "m2", 2, &[("MOCK_EXIT_AT_INIT", "1")]),
+            ("c", "m3", 9, &[]),
+        ],
+    );
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        init(&cx).await?;
+        let first = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &first, "[router: candidate=a/m1]\nreview this").await?;
+        let second = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &second, "review this").await?;
+        let text = agent_text(&observed, &second);
+        assert!(text.contains("echo:m3:"), "{text}");
+        assert_eq!(text.matches("skipped a/m1").count(), 1, "{text}");
+        assert_eq!(accounts.starts(), [1, 1, 1]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_switch_to_a_waiting_account_without_a_needed_feature_keeps_the_prompt_from_it() {
+    let accounts = Accounts::new(
+        "start-switch-image",
+        ON_PICK,
+        &[
+            ("a", "m1", 1, &[("MOCK_CAPS_IMAGE", "1")]),
+            ("b", "m2", 9, &[]),
+        ],
+    );
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=a/m1]\nreview this").await?;
+        let _ = cx
+            .send_request(PromptRequest::new(
+                sid.clone(),
+                vec![
+                    ContentBlock::from("[router: switch=b/m2]\ndescribe this".to_string()),
+                    ContentBlock::Image(ImageContent::new("aGk=", "image/png")),
+                ],
+            ))
+            .block_task()
+            .await;
+        let text = agent_text(&observed, &sid);
+        assert!(!text.contains("echo:m2:"), "{text}");
+        assert!(text.contains("does not support the content"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_title_is_written_by_the_account_already_running() {
+    let accounts = Accounts::new(
+        "start-title",
+        ON_PICK,
+        &[("cheap", "m1", 1, &[]), ("picked", "m2", 9, &[])],
+    );
+    run_test(accounts.yaml.clone(), async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=picked/m2]\nreview this").await?;
+        let unpinned = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(
+            &cx,
+            &unpinned,
+            "---BEGIN USER MESSAGES--- do stuff ---END USER MESSAGES--- Generate a short title for the above messages.",
+        )
+        .await?;
+        assert_eq!(accounts.starts(), [0, 1]);
+        Ok(())
+    })
+    .await;
+}
+
 /// A Codex account whose usage answer arrives `after` seconds, at its weekly limit.
 fn limited_codex(after: u32) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
