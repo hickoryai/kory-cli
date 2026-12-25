@@ -2235,9 +2235,9 @@ async fn run_delegate_task_inner(
             drop_delegate_token(shared, worker_token.as_deref());
             proof = Some(asked);
             trial_taken = true;
-            last_err = Some(format!(
-                "{candidate}: launches are held until its adapter answers session/new"
-            ));
+            last_err.get_or_insert_with(|| {
+                format!("{candidate}: launches are held until its adapter answers")
+            });
             continue;
         }
         (proof, launched) = (Some(asked), true);

@@ -5652,19 +5652,7 @@ pub(crate) fn apply_failure(
                 shared.cordon_model_outage(candidate, &format!("provider outage ({msg})"));
             }
             shared.publish_config_options();
-            let hold = shared
-                .headroom
-                .lock()
-                .unwrap()
-                .launch_hold(&candidate.agent);
-            match hold {
-                Some((launches, left)) if is_session_new_timeout(&msg) => format!(
-                    "its adapter did not answer session/new on this computer, {launches} launches \
-                     in a row. New launches are held; one trial goes in {}",
-                    humanize(left)
-                ),
-                _ => format!("outage ({msg})"),
-            }
+            launch_hold_notice(shared, candidate, err).unwrap_or_else(|| format!("outage ({msg})"))
         }
         FailureClass::ModelAtCapacity if shared.cfg.failover.on_model_capacity => {
             // Only this model is full: the account and its other models still
@@ -5702,11 +5690,33 @@ pub(crate) fn apply_failure(
             format!("context overflow ({msg})")
         }
         FailureClass::Other => {
+            if let Some(notice) = launch_hold_notice(shared, candidate, err) {
+                return notice;
+            }
             let mut msg = format!("{err}");
             msg.truncate(160);
             msg
         }
     }
+}
+
+/// What to tell the user when `err` is a launch the adapter never answered and
+/// `candidate`'s launches are now held.
+fn launch_hold_notice(shared: &Shared, candidate: &CandidateId, err: &AcpError) -> Option<String> {
+    let text = err.to_string();
+    if !is_session_new_timeout(&text) && !crate::downstream::is_probe_timeout(&text) {
+        return None;
+    }
+    let (launches, left) = shared
+        .headroom
+        .lock()
+        .unwrap()
+        .launch_hold(&candidate.agent)?;
+    Some(format!(
+        "its adapter did not answer on this computer, {launches} launches in a row. New launches \
+         are held; one trial goes in {}",
+        crate::limits::humanize(left)
+    ))
 }
 
 /// Respawn downstream processes that died, and start those held for a usage limit
@@ -5829,6 +5839,11 @@ pub(crate) async fn ensure_target_ready(
             AcpError::internal_error().data(format!("cannot start {candidate}: {why}"))
         })?;
     }
+    let failed_probe = |why: String| {
+        AcpError::internal_error().data(format!(
+            "cannot start {candidate}: it failed its probe: {why}"
+        ))
+    };
     match probe_target(shared, key).await {
         crate::downstream::ProbeOutcome::Routeable => {
             if let Some(agent) = shared
@@ -5848,9 +5863,19 @@ pub(crate) async fn ensure_target_ready(
                 candidate.agent, candidate.agent
             )))
         }
-        crate::downstream::ProbeOutcome::Failed(why) => Err(AcpError::internal_error().data(
-            format!("cannot start {candidate}: it failed its probe: {why}"),
-        )),
+        crate::downstream::ProbeOutcome::TimedOut(why) => {
+            // A planner worker's own process meets a hung start here, before
+            // its session is requested.
+            if !shared.process_has_sessions(key) {
+                shared
+                    .headroom
+                    .lock()
+                    .unwrap()
+                    .record_unanswered_launch_at(&candidate.agent, std::time::Instant::now());
+            }
+            Err(failed_probe(why))
+        }
+        crate::downstream::ProbeOutcome::Failed(why) => Err(failed_probe(why)),
     }
 }
 

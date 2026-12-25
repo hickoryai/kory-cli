@@ -152,7 +152,7 @@ struct AgentWindow {
     exhausted_at: Option<Instant>,
 }
 
-/// Launches of one agent whose adapter never answered `session/new`.
+/// Launches of one agent whose adapter never answered.
 #[derive(Debug, Default)]
 struct UnansweredLaunches {
     in_a_row: u32,
@@ -726,7 +726,8 @@ impl HeadroomTracker {
         }
     }
 
-    /// `agent`'s adapter gave no answer to `session/new` before the deadline.
+    /// `agent`'s adapter gave no answer before the deadline, to `session/new` or
+    /// to the probe that starts its process.
     /// Quarantine alone forgets its strikes when it ends, so a computer that
     /// hangs every adapter start got a full set of workers each time (2026-12-24:
     /// 23 launches lost over three hours). This hold ends only with an answer.
@@ -742,7 +743,7 @@ impl HeadroomTracker {
                 agent,
                 unanswered = launches.in_a_row,
                 retry_secs = self.quarantine_cooloff.as_secs(),
-                "launches held: the adapter does not answer session/new on this computer"
+                "launches held: the adapter does not answer on this computer"
             );
         }
     }
