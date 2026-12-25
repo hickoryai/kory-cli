@@ -394,18 +394,14 @@ impl Launch {
         let tools = TOOLS.iter().filter_map(|tool| find_program(tool));
         for program in std::iter::once(adapter).chain(tools) {
             let real = program.canonicalize()?;
-            if real.starts_with("/usr") && program.starts_with("/usr") {
-                continue;
+            if !in_system(&real) {
+                mounts.push(Mount::read_only(&package(&real)));
             }
-            mounts.push(Mount::read_only(&package(&real)));
-            // Every link on the way, because the ones under /usr show inside.
-            let mut link = program;
-            while let Ok(target) = std::fs::read_link(&link) {
-                let next = link.parent().context("no folder")?.join(target);
-                links.push((link, real.clone()));
-                let folder = next.parent().context("no folder")?.canonicalize()?;
-                link = folder.join(next.file_name().context("no program name")?);
-            }
+            links.extend(
+                ways_to(program, &real)?
+                    .into_iter()
+                    .map(|way| (way, real.clone())),
+            );
         }
         let pythons = self.home.join(".local/share/uv/python");
         if let Ok(source) = pythons.canonicalize() {
@@ -576,6 +572,38 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|path| path.is_file())
+}
+
+/// Whether the sandbox shows `path` anyway, with the rest of the system.
+fn in_system(path: &Path) -> bool {
+    inside::SYSTEM.iter().any(|folder| path.starts_with(folder))
+}
+
+/// Every other path that leads from `program` to `real`. A link the sandbox
+/// shows keeps its target, which may go through more links or linked folders.
+fn ways_to(program: PathBuf, real: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let mut ways = BTreeSet::new();
+    let mut way = program;
+    loop {
+        let folder = way.parent().context("no folder")?.canonicalize()?;
+        let direct = folder.join(way.file_name().context("no program name")?);
+        let target = std::fs::read_link(&direct);
+        ways.extend([way, direct]);
+        let Ok(target) = target else { break };
+        way = PathBuf::new();
+        for part in folder.join(target).components() {
+            match part {
+                // The parent of where a link leads, not of the link.
+                Component::ParentDir => {
+                    way = way.canonicalize()?;
+                    way.pop();
+                }
+                part => way.push(part),
+            }
+        }
+    }
+    ways.retain(|way| way != real && !in_system(way));
+    Ok(ways)
 }
 
 /// What a program needs beside it: the outermost `node_modules` that holds it,
@@ -826,6 +854,39 @@ local 172.17.0.1 dev docker0 proto kernel scope host src 172.17.0.1 \n";
         let found = [Ipv4Addr::new(172, 17, 0, 1), Ipv4Addr::new(203, 0, 113, 5)];
         assert_eq!(local_addresses(table).unwrap(), found);
         assert!(local_addresses("local 198.51.100.0/24 dev lo\n").is_err());
+    }
+
+    #[test]
+    fn every_way_to_a_program_is_found() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let at = |name: &str| root.join(name);
+        for folder in ["v1/bin", "bin", "deep/links"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        std::fs::write(at("v1/bin/node"), "").unwrap();
+        symlink("v1", at("current")).unwrap();
+        symlink("deep/links", at("links")).unwrap();
+        symlink(at("current/bin/node"), at("bin/node")).unwrap();
+        symlink("../../bin/node", at("deep/links/node")).unwrap();
+        for (program, ways) in [
+            ("v1/bin/node", &[][..]),
+            ("current/bin/node", &["current/bin/node"]),
+            ("bin/node", &["bin/node", "current/bin/node"]),
+            (
+                "links/node",
+                &[
+                    "bin/node",
+                    "current/bin/node",
+                    "deep/links/node",
+                    "links/node",
+                ],
+            ),
+        ] {
+            let found = ways_to(at(program), &at("v1/bin/node")).unwrap();
+            assert_eq!(found, ways.iter().map(|way| at(way)).collect(), "{program}");
+        }
     }
 
     #[test]

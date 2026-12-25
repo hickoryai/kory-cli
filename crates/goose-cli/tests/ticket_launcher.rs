@@ -156,6 +156,16 @@ impl Case {
                 "scopes": ["user:inference"]}});
             std::fs::write(account.join(".credentials.json"), login.to_string()).unwrap();
         }
+        // Programs behind a linked folder, and behind a link into one.
+        std::fs::create_dir_all(case.path("tools/v1/bin")).unwrap();
+        std::fs::create_dir(case.path("tools/links")).unwrap();
+        for name in ["node", "real-uv"] {
+            let program = case.path("tools/v1/bin").join(name);
+            std::fs::write(&program, format!("#!/bin/sh\necho {name}\n")).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink("v1", case.path("tools/current")).unwrap();
+        std::os::unix::fs::symlink("../current/bin/real-uv", case.path("tools/links/uv")).unwrap();
         case.checkout("box1");
         case.serve("home");
         case
@@ -280,7 +290,14 @@ impl Case {
         // Nothing from the machine running the test, credentials included.
         command
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:/usr/sbin:/usr/bin:/sbin:/bin",
+                    self.at("tools/current/bin"),
+                    self.at("tools/links")
+                ),
+            )
             .env("HOME", self.path("home"))
             .env("TMPDIR", self.temp.path().canonicalize().unwrap())
             .env("LANG", "C.UTF-8")
@@ -906,6 +923,7 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     ] {
         attempt(label, json!(["sh", script]));
     }
+    attempt("tools", json!(["sh", "node && uv"]));
     attempt("routes", json!(["sh", "ip route"]));
     attempt("blocked after", json!(["udp", "10.0.2.3", 53]));
     attempt("processes", json!(["sh", "ls /proc | grep -c '^[0-9]'"]));
@@ -1045,6 +1063,7 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     let identity = results["git identity"].as_str().unwrap();
     assert!(identity.contains("t@example.invalid") && !identity.contains("secret-helper"));
 
+    assert_eq!(results["tools"], json!([0, "node\nreal-uv\n"]));
     assert_eq!(results["skill"], "a shared skill");
     assert_eq!(results["public udp"], "answered");
     assert_eq!(results["public tcp"], "answered");
