@@ -292,6 +292,8 @@ pub(crate) struct CommandWatch {
     before: BTreeSet<(i32, u64)>,
     /// The commands and their CPU time when a quiet window last ended.
     last: Option<CommandSample>,
+    /// A command ran when a quiet window last ended.
+    ran: bool,
 }
 
 /// Each running command process and the CPU time it has used.
@@ -314,6 +316,7 @@ impl CommandWatch {
             adapter,
             before,
             last: None,
+            ran: false,
         })
     }
 
@@ -328,10 +331,14 @@ impl CommandWatch {
     /// A command runs and is not blocked on input. Callers ask once per quiet
     /// window, so an unchanged sample covers a whole window.
     pub(crate) fn command_progressing(&mut self) -> bool {
-        self.command_running() && {
-            let sample = self.sample();
-            self.progressed(sample) || !self.waiting_for_input()
+        if !self.command_running() {
+            // A command seen in the last window has just ended, and its result
+            // may still be on its way.
+            return std::mem::take(&mut self.ran);
         }
+        self.ran = true;
+        let sample = self.sample();
+        self.progressed(sample) || !self.waiting_for_input()
     }
 
     fn waiting_for_input(&self) -> bool {
@@ -817,6 +824,7 @@ mod tests {
             adapter: crate::transport::ProcessIdentity { pid: 1, birth: 1 },
             before: BTreeSet::from([(5, 50)]),
             last: None,
+            ran: false,
         };
         assert!(!watch.running_in(Some(BTreeSet::from([(5, 50)]))));
         assert!(!watch.running_in(Some(BTreeSet::new())));
@@ -832,6 +840,7 @@ mod tests {
             adapter: crate::transport::ProcessIdentity { pid: 1, birth: 1 },
             before: BTreeSet::new(),
             last: None,
+            ran: false,
         };
         let sample = |rows: &[((i32, u64), u64)]| Some(rows.iter().copied().collect());
         assert!(watch.progressed(sample(&[((9, 90), 7)])), "first window");
@@ -845,6 +854,12 @@ mod tests {
         assert!(watch.progressed(None));
         assert!(watch.progressed(sample(&[((9, 90), 8)])));
         assert!(!watch.progressed(sample(&[((9, 90), 8)])));
+        // This adapter runs nothing now: the command's end counts once, even
+        // when its last sample was unreadable.
+        watch.progressed(None);
+        watch.ran = true;
+        assert!(watch.command_progressing());
+        assert!(!watch.command_progressing());
     }
 
     // Live 2026-12-25: `head -n 20 $(ls missing-*)` waited for terminal input
@@ -869,6 +884,7 @@ mod tests {
                 },
                 before: BTreeSet::new(),
                 last: None,
+                ran: false,
             };
             let deadline = Instant::now() + Duration::from_secs(10);
             while !watch.command_running() && Instant::now() < deadline {
@@ -953,6 +969,7 @@ mod tests {
             },
             before: watch.before.clone(),
             last: None,
+            ran: false,
         };
         assert!(!stale.command_running());
         for child in crate::resource_guard::descendant_identities(pid).unwrap() {
