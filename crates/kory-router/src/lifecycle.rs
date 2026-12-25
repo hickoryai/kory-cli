@@ -272,6 +272,7 @@ pub fn on_session_delete(
         tokio::task::spawn_blocking(move || crate::dispatch_receipt::remove(&shard, &sid));
     }
     close(&shared, &sid);
+    crate::repo_git::forget(&shared, &sid);
     responder.respond(DeleteSessionResponse::new())
 }
 
@@ -308,5 +309,6 @@ pub fn on_session_close(
         return responder.respond_with_error(err);
     }
     close(&shared, &sid);
+    crate::repo_git::tidy(&shared, &sid);
     responder.respond(CloseSessionResponse::new())
 }

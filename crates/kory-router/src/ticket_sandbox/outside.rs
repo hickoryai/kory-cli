@@ -621,20 +621,9 @@ fn package(program: &Path) -> PathBuf {
 fn git_identity(home: &Path) -> String {
     let mut config = String::from("[user]\n");
     for key in ["name", "email"] {
-        let output = Command::new("git")
-            .arg("config")
-            .arg("--file")
-            .arg(home.join(".gitconfig"))
-            .args(["--get", &format!("user.{key}")])
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        if let Ok(output) = output
-            && let Ok(value) = String::from_utf8(output.stdout)
-            && !value.trim().is_empty()
-        {
-            let value = value.trim().replace('\\', "\\\\").replace('"', "\\\"");
+        let value = crate::repo_git::config_value(&home.join(".gitconfig"), &format!("user.{key}"));
+        if let Some(value) = value {
+            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
             config.push_str(&format!("\t{key} = \"{value}\"\n"));
         }
     }
