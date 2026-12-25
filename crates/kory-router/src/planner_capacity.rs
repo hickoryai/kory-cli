@@ -624,10 +624,7 @@ pub async fn tick(shared: &Arc<Shared>, sid: &str, now: i64) {
         return;
     }
     if run.capacity.pending_adoption.is_some() {
-        let adopted = crate::planner_adopt::retry_pending_at(shared.as_ref(), sid, now);
-        if let Ok(Some(report)) = adopted {
-            crate::repo_git::tidy(shared, &report.from);
-        }
+        let _ = crate::planner_adopt::retry_pending_at(shared.as_ref(), sid, now);
     }
     let Some(run) = planner_workflow::load(shared, sid).ok().flatten() else {
         return;

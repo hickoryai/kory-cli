@@ -57,7 +57,6 @@ pub mod pre_classifier;
 pub mod presets;
 pub mod project_config;
 pub mod relay;
-pub mod repo_git;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod resource_guard;
 pub mod restoration;
@@ -69,8 +68,6 @@ pub mod state_bench;
 pub mod state_layout;
 mod steering;
 pub mod strategies;
-pub mod ticket_launch;
-pub mod ticket_sandbox;
 pub mod tickets;
 pub mod transport;
 pub mod usage;

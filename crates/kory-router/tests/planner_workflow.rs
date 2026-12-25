@@ -14231,12 +14231,6 @@ impl kory_router::planner_adopt::RunStore for RacingStore<'_> {
     fn session_exists(&self, sid: &str) -> bool {
         self.shared.session_exists(sid)
     }
-    fn ticket_repository(
-        &self,
-        sid: &str,
-    ) -> Result<Option<kory_router::repo_git::TicketRepository>, String> {
-        self.shared.ticket_repository(sid)
-    }
 }
 
 #[tokio::test]

@@ -702,12 +702,16 @@ fn parent_server_entry(
     if !delegation_available(shared, candidate)
         && !planner_session
         && !messaging
-        && !crate::dispatch_authorization::client_terminals(shared, router_sid)
+        && !shared.upstream_client_capabilities().terminal
     {
         return None;
     }
     let socket = shared.delegate_socket.get()?.clone();
-    let exe = helper_exe(shared, router_sid)?;
+    let exe = std::env::var("KORY_HELPER_EXE")
+        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
+        .map(PathBuf::from)
+        .or_else(|_| std::env::current_exe())
+        .ok()?;
 
     let token = uuid::Uuid::new_v4().to_string();
     // Freeze the decision against the candidate being pinned, not against
@@ -864,7 +868,7 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
     let call_worker = worker.clone();
     let host_directed = worker.as_ref().is_some_and(|w| w.host_directed);
     let planner_worker = worker.as_ref().is_some_and(|w| w.planner.is_some());
-    let terminal_enabled = crate::dispatch_authorization::client_terminals(&shared, &router_sid);
+    let terminal_enabled = shared.upstream_client_capabilities().terminal;
     let catalogs = shared.cfg.delegation.mcp_catalogs.clone();
     UntypedRole
         .builder()
@@ -1161,9 +1165,6 @@ async fn run_background_start(
     }
     if shared.with_session(router_sid, |_| ()).is_none() {
         return Err("parent session no longer exists".to_string());
-    }
-    if !crate::dispatch_authorization::client_terminals(shared, router_sid) {
-        return Err(crate::ticket_launch::NO_TERMINALS.to_string());
     }
     if args.wake_on_exit && shared.interactive_pin(router_sid).is_some() {
         return Err("interactive_only excludes this provider from automatic background resumes; use wake_on_exit: false".to_string());
@@ -3619,27 +3620,6 @@ pub struct WorkerBinding {
     pub sub_sid: Option<String>,
 }
 
-/// The program a session's adapter starts as its delegate helper. A ticket's
-/// sandbox shows kory only where it is installed, also after an update has
-/// replaced the file this router runs.
-fn helper_exe(shared: &Shared, router_sid: &str) -> Option<PathBuf> {
-    let exe = std::env::var("KORY_HELPER_EXE")
-        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
-        .map(PathBuf::from)
-        .or_else(|_| std::env::current_exe())
-        .ok()?;
-    let ticket = shared
-        .with_session(router_sid, |s| {
-            crate::dispatch_authorization::protected(shared, s)
-        })
-        .unwrap_or(false);
-    Some(if ticket {
-        crate::ticket_sandbox::without_deleted(&exe)
-    } else {
-        exe
-    })
-}
-
 /// The `router-worker` MCP server for one delegate: a host-directed one's
 /// identity and structured-handoff tools and a granted one's agent messages,
 /// over the same socket as the parent's delegate tools but bound to the worker
@@ -3651,7 +3631,11 @@ fn worker_server_entry(
     messaging: bool,
 ) -> Option<(McpServer, String)> {
     let socket = shared.delegate_socket.get()?.clone();
-    let exe = helper_exe(shared, router_sid)?;
+    let exe = std::env::var("KORY_HELPER_EXE")
+        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
+        .map(PathBuf::from)
+        .or_else(|_| std::env::current_exe())
+        .ok()?;
     let token = uuid::Uuid::new_v4().to_string();
     shared.delegate_tokens.lock().unwrap().insert(
         token.clone(),

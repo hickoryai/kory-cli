@@ -245,9 +245,6 @@ pub struct RouterSession {
     pub(crate) kickoff: KickoffProgress,
     /// The assignment the host's owner grant must name (`dispatch_authorization`).
     pub(crate) dispatch_claim_id: Option<String>,
-    /// Set for a claimed session, and for an ordinary one that continues a ticket
-    /// in its repository.
-    pub(crate) ticket_repository: Option<crate::repo_git::TicketRepository>,
     /// Holds a ticket's history that no person has continued yet, so every step
     /// without one is refused (`restoration::release_history`).
     pub(crate) history_hold: bool,
@@ -575,7 +572,6 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
-            ticket_repository: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -707,7 +703,6 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
-            ticket_repository: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -898,7 +893,7 @@ pub struct Shared {
     pub turn_progress: Mutex<HashMap<String, crate::planner_watchdog::TurnProgress>>,
     pub planner_child_routes:
         Mutex<HashMap<(ProcessKey, String), crate::planner_client::ChildRoute>>,
-    pub dedicated_targets: Mutex<HashSet<ProcessKey>>,
+    pub planner_child_targets: Mutex<HashSet<ProcessKey>>,
     /// Delegate turns in flight, by the delegate's state-session id
     /// (`<parent>::delegate-<downstream>`). `send-input` to a delegate steers
     /// a running child and delivers to an idle one (`crate::session_input`).
@@ -1105,7 +1100,7 @@ impl Shared {
             pause: crate::pause::PauseState::default(),
             turn_progress: Mutex::default(),
             planner_child_routes: Mutex::default(),
-            dedicated_targets: Mutex::default(),
+            planner_child_targets: Mutex::default(),
             delegate_turns: Mutex::default(),
             delegate_quota_notices: Mutex::default(),
             delegate_inputs_in_flight: Mutex::default(),
@@ -3520,19 +3515,6 @@ pub fn handle_downstream_dispatch(
         .upstream()
         .ok_or_else(|| AcpError::internal_error().data("upstream not connected"))?;
 
-    // A pre-classifier's callback is a violation, recorded below.
-    let message = match message {
-        Dispatch::Request(msg, responder)
-            if crate::ticket_launch::refuses_terminal(shared, key, msg.method())
-                && !matches!(route, DownstreamRoute::PreClass { .. }) =>
-        {
-            responder.respond_with_error(
-                AcpError::method_not_found().data(crate::ticket_launch::NO_TERMINALS),
-            )?;
-            return Ok(Handled::Yes);
-        }
-        message => message,
-    };
     match route {
         DownstreamRoute::Primary { router_sid, .. } => match message {
             Dispatch::Notification(msg) => {
@@ -4329,46 +4311,12 @@ pub(crate) async fn open_downstream_session_once(
     .await
 }
 
-/// The only way to a downstream session. A ticket session's opens go to an
-/// adapter process of their own, which only the protected launcher can start.
-pub(crate) async fn open_downstream_session_at(
-    shared: &Arc<Shared>,
-    candidate: &CandidateId,
-    mut key: ProcessKey,
-    cwd: PathBuf,
-    additional_directories: Vec<PathBuf>,
-    mcp_servers: Vec<McpServer>,
-    route: DownstreamRoute,
-) -> Result<OpenedSession, AcpError> {
-    let mut opening = None;
-    if let Some(launch) = crate::ticket_launch::required(shared, route.owner(), &cwd)? {
-        let ticket = crate::ticket_launch::Opening::new(shared, key, launch)?;
-        key = ticket.key.clone();
-        opening = Some(ticket);
-    }
-    let result = open_on_target(
-        shared,
-        candidate,
-        key,
-        cwd,
-        additional_directories,
-        mcp_servers,
-        route,
-    )
-    .await;
-    match (&mut opening, result) {
-        (Some(ticket), Ok(opened)) => {
-            ticket.opened = true;
-            Ok(opened)
-        }
-        (Some(_), Err(error)) if !is_auth_required(&error) => {
-            Err(crate::ticket_launch::refused(error))
-        }
-        (_, result) => result,
-    }
+pub(crate) fn session_closed() -> AcpError {
+    AcpError::invalid_request().data("the session is closed")
 }
 
-async fn open_on_target(
+/// The only way to a downstream session.
+pub(crate) async fn open_downstream_session_at(
     shared: &Arc<Shared>,
     candidate: &CandidateId,
     key: ProcessKey,
@@ -4384,7 +4332,7 @@ async fn open_on_target(
         opened_for.is_some() && instance(shared) == opened_for && proof.current(shared, &owner)
     };
     if !admitted(shared) {
-        return Err(crate::ticket_launch::closed());
+        return Err(session_closed());
     }
     ensure_target_ready(shared, candidate, &key).await?;
     let conn = shared.target_conn(&key).ok_or_else(|| {
@@ -4452,7 +4400,7 @@ async fn open_on_target(
             .filter(|session| Some(session.instance) == opened_for && proof.stands(session))
             .map(|_| conn.send_request(new_req))
     };
-    sent.ok_or_else(crate::ticket_launch::closed)?
+    sent.ok_or_else(session_closed)?
         .on_receiving_result(move |result| {
             let result: Result<NewSessionResponse, AcpError> = result;
             async move {
@@ -4564,7 +4512,7 @@ async fn open_on_target(
     }
 
     if !admitted(shared) {
-        return Err(crate::ticket_launch::closed());
+        return Err(session_closed());
     }
     cleanup.committed = true;
     Ok(OpenedSession {
@@ -4591,7 +4539,7 @@ fn cleanup_failed_session(
         conn.send_request(CloseSessionRequest::new(downstream_sid.to_string()))
             .detach();
     }
-    crate::ticket_launch::retire(shared, key);
+    crate::planner_client::retire(shared, key);
 }
 
 /// Best-effort close of a downstream session.
@@ -4615,19 +4563,29 @@ pub fn close_downstream_session(shared: &Arc<Shared>, key: &ProcessKey, downstre
                 .detach();
         }
     }
-    crate::ticket_launch::retire(shared, key);
+    crate::planner_client::retire(shared, key);
 }
 
 /// Best-effort `(branch, sha)` for a working directory that is a git repo.
 /// Returns `(None, None)` when git is unavailable or `cwd` isn't a repo.
-fn git_head(
-    cwd: &std::path::Path,
-    trust: crate::repo_git::Trust,
-) -> (Option<String>, Option<String>) {
-    use crate::repo_git::{Read, read};
+fn git_head(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
+    let run = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(crate::planner_workflow::NO_FSMONITOR)
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
     (
-        read(cwd, Read::Branch, trust.clone()),
-        read(cwd, Read::Head, trust),
+        run(&["rev-parse", "--abbrev-ref", "HEAD"]),
+        run(&["rev-parse", "HEAD"]),
     )
 }
 
@@ -5733,12 +5691,7 @@ pub(crate) async fn revive_dead_targets(shared: &Arc<Shared>) {
         let mut targets = shared.targets.lock().unwrap();
         targets
             .iter_mut()
-            // A ticket's next session gets a new process, never this one.
-            .filter(|(key, t)| {
-                t.conn.is_none()
-                    && t.spec.launch.is_none()
-                    && (t.dead.is_some() || released.contains(key))
-            })
+            .filter(|(key, t)| t.conn.is_none() && (t.dead.is_some() || released.contains(key)))
             .filter(|(_, t)| {
                 t.last_respawn
                     .map(|at| now.duration_since(at) >= cooldown)
@@ -6999,7 +6952,6 @@ async fn pin_ranked(
                 disclose_provisional_pin(shared, router_sid, &candidate);
                 // A failover re-pin moved the parent to a new provider session.
                 if let Some(previous) = previous_pin {
-                    crate::ticket_launch::retire(shared, &previous.process_key);
                     // Remember where it came from, once, so the turn-end failback
                     // can return when that candidate recovers; landing back on it
                     // clears the record.
@@ -7197,9 +7149,8 @@ async fn pin_ranked(
 
                 // Tag the run with its git branch/HEAD (best-effort) so it can be
                 // joined to a CI/merge outcome later.
-                let trust = crate::repo_git::Trust::of(shared, router_sid);
                 let checkout = cwd.clone();
-                let head = tokio::task::spawn_blocking(move || git_head(&checkout, trust));
+                let head = tokio::task::spawn_blocking(move || git_head(&checkout));
                 let (branch, sha) = head.await.unwrap_or_default();
                 if branch.is_some() || sha.is_some() {
                     shared.state.lock().unwrap().set_git(
@@ -9010,7 +8961,7 @@ async fn run_primary_turn_inner(
             // question policy closes the prompt so it is both recent and does
             // not disturb the task's established first-content-block transport
             // semantics.
-            if crate::dispatch_authorization::client_terminals(&shared, &router_sid) {
+            if shared.upstream_client_capabilities().terminal {
                 blocks.push(ContentBlock::from(build_background_instructions()));
             }
             if let Some(directive_candidate) = delegation {
@@ -13179,9 +13130,6 @@ fn dispatch_ids(
     if input.is_some() && claim.is_none() && shared.cfg.ticket_dispatch.is_some() {
         return Err("this router requires dispatch_claim_id on a ticket session".into());
     }
-    if claim.is_some() && crate::dispatch_authorization::hosts(shared).is_none() {
-        return Err(crate::dispatch_authorization::UNCONFIGURED.into());
-    }
     Ok((input, claim))
 }
 
@@ -13203,7 +13151,6 @@ fn on_session_new(
     };
     cx.spawn(async move {
         // A ticket keeps the real path of its checkout: an alias can be repointed.
-        let mut ticket_repository = None;
         if dispatch_claim_id.is_some() {
             match tokio::fs::canonicalize(&req.cwd).await {
                 Ok(checkout) => req.cwd = checkout,
@@ -13213,9 +13160,6 @@ fn on_session_new(
                     );
                 }
             }
-            let checkout = req.cwd.clone();
-            let record = move || crate::repo_git::TicketRepository::record(&checkout);
-            ticket_repository = tokio::task::spawn_blocking(record).await.ok();
         }
         crate::auth::refresh_before_selection(&shared).await;
         // Management commands must remain accessible when every login is
@@ -13261,9 +13205,6 @@ fn on_session_new(
                 session.pending_history = crate::restoration::lookup_context(&shared, &router_sid);
             }
             session.dispatch_input_id = dispatch_input_id;
-            if dispatch_claim_id.is_some() {
-                session.ticket_repository = ticket_repository;
-            }
             session.dispatch_claim_id = dispatch_claim_id;
             let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&shared, &session))
                 .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
@@ -15065,7 +15006,6 @@ fn prepare_parent_prompt_inner(
                     && let Some(report) =
                         crate::planner_adopt::adopt_on_implement(shared.as_ref(), &router_sid)
                 {
-                    crate::repo_git::tidy(&shared, &report.from);
                     // The first shaping saw an empty destination. Replay only
                     // that admitted command's shaping against the adopted state,
                     // retaining its input identity and authentic scope. Otherwise
