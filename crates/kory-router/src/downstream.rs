@@ -50,8 +50,6 @@ pub struct ProcessTargetSpec {
     /// exactly one for spawn-config).
     pub models: Vec<ModelConfig>,
     pub selection: SelectionKind,
-    /// A workstation ticket's adapter: only this may start it.
-    pub launch: Option<crate::ticket_launch::TicketLaunch>,
 }
 
 /// Claude Code's native self-updating install (`claude install`), when present.
@@ -129,7 +127,6 @@ pub(crate) fn agent_targets(agent: &AgentConfig) -> Vec<ProcessTargetSpec> {
             ),
             models: agent.models.clone(),
             selection: SelectionKind::ConfigOption,
-            launch: None,
         }],
         ModelSelectionConfig::SpawnConfig { process_template } => agent
             .models
@@ -164,7 +161,6 @@ pub(crate) fn agent_targets(agent: &AgentConfig) -> Vec<ProcessTargetSpec> {
                     env,
                     models: vec![model.clone()],
                     selection: SelectionKind::SpawnConfig,
-                    launch: None,
                 }
             })
             .collect(),
@@ -197,7 +193,6 @@ pub fn make_process_transport(shared: &Arc<Shared>, spec: &ProcessTargetSpec) ->
         instance_pids: Some(shared.instance_pids.clone()),
         process_identities: Some(shared.process_identities.clone()),
         scrub_auth_env: false,
-        launch: spec.launch.clone(),
     }
 }
 
@@ -344,7 +339,7 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
     let task_key = key.clone();
     let (stop, stopped) = {
         let mut targets = shared.targets.lock().unwrap();
-        // Removed while credentials loaded: a ticket session closed.
+        // Removed while credentials loaded: a planner child closed.
         let target = targets.get_mut(key).ok_or_else(|| unknown_target(key))?;
         target.credential_generation = credential.as_ref().map(|c| c.generation.clone());
         if shared
@@ -645,11 +640,6 @@ async fn probe_target_inner(shared: &Arc<Shared>, key: &ProcessKey) -> ProbeOutc
     // 1. initialize, passing through the upstream client's capabilities so
     //    fs/terminal callbacks relay cleanly.
     let mut capabilities = shared.upstream_client_capabilities();
-    // Client-run terminals are outside the launcher's isolation, so a ticket's
-    // adapter uses its own shell (`ticket_launch::refuses_terminal`).
-    if spec.launch.is_some() {
-        capabilities.terminal = false;
-    }
     if spec.is_codex {
         capabilities.session.get_or_insert_default().notices = Some(NoticeCapabilities::new());
     }

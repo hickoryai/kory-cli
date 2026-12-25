@@ -462,24 +462,20 @@ const DEFERRED_CUSTODY_BATCH: usize = 50;
 fn finish_deferred_custody(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::PlannerRun) {
     use std::sync::atomic::Ordering;
     let batch = planner_workflow::deferred_custody(&run.works, DEFERRED_CUSTODY_BATCH);
-    if batch.is_empty() {
-        return;
-    }
-    // A session closed meanwhile keeps its custody owed.
-    let Ok(access) = crate::repo_git::Access::of(shared, sid) else {
-        return;
-    };
-    if DEFERRED_CUSTODY_RUNNING.swap(true, Ordering::SeqCst) {
+    if batch.is_empty() || DEFERRED_CUSTODY_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     let shared = shared.clone();
     let sid = sid.to_string();
     spawn_task(async move {
-        let mut checked = Vec::new();
-        for (id, work) in batch {
-            let head = planner_workflow::adopted_custody_head(&access, &work).await;
-            checked.push((id, head));
-        }
+        let checked = tokio::task::spawn_blocking(move || {
+            batch
+                .into_iter()
+                .map(|(id, work)| (id, planner_workflow::adopted_custody_head(&work)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         let cleared = checked.iter().filter(|(_, head)| head.is_some()).count();
         let saved = planner_workflow::mutate(&shared, &sid, |run| {
             for (id, head) in &checked {

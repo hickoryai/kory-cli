@@ -13,6 +13,8 @@
 //!   successes (probe succeeds, pin-time creation fails)
 //! - `MOCK_HANG_NEW_WHILE=<path>`: `session/new` is logged and never answered
 //!   while that file exists
+//! - `MOCK_SLOW_NEW_WHILE=<path>`: `session/new` is logged and answered once
+//!   that file is gone
 //! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
@@ -1688,6 +1690,14 @@ async fn main() {
                         // Unanswered, but the dispatch loop goes on serving.
                         std::mem::forget(responder);
                         return Ok(());
+                    }
+                    if let Ok(path) = std::env::var("MOCK_SLOW_NEW_WHILE")
+                        && std::path::Path::new(&path).exists()
+                    {
+                        mock.log(json!({"event": "session_new_slow"}));
+                        while std::path::Path::new(&path).exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
                     }
                     let (result, count) = {
                         let mut state = mock.state.lock().unwrap();

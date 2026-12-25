@@ -217,10 +217,3 @@ routers:
 #     command: /opt/host/bin/ticket-grant   # absolute path
 #     args: [check]
 #     timeout_ms: 30000
-#   # Required too: isolates each ticket agent and confirms that exact launch.
-#   # Without it every claimed session is refused. `kory router ticket-launch`
-#   # is one for Linux (README "The kory ticket sandbox").
-#   launcher:
-#     command: /opt/host/bin/ticket-launcher   # absolute path
-#     args: []
-#     timeout_ms: 30000

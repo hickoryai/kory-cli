@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::candidate::{CandidateId, EffortLevel, TaskClass};
 use crate::config::{PlannerPhase, StrategyKind};
-use crate::repo_git::TicketRepository;
 use crate::session::{RouterSession, Shared};
 use crate::state::LogEntry;
 use crate::strategies::OverrideSource;
@@ -43,8 +42,6 @@ pub struct SessionConfig {
     dispatch_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch_claim_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ticket_repository: Option<TicketRepository>,
     #[serde(default)]
     history_hold: bool,
     #[serde(default)]
@@ -101,7 +98,6 @@ impl SessionConfig {
             config_pin: s.config_pin,
             dispatch_input_id: s.dispatch_input_id.clone(),
             dispatch_claim_id: s.dispatch_claim_id.clone(),
-            ticket_repository: s.ticket_repository.clone(),
             history_hold: s.history_hold,
             unclaimed_history: s.unclaimed_history,
             preclass_done: s.preclass_done,
@@ -142,7 +138,6 @@ impl SessionConfig {
     pub fn apply(self, s: &mut RouterSession) {
         s.dispatch_input_id = self.dispatch_input_id;
         s.dispatch_claim_id = self.dispatch_claim_id;
-        s.ticket_repository = self.ticket_repository;
         s.history_hold = self.history_hold;
         s.unclaimed_history = self.unclaimed_history;
         s.required_prompt_caps = self.required_prompt_caps;
@@ -442,17 +437,6 @@ pub fn restore_continued_config(
     s.unclaimed_history |= s.dispatch_input_id.is_some();
     s.dispatch_input_id = None;
     s.dispatch_claim_id = None;
-    let owner = crate::session_input::delegate_parent(source).unwrap_or(source);
-    let run = crate::planner_workflow::load(shared, owner)
-        .map_err(|e| AcpError::internal_error().data(e))?;
-    let held = s.history_hold;
-    let written = s
-        .ticket_repository
-        .take()
-        .or_else(|| run.and_then(|run| run.ticket_repository))
-        .or_else(|| held.then(|| TicketRepository::unrecorded(&persisted.cwd)));
-    s.ticket_repository =
-        written.and_then(|repository| repository.continued(&persisted.cwd, &s.cwd));
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();
     s.automatic_model = None;
     if !s.pin_user_pick {

@@ -8,7 +8,6 @@ use tempfile::{Builder, NamedTempFile};
 
 use super::{AddressBook, Lease};
 use crate::config::Config;
-use crate::repo_git::Trust;
 
 const FRESH_SECONDS: f64 = 40.0;
 const OWNER_PREFIX: &str = ".registration-owner-";
@@ -210,9 +209,7 @@ pub(crate) fn query(cfg: &Config, sid: &str, network: &str) -> Value {
     let proof = (|| {
         let book = AddressBook::new(&cfg.state_file, "registration-proofs");
         let record = read(&path_for(&book, sid))?;
-        let trust = Trust::saved(cfg, &cfg.state_file, sid);
-        let cwd = record.cwd.as_deref()?;
-        let (selected, server, _) = super::resolve_as(&cfg.agent_networks, cwd, trust)?;
+        let (selected, server, _) = super::resolve(&cfg.agent_networks, record.cwd.as_deref()?)?;
         let current = lookup(&book, sid, network)?;
         let key = server.store_key();
         let key = match current.granted {

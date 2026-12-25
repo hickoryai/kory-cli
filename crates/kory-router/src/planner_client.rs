@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use crate::candidate::CandidateId;
 use crate::dispatch_authorization::Proof;
-use crate::downstream::ProcessKey;
+use crate::downstream::{ProcessKey, ProcessTargetSpec};
 use crate::planner_workflow::{self, WorkerIdentity};
-use crate::session::{DownstreamRoute, OpenedSession, Shared};
+use crate::session::{DownstreamRoute, OpenedSession, Shared, TargetRuntime};
 
 #[derive(Clone)]
 pub struct ChildRoute {
@@ -33,6 +33,51 @@ pub fn supported(shared: &Shared) -> bool {
                 .and_then(Value::as_bool)
         })
         == Some(true)
+}
+
+/// Register a process target that serves one downstream session and ends with it.
+fn dedicate(shared: &Shared, spec: ProcessTargetSpec) {
+    let key = spec.key.clone();
+    if let Some(agent) = shared
+        .agent_configs()
+        .iter()
+        .find(|a| a.name == spec.agent_name)
+    {
+        shared
+            .llm_proxy
+            .register_agent(agent, std::slice::from_ref(&spec));
+    }
+    shared
+        .planner_child_targets
+        .lock()
+        .unwrap()
+        .insert(key.clone());
+    shared.targets.lock().unwrap().insert(
+        key,
+        TargetRuntime {
+            spec,
+            conn: None,
+            init: None,
+            model_config_id: None,
+            auth_pending: false,
+            credential_generation: None,
+            dead: None,
+            last_respawn: None,
+            held_for_limit: false,
+            start_gate: Arc::default(),
+            stop: Default::default(),
+            stopped: Arc::default(),
+        },
+    );
+}
+
+/// Stop a dedicated process. Nothing for a shared one.
+pub(crate) fn retire(shared: &Shared, key: &ProcessKey) {
+    if shared.planner_child_targets.lock().unwrap().remove(key)
+        && let Some(target) = shared.targets.lock().unwrap().remove(key)
+    {
+        target.stop.cancel();
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // ACP session inputs plus durable attempt identity.
@@ -99,7 +144,7 @@ pub(crate) async fn open_child(
             spec.env.push((name.clone(), value.clone()));
         }
     }
-    crate::ticket_launch::dedicate(shared, spec);
+    dedicate(shared, spec);
     let result = crate::session::open_downstream_session_at(
         shared,
         candidate,
@@ -317,7 +362,7 @@ pub fn session_state(
 /// Sessions of other parents, operators or routers are never listed.
 pub fn session_census(shared: &Shared, sid: &str) -> Vec<SessionCensusEntry> {
     let run = planner_workflow::load(shared, sid).ok().flatten();
-    let dedicated = shared.dedicated_targets.lock().unwrap().clone();
+    let dedicated = shared.planner_child_targets.lock().unwrap().clone();
     let identities = shared.process_identities.lock().unwrap().clone();
     let mut entries = shared
         .live_delegates

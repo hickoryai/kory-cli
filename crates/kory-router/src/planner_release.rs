@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::planner_workflow::{PlannerRun, Receipt, WorkStatus, finished_revision};
-use crate::repo_git::{Repo, full_sha};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -112,7 +111,9 @@ impl Release {
     }
 }
 
-const STAGING: &str = "refs/heads/staging";
+fn full_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 fn evidence_key(stage: Stage) -> &'static str {
     match stage {
@@ -166,7 +167,7 @@ async fn production_supersession(
     run: &PlannerRun,
     id: &str,
     checkpoint: &Checkpoint,
-    checkout: &Repo,
+    checkout: &Path,
 ) -> Result<Option<String>, String> {
     let Some(previous) = checkpoint.evidence.get(SUPERSEDES_PRODUCTION) else {
         return Ok(None);
@@ -194,9 +195,17 @@ async fn production_supersession(
             "{SUPERSEDES_PRODUCTION} must name the active release occupying the production lane"
         ));
     };
-    if !checkout
-        .is_ancestor(production, &checkpoint.revision)
-        .await?
+    if git_read(
+        checkout,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            production,
+            &checkpoint.revision,
+        ],
+    )
+    .await
+    .is_none()
     {
         return Err(format!(
             "{SUPERSEDES_PRODUCTION} requires the production merge to carry {previous}'s production revision"
@@ -298,17 +307,16 @@ pub async fn record_in_checkout_attested(
     checkout: &Path,
     authority: Option<(&str, &SelectionAttestation)>,
 ) -> Result<(), String> {
-    let checkout = Repo::without_session(checkout);
-    record_in_checkout_with_policy(run, id, checkpoint, &checkout, authority, ROUND_LIMIT).await
+    record_in_checkout_with_policy(run, id, checkpoint, checkout, authority, ROUND_LIMIT).await
 }
 
 /// Batch fill is repository policy, supplied only by the trusted selection host.
 /// It does not qualify selected revisions or bypass holds and ordered checkpoints.
-pub(crate) async fn record_in_checkout_with_policy(
+pub async fn record_in_checkout_with_policy(
     run: &mut PlannerRun,
     id: &str,
     checkpoint: &Checkpoint,
-    checkout: &Repo,
+    checkout: &Path,
     authority: Option<(&str, &SelectionAttestation)>,
     batch_target: usize,
 ) -> Result<(), String> {
@@ -329,18 +337,16 @@ pub(crate) async fn record_in_checkout_with_policy(
     let superseding = production_supersession(run, id, checkpoint, checkout).await?;
     if correction {
         let release = &run.releases[id];
-        let tip = checkout
-            .remote_tip(STAGING)
+        let tip = staging_tip(checkout)
             .await
-            .map_err(|error| format!("cannot verify remote staging: {error}"))?;
+            .ok_or("cannot verify remote staging")?;
         if tip != checkpoint.revision {
             return Err("selection correction requires the current remote staging tip".into());
         }
-        let tree = checkout
-            .tree(&release.candidate)
+        let tree = commit_tree(checkout, &release.candidate)
             .await
             .ok_or("cannot read selected commit")?;
-        if checkout.tree(&tip).await.as_ref() != Some(&tree) {
+        if commit_tree(checkout, &tip).await.as_ref() != Some(&tree) {
             return Err("selection correction requires the identical Git tree".into());
         }
         // Identical files alone do not prove that the reviewed commits landed.
@@ -352,7 +358,11 @@ pub(crate) async fn record_in_checkout_with_policy(
                 ));
             }
             for source in std::iter::once(revision).chain(work.spec.ready_dependencies.values()) {
-                if !full_sha(source) || !checkout.is_ancestor(source, &tip).await? {
+                if !full_sha(source)
+                    || git_read(checkout, &["merge-base", "--is-ancestor", source, &tip])
+                        .await
+                        .is_none()
+                {
                     return Err(format!("staging does not carry selected source {source}"));
                 }
             }
@@ -371,7 +381,7 @@ pub(crate) async fn record_in_checkout_with_policy(
         // Pin one actual remote tip and require its commit locally. A stale
         // tracking ref, missing object, failed read or unknown ancestry grants
         // no exemption. Never fetch or mutate repository refs here.
-        if let Ok(tip) = checkout.remote_tip(STAGING).await {
+        if let Some(tip) = staging_tip(checkout).await {
             let revisions = run
                 .works
                 .values()
@@ -380,7 +390,11 @@ pub(crate) async fn record_in_checkout_with_policy(
                 .map(|(_, revision)| revision.clone())
                 .collect::<BTreeSet<_>>();
             for revision in revisions {
-                if full_sha(&revision) && checkout.is_ancestor(&revision, &tip).await == Ok(true) {
+                if full_sha(&revision)
+                    && git_read(checkout, &["merge-base", "--is-ancestor", &revision, &tip])
+                        .await
+                        .is_some()
+                {
                     carried.insert(revision);
                 }
             }
@@ -406,6 +420,41 @@ pub fn batch_target_from_host(reply: &Value) -> Result<usize, String> {
             .filter(|n| *n > 0)
             .ok_or_else(|| "invalid host release_batch_target: expected a positive integer".into()),
     }
+}
+
+async fn staging_tip(checkout: &Path) -> Option<String> {
+    let remote = git_read(
+        checkout,
+        &["ls-remote", "--exit-code", "origin", "refs/heads/staging"],
+    )
+    .await?;
+    let (sha, name) = remote.trim().split_once('\t')?;
+    (full_sha(sha) && name == "refs/heads/staging").then(|| sha.to_owned())
+}
+
+async fn commit_tree(checkout: &Path, revision: &str) -> Option<String> {
+    let output = git_read(checkout, &["show", "-s", "--format=%T", revision, "--"]).await?;
+    let tree = output.trim();
+    full_sha(tree).then(|| tree.to_owned())
+}
+
+async fn git_read(checkout: &Path, args: &[&str]) -> Option<String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(crate::planner_workflow::NO_FSMONITOR)
+        .arg("-C")
+        .arg(checkout)
+        .args(args)
+        .kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn record_with_carried(

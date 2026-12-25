@@ -8086,11 +8086,6 @@ async fn dispatch_receipt_stays_unconfirmed_when_transport_drops_the_admitted_ki
 
 const GRANT_SECRET: &str = "synthetic-grant-secret";
 
-const TICKET_LAUNCHER: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/ticket_launcher.py"
-);
-
 /// A stand-in for the grant's owner: it answers from `grant`, a file the test
 /// rewrites to grant, revoke or break the authorization.
 struct GrantHost {
@@ -8112,6 +8107,7 @@ echo '{GRANT_SECRET}' >&2
 answer() {{ printf '{{"authorized":%s,"claim_id":"%s","session":"%s","reason":"%s"}}' "$1" "$2" "$3" "$4"; }}
 case $(cat '{at}/grant') in
   granted) answer true claim-1 "$sid" "" ;;
+  granted-once) echo revoked > '{at}/grant'; answer true claim-1 "$sid" "" ;;
   revoked) answer false claim-1 "$sid" revoked ;;
   merge-abc123)
     id=$(printf '%s' "$request" | sed 's/.*"action_id":"\([^"]*\)".*/\1/')
@@ -8151,25 +8147,14 @@ esac
             "state_file: {0}/state.db\ndelegation: {{ enabled: false }}\n\
              auto_upgrade: {{ enabled: false }}\n\
              ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'], \
-             timeout_ms: 2000 }}\n  launcher: {{ command: /usr/bin/python3, args: ['{2}', '{0}'], \
-             timeout_ms: 3000 }}\nagents:\n{1}",
+             timeout_ms: 2000 }}\nagents:\n{1}",
             self.dir.path().display(),
             agent_yaml(
                 "mock",
                 &[("m1", 1)],
                 &[("MOCK_LOG", log.to_str().unwrap()), ("MOCK_LOG_ENV", "1")]
-            ),
-            TICKET_LAUNCHER
+            )
         )
-    }
-
-    /// How the synthetic launcher answers from now on.
-    fn launcher(&self, mode: &str) {
-        std::fs::write(self.dir.path().join("launcher"), mode).unwrap();
-    }
-
-    fn launches(&self) -> Vec<serde_json::Value> {
-        read_log(&self.dir.path().join("launches"))
     }
 
     fn requests(&self) -> Vec<serde_json::Value> {
@@ -9007,10 +8992,10 @@ async fn dispatch_kickoff_is_never_reopened_after_a_possible_handoff_or_a_stop()
     // The evaluator reads the prompt, then no provider can be started to run it.
     let host = GrantHost::new();
     host.set("granted");
-    host.launcher("once");
     let log = temp_log("kickoff-evaluated");
-    let yaml =
-        "pre_classifier: { enabled: true, evaluator: ['*'] }\n".to_string() + &host.yaml(&log);
+    // The model probe and the evaluator each open one.
+    let yaml = "pre_classifier: { enabled: true, evaluator: ['*'] }\n".to_string()
+        + &with_mock_env(&host.yaml(&log), "MOCK_FAIL_NEW_AFTER", "2");
     run_test_shared(yaml, async |cx, _, shared| {
         init(&cx).await?;
         let sid = new_claimed_session(&cx, ids()).await?;
@@ -9207,10 +9192,8 @@ async fn dispatch_authorization_holds_a_planner_parents_queue_and_wakes() {
     let repo = planner_wire_repository();
     let checkout = repo.path().join("repo");
     let yaml = format!(
-        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'] }}\n  \
-         launcher: {{ command: /usr/bin/python3, args: ['{1}', '{0}'] }}\n{2}",
+        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'] }}\n{1}",
         host.dir.path().display(),
-        TICKET_LAUNCHER,
         planner_gate_yaml(&host.dir.path().join("state.db"), &log, "")
     );
     host.set("granted");
@@ -9273,10 +9256,8 @@ async fn dispatch_authorization_for_a_wake_never_delivers_a_message_queued_meanw
     let repo = planner_wire_repository();
     let checkout = repo.path().join("repo");
     let yaml = format!(
-        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'] }}\n  \
-         launcher: {{ command: /usr/bin/python3, args: ['{1}', '{0}'] }}\n{2}",
+        "ticket_dispatch:\n  authorization: {{ command: /bin/sh, args: ['{0}/host.sh'] }}\n{1}",
         host.dir.path().display(),
-        TICKET_LAUNCHER,
         planner_gate_yaml(&host.dir.path().join("state.db"), &log, "")
     );
     host.set("granted");
@@ -9477,12 +9458,12 @@ async fn dispatch_authorization_covers_a_tickets_delegates_but_not_a_persons_wor
             tokio::spawn(async move { prompt_with_input_id(&cx, &sid, "kickoff-1", &text).await })
         };
         wait_for_mock_prompt(&log, "WAIT_FILE").await;
-        let launches = host.launches().len();
+        let opened = sessions_opened(&log);
         host.set("revoked");
         std::fs::write(&gate, "").unwrap();
         turn.await.unwrap()?;
         assert_eq!(host.steps(), ["kickoff", "message"]);
-        assert_eq!(host.launches().len(), launches, "no delegate was launched");
+        assert_eq!(sessions_opened(&log), opened, "no delegate was launched");
         assert!(shared.live_delegates.lock().unwrap().is_empty());
 
         host.set("granted");
@@ -9537,17 +9518,20 @@ async fn dispatch_authorization_covers_a_tickets_delegates_but_not_a_persons_wor
     .await;
 }
 
-async fn wait_for_launch(host: &GrantHost, count: usize) {
-    for _ in 0..200 {
-        if host.launches().len() >= count {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("launches: {:?}", host.launches());
+fn sessions_opened(log: &PathBuf) -> usize {
+    read_log(log)
+        .iter()
+        .filter(|event| event["event"] == "session_new")
+        .count()
 }
 
-/// Each step is allowed, then waits for its launcher while the person stops it
+/// `yaml` with one more variable for its first agent.
+fn with_mock_env(yaml: &str, name: &str, value: &str) -> String {
+    let env = format!("      env:\n        - {{ name: {name}, value: \"{value}\" }}\n");
+    yaml.replacen("      env:\n", &env, 1)
+}
+
+/// Each step is allowed, then waits for its agent session while the person stops it
 /// and says something else, which starts a new turn and clears the old Stop.
 #[tokio::test]
 async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched() {
@@ -9556,7 +9540,22 @@ async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched
         let host = GrantHost::new();
         let log = temp_log("grant-stop-launch");
         host.set("granted");
-        let mut yaml = with_helper(&host, &log).replace("timeout_ms: 3000", "timeout_ms: 30000");
+        let hold = host.dir.path().join("hold");
+        let mut yaml = host
+            .yaml(&log)
+            .replace("cost_rank: 1", "cost_rank: 3")
+            .replace(
+                "delegation: { enabled: false }",
+                "delegation: { enabled: true }",
+            )
+            + &agent_yaml(
+                "helper",
+                &[("m2", 1)],
+                &[
+                    ("MOCK_LOG", log.to_str().unwrap()),
+                    ("MOCK_SLOW_NEW_WHILE", hold.to_str().unwrap()),
+                ],
+            );
         if step == "evaluator" {
             yaml += "pre_classifier:\n  enabled: true\n  evaluator: [\"*m2*\"]\n";
         }
@@ -9565,15 +9564,7 @@ async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched
             let sid = new_ticket(&cx).await?;
             let kickoff = "[router: candidate=mock/m1] assigned work";
             prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
-            let sessions = || {
-                let events = read_log(&log);
-                events
-                    .iter()
-                    .filter(|e| e["event"] == "session_new")
-                    .count()
-            };
-            let (launched, opened) = (host.launches().len(), sessions());
-            host.launcher("wait");
+            std::fs::write(&hold, "").unwrap();
             let args = serde_json::json!({"task": "stopped words", "background": true});
             let turn = match step {
                 "prompt" => {
@@ -9586,7 +9577,12 @@ async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched
                     tokio::spawn(async move { prompt_text(&cx, &sid, &call).await })
                 }
             };
-            wait_for_launch(&host, launched + 1).await;
+            let opening = || {
+                read_log(&log)
+                    .iter()
+                    .any(|e| e["event"] == "session_new_slow")
+            };
+            eventually("the agent session is opening", opening).await;
             cx.send_notification(CancelNotification::new(sid.clone()))?;
             let person = {
                 let (cx, sid) = (cx.clone(), sid.clone());
@@ -9599,8 +9595,7 @@ async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched
                 Some(false),
                 "{step}: the person's turn cleared the Stop"
             );
-            host.launcher("ok");
-            std::fs::write(host.dir.path().join("release"), "").unwrap();
+            std::fs::remove_file(&hold).unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(20), turn)
                 .await
                 .expect("the stopped turn ends")
@@ -9617,8 +9612,6 @@ async fn dispatch_authorization_is_void_after_a_stop_while_its_agent_is_launched
                 .filter(|text| text.contains("stopped words") && !text.contains("MCP_CALL:"))
                 .collect();
             assert!(leaked.is_empty(), "{step}: {leaked:?}");
-            // The launched process is probed once for its models.
-            assert_eq!(sessions(), opened + 1, "{step}: opened no session");
             Ok(())
         })
         .await;
@@ -9711,52 +9704,76 @@ async fn a_tickets_queued_delegate_input_stays_pending_until_it_is_sent() {
 #[tokio::test]
 async fn dispatch_authorization_is_asked_again_before_a_fallback_launch() {
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for person in [false, true] {
+        let host = GrantHost::new();
+        let log = temp_log("grant-fallback");
+        host.set("granted");
+        // The model probe opens the only session that `helper` and `spare` accept.
+        let failing = |name: &str, model: &str| {
+            let env = [
+                ("MOCK_LOG", log.to_str().unwrap()),
+                ("MOCK_FAIL_NEW_AFTER", "1"),
+            ];
+            agent_yaml(name, &[(model, 1)], &env)
+        };
+        let yaml = host
+            .yaml(&log)
+            .replace("cost_rank: 1", "cost_rank: 3")
+            .replace(
+                "delegation: { enabled: false }",
+                "delegation: { enabled: true }",
+            )
+            + &failing("helper", "m2")
+            + &failing("spare", "m3");
+        run_test_shared(yaml, async |cx, _, shared| {
+            init(&cx).await?;
+            let sid = new_ticket(&cx).await?;
+            let kickoff = "[router: candidate=mock/m1] assigned work";
+            prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
+            // As queued input brings it: the answer is already there. A person's
+            // words to a delegate are not asked about.
+            let proof = if person {
+                Default::default()
+            } else {
+                let answer = kory_router::delegate_mcp::check_delegate(&shared, &sid).await;
+                answer.unwrap()
+            };
+            let args = kory_router::delegate_mcp::DelegateTaskArgs {
+                task: "fallback words".into(),
+                proof: Some(proof),
+                ..Default::default()
+            };
+            host.set("revoked");
+            let asked = host.requests().len();
+            let ended = kory_router::delegate_mcp::run_delegate_task(&shared, &sid, args).await;
+            let error = ended.expect_err("no launch works");
+            let events = read_log(&log);
+            let failed = events.iter().filter(|e| e["event"] == "session_new_failed");
+            assert_eq!(failed.count(), if person { 2 } else { 1 }, "{error}");
+            assert_eq!(error.contains("revoked"), !person, "{error}");
+            assert_eq!(host.requests().len(), asked + usize::from(!person));
+            assert!(mock_prompts(&log, "fallback words").is_empty());
+            Ok(())
+        })
+        .await;
+    }
+
+    // A kickoff may use any model, one after the other.
     let host = GrantHost::new();
-    let log = temp_log("grant-fallback");
-    host.set("granted");
-    let yaml = with_helper(&host, &log) + &agent_yaml("spare", &[("m3", 1)], &[]);
-    run_test_shared(yaml, async |cx, _, shared| {
+    let log = temp_log("grant-kickoff-fallback");
+    host.set("granted-once");
+    // The model probe opens the only session that either agent accepts.
+    let yaml = with_helper(&host, &log).replace(
+        "      env:\n",
+        "      env:\n        - { name: MOCK_FAIL_NEW_AFTER, value: \"1\" }\n",
+    );
+    run_test_shared(yaml, async |cx, _, _| {
         init(&cx).await?;
         let sid = new_ticket(&cx).await?;
-        let kickoff = "[router: candidate=mock/m1] assigned work";
-        prompt_with_input_id(&cx, &sid, "kickoff-1", kickoff).await?;
-
-        // As queued input brings it: the answer is already there.
-        let answer = kory_router::delegate_mcp::check_delegate(&shared, &sid).await;
-        let args = kory_router::delegate_mcp::DelegateTaskArgs {
-            task: "fallback words".into(),
-            proof: Some(answer.unwrap()),
-            ..Default::default()
-        };
-        host.launcher("revokes");
-        let before = host.launches().len();
-        let refused = kory_router::delegate_mcp::run_delegate_task(&shared, &sid, args).await;
-        let refused = refused.unwrap_err();
-        assert!(refused.contains("revoked"), "{refused}");
-        assert_eq!(host.launches().len(), before + 1, "no second launch");
-
-        // A person's words to a delegate are not asked about, and try both.
-        let args = kory_router::delegate_mcp::DelegateTaskArgs {
-            task: "fallback words".into(),
-            proof: Some(Default::default()),
-            ..Default::default()
-        };
-        let (before, asked) = (host.launches().len(), host.requests().len());
-        kory_router::delegate_mcp::run_delegate_task(&shared, &sid, args)
-            .await
-            .expect_err("no launch works");
-        assert_eq!(host.launches().len(), before + 2);
-        assert_eq!(host.requests().len(), asked);
-
-        // A kickoff may use any model, one after the other.
-        host.set("granted");
-        let sid = new_ticket(&cx).await?;
-        let (before, asked) = (host.launches().len(), host.requests().len());
         prompt_with_input_id(&cx, &sid, "kickoff-1", "fallback words")
             .await
             .expect_err("the grant ended");
-        assert_eq!(host.launches().len(), before + 1, "no second launch");
-        assert_eq!(host.steps()[asked..], ["kickoff", "kickoff"]);
+        assert_eq!(host.steps(), ["kickoff", "kickoff"]);
         assert!(mock_prompts(&log, "fallback words").is_empty());
         Ok(())
     })
@@ -9983,7 +10000,7 @@ async fn dispatch_authorization_is_asked_again_before_a_mid_turn_escalation() {
         init(&cx).await?;
         let sid = new_ticket(&cx).await?;
         prompt_with_input_id(&cx, &sid, "kickoff-1", "just say hi").await?;
-        let launched = host.launches().len();
+        let opened = sessions_opened(&log);
         let reads = "READFILE:/a\nREADFILE:/b\nREADFILE:/c\nREADFILE:/d\nREADFILE:/e";
         let words = format!("WAIT_FILE:{}\n{reads}\ninvestigate this", gate.display());
         let turn = send_agent_prompt(&cx, &sid, &words);
@@ -9993,8 +10010,8 @@ async fn dispatch_authorization_is_asked_again_before_a_mid_turn_escalation() {
         let refused = turn.await.unwrap().unwrap_err().to_string();
         assert!(refused.contains("revoked"), "{refused}");
         assert_eq!(
-            host.launches().len(),
-            launched,
+            sessions_opened(&log),
+            opened,
             "the stronger model never started"
         );
         assert_eq!(mock_prompts(&log, "investigate this").len(), 1);
@@ -10038,8 +10055,6 @@ async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
         std::os::unix::fs::symlink(other.path(), &alias).unwrap();
         prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
         let checkout = checkout.display().to_string();
-        assert_eq!(host.launches()[0]["checkout"], checkout);
-        assert_eq!(host.launches()[0]["cwd"], checkout);
         assert_eq!(host.requests()[0]["checkout"], checkout);
         let close = agent_client_protocol::schema::v1::CloseSessionRequest::new(sid.clone());
         cx.send_request(close).block_task().await?;
@@ -10075,57 +10090,6 @@ async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
 
         let moved = ResumeSessionRequest::new(ordinary, other.path());
         cx.send_request(moved).block_task().await?;
-        Ok(())
-    })
-    .await;
-}
-
-/// The agent can rewrite its checkout's origin, so only the first one counts.
-#[tokio::test]
-async fn a_ticket_keeps_the_origin_its_checkout_had_before_any_agent() {
-    use agent_client_protocol::schema::v1::{DeleteSessionRequest, ResumeSessionRequest};
-    let host = GrantHost::new();
-    let log = temp_log("ticket-origin");
-    let repo = planner_wire_repository();
-    let checkout = repo.path().join("repo").canonicalize().unwrap();
-    let set_origin = |action: &str, url: &str| {
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&checkout)
-            .args(["remote", action, "origin", url])
-            .status();
-        assert!(status.unwrap().success());
-    };
-    set_origin("add", "https://example.invalid/first.git");
-    host.run(&log, async |cx, _observed, shared| {
-        init(&cx).await?;
-        let ids = serde_json::json!({
-            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
-        });
-        let sid = new_claimed_session_at(&cx, &checkout, ids).await?;
-        let saved = || {
-            let session = shared.state.lock().unwrap().get(&sid).unwrap();
-            session.session_config.unwrap()["ticket_repository"]["origin"].clone()
-        };
-        assert_eq!(saved(), "https://example.invalid/first.git");
-
-        // Closing with no custody owed removes the router's copies of its commits.
-        let private = host.dir.path().join("ticket-git").join(&sid);
-        std::fs::create_dir_all(private.join("checkout.git")).unwrap();
-        set_origin("set-url", "https://example.invalid/planted.git");
-        cx.send_request(CloseSessionRequest::new(sid.clone()))
-            .block_task()
-            .await?;
-        eventually("the closed session's copies go", || !private.exists()).await;
-        cx.send_request(ResumeSessionRequest::new(sid.clone(), checkout.clone()))
-            .block_task()
-            .await?;
-        assert_eq!(saved(), "https://example.invalid/first.git");
-
-        std::fs::create_dir_all(private.join("checkout.git")).unwrap();
-        let delete = DeleteSessionRequest::new(sid.clone());
-        cx.send_request(delete).block_task().await?;
-        eventually("the deleted session's copies go", || !private.exists()).await;
         Ok(())
     })
     .await;
@@ -10250,267 +10214,105 @@ fn with_helper(host: &GrantHost, log: &Path) -> String {
         )
 }
 
+/// A granted ticket needs nothing but its grant: its work, its delegate and its
+/// failover run in the adapters every other session uses.
 #[tokio::test]
-async fn a_ticket_starts_only_in_a_process_its_launcher_confirmed() {
+async fn a_granted_ticket_runs_in_the_ordinary_adapters() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     let host = GrantHost::new();
-    let log = temp_log("ticket-launch");
+    let log = temp_log("ticket-ordinary");
     host.set("granted");
-    run_test_shared(with_helper(&host, &log), async |cx, _, _| {
+    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
         init(&cx).await?;
-        let ordinary = new_session(&cx).await?.session_id.0.to_string();
-        prompt_text(&cx, &ordinary, "ordinary before").await?;
-        assert!(
-            host.launches().is_empty(),
-            "ordinary work needs no launcher"
-        );
-
         let sid = new_ticket(&cx).await?;
-        for mode in [
-            "not-isolated",
-            "missing-id",
-            "other-launch_id",
-            "other-claim_id",
-            "other-session",
-            "other-checkout",
-            "other-cwd",
-            "garbage",
-            "exits",
-            "silent",
-        ] {
-            host.launcher(mode);
-            let tried = host.launches().len();
-            let refused = prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await;
-            let error = refused.expect_err(mode).to_string();
-            assert!(error.contains("no-provider-available"), "{mode}: {error}");
-            assert_eq!(
-                host.launches().len() - tried,
-                2,
-                "{mode}: both agents failed closed"
-            );
-        }
-        let prompts = || {
-            read_log(&log)
-                .into_iter()
-                .filter(|e| e["event"] == "prompt")
-                .filter(|e| e["text"].as_str().unwrap().contains("ticket work"))
-                .collect::<Vec<_>>()
-        };
-        assert!(prompts().is_empty(), "no adapter received the kickoff");
-        assert_eq!(mock_processes(&log), 2, "only the ordinary adapters ran");
+        let work = "[router: candidate=mock/m1] ticket work\nDELEGATE:child work";
+        prompt_with_input_id(&cx, &sid, "kickoff-1", work).await?;
+        assert_eq!(mock_prompts(&log, "ticket work").len(), 1);
+        wait_for_mock_prompt(&log, "child work").await;
+        assert_eq!(mock_processes(&log), 2, "one process per agent");
+        assert_eq!(shared.targets.lock().unwrap().len(), 2);
 
-        // A refused launch says nothing about the model for anyone else.
-        prompt_text(&cx, &ordinary, "ordinary after").await?;
-
-        host.launcher("noisy");
-        let tried = host.launches().len();
-        prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await?;
-        assert_eq!(prompts().len(), 1);
-        let launches = host.launches();
-        let [launch] = &launches[tried..] else {
-            panic!("one launch: {launches:?}");
-        };
-        let checkout = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .display()
-            .to_string();
-        for (field, value) in [
-            ("event", "ticket_launch"),
-            ("claim_id", "claim-1"),
-            ("session", &sid),
-            ("checkout", &checkout),
-            ("cwd", &checkout),
-            ("command", mock_agent_exe()),
-        ] {
-            assert_eq!(launch[field], value, "{field}");
-        }
-        let ids: std::collections::HashSet<_> = launches
-            .iter()
-            .map(|l| l["launch_id"].to_string())
-            .collect();
-        assert_eq!(ids.len(), launches.len(), "every launch has its own ID");
+        prompt_text(&cx, &sid, "EXIT_NOW:m1\nafter the crash").await?;
+        prompt_text(&cx, &sid, "recovered").await?;
+        assert!(!mock_prompts(&log, "recovered").is_empty());
+        assert_eq!(shared.targets.lock().unwrap().len(), 2);
         Ok(())
     })
     .await;
 }
 
-#[tokio::test]
-async fn a_ticket_whose_launcher_cannot_run_starts_nothing() {
-    let host = GrantHost::new();
-    let log = temp_log("ticket-no-launcher");
-    host.set("granted");
-    let yaml = with_helper(&host, &log).replace("/usr/bin/python3", "/nonexistent/launcher");
-    run_test_shared(yaml, async |cx, _, _| {
-        init(&cx).await?;
-        let sid = new_ticket(&cx).await?;
-        prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work")
-            .await
-            .expect_err("no protected launcher");
-        assert_eq!(mock_processes(&log), 2, "only the ordinary adapters ran");
-        assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
-        let ordinary = new_session(&cx).await?.session_id.0.to_string();
-        prompt_text(&cx, &ordinary, "ordinary").await?;
-        Ok(())
-    })
-    .await;
-}
-
-/// `yaml` without `ticket_dispatch`, or only without its launcher.
-fn unprotected(yaml: &str) -> [String; 2] {
-    let without = |skipped: &[&str]| {
-        yaml.lines()
-            .filter(|line| !skipped.iter().any(|start| line.starts_with(start)))
-            .map(|line| format!("{line}\n"))
-            .collect::<String>()
-    };
-    [
-        without(&["ticket_dispatch:", "  authorization:", "  launcher:"]),
-        without(&["  launcher:"]),
-    ]
+/// `yaml` without `ticket_dispatch`.
+fn unconfigured(yaml: &str) -> String {
+    yaml.lines()
+        .filter(|line| {
+            !["ticket_dispatch:", "  authorization:"]
+                .iter()
+                .any(|key| line.starts_with(key))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 #[tokio::test]
-async fn a_claimed_ticket_is_not_created_without_its_grant_and_launcher() {
+async fn a_claimed_ticket_without_a_grant_command_starts_no_work_by_itself() {
     let host = GrantHost::new();
     host.set("granted");
     let log = temp_log("ticket-unconfigured");
-    for (yaml, legacy) in unprotected(&host.yaml(&log)).into_iter().zip([true, false]) {
-        run_test_shared(yaml, async |cx, _, _| {
-            init(&cx).await?;
-            let refused = new_ticket(&cx).await.unwrap_err().to_string();
-            assert!(refused.contains("needs ticket_dispatch"), "{refused}");
-            assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
+    run_test_shared(unconfigured(&host.yaml(&log)), async |cx, _, _| {
+        init(&cx).await?;
+        let ticket = new_ticket(&cx).await?;
+        let refused = prompt_with_input_id(&cx, &ticket, "kickoff-1", "ticket work").await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("not-configured"), "{refused}");
+        assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
 
-            let ordinary = new_session(&cx).await?.session_id.to_string();
-            prompt_text(&cx, &ordinary, "ordinary").await?;
-            // Without a claim an input ID only reserves the first prompt.
-            if legacy {
-                let sid = new_dispatch_session(&cx, "kickoff-1").await?;
-                prompt_with_input_id(&cx, &sid, "kickoff-1", "reserved work").await?;
-                assert_eq!(mock_prompts(&log, "reserved work").len(), 1);
-            }
-            Ok(())
-        })
-        .await;
-        std::fs::remove_file(&log).unwrap();
-    }
-    assert!(host.requests().is_empty() && host.launches().is_empty());
+        let ordinary = new_session(&cx).await?.session_id.to_string();
+        prompt_text(&cx, &ordinary, "ordinary").await?;
+        // Without a claim an input ID only reserves the first prompt.
+        let sid = new_dispatch_session(&cx, "kickoff-1").await?;
+        prompt_with_input_id(&cx, &sid, "kickoff-1", "reserved work").await?;
+        assert_eq!(mock_prompts(&log, "reserved work").len(), 1);
+        Ok(())
+    })
+    .await;
+    assert!(host.requests().is_empty());
 }
 
 #[tokio::test]
-async fn a_claimed_ticket_is_held_on_restore_until_its_grant_and_launcher_are_back() {
-    use agent_client_protocol::schema::v1::{LoadSessionRequest, ResumeSessionRequest};
+async fn a_restored_ticket_keeps_its_kickoff_until_a_grant_command_is_back() {
     let host = GrantHost::new();
     host.set("granted");
     let log = temp_log("ticket-restore-unconfigured");
-    let saved = Arc::new(Mutex::new(Vec::new()));
+    let saved = Arc::new(Mutex::new(String::new()));
     let created = saved.clone();
     host.run(&log, async |cx, _, _| {
         init(&cx).await?;
-        let ordinary = new_session(&cx).await?.session_id.to_string();
-        *created.lock().unwrap() = vec![new_ticket(&cx).await?, ordinary];
+        *created.lock().unwrap() = new_ticket(&cx).await?;
         Ok(())
     })
     .await;
-    let [sid, ordinary] = saved.lock().unwrap().clone().try_into().unwrap();
-    let cwd = std::env::temp_dir();
+    let sid = saved.lock().unwrap().clone();
 
-    for yaml in unprotected(&host.yaml(&log)) {
-        run_test_shared(yaml, async |cx, _, _| {
-            init(&cx).await?;
-            let resume = ResumeSessionRequest::new(sid.clone(), cwd.clone());
-            let load = LoadSessionRequest::new(sid.clone(), cwd.clone());
-            for refused in [
-                cx.send_request(resume).block_task().await.map(|_| ()),
-                cx.send_request(load).block_task().await.map(|_| ()),
-            ] {
-                let refused = refused.unwrap_err().to_string();
-                assert!(refused.contains("needs ticket_dispatch"), "{refused}");
-            }
-            prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work")
-                .await
-                .expect_err("the ticket is held");
-            prompt_text(&cx, &sid, "a person's prompt")
-                .await
-                .expect_err("the ticket is held");
-            assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
-
-            let resume = ResumeSessionRequest::new(ordinary.clone(), cwd.clone());
-            cx.send_request(resume).block_task().await?;
-            Ok(())
-        })
-        .await;
-    }
-    assert!(host.requests().is_empty() && host.launches().is_empty());
+    run_test_shared(unconfigured(&host.yaml(&log)), async |cx, _, _| {
+        init(&cx).await?;
+        resume(&cx, &sid).await?;
+        let refused = prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("not-configured"), "{refused}");
+        assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
+        Ok(())
+    })
+    .await;
+    assert!(host.requests().is_empty());
 
     host.run(&log, async |cx, _, _| {
         init(&cx).await?;
-        let resume = ResumeSessionRequest::new(sid.clone(), cwd.clone());
-        cx.send_request(resume).block_task().await?;
+        resume(&cx, &sid).await?;
         prompt_with_input_id(&cx, &sid, "kickoff-1", "assigned work").await?;
         assert_eq!(mock_prompts(&log, "assigned work").len(), 1);
-        assert_eq!(host.launches().len(), 1);
         Ok(())
     })
     .await;
-}
-
-/// The next candidate is tried after the first launch fails. By then nothing
-/// says that the session was a ticket, so it must not start as an ordinary one.
-#[tokio::test]
-async fn a_ticket_closed_or_deleted_during_its_launch_starts_nothing_else() {
-    use agent_client_protocol::schema::v1::{CloseSessionRequest, DeleteSessionRequest};
-    for delete in [false, true] {
-        let host = GrantHost::new();
-        let log = temp_log("ticket-deleted");
-        host.set("granted");
-        host.launcher("silent");
-        // Only ending the launch can finish it within this test.
-        let yaml = with_helper(&host, &log).replace("timeout_ms: 3000", "timeout_ms: 60000");
-        run_test_shared(yaml, async |cx, _, shared| {
-            init(&cx).await?;
-            let ordinary = new_session(&cx).await?.session_id.to_string();
-            let sid = new_ticket(&cx).await?;
-            let sessions = |log: &PathBuf| {
-                let new = |e: &serde_json::Value| e["event"] == "session_new";
-                read_log(log).into_iter().filter(new).count()
-            };
-            let before = sessions(&log);
-            let turn = {
-                let (cx, sid) = (cx.clone(), sid.clone());
-                tokio::spawn(async move {
-                    prompt_with_input_id(&cx, &sid, "kickoff-1", "ticket work").await
-                })
-            };
-            for _ in 0..100 {
-                if !host.launches().is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            assert_eq!(host.launches().len(), 1);
-            if delete {
-                let request = DeleteSessionRequest::new(sid.clone());
-                cx.send_request(request).block_task().await?;
-            } else {
-                let request = CloseSessionRequest::new(sid.clone());
-                cx.send_request(request).block_task().await?;
-            }
-            let ended = tokio::time::timeout(Duration::from_secs(10), turn).await;
-            let ended = ended.expect("the launch ended with its session").unwrap();
-            assert!(
-                !matches!(&ended, Ok(r) if r.stop_reason == StopReason::EndTurn),
-                "{ended:?}"
-            );
-            assert_eq!(sessions(&log), before, "no agent opened a session");
-            assert_eq!(host.launches().len(), 1, "no other launch");
-            assert!(shared.dedicated_targets.lock().unwrap().is_empty());
-            assert!(read_log(&log).iter().all(|e| e["event"] != "prompt"));
-
-            prompt_text(&cx, &ordinary, "ordinary").await?;
-            Ok(())
-        })
-        .await;
-    }
 }
 
 /// A delete at any moment of a launch leaves no process and a working router.
@@ -10541,154 +10343,9 @@ async fn deleting_a_ticket_at_any_moment_of_its_launch_leaves_nothing_behind() {
             let ended = tokio::time::timeout(Duration::from_secs(30), turn).await;
             ended.expect("every turn ends").unwrap();
         }
-        assert!(shared.dedicated_targets.lock().unwrap().is_empty());
-        let targets = shared.targets.lock().unwrap().len();
-        assert_eq!(targets, 1, "only the ordinary adapter");
+        assert!(shared.sessions.lock().unwrap().is_empty());
         let ordinary = new_session(&cx).await?.session_id.to_string();
         prompt_text(&cx, &ordinary, "ordinary").await?;
-        Ok(())
-    })
-    .await;
-}
-
-/// A claimed planner session whose work `work-1` is admitted.
-async fn planner_ticket(
-    cx: &ConnectionTo<AgentPeer>,
-    checkout: &Path,
-    router: serde_json::Value,
-) -> Result<String, AcpError> {
-    let sid = new_claimed_session_at(cx, checkout, router).await?;
-    prompt_with_input_id(cx, &sid, "kickoff-1", "/implement the assigned work").await?;
-    prompt_text(cx, &sid, planner_admit_wire_prompt()).await?;
-    Ok(sid)
-}
-
-fn planner_ticket_yaml(host: &GrantHost, log: &Path) -> String {
-    format!(
-        "router: planner\nrouters:\n  planner:\n    planning_candidates: ['mock/m1']\n    \
-         implementation_candidates: ['mock/m1', 'helper/m2']\n{}",
-        with_helper(host, log)
-    )
-}
-
-const START_WORK: &str = "MCP_CALL:router-delegate delegate_task \
-     {\"work_id\":\"work-1\",\"task\":\"planner child work\"}";
-
-/// The launcher contract already carries what a planner worker needs: its own
-/// workspace as `cwd`, beside the session's checkout.
-#[tokio::test]
-async fn a_tickets_planner_worker_starts_in_its_workspace_through_the_launcher() {
-    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
-    let host = GrantHost::new();
-    let log = temp_log("ticket-planner-worker");
-    let repo = planner_wire_repository();
-    let checkout = repo.path().join("repo").canonicalize().unwrap();
-    host.set("granted");
-    host.launcher("planner-workspace");
-    let yaml = planner_ticket_yaml(&host, &log);
-    run_test_shared(yaml, async |cx, _, shared| {
-        init(&cx).await?;
-        let ids = serde_json::json!({
-            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
-        });
-        let sid = planner_ticket(&cx, &checkout, ids).await?;
-        prompt_text(&cx, &sid, START_WORK).await?;
-        wait_for_mock_prompt(&log, "planner child work").await;
-        let run = kory_router::planner_workflow::load(&shared, &sid)
-            .unwrap()
-            .unwrap();
-        let workspace = run.works["work-1"].workspace.as_ref().unwrap();
-        assert!(workspace.ticket.is_some());
-        let launch = host
-            .launches()
-            .into_iter()
-            .find(|launch| launch["cwd"] == workspace.path.to_str().unwrap())
-            .expect("the worker went through the launcher");
-        assert_eq!(launch["checkout"], checkout.to_str().unwrap());
-        assert_eq!(launch["session"], sid);
-        let private = host.dir.path().join("ticket-git").join(&sid);
-        assert!(private.join("checkout.git").exists());
-        Ok(())
-    })
-    .await;
-}
-
-/// Everything else a ticket session opens takes the same way in, and its
-/// processes end with it.
-#[tokio::test]
-async fn a_tickets_delegate_and_failover_never_reach_an_ordinary_adapter() {
-    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
-    let host = GrantHost::new();
-    let log = temp_log("ticket-delegate-launch");
-    let gate = host.dir.path().join("continue");
-    host.set("granted");
-    run_test_shared(with_helper(&host, &log), async |cx, _, shared| {
-        init(&cx).await?;
-        let sid = new_ticket(&cx).await?;
-        let turn = {
-            let (cx, sid, gate) = (cx.clone(), sid.clone(), gate.display().to_string());
-            tokio::spawn(async move {
-                let text = format!(
-                    "[router: candidate=mock/m1] ticket work\nWAIT_FILE:{gate}\nDELEGATE:child work"
-                );
-                prompt_with_input_id(&cx, &sid, "kickoff-1", &text).await
-            })
-        };
-        wait_for_mock_prompt(&log, "WAIT_FILE").await;
-        host.launcher("not-isolated");
-        std::fs::write(&gate, "").unwrap();
-        turn.await.unwrap()?;
-        let child = |log: &PathBuf| {
-            read_log(log)
-                .into_iter()
-                .filter(|e| e["event"] == "prompt")
-                .filter(|e| {
-                    let text = e["text"].as_str().unwrap();
-                    text.contains("child work") && !text.contains("DELEGATE:")
-                })
-                .count()
-        };
-        assert_eq!(child(&log), 0, "the delegate was not started");
-        let refused = host.launches().last().unwrap().clone();
-        assert_eq!(
-            (&refused["mode"], &refused["session"], &refused["claim_id"]),
-            (
-                &"not-isolated".into(),
-                &sid.clone().into(),
-                &"claim-1".into()
-            )
-        );
-
-        host.launcher("ok");
-        prompt_text(&cx, &sid, "DELEGATE:child work").await?;
-        assert_eq!(child(&log), 1);
-        assert_eq!(host.launches().last().unwrap()["mode"], "ok");
-        assert_eq!(shared.dedicated_targets.lock().unwrap().len(), 1, "the pin");
-
-        // The pinned process dies: its replacement is confirmed or not started.
-        let before = host.launches().len();
-        host.launcher("not-isolated");
-        let _ = prompt_text(&cx, &sid, "EXIT_NOW:m1\nafter the crash").await;
-        let prompted: Vec<_> = read_log(&log)
-            .into_iter()
-            .filter(|e| e["event"] == "prompt")
-            .filter(|e| e["text"].as_str().unwrap().contains("after the crash"))
-            .collect();
-        assert_eq!(
-            prompted.len(),
-            1,
-            "only the confirmed process: {prompted:?}"
-        );
-        assert!(host.launches().len() > before);
-
-        host.launcher("ok");
-        prompt_text(&cx, &sid, "recovered").await?;
-        cx.send_request(agent_client_protocol::schema::v1::CloseSessionRequest::new(
-            sid,
-        ))
-        .block_task()
-        .await?;
-        assert!(shared.dedicated_targets.lock().unwrap().is_empty());
         Ok(())
     })
     .await;
@@ -19866,7 +19523,7 @@ async fn planner_durable_child_uses_account_qualified_runtime_and_generation() {
         assert_eq!(persisted.agent, "claude@implementation");
         assert_eq!(persisted.model, "sol");
         assert_eq!(persisted.parent_session_id.as_deref(), Some(sid.as_str()));
-        let key = shared.dedicated_targets.lock().unwrap().iter().next().cloned().unwrap();
+        let key = shared.planner_child_targets.lock().unwrap().iter().next().cloned().unwrap();
         let targets = shared.targets.lock().unwrap();
         let target = &targets[&key];
         assert_eq!(target.spec.agent_name, "claude@implementation");
@@ -20827,7 +20484,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
             ))
             .block_task();
         wait_for_mock_prompt(&log, &format!("\nWAIT_FILE:{}", release.display())).await;
-        assert!(!shared.dedicated_targets.lock().unwrap().is_empty());
+        assert!(!shared.planner_child_targets.lock().unwrap().is_empty());
         let attempt = kory_router::planner_workflow::load(&shared, &sid)
             .unwrap()
             .unwrap()
@@ -20841,7 +20498,7 @@ async fn planner_parent_cancel_stops_only_the_parent_turn() {
         cx.send_notification(coordinator_cancel(&sid, "human_stop", false))?;
         tokio::time::sleep(Duration::from_millis(750)).await;
         assert!(!shared.planner_child_routes.lock().unwrap().is_empty());
-        assert!(!shared.dedicated_targets.lock().unwrap().is_empty());
+        assert!(!shared.planner_child_targets.lock().unwrap().is_empty());
         let run = kory_router::planner_workflow::load(&shared, &sid)
             .unwrap()
             .unwrap();
@@ -28439,14 +28096,9 @@ async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sen
         "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
         with_helper(&host, &log)
     );
-    let folders = host.dir.path().join("pr-folders");
-    let command = format!("pwd >> '{}'; echo 7", folders.display());
     run_test_config(
         yaml,
-        |cfg| {
-            messaging_with_grants(url)(cfg);
-            cfg.agent_networks[0].pr_command = vec!["/bin/sh".into(), "-c".into(), command];
-        },
+        messaging_with_grants(url),
         async |cx, observed, shared| {
             init(&cx).await?;
             let ids = serde_json::json!({
@@ -28535,13 +28187,6 @@ async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sen
                 fake.calls("register_agent_session").len() == 2
             })
             .await;
-            for registered in fake.calls("register_agent_session") {
-                assert_eq!(registered["pr"], "");
-            }
-            assert!(
-                !folders.exists(),
-                "neither folder ran the pull request command"
-            );
             let delegate = shared
                 .live_delegates
                 .lock()
@@ -28585,71 +28230,6 @@ async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sen
     .await;
 }
 
-/// The command runs outside a ticket's isolation, and `gh` obeys the git
-/// configuration of the folder it starts in.
-#[tokio::test]
-async fn the_pull_request_command_never_runs_in_a_tickets_folders() {
-    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
-    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
-    let fake = FakeAgentNetwork::default();
-    let url = fake.serve().await;
-    let repo = planner_wire_repository();
-    let checkout = repo.path().join("repo").canonicalize().unwrap();
-    let origin = ["remote", "add", "origin", "git@github.com:example/app.git"];
-    let added = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&checkout)
-        .args(origin)
-        .status();
-    assert!(added.unwrap().success());
-    let ordinary = checkout_with(origin[3], &url);
-    std::fs::remove_file(ordinary.path().join(".mcp.json")).unwrap();
-    let host = GrantHost::new();
-    let log = temp_log("ticket-pr-command");
-    host.set("granted");
-    let folders = host.dir.path().join("pr-folders");
-    let yaml = format!(
-        "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
-        planner_ticket_yaml(&host, &log)
-    );
-    let command = format!("pwd -P >> '{}'; echo 7", folders.display());
-    let adjust = |cfg: &mut Config| {
-        messaging_with_grants(url)(cfg);
-        cfg.agent_networks[0].pr_command = vec!["/bin/sh".into(), "-c".into(), command];
-    };
-    run_test_config(yaml, adjust, async |cx, _, shared| {
-        init(&cx).await?;
-        let registered = async |count: usize| {
-            eventually("a session registers", || {
-                fake.calls("register_agent_session").len() >= count
-            })
-            .await;
-            fake.calls("register_agent_session")[count - 1].clone()
-        };
-        let ids = serde_json::json!({
-            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1",
-            "messaging_grant": "grant-ada"
-        });
-        let sid = planner_ticket(&cx, &checkout, ids).await?;
-        assert_eq!(registered(1).await["pr"], "");
-        let work = serde_json::json!({
-            "work_id": "work-1", "task": "SLEEP:3000 planner child work"
-        });
-        let work = serde_json::from_value::<DelegateTaskArgs>(work).unwrap();
-        run_delegate_task(&shared, &sid, work).await.unwrap();
-        assert_eq!(registered(2).await["pr"], "");
-        assert!(!folders.exists());
-
-        granted_session(&cx, ordinary.path(), "grant-bob").await?;
-        assert_eq!(registered(3).await["pr"], "7");
-        let ran = std::fs::read_to_string(&folders).unwrap();
-        let expected = ordinary.path().canonicalize().unwrap();
-        assert!(ran.lines().all(|line| Path::new(line) == expected), "{ran}");
-        Ok(())
-    })
-    .await;
-}
-
 /// `send-input --to-agent` runs in a process of its own.
 #[tokio::test]
 async fn the_send_command_never_speaks_for_a_ticket() {
@@ -28661,7 +28241,7 @@ async fn the_send_command_never_speaks_for_a_ticket() {
         "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
         host.yaml(&log)
     );
-    let [without_dispatch, _] = unprotected(&yaml);
+    let without_dispatch = unconfigured(&yaml);
     let mut unclaimed = String::new();
     run_test_shared(without_dispatch, async |cx, _, _| {
         init(&cx).await?;
@@ -28754,7 +28334,7 @@ async fn the_send_command_never_speaks_for_a_ticket() {
 }
 
 #[tokio::test]
-async fn a_ticket_and_its_delegates_have_no_client_run_terminals() {
+async fn a_ticket_and_its_delegates_use_client_run_terminals() {
     // SAFETY: the test process sets it to the same value everywhere.
     unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
     let host = GrantHost::new();
@@ -28763,57 +28343,22 @@ async fn a_ticket_and_its_delegates_have_no_client_run_terminals() {
     run_test_shared(with_helper(&host, &log), async |cx, observed, _| {
         init_with_terminals(&cx).await?;
         let task = serde_json::json!({"task": "TERMINAL_GROK:echo child"});
-        let turn = |marker: &str| {
-            format!(
-                "[router: candidate=mock/m1] {marker}\nTERMINAL_GROK:echo own\n\
-                 MCP_LIST:router-delegate\nMCP_CALL:router-delegate delegate_task {task}\n\
-                 BACKGROUND_START:echo managed"
-            )
-        };
-        let created = || observed.lock().unwrap().terminal_creates.len();
-        let instructed = |marker: &str| {
-            let events = read_log(&log);
-            let prompt = events.iter().find_map(|event| {
-                let text = event["text"].as_str()?;
-                (event["event"] == "prompt" && text.contains(marker)).then(|| text.to_owned())
-            });
-            prompt.expect(marker).contains("[kory managed backgrounds]")
-        };
-        let adapters = |terminal: bool| {
-            read_log(&log)
-                .iter()
-                .filter(|e| e["event"] == "initialize" && e["client_terminal"] == terminal)
-                .count()
-        };
-
+        let turn = format!(
+            "[router: candidate=mock/m1] ticket work\nTERMINAL_GROK:echo own\n\
+             MCP_LIST:router-delegate\nMCP_CALL:router-delegate delegate_task {task}\n\
+             BACKGROUND_START:echo managed"
+        );
         let ticket = new_ticket(&cx).await?;
-        prompt_with_input_id(&cx, &ticket, "kickoff-1", &turn("ticket work")).await?;
+        prompt_with_input_id(&cx, &ticket, "kickoff-1", &turn).await?;
         let text = agent_text(&observed, &ticket);
-        assert_eq!(created(), 0, "{text}");
-        assert_eq!(text.matches("terminal-error:").count(), 2, "{text}");
-        assert!(
-            text.contains("background-start-error:a ticket session has no"),
-            "{text}"
-        );
-        let listed = text.split("mcp-list:router-delegate:").nth(1).unwrap();
-        let listed = listed.lines().next().unwrap();
-        assert!(listed.contains("delegate_task") && !listed.contains("background_start"));
-        assert!(!instructed("ticket work"));
-        assert_eq!(host.launches().len(), 2, "the session and its delegate");
-        assert_eq!(
-            adapters(false),
-            2,
-            "each was told the client has no terminal"
-        );
-        assert!(adapters(true) > 0);
-
-        let ordinary = new_session(&cx).await?.session_id.to_string();
-        prompt_text(&cx, &ordinary, &turn("ordinary work")).await?;
-        let text = agent_text(&observed, &ordinary);
-        assert_eq!(created(), 3, "{text}");
+        assert_eq!(observed.lock().unwrap().terminal_creates.len(), 3, "{text}");
         assert!(!text.contains("terminal-error:"), "{text}");
         assert!(text.contains(",background_start"), "{text}");
-        assert!(instructed("ordinary work"));
+        let instructed = |event: &serde_json::Value| {
+            let prompt = event["text"].as_str().unwrap_or_default();
+            prompt.contains("ticket work") && prompt.contains("[kory managed backgrounds]")
+        };
+        assert!(read_log(&log).iter().any(instructed));
         Ok(())
     })
     .await;
@@ -28827,7 +28372,7 @@ async fn the_history_of_a_ticket_without_a_claim_is_held_too() {
     let log = temp_log("unclaimed-history");
     host.set("granted");
     let yaml = host.yaml(&log);
-    let [without_dispatch, _] = unprotected(&yaml);
+    let without_dispatch = unconfigured(&yaml);
     let continued = async |cx: &ConnectionTo<AgentPeer>, source: &str| {
         new_claimed_session(cx, serde_json::json!({"continue_from": source})).await
     };
@@ -28944,57 +28489,6 @@ async fn the_history_of_a_tickets_delegate_is_held_too() {
     .await;
 }
 
-/// A person's Continue makes an ordinary session, but the ticket's agents could
-/// still write that checkout, so the router goes on asking the recorded remote.
-#[tokio::test]
-async fn a_continued_ticket_keeps_its_checkout_untrusted() {
-    let host = GrantHost::new();
-    let log = temp_log("ticket-checkout");
-    host.set("granted");
-    let checkout = checkout_with("git@github.com:example/app.git", "http://127.0.0.1:9/mcp");
-    let inside = checkout.path().join("inside");
-    std::fs::create_dir(&inside).unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let linked = outside.path().join("linked");
-    let commit = "-c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m first";
-    let worktree = format!("worktree add -q --detach {}", linked.display());
-    for args in [commit, &worktree] {
-        let mut git = std::process::Command::new("git");
-        let git = git.arg("-C").arg(checkout.path()).args(args.split(' '));
-        assert!(git.status().unwrap().success());
-    }
-    run_test_shared(host.yaml(&log), async |cx, _, shared| {
-        init(&cx).await?;
-        let ids = serde_json::json!({
-            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
-        });
-        let ticket = new_claimed_session_at(&cx, checkout.path(), ids).await?;
-        let from = |source: &str| serde_json::json!({"continue_from": source});
-        let first = new_claimed_session_at(&cx, checkout.path(), from(&ticket)).await?;
-        prompt_text(&cx, &first, "a person continues").await?;
-        let again = new_claimed_session_at(&cx, checkout.path(), from(&first)).await?;
-        let elsewhere = new_claimed_session(&cx, from(&ticket)).await?;
-        let mut nearby = Vec::new();
-        for folder in [&inside, &linked] {
-            nearby.push(new_claimed_session_at(&cx, folder, from(&ticket)).await?);
-        }
-        let saved = |sid: &str| {
-            let saved = shared.state.lock().unwrap().get(sid).unwrap();
-            let config = saved.session_config.unwrap();
-            config["ticket_repository"]["origin"]
-                .as_str()
-                .map(str::to_owned)
-        };
-        let origin = Some("git@github.com:example/app.git".to_owned());
-        for sid in [&ticket, &first, &again].into_iter().chain(&nearby) {
-            assert_eq!(saved(sid), origin);
-        }
-        assert_eq!(saved(&elsewhere), None);
-        Ok(())
-    })
-    .await;
-}
-
 #[tokio::test]
 async fn a_tickets_history_is_held_until_a_person_continues_it() {
     // SAFETY: the test process sets it to the same value everywhere.
@@ -29069,7 +28563,6 @@ async fn a_tickets_history_is_held_until_a_person_continues_it() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!input_delivered(&shared, &first, "queued-1"));
 
-        let launches = host.launches().len();
         let task = serde_json::json!({"task": "child of the first turn"});
         assert_eq!(saved_hold(&shared, &first), true);
         prompt_text(
@@ -29099,11 +28592,6 @@ async fn a_tickets_history_is_held_until_a_person_continues_it() {
             .unwrap()?;
         assert_eq!(mock_prompts(&log, "an agent in the third").len(), 1);
         held(&cx, &second, "still held").await;
-        assert_eq!(
-            host.launches().len(),
-            launches,
-            "an ordinary process served it"
-        );
         Ok(())
     })
     .await;

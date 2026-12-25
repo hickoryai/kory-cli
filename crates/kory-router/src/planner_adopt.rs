@@ -46,7 +46,6 @@ use agent_client_protocol::schema::v1::PromptRequest;
 use serde::Serialize;
 
 use crate::planner_workflow::{PlannerRun, RunStatus, Wake};
-use crate::repo_git::TicketRepository;
 
 /// With no recorded owner (a run saved before owners were recorded), no
 /// live attempt or wake claim and no session activity for this long, the
@@ -75,16 +74,11 @@ pub trait RunStore {
     /// The session is loaded in this process (so its owner is alive).
     fn loaded_here(&self, sid: &str) -> bool;
     fn session_exists(&self, sid: &str) -> bool;
-    /// The saved session's mark, for a run saved before runs carried one.
-    fn ticket_repository(&self, sid: &str) -> Result<Option<TicketRepository>, String>;
 }
 
 impl RunStore for crate::session::Shared {
     fn session_exists(&self, sid: &str) -> bool {
         self.state.lock().unwrap().get(sid).is_some()
-    }
-    fn ticket_repository(&self, sid: &str) -> Result<Option<TicketRepository>, String> {
-        self.state.lock().unwrap().ticket_repository(sid)
     }
     fn load(&self, sid: &str) -> Result<Option<PlannerRun>, String> {
         crate::planner_workflow::load(self, sid)
@@ -117,21 +111,6 @@ impl RunStore for crate::session::Shared {
 impl RunStore for crate::state::StateStore {
     fn session_exists(&self, sid: &str) -> bool {
         self.get(sid).is_some()
-    }
-    fn ticket_repository(&self, sid: &str) -> Result<Option<TicketRepository>, String> {
-        let Some(saved) = self.get(sid) else {
-            return Ok(None);
-        };
-        let recorded = saved
-            .session_config
-            .and_then(|mut config| config.get_mut("ticket_repository").map(|v| v.take()))
-            .map(serde_json::from_value::<Option<TicketRepository>>)
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .flatten();
-        let marks = self.ticket_marks(sid).map_err(|e| e.to_string())?;
-        let ticket = marks.claim || marks.history_hold;
-        Ok(recorded.or_else(|| ticket.then(|| TicketRepository::unrecorded(&saved.cwd))))
     }
     fn load(&self, sid: &str) -> Result<Option<PlannerRun>, String> {
         self.planner_run(sid)?
@@ -479,9 +458,6 @@ fn merge(
         into: into_sid.into(),
         ..Default::default()
     };
-    if into.ticket_repository.is_none() {
-        into.ticket_repository = from.ticket_repository.clone();
-    }
     for policy in from
         .prior_policies
         .iter()
@@ -501,11 +477,14 @@ fn merge(
     if into.completed_guides_at_start.is_none() {
         into.completed_guides_at_start = from.completed_guides_at_start.clone();
     }
+    // Custody probes share one budget so adoption never holds a parent's start
+    // for minutes on a slow host; works past it reconcile as before.
     // No custody probe inside the merge: `adopt_at` reruns the merge in a save loop that
     // retries when the destination's revision moves, and the destination's own heartbeat
     // moves it. On Chordzy 2026-11-19, a 30 s probe per merge lost every save race, and
     // 867 works sat claimed but unadopted for over 10 minutes. Every markable work is
     // deferred at once, and `finish_deferred_custody` probes them after adoption.
+    let custody_deadline = std::time::Instant::now();
     for (id, work) in &from.works {
         if let Some(existing) = into.works.get(id) {
             if existing.child_id == work.child_id
@@ -516,7 +495,7 @@ fn merge(
                 // source was retired. Never overwrite its subsequent progress.
                 report.works.push((id.clone(), existing.status));
             } else if source_identity_wins(existing, work) {
-                let adopted = take_source_identity(existing, work);
+                let adopted = take_source_identity(existing, work, custody_deadline);
                 into.works.insert(id.clone(), adopted);
                 if let Some(recovery) = from.capacity.resumes.get(id) {
                     into.capacity.resumes.insert(id.clone(), recovery.clone());
@@ -527,7 +506,10 @@ fn merge(
             }
         } else {
             let mut adopted = work.clone();
-            crate::planner_workflow::mark_adopted_reconciliation(&mut adopted);
+            crate::planner_workflow::mark_adopted_reconciliation_by(
+                &mut adopted,
+                Some(custody_deadline),
+            );
             into.works.insert(id.clone(), adopted);
             if let Some(recovery) = from.capacity.resumes.get(id) {
                 into.capacity.resumes.insert(id.clone(), recovery.clone());
@@ -751,6 +733,7 @@ fn source_identity_wins(
 fn take_source_identity(
     existing: &crate::planner_workflow::Work,
     source: &crate::planner_workflow::Work,
+    custody_deadline: std::time::Instant,
 ) -> crate::planner_workflow::Work {
     let mut adopted = source.clone();
     if existing.spec != adopted.spec && !adopted.reconciliation.prior_specs.contains(&existing.spec)
@@ -760,7 +743,7 @@ fn take_source_identity(
             .prior_specs
             .push(existing.spec.clone());
     }
-    crate::planner_workflow::mark_adopted_reconciliation(&mut adopted);
+    crate::planner_workflow::mark_adopted_reconciliation_by(&mut adopted, Some(custody_deadline));
     adopted
 }
 
@@ -809,6 +792,7 @@ pub fn readopt_split_works(
         into: into_sid.into(),
         ..Default::default()
     };
+    let custody_deadline = std::time::Instant::now();
     let mut saved = false;
     for _ in 0..16 {
         let mut into = store
@@ -832,7 +816,7 @@ pub fn readopt_split_works(
                 // Moved by an earlier run of this command that died before retiring the source.
                 report.works.push((id.clone(), existing.status));
             } else if source_identity_wins(existing, work) {
-                let adopted = take_source_identity(existing, work);
+                let adopted = take_source_identity(existing, work, custody_deadline);
                 into.works.insert(id.clone(), adopted);
                 if let Some(recovery) = from.capacity.resumes.get(id) {
                     into.capacity.resumes.insert(id.clone(), recovery.clone());
@@ -955,9 +939,6 @@ pub fn adopt_at(
         let mut from = store
             .load(from_sid)?
             .ok_or_else(|| format!("no planner run for session {from_sid}"))?;
-        if from.ticket_repository.is_none() {
-            from.ticket_repository = store.ticket_repository(from_sid)?;
-        }
         let into = store.load(into_sid)?.ok_or_else(|| {
             format!("no planner run for session {into_sid}; run /implement there first")
         })?;
@@ -1043,7 +1024,7 @@ pub fn adopt_at(
 
 /// A release still moving toward production; finished ones (passed, failed, abandoned,
 /// disposed or superseded) are history.
-pub(crate) fn release_in_flight(release: &crate::planner_release::Release) -> bool {
+fn release_in_flight(release: &crate::planner_release::Release) -> bool {
     use crate::planner_release::Stage;
     release.active() && release.stage() < Stage::ProductionPassed
 }
