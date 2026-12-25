@@ -26483,6 +26483,112 @@ async fn a_disabled_signed_out_account_beside_a_limit_ends_at_once_when_asked() 
     .await;
 }
 
+fn crash(shared: &kory_router::session::Shared, agent: &str, model: &str) {
+    let key = shared
+        .candidate_runtime(&CandidateId::new(agent, model))
+        .unwrap()
+        .process_key;
+    shared
+        .targets
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .last_respawn = Some(std::time::Instant::now());
+    shared.mark_target_dead(&key, "adapter exited while idle");
+}
+
+/// The router starts a crashed adapter again after the cooldown, so it is not
+/// only a usage limit that stops the turn.
+#[tokio::test]
+async fn a_crashed_adapter_beside_a_limit_waits_and_recovers_when_limits_fail() {
+    let yaml = capped_accounts_yaml(
+        "limit-fail-crashed",
+        "{ on_usage_limit: fail, respawn_cooldown_secs: 5 }",
+        &[],
+        &(agent_yaml("a", &[("m1", 1)], &[]) + &agent_yaml("b", &[("m2", 2)], &[])),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("a", "m1")]);
+        crash(&shared, "b", "m2");
+        let turn = prompt_text(&cx, &sid, "keep going");
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("a crashed adapter did not wait: {early:?}"),
+            _ = until("held", || shared.pause.is_held(&sid)) => {}
+        }
+        let result = tokio::time::timeout(Duration::from_secs(60), turn)
+            .await
+            .expect("the turn continues on the restarted adapter")?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m2:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_crashed_disabled_account_beside_a_limit_ends_at_once_when_asked() {
+    let disabled = agent_yaml("off", &[("m2", 2)], &[]).replace(
+        "  - name: off\n",
+        "  - name: off\n    reserve_capacity: { weekly: 100 }\n",
+    );
+    let yaml = capped_accounts_yaml(
+        "limit-fail-crashed-off",
+        "{ on_usage_limit: fail, respawn_cooldown_secs: 3600 }",
+        &["a"],
+        &disabled,
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        crash(&shared, "off", "m2");
+        ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        Ok(())
+    })
+    .await;
+}
+
+/// An adapter the router never started, because its account is at a limit, has
+/// no process either, but it did not crash.
+#[tokio::test]
+async fn an_adapter_held_for_a_limit_beside_a_limit_ends_at_once_when_asked() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-fail-held");
+    let yaml = format!(
+        "failover: {{ on_usage_limit: fail }}\n{}",
+        limited_account_yaml(
+            "limit-fail-held",
+            home.path(),
+            &log,
+            &[],
+            &agent_yaml("b", &[("m2", 2)], &[]),
+        )
+    );
+    save_limit(&yaml, "claude@a", Duration::from_secs(240));
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("b", "m2")]);
+        let held = shared
+            .candidate_runtime(&CandidateId::new("claude@a", "opus"))
+            .unwrap()
+            .process_key;
+        {
+            let targets = shared.targets.lock().unwrap();
+            assert!(targets[&held].held_for_limit && targets[&held].conn.is_none());
+        }
+        let data = ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 2, "{data}");
+        Ok(())
+    })
+    .await;
+    assert_eq!(adapter_starts(&log), 0);
+}
+
 #[tokio::test]
 async fn a_pinned_model_only_usage_limits_stop_ends_at_once_when_asked() {
     let yaml = capped_accounts_yaml(

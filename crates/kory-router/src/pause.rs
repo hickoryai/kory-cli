@@ -391,7 +391,8 @@ pub(crate) fn cause(shared: &Shared, candidate: &CandidateRuntime) -> Option<Rea
 /// `failover.on_usage_limit: fail`: usage limits are the only reason no
 /// candidate `admits` allows can serve, so the turn ends instead of waiting.
 /// `tried` are the candidates this turn already failed on; one that is healthy
-/// again can still serve it.
+/// again can still serve it. So can one whose adapter crashed, once the router
+/// starts it again. An adapter held down for a limit is not `Down`.
 pub(crate) fn ends_at_usage_limit(
     shared: &Arc<Shared>,
     tried: &[CandidateId],
@@ -410,8 +411,11 @@ pub(crate) fn ends_at_usage_limit(
     !causes.is_empty()
         && causes.iter().all(|cause| *cause == Reason::UsageCap)
         && !admitted.iter().any(|candidate| {
-            tried.contains(&candidate.id)
-                && candidate_unavailable_reason(shared, &candidate.id, false).is_none()
+            let crashed = matches!(candidate.status, CandidateStatus::Down(_))
+                && !disabled(shared, &candidate.id);
+            let healthy_again = tried.contains(&candidate.id)
+                && candidate_unavailable_reason(shared, &candidate.id, false).is_none();
+            crashed || healthy_again
         })
 }
 
