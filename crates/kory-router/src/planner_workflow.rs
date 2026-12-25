@@ -149,6 +149,10 @@ pub struct PlannerRun {
     /// keep running. A hold saved on a non-coordinator run is inert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_stop_at: Option<i64>,
+    /// Set from the run's start when a ticket's agents could write its checkout.
+    /// Adoption and Continue carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_checkout: Option<crate::repo_git::TicketCheckout>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1009,8 +1013,11 @@ pub fn ensure(shared: &Shared, sid: &str) -> Result<PlannerRun, String> {
     if let Some(run) = load(shared, sid)? {
         return Ok(run);
     }
-    let (cwd, coordinator) = shared
-        .with_session(sid, |s| (s.cwd.clone(), s.coordinator))
+    let (cwd, coordinator, ticket_checkout) = shared
+        .with_session(sid, |s| {
+            let ticket = crate::repo_git::TicketCheckout::of(shared, s);
+            (s.cwd.clone(), s.coordinator, ticket)
+        })
         .ok_or("planner session no longer exists")?;
     let mut run = PlannerRun {
         revision: 0,
@@ -1039,6 +1046,7 @@ pub fn ensure(shared: &Shared, sid: &str) -> Result<PlannerRun, String> {
         continuation: None,
         checkpoint: None,
         client_stop_at: None,
+        ticket_checkout,
     };
     if let Err(e) = save(shared, sid, &mut run) {
         if concurrent(&e) {

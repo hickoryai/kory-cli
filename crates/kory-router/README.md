@@ -855,15 +855,21 @@ into its own bare repository, `<state dir>/ticket-git/<session>/`, and checks
 HEAD, the clean tree, ancestry and release commits there. The remote is the
 origin URL the checkout had when the session was created. In the checkout itself
 it runs only `rev-parse` and `remote get-url`, which start no program. The
-checkout and the workspaces keep this treatment when an ordinary session adopts
-the ticket's run, and the checkout when one continues the ticket there. Each
-check copies HEAD once and decides everything about that commit.
+checkout and every workspace made from it keep this treatment when an ordinary
+session adopts the ticket's run, even one without works, or continues the ticket
+in any folder of that repository. The mark is saved with the run and the session
+and passes on when they are adopted or continued again. Each check copies HEAD once and decides everything about that commit.
 
 The host's git configuration, and with it the host's sign-in, is used by one
 command only: `ls-remote` of the recorded URL, run in the private folder. An
 agent network's `pr_command` does not run for a ticket session, its delegates or
 its planner workers, nor for a session that took over a ticket's checkout, so
 they register without a pull request number.
+
+The operator's own planner commands (workspace allocator, audit, capacity,
+integrate-check and shutdown) start in the ticket's checkout, outside the
+sandbox. They must not run `git` or `gh` there, or load code or settings from
+that folder.
 
 This relies on git's `upload-pack` never fetching an object the workspace lacks,
 which would run a program the workspace names. `upload-pack` sets

@@ -1580,7 +1580,7 @@ impl Inbox for SessionInbox {
         let task = session.title.unwrap_or_default();
         let cwd = session.cwd;
         // Asked each time: a session can adopt a ticket's run after it joined.
-        let trust = Trust::of(&self.shared, &self.sid, &cwd);
+        let trust = Trust::of(&self.shared, &self.sid);
         let branch = {
             let cwd = cwd.clone();
             tokio::task::spawn_blocking(move || read(&cwd, Read::Branch, trust))
@@ -1894,13 +1894,13 @@ async fn reconcile(shared: &Arc<Shared>) {
         let parent = crate::session_input::delegate_parent(&sid);
         let grant = shared.agent_network.grant(parent.unwrap_or(&sid));
         let parent_granted = parent.and_then(|parent| shared.agent_network.granted(parent));
-        let trust = Trust::of(shared, &sid, &cwd);
+        let trust = Trust::of(shared, &sid);
         let parent_cwd = parent
             .and_then(|parent| shared.state.lock().unwrap().get(parent))
             .map(|s| s.cwd);
         let parent_checkout = parent
             .zip(parent_cwd)
-            .map(|(parent, cwd)| (Trust::of(shared, parent, &cwd), cwd));
+            .map(|(parent, cwd)| (Trust::of(shared, parent), cwd));
         let networks = shared.cfg.agent_networks.clone();
         let resolved = tokio::task::spawn_blocking(move || {
             let own = route(&networks, &cwd, trust)?;
@@ -2024,7 +2024,7 @@ pub(crate) const SESSION_TOOLS: [&str; 3] = [SEND_TOOL_NAME, STATUS_TOOL_NAME, F
 /// `cwd`: its router connection then carries the tools.
 pub(crate) fn sends_with_grant(shared: &Shared, sid: &str, cwd: &Path) -> bool {
     shared.agent_network.grant(sid).is_some()
-        && route(&shared.cfg.agent_networks, cwd, Trust::of(shared, sid, cwd))
+        && route(&shared.cfg.agent_networks, cwd, Trust::of(shared, sid))
             .is_some_and(|route| route.grants == Grants::Used)
 }
 

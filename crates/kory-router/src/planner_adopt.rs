@@ -458,6 +458,9 @@ fn merge(
         into: into_sid.into(),
         ..Default::default()
     };
+    if into.ticket_checkout.is_none() {
+        into.ticket_checkout = from.ticket_checkout.clone();
+    }
     for policy in from
         .prior_policies
         .iter()

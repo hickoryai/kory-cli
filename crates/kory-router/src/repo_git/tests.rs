@@ -203,6 +203,15 @@ impl Fixture {
         readme.unwrap().set_modified(now).unwrap();
     }
 
+    /// `into` takes over the run of a router that is gone.
+    fn adopt(&self, from: &str, into: &str) {
+        workflow::ensure(&self.shared, into).unwrap();
+        crate::planner_adopt::release(self.shared.as_ref(), from).unwrap();
+        let later = chrono::Utc::now().timestamp() + 3_600;
+        let state = self.shared.state.lock().unwrap();
+        crate::planner_adopt::adopt_at(&*state, from, into, later).unwrap();
+    }
+
     async fn operate(
         &self,
         actor: Option<&WorkerIdentity>,
@@ -437,7 +446,13 @@ fn the_reads_allowed_in_any_checkout_run_nothing_planted() {
     for how in [Plant::Config, Plant::CommonDir] {
         let f = Fixture::new(true);
         f.plant(&f.checkout, how);
-        for what in [Read::Branch, Read::Head, Read::Toplevel, Read::OriginUrl] {
+        for what in [
+            Read::Branch,
+            Read::Head,
+            Read::Toplevel,
+            Read::OriginUrl,
+            Read::CommonDir,
+        ] {
             assert!(read(&f.checkout, what, Trust::Ticket).is_some(), "{what:?}");
         }
         assert_eq!(f.ran(), "", "{how:?}");
@@ -671,24 +686,30 @@ async fn an_ordinary_session_never_trusts_a_checkout_it_took_from_a_ticket() {
     let tip = setup(&f.checkout, &["rev-parse", "HEAD"]);
     let recorded = f.shared.with_session(SID, |s| s.ticket_origin.clone());
     let recorded = recorded.unwrap().unwrap();
-    let (identity, _) = f.start().await.unwrap();
-    f.end(&identity);
+    // Neither has a work, so only the run's own mark can tell.
+    workflow::ensure(&f.shared, SID).unwrap();
     f.open("adopter", None);
+    f.open("second", None);
     f.open("continued", None);
     f.open("plain", None);
-    let trust = |sid| Trust::of(&f.shared, sid, &f.checkout);
+    let trust = |sid| Trust::of(&f.shared, sid);
     assert_eq!(trust("adopter"), Trust::Host);
 
-    let mut run = workflow::ensure(&f.shared, "adopter").unwrap();
-    run.works.insert("work-1".into(), f.work());
-    workflow::save(&f.shared, "adopter", &mut run).unwrap();
-    f.shared.with_session("continued", |s| {
-        s.ticket_checkout = true;
-        s.ticket_origin = Some(recorded.clone());
-    });
+    f.adopt(SID, "adopter");
+    f.adopt("adopter", "second");
+    let linked = f.tmp.path().join("linked");
+    let args = ["worktree", "add", "--quiet", "--detach"];
+    setup(
+        &f.checkout,
+        &[&args[..], &[linked.to_str().unwrap()]].concat(),
+    );
     f.plant(&f.checkout, Plant::Config);
+    let saved = f.shared.state.lock().unwrap().get("second").unwrap();
+    f.shared.with_session("continued", |s| {
+        crate::restoration::restore_continued_config(&f.shared, s, "second", &saved).unwrap();
+    });
 
-    for sid in ["adopter", "continued"] {
+    for sid in ["adopter", "second", "continued"] {
         assert_eq!(trust(sid), Trust::Ticket);
         let access = Access::of(&f.shared, sid).unwrap();
         let checkout = access.checkout(&f.checkout);
@@ -699,9 +720,50 @@ async fn an_ordinary_session_never_trusts_a_checkout_it_took_from_a_ticket() {
         let path = f.tmp.path().join(sid);
         access.clone(&f.checkout, &path).await.unwrap();
         assert_eq!(setup(&path, &["remote", "get-url", "origin"]), recorded);
+
+        // An allocator may hand out a worktree, which shares the configuration.
+        let source = access.allocated(sid, &f.checkout, &linked, None).await;
+        let source = source.unwrap().unwrap();
+        assert_eq!(source.origin.as_ref(), Some(&recorded));
+        let workspace = Workspace {
+            path: linked.clone(),
+            lease: sid.into(),
+            completion_contract_version: None,
+            environment: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            ticket: Some(source),
+        };
+        let workspace = access.workspace(sid, &workspace);
+        assert_eq!(workspace.clean_head().await, Ok(tip.clone()));
+        assert_eq!(access.named_head(&linked, false).await, Ok(tip.clone()));
     }
     assert_eq!(f.ran(), "");
     assert_eq!(trust("plain"), Trust::Host);
+}
+
+#[test]
+fn every_folder_of_a_tickets_repository_is_that_repository() {
+    for how in [Plant::Nothing, Plant::Config, Plant::CommonDir] {
+        let f = Fixture::new(true);
+        let (inside, linked) = (f.checkout.join("inside"), f.tmp.path().join("linked"));
+        let other = f.tmp.path().join("other");
+        std::fs::create_dir(&inside).unwrap();
+        repository(&other);
+        let args = ["worktree", "add", "--quiet", "--detach"];
+        setup(
+            &f.checkout,
+            &[&args[..], &[linked.to_str().unwrap()]].concat(),
+        );
+        f.plant(&f.checkout, how);
+        for folder in [&f.checkout, &inside, &linked] {
+            assert!(same_repository(&f.checkout, folder), "{how:?} {folder:?}");
+        }
+        assert!(same_repository(&inside, &f.checkout), "{how:?}");
+        assert!(!same_repository(&f.checkout, &other), "{how:?}");
+        // It holds the checkout but is no repository itself.
+        assert!(!same_repository(&f.checkout, f.tmp.path()), "{how:?}");
+        assert_eq!(f.ran(), "", "{how:?}");
+    }
 }
 
 /// Adopting allocates nothing, so the first check has to fill what the works borrow.

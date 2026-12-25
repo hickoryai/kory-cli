@@ -22,7 +22,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::planner_workflow::{PlannerRun, WorkStatus, Workspace};
-use crate::session::Shared;
+use crate::session::{RouterSession, Shared};
 
 /// Every router git call runs without fsmonitor. Chordzy 2026-11-19: a host-wide
 /// `core.fsmonitor=true` started a daemon per worktree, and two router git calls on
@@ -41,6 +41,7 @@ const NO_RECORDED_REMOTE: &str = "no-recorded-remote: this ticket session has no
      saved from before its agent started";
 const UNSUPPORTED_REMOTE: &str = "unsupported-remote: the origin URL saved for this ticket session \
      is not an https or ssh address";
+const CLOSED: &str = "the session is closed, so the router runs no git for it";
 const UNSAFE_FOLDER: &str = "unsafe-folder";
 const HEAD_CHANGED: &str = "workspace HEAD changed; submit its current artifact for fresh review";
 const DIRTY: &str =
@@ -57,6 +58,43 @@ pub struct TicketSource {
     origin: Option<String>,
     /// HEAD before the worker first ran. Only its submodules are expected.
     base: Option<String>,
+}
+
+/// Saved with a run whose checkout a ticket's agents could write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketCheckout {
+    pub(crate) origin: Option<String>,
+}
+
+impl TicketCheckout {
+    pub(crate) fn of(shared: &Shared, session: &RouterSession) -> Option<Self> {
+        let written =
+            session.ticket_checkout || crate::dispatch_authorization::protected(shared, session);
+        written.then(|| Self {
+            origin: session.ticket_origin.clone(),
+        })
+    }
+}
+
+/// Whether git in `other` could read configuration that agents working in the
+/// `ticket` folder wrote. Unsure is yes.
+pub(crate) fn same_repository(ticket: &Path, other: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let (ticket, other) = (real(ticket), real(other));
+    if other.starts_with(&ticket) {
+        return true;
+    }
+    let common = |path: &Path| {
+        let dir = read(path, Read::CommonDir, Trust::Ticket)?;
+        Some(real(&path.join(dir)))
+    };
+    let Some(theirs) = common(&other) else {
+        return false;
+    };
+    // The ticket's own answer can be planted, so these two do not need it.
+    ticket.starts_with(&other)
+        || theirs.starts_with(&ticket)
+        || common(&ticket).is_none_or(|own| own == theirs)
 }
 
 #[cfg(test)]
@@ -87,6 +125,7 @@ pub(crate) enum Read {
     Head,
     Toplevel,
     OriginUrl,
+    CommonDir,
 }
 
 /// Whether git may read the host's own configuration as well. Never in a folder a
@@ -98,27 +137,13 @@ pub(crate) enum Trust {
 }
 
 impl Trust {
-    /// How the router may treat `cwd`, where session or delegate `sid` works. An
-    /// ordinary session can hold a ticket's checkout, and its planner child can
-    /// work in a workspace adopted from a ticket.
-    pub(crate) fn of(shared: &Shared, sid: &str, cwd: &Path) -> Self {
+    /// How the router may treat the folder where session or delegate `sid` works.
+    /// An ordinary session can hold a ticket's checkout or workspaces.
+    pub(crate) fn of(shared: &Shared, sid: &str) -> Self {
         let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-        let Some((written, checkout)) = shared.with_session(owner, |s| {
-            let ticket = crate::dispatch_authorization::protected(shared, s);
-            (ticket || s.ticket_checkout, s.cwd.clone())
-        }) else {
-            return Self::Ticket;
-        };
-        let adopted = || match crate::planner_workflow::load(shared, owner) {
-            Ok(run) => run.is_some_and(|run| {
-                ticket_workspaces(&run).any(|(path, _)| path == cwd || checkout == cwd)
-            }),
-            Err(_) => true,
-        };
-        if written || adopted() {
-            Self::Ticket
-        } else {
-            Self::Host
+        match written_checkout(shared, owner) {
+            Ok(None) => Self::Host,
+            Ok(Some(_)) | Err(_) => Self::Ticket,
         }
     }
 }
@@ -130,6 +155,7 @@ impl Read {
             Self::Head => &["rev-parse", "HEAD"],
             Self::Toplevel => &["rev-parse", "--show-toplevel"],
             Self::OriginUrl => &["remote", "get-url", "origin"],
+            Self::CommonDir => &["rev-parse", "--git-common-dir"],
         }
     }
 }
@@ -144,10 +170,17 @@ pub(crate) fn read(cwd: &Path, what: Read, trust: Trust) -> Option<String> {
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// The workspaces in `run` that a ticket's workers could write.
-fn ticket_workspaces(run: &PlannerRun) -> impl Iterator<Item = (&Path, &TicketSource)> {
-    let workspaces = run.works.values().filter_map(|w| w.workspace.as_ref());
-    workspaces.filter_map(|w| Some((w.path.as_path(), w.ticket.as_ref()?)))
+/// Set when a ticket's agents could write the checkout of the live session `sid`:
+/// it is a ticket, continues one, or adopted a run that carries the mark.
+fn written_checkout(shared: &Shared, sid: &str) -> Result<Option<TicketCheckout>, String> {
+    let own = shared
+        .with_session(sid, |s| TicketCheckout::of(shared, s))
+        .ok_or(CLOSED)?;
+    if own.is_some() {
+        return Ok(own);
+    }
+    let run = crate::planner_workflow::load(shared, sid)?;
+    Ok(run.and_then(|run| run.ticket_checkout))
 }
 
 /// How the router may use the repositories of one session.
@@ -156,10 +189,8 @@ pub(crate) struct Access {
     base: PathBuf,
     session: String,
     cwd: PathBuf,
-    /// The session itself is a ticket, so its workers can write what they get.
-    ticket: bool,
-    /// A ticket's agents could write the checkout. Also true of an ordinary
-    /// session that continues a ticket or adopted a ticket's run.
+    /// A ticket's agents could write the checkout. A workspace made from it may
+    /// share its configuration, so that is no safer.
     written: bool,
     origin: Option<String>,
 }
@@ -171,7 +202,6 @@ impl Access {
             base: PathBuf::new(),
             session: String::new(),
             cwd: PathBuf::new(),
-            ticket: false,
             written: false,
             origin: None,
         }
@@ -179,28 +209,15 @@ impl Access {
 
     /// Refuses a session that is not live: nothing then shows whether it was a ticket.
     pub(crate) fn of(shared: &Shared, sid: &str) -> Result<Self, String> {
-        let mut access = shared
-            .with_session(sid, |s| {
-                let ticket = crate::dispatch_authorization::protected(shared, s);
-                Self {
-                    base: PathBuf::new(),
-                    session: sid.to_owned(),
-                    cwd: s.cwd.clone(),
-                    ticket,
-                    written: ticket || s.ticket_checkout,
-                    origin: s.ticket_origin.clone(),
-                }
-            })
-            .ok_or("the session is closed, so the router runs no git for it")?;
-        access.base = private_base(shared)?;
-        if !access.written
-            && let Some(run) = crate::planner_workflow::load(shared, sid)?
-        {
-            let mut adopted = ticket_workspaces(&run).map(|(_, source)| source).peekable();
-            access.written = adopted.peek().is_some();
-            access.origin = adopted.find_map(|source| source.origin.clone());
-        }
-        Ok(access)
+        let checkout = written_checkout(shared, sid)?;
+        let cwd = shared.with_session(sid, |s| s.cwd.clone());
+        Ok(Self {
+            base: private_base(shared)?,
+            session: sid.to_owned(),
+            cwd: cwd.ok_or(CLOSED)?,
+            written: checkout.is_some(),
+            origin: checkout.and_then(|checkout| checkout.origin),
+        })
     }
 
     fn folder(&self, name: &str) -> Folder {
@@ -220,7 +237,7 @@ impl Access {
 
     pub(crate) fn workspace(&self, child_id: &str, workspace: &Workspace) -> Repo {
         let source = workspace.ticket.as_ref();
-        let private = (self.ticket || source.is_some()).then(|| Private {
+        let private = (self.written || source.is_some()).then(|| Private {
             folder: self.folder(child_id),
             lender: self.lender(),
             origin: match source {
@@ -259,11 +276,11 @@ impl Access {
         previous: Option<&Workspace>,
     ) -> Result<Option<TicketSource>, String> {
         let known = previous.and_then(|workspace| workspace.ticket.clone());
-        if !self.ticket && known.is_none() {
+        if !self.written && known.is_none() {
             host(path, &["rev-parse", "--show-toplevel"], None).await?;
             return Ok(None);
         }
-        if self.ticket {
+        if self.written {
             // Brings the lender up to date, so each work copies only its own
             // commits. A work that finds nothing to borrow copies everything.
             let _ = self.checkout(checkout).head().await;
@@ -284,7 +301,7 @@ impl Access {
     /// The commit a worktree is on, by its own account. `adopted`: a ticket's
     /// workspace, whichever session holds it now.
     pub(crate) async fn named_head(&self, path: &Path, adopted: bool) -> Result<String, String> {
-        if !self.ticket && !adopted {
+        if !self.written && !adopted {
             return host(path, &["rev-parse", "--verify", "HEAD"], None).await;
         }
         let listed = list_workspace_head(path).await?;

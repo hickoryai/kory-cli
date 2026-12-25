@@ -445,10 +445,16 @@ pub fn restore_continued_config(
     s.unclaimed_history |= s.dispatch_input_id.is_some();
     s.dispatch_input_id = None;
     s.dispatch_claim_id = None;
-    let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
-    s.ticket_checkout = (s.ticket_checkout || s.history_hold)
-        && (s.cwd == persisted.cwd || real(&s.cwd) == real(&persisted.cwd));
-    if !s.ticket_checkout {
+    let owner = crate::session_input::delegate_parent(source).unwrap_or(source);
+    let run = crate::planner_workflow::load(shared, owner)
+        .map_err(|e| AcpError::internal_error().data(e))?;
+    let adopted = run.and_then(|run| run.ticket_checkout);
+    s.ticket_checkout = (s.ticket_checkout || s.history_hold || adopted.is_some())
+        && crate::repo_git::same_repository(&persisted.cwd, &s.cwd);
+    if s.ticket_checkout {
+        let origin = adopted.and_then(|checkout| checkout.origin);
+        s.ticket_origin = s.ticket_origin.take().or(origin);
+    } else {
         s.ticket_origin = None;
     }
     s.required_prompt_caps = crate::candidate::RequiredCaps::default();

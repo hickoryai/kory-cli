@@ -28040,6 +28040,17 @@ async fn a_continued_ticket_keeps_its_checkout_untrusted() {
     let log = temp_log("ticket-checkout");
     host.set("granted");
     let checkout = checkout_with("git@github.com:example/app.git", "http://127.0.0.1:9/mcp");
+    let inside = checkout.path().join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let linked = outside.path().join("linked");
+    let commit = "-c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m first";
+    let worktree = format!("worktree add -q --detach {}", linked.display());
+    for args in [commit, &worktree] {
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("-C").arg(checkout.path()).args(args.split(' '));
+        assert!(git.status().unwrap().success());
+    }
     run_test_shared(host.yaml(&log), async |cx, _, shared| {
         init(&cx).await?;
         let ids = serde_json::json!({
@@ -28051,6 +28062,10 @@ async fn a_continued_ticket_keeps_its_checkout_untrusted() {
         prompt_text(&cx, &first, "a person continues").await?;
         let again = new_claimed_session_at(&cx, checkout.path(), from(&first)).await?;
         let elsewhere = new_claimed_session(&cx, from(&ticket)).await?;
+        let mut nearby = Vec::new();
+        for folder in [&inside, &linked] {
+            nearby.push(new_claimed_session_at(&cx, folder, from(&ticket)).await?);
+        }
         let saved = |sid: &str| {
             let saved = shared.state.lock().unwrap().get(sid).unwrap();
             let config = saved.session_config.unwrap();
@@ -28062,7 +28077,10 @@ async fn a_continued_ticket_keeps_its_checkout_untrusted() {
         let origin = Some("git@github.com:example/app.git".to_owned());
         assert_eq!(saved(&ticket), (false.into(), origin.clone()));
         assert_eq!(saved(&first), (true.into(), origin.clone()));
-        assert_eq!(saved(&again), (true.into(), origin));
+        assert_eq!(saved(&again), (true.into(), origin.clone()));
+        for sid in &nearby {
+            assert_eq!(saved(sid), (true.into(), origin.clone()));
+        }
         assert_eq!(saved(&elsewhere), (false.into(), None));
         Ok(())
     })

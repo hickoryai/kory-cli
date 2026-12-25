@@ -7119,8 +7119,7 @@ async fn pin_ranked(
 
                 // Tag the run with its git branch/HEAD (best-effort) so it can be
                 // joined to a CI/merge outcome later.
-                let (branch, sha) =
-                    git_head(&cwd, crate::repo_git::Trust::of(shared, router_sid, &cwd));
+                let (branch, sha) = git_head(&cwd, crate::repo_git::Trust::of(shared, router_sid));
                 if branch.is_some() || sha.is_some() {
                     shared.state.lock().unwrap().set_git(
                         router_sid,
