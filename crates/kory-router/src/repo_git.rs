@@ -99,25 +99,26 @@ pub(crate) enum Trust {
 
 impl Trust {
     /// How the router may treat `cwd`, where session or delegate `sid` works. An
-    /// ordinary session's planner child can work in a workspace adopted from a ticket.
+    /// ordinary session can hold a ticket's checkout, and its planner child can
+    /// work in a workspace adopted from a ticket.
     pub(crate) fn of(shared: &Shared, sid: &str, cwd: &Path) -> Self {
         let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-        let ordinary = shared
-            .with_session(owner, |s| {
-                !crate::dispatch_authorization::protected(shared, s)
-            })
-            .unwrap_or_default();
+        let Some((written, checkout)) = shared.with_session(owner, |s| {
+            let ticket = crate::dispatch_authorization::protected(shared, s);
+            (ticket || s.ticket_checkout, s.cwd.clone())
+        }) else {
+            return Self::Ticket;
+        };
         let adopted = || match crate::planner_workflow::load(shared, owner) {
             Ok(run) => run.is_some_and(|run| {
-                let mut workspaces = run.works.values().filter_map(|w| w.workspace.as_ref());
-                workspaces.any(|w| w.ticket.is_some() && w.path == cwd)
+                ticket_workspaces(&run).any(|(path, _)| path == cwd || checkout == cwd)
             }),
             Err(_) => true,
         };
-        if ordinary && !adopted() {
-            Self::Host
-        } else {
+        if written || adopted() {
             Self::Ticket
+        } else {
+            Self::Host
         }
     }
 }
@@ -143,12 +144,23 @@ pub(crate) fn read(cwd: &Path, what: Read, trust: Trust) -> Option<String> {
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
+/// The workspaces in `run` that a ticket's workers could write.
+fn ticket_workspaces(run: &PlannerRun) -> impl Iterator<Item = (&Path, &TicketSource)> {
+    let workspaces = run.works.values().filter_map(|w| w.workspace.as_ref());
+    workspaces.filter_map(|w| Some((w.path.as_path(), w.ticket.as_ref()?)))
+}
+
 /// How the router may use the repositories of one session.
 pub(crate) struct Access {
     /// `<state dir>/ticket-git`
     base: PathBuf,
     session: String,
+    cwd: PathBuf,
+    /// The session itself is a ticket, so its workers can write what they get.
     ticket: bool,
+    /// A ticket's agents could write the checkout. Also true of an ordinary
+    /// session that continues a ticket or adopted a ticket's run.
+    written: bool,
     origin: Option<String>,
 }
 
@@ -158,27 +170,37 @@ impl Access {
         Self {
             base: PathBuf::new(),
             session: String::new(),
+            cwd: PathBuf::new(),
             ticket: false,
+            written: false,
             origin: None,
         }
     }
 
     /// Refuses a session that is not live: nothing then shows whether it was a ticket.
     pub(crate) fn of(shared: &Shared, sid: &str) -> Result<Self, String> {
-        let (ticket, origin) = shared
+        let mut access = shared
             .with_session(sid, |s| {
-                (
-                    crate::dispatch_authorization::protected(shared, s),
-                    s.ticket_origin.clone(),
-                )
+                let ticket = crate::dispatch_authorization::protected(shared, s);
+                Self {
+                    base: PathBuf::new(),
+                    session: sid.to_owned(),
+                    cwd: s.cwd.clone(),
+                    ticket,
+                    written: ticket || s.ticket_checkout,
+                    origin: s.ticket_origin.clone(),
+                }
             })
             .ok_or("the session is closed, so the router runs no git for it")?;
-        Ok(Self {
-            base: private_base(shared)?,
-            session: sid.to_owned(),
-            ticket,
-            origin,
-        })
+        access.base = private_base(shared)?;
+        if !access.written
+            && let Some(run) = crate::planner_workflow::load(shared, sid)?
+        {
+            let mut adopted = ticket_workspaces(&run).map(|(_, source)| source).peekable();
+            access.written = adopted.peek().is_some();
+            access.origin = adopted.find_map(|source| source.origin.clone());
+        }
+        Ok(access)
     }
 
     fn folder(&self, name: &str) -> Folder {
@@ -189,11 +211,18 @@ impl Access {
         }
     }
 
+    fn lender(&self) -> Option<Lender> {
+        Some(Lender {
+            folder: self.folder(CHECKOUT),
+            checkout: self.cwd.clone(),
+        })
+    }
+
     pub(crate) fn workspace(&self, child_id: &str, workspace: &Workspace) -> Repo {
         let source = workspace.ticket.as_ref();
         let private = (self.ticket || source.is_some()).then(|| Private {
             folder: self.folder(child_id),
-            lender: Some(self.folder(CHECKOUT)),
+            lender: self.lender(),
             origin: match source {
                 Some(source) => source.origin.clone(),
                 None => self.origin.clone(),
@@ -211,7 +240,7 @@ impl Access {
         Repo {
             path: cwd.to_owned(),
             limit: Some(CHECKOUT_TIMEOUT),
-            private: self.ticket.then(|| Private {
+            private: self.written.then(|| Private {
                 folder: self.folder(CHECKOUT),
                 lender: None,
                 origin: self.origin.clone(),
@@ -235,13 +264,13 @@ impl Access {
             return Ok(None);
         }
         if self.ticket {
-            // Once per session, so each work copies only its own commits. A work
-            // that finds nothing to borrow copies everything.
+            // Brings the lender up to date, so each work copies only its own
+            // commits. A work that finds nothing to borrow copies everything.
             let _ = self.checkout(checkout).head().await;
         }
         let private = Private {
             folder: self.folder(child_id),
-            lender: Some(self.folder(CHECKOUT)),
+            lender: self.lender(),
             origin: None,
             base: None,
         };
@@ -270,7 +299,15 @@ impl Access {
 impl Access {
     /// Clone a session's checkout for a worker that has not started, and give it the
     /// checkout's upstream: pushing must never target the parent's non-bare checkout.
+    /// The caller reuses whatever is at `path`, so only a finished clone gets there.
     pub(crate) async fn clone(&self, cwd: &Path, path: &Path) -> Result<(), String> {
+        let parent = path.parent().ok_or("a workspace needs a parent folder")?;
+        let new = Unfinished(parent.join(format!(".new-{}", uuid::Uuid::new_v4())));
+        self.prepare(cwd, &new.0).await?;
+        std::fs::rename(&new.0, path).map_err(|e| e.to_string())
+    }
+
+    async fn prepare(&self, cwd: &Path, path: &Path) -> Result<(), String> {
         let args: [&OsStr; 5] = [
             "clone".as_ref(),
             "--no-hardlinks".as_ref(),
@@ -279,7 +316,7 @@ impl Access {
             path.as_ref(),
         ];
         let mut command = command(args);
-        let output = if self.ticket {
+        let output = if self.written {
             isolate(&mut command);
             contained(command, PRIVATE_TIMEOUT, &["clone"]).await?
         } else {
@@ -292,7 +329,7 @@ impl Access {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        let origin = if self.ticket {
+        let origin = if self.written {
             self.origin.clone()
         } else {
             host(cwd, &["remote", "get-url", "origin"], None).await.ok()
@@ -301,7 +338,7 @@ impl Access {
             Some(origin) => vec!["remote", "set-url", "--", "origin", origin],
             None => vec!["remote", "remove", "origin"],
         };
-        if self.ticket {
+        if self.written {
             let mut command = in_repository(path, &args);
             isolate(&mut command);
             text(&args, contained(command, PRIVATE_TIMEOUT, &args).await?)?;
@@ -309,6 +346,15 @@ impl Access {
             host(path, &args, None).await?;
         }
         Ok(())
+    }
+}
+
+/// A clone in the making, removed unless it was moved into place.
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -321,6 +367,7 @@ fn private_base(shared: &Shared) -> Result<PathBuf, String> {
 }
 
 /// A folder of the router's own: `<base>/<session>/<name>.git`.
+#[derive(Clone)]
 struct Folder {
     base: PathBuf,
     session: String,
@@ -433,8 +480,6 @@ fn try_discard(shared: &Shared, sid: &str, keep: &HashSet<String>) -> Result<(),
         return Ok(());
     }
     let error = |e: std::io::Error| e.to_string();
-    let removed = base.join(format!("{REMOVED}{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&removed).map_err(error)?;
     {
         // Moved first, under the lock a resume needs: a resumed session finds a
         // whole folder or none.
@@ -442,8 +487,9 @@ fn try_discard(shared: &Shared, sid: &str, keep: &HashSet<String>) -> Result<(),
         if !sessions.contains_key(sid) {
             for entry in std::fs::read_dir(&root).map_err(error)?.flatten() {
                 if !entry.file_name().to_str().is_some_and(|n| keep.contains(n)) {
-                    std::fs::rename(entry.path(), removed.join(entry.file_name()))
-                        .map_err(error)?;
+                    // A name of its own: another removal may sweep at any time.
+                    let removed = base.join(format!("{REMOVED}{}", uuid::Uuid::new_v4()));
+                    std::fs::rename(entry.path(), removed).map_err(error)?;
                 }
             }
             // Refused while something is kept.
@@ -504,10 +550,16 @@ pub(crate) struct Repo {
 
 struct Private {
     folder: Folder,
-    /// Another folder of the router's own, to read objects from.
-    lender: Option<Folder>,
+    lender: Option<Lender>,
     origin: Option<String>,
     base: Option<String>,
+}
+
+/// Another folder of the router's own, to read objects from, and the checkout
+/// whose history it holds.
+struct Lender {
+    folder: Folder,
+    checkout: PathBuf,
 }
 
 impl Repo {
@@ -666,6 +718,28 @@ fn text(args: &[&str], output: std::process::Output) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Why copying `what` failed. A fault of the router's own folder is not a missing
+/// object: the reader would look for it in the wrong repository.
+fn fetch_failure(what: &str, stderr: &[u8]) -> String {
+    const OWN_FOLDER: [&str; 8] = [
+        "No space left on device",
+        "Disk quota exceeded",
+        "Read-only file system",
+        "insufficient permission for adding an object",
+        "unable to create",
+        "unable to write",
+        "cannot lock ref",
+        "cannot update ref",
+    ];
+    let stderr = String::from_utf8_lossy(stderr);
+    let said: String = stderr.trim().chars().take(500).collect();
+    if OWN_FOLDER.iter().any(|fault| stderr.contains(fault)) {
+        format!("git fetch failed: {said}")
+    } else {
+        format!("{}: {said}", missing(what))
+    }
+}
+
 fn timed_out(args: &[&str]) -> String {
     format!("git {} timed out", args.first().unwrap_or(&""))
 }
@@ -785,13 +859,19 @@ impl Private {
         self.text(&["init", "--quiet", "--bare", "--template="])
             .await?;
         if let Some(lender) = &self.lender
-            && let objects = lender.path()?.join("objects")
+            && let objects = lender.folder.path()?.join("objects")
             && objects.is_dir()
         {
             let info = dir.join("objects/info");
             std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
             let line = [objects.as_os_str().as_encoded_bytes(), b"\n"].concat();
-            std::fs::write(info.join("alternates"), line).map_err(|e| e.to_string())?;
+            let alternates = info.join("alternates");
+            // Reads run outside the lock, so they must never see half a file.
+            if std::fs::read(&alternates).ok().as_ref() != Some(&line) {
+                let new = info.join("alternates.new");
+                std::fs::write(&new, line).map_err(|e| e.to_string())?;
+                std::fs::rename(&new, alternates).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -815,14 +895,45 @@ impl Private {
             source.as_ref(),
             refspec.as_ref(),
         ];
-        let output = contained(self.command(&args)?, PRIVATE_TIMEOUT, &["fetch"]).await?;
+        let mut command = self.command(&args)?;
+        // `fetch_failure` reads what git says.
+        command.env("LC_ALL", "C");
+        let output = contained(command, PRIVATE_TIMEOUT, &["fetch"]).await?;
         if !output.status.success() {
-            return Err(missing(what));
+            return Err(fetch_failure(what, &output.stderr));
+        }
+        Ok(())
+    }
+
+    /// Before this folder is first filled, make sure there is history to borrow. A
+    /// session that adopted works has allocated none, so nothing filled the lender.
+    async fn fill_lender(&self) -> Result<(), String> {
+        let Some(lender) = &self.lender else {
+            return Ok(());
+        };
+        if self.folder.path()?.join("objects").exists() {
+            return Ok(());
+        }
+        let checkout = Private {
+            folder: lender.folder.clone(),
+            lender: None,
+            origin: None,
+            base: None,
+        };
+        let filled = ["rev-parse", "--verify", "--quiet", HEAD_REF];
+        if !checkout.folder.path()?.exists() || checkout.text(&filled).await.is_err() {
+            // Without it the work copies everything, which is slow but right.
+            let _ = checkout.copy_head(&lender.checkout).await;
         }
         Ok(())
     }
 
     async fn head(&self, source: &Path) -> Result<String, String> {
+        self.fill_lender().await?;
+        self.copy_head(source).await
+    }
+
+    async fn copy_head(&self, source: &Path) -> Result<String, String> {
         let lock = folder_lock(&self.folder.path()?);
         let _held = lock.lock().await;
         self.create().await?;
@@ -835,6 +946,7 @@ impl Private {
         if !full_sha(revision) {
             return Err(missing("a revision that is not a full commit SHA"));
         }
+        self.fill_lender().await?;
         let lock = folder_lock(&self.folder.path()?);
         let _held = lock.lock().await;
         self.create().await?;

@@ -664,6 +664,143 @@ async fn an_ordinary_session_that_adopts_a_ticket_work_keeps_its_distance() {
     assert_eq!(f.ran_git_in(&workspace), Vec::<Vec<OsString>>::new());
 }
 
+/// The checkout too: its `origin` is what the ticket's agents made of it.
+#[tokio::test]
+async fn an_ordinary_session_never_trusts_a_checkout_it_took_from_a_ticket() {
+    let f = Fixture::new(true);
+    let tip = setup(&f.checkout, &["rev-parse", "HEAD"]);
+    let recorded = f.shared.with_session(SID, |s| s.ticket_origin.clone());
+    let recorded = recorded.unwrap().unwrap();
+    let (identity, _) = f.start().await.unwrap();
+    f.end(&identity);
+    f.open("adopter", None);
+    f.open("continued", None);
+    f.open("plain", None);
+    let trust = |sid| Trust::of(&f.shared, sid, &f.checkout);
+    assert_eq!(trust("adopter"), Trust::Host);
+
+    let mut run = workflow::ensure(&f.shared, "adopter").unwrap();
+    run.works.insert("work-1".into(), f.work());
+    workflow::save(&f.shared, "adopter", &mut run).unwrap();
+    f.shared.with_session("continued", |s| {
+        s.ticket_checkout = true;
+        s.ticket_origin = Some(recorded.clone());
+    });
+    f.plant(&f.checkout, Plant::Config);
+
+    for sid in ["adopter", "continued"] {
+        assert_eq!(trust(sid), Trust::Ticket);
+        let access = Access::of(&f.shared, sid).unwrap();
+        let checkout = access.checkout(&f.checkout);
+        assert_eq!(
+            checkout.remote_tip("refs/heads/staging").await,
+            Ok(tip.clone())
+        );
+        let path = f.tmp.path().join(sid);
+        access.clone(&f.checkout, &path).await.unwrap();
+        assert_eq!(setup(&path, &["remote", "get-url", "origin"]), recorded);
+    }
+    assert_eq!(f.ran(), "");
+    assert_eq!(trust("plain"), Trust::Host);
+}
+
+/// Adopting allocates nothing, so the first check has to fill what the works borrow.
+#[tokio::test]
+async fn adopted_works_borrow_one_copy_of_the_history() {
+    let f = Fixture::new(true);
+    let base = setup(&f.checkout, &["rev-parse", "HEAD"]);
+    let (identity, workspace) = f.start().await.unwrap();
+    let revision = commit(&workspace, "work.txt", "done\n");
+    f.end(&identity);
+    f.open("ordinary", None);
+    let access = Access::of(&f.shared, "ordinary").unwrap();
+    let [mut one, mut two] = [f.work(), f.work()];
+    one.child_id = "child-one".into();
+    two.child_id = "child-two".into();
+    let (first, second) = tokio::join!(
+        workflow::adopted_custody_head(&access, &one),
+        workflow::adopted_custody_head(&access, &two),
+    );
+    assert_eq!(
+        [first, second],
+        [Some(revision.clone()), Some(revision.clone())]
+    );
+    let holds = |folder: &str, sha: &str| {
+        let object = format!("{folder}/objects/{}/{}", &sha[..2], &sha[2..]);
+        access.base.join("ordinary").join(object).exists()
+    };
+    assert!(holds("checkout.git", &base) && !holds("checkout.git", &revision));
+    for work in ["child-one.git", "child-two.git"] {
+        assert!(holds(work, &revision) && !holds(work, &base), "{work}");
+    }
+}
+
+/// The allocator reuses whatever is at the path, so a failure leaves nothing there.
+#[tokio::test]
+async fn a_clone_that_fails_partway_is_made_again() {
+    let f = Fixture::new(true);
+    let recorded = f.shared.with_session(SID, |s| s.ticket_origin.clone());
+    let recorded = recorded.unwrap().unwrap();
+    let folder = f.tmp.path().join("workspaces");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("work");
+    let mut access = Access::of(&f.shared, SID).unwrap();
+    // The clone succeeds and then git cannot be told this origin.
+    access.origin = Some("a\0b".into());
+    assert!(access.clone(&f.checkout, &path).await.is_err());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+    access.origin = Some(recorded.clone());
+    access.clone(&f.checkout, &path).await.unwrap();
+    assert_eq!(setup(&path, &["remote", "get-url", "origin"]), recorded);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
+fn sessions_that_end_together_all_lose_their_copies() {
+    let f = Fixture::new(true);
+    let base = f.tmp.path().join("state/ticket-git");
+    let ended: Vec<String> = (0..200).map(|n| format!("ended-{n}")).collect();
+    for sid in &ended {
+        std::fs::create_dir_all(base.join(sid).join("checkout.git/objects")).unwrap();
+    }
+    let shared = &f.shared;
+    std::thread::scope(|scope| {
+        for some in ended.chunks(25) {
+            scope.spawn(move || {
+                for sid in some {
+                    try_discard(shared, sid, &HashSet::new()).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_fault_of_the_private_folder_is_not_a_missing_object() {
+    let f = Fixture::new(true);
+    let access = Access::of(&f.shared, SID).unwrap();
+    let checkout = access.checkout(&f.checkout);
+    checkout.head().await.unwrap();
+    commit(&f.checkout, "more.txt", "more\n");
+    let private = access.base.join(SID).join("checkout.git");
+    // Stands in for a full disk, which a test cannot arrange.
+    std::fs::write(private.join("refs/ticket/head.lock"), "").unwrap();
+    let error = checkout.head().await.unwrap_err();
+    assert!(error.starts_with("git fetch failed: "), "{error}");
+    assert!(error.contains("head.lock"), "{error}");
+
+    let absent = fetch_failure("HEAD", b"fatal: couldn't find remote ref HEAD\n");
+    assert!(absent.starts_with("missing-object: "), "{absent}");
+    assert!(
+        absent.ends_with("couldn't find remote ref HEAD"),
+        "{absent}"
+    );
+    let full = b"fatal: write error: No space left on device\n";
+    assert!(!is_named(&fetch_failure("HEAD", full)));
+}
+
 #[tokio::test]
 async fn a_closed_session_gets_no_git() {
     let f = Fixture::new(true);
@@ -937,10 +1074,25 @@ async fn asking_the_remote_does_not_disturb_a_copy() {
     let head = commit(&f.checkout, "work.txt", "done\n");
     let access = Access::of(&f.shared, SID).unwrap();
     let checkout = access.checkout(&f.checkout);
+    let work = access.workspace(
+        "child-1",
+        &Workspace {
+            path: f.checkout.clone(),
+            lease: "lease".into(),
+            completion_contract_version: None,
+            environment: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            ticket: None,
+        },
+    );
+    let base = setup(&f.checkout, &["rev-parse", "HEAD~1"]);
     let asks =
         futures::future::join_all((0..12).map(|_| checkout.remote_tip("refs/heads/staging")));
     let copies = futures::future::join_all((0..12).map(|_| checkout.head()));
-    let (asked, copied) = tokio::join!(asks, copies);
+    // Reads history the work's folder borrows, while its folder is set up again.
+    let reads = futures::future::join_all((0..12).map(|_| work.is_ancestor(&base, &head)));
+    let (asked, copied, read) = tokio::join!(asks, copies, reads);
+    assert!(read.iter().all(|r| r == &Ok(true)), "{read:?}");
     assert!(asked.iter().all(Result::is_ok), "{asked:?}");
     assert!(copied.iter().all(|c| c.as_ref() == Ok(&head)), "{copied:?}");
 }

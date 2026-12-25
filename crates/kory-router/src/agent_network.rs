@@ -1494,10 +1494,9 @@ struct SessionInbox {
     parent_address: ParentAddress,
     repo: String,
     workstation: String,
-    trust: Trust,
-    /// None in a ticket's folder: the command runs outside its isolation, and
-    /// `gh` obeys the git configuration it finds there.
-    pr: Option<PrLookup>,
+    /// Not asked in a ticket's folder: the command runs outside its isolation,
+    /// and `gh` obeys the git configuration it finds there.
+    pr: PrLookup,
     association_file: Option<PathBuf>,
     reply: Reply,
 }
@@ -1580,16 +1579,18 @@ impl Inbox for SessionInbox {
         let session = self.shared.state.lock().unwrap().get(&self.sid)?;
         let task = session.title.unwrap_or_default();
         let cwd = session.cwd;
+        // Asked each time: a session can adopt a ticket's run after it joined.
+        let trust = Trust::of(&self.shared, &self.sid, &cwd);
         let branch = {
-            let (cwd, trust) = (cwd.clone(), self.trust);
+            let cwd = cwd.clone();
             tokio::task::spawn_blocking(move || read(&cwd, Read::Branch, trust))
                 .await
                 .ok()
                 .flatten()
         };
-        let pr = match &self.pr {
-            Some(lookup) => lookup.number(branch.as_deref(), &cwd).await,
-            None => String::new(),
+        let pr = match trust {
+            Trust::Host => self.pr.number(branch.as_deref(), &cwd).await,
+            Trust::Ticket => String::new(),
         };
         let parent_session = self
             .parent_address
@@ -1812,7 +1813,6 @@ fn start(
     grant: Option<Arc<str>>,
     parent_joins: bool,
     cwd: PathBuf,
-    trust: Trust,
 ) -> Joined {
     let parent = crate::session_input::delegate_parent(sid);
     let mut source = Source::new(shared.mcp_broker.clone(), server.clone(), &network);
@@ -1840,8 +1840,7 @@ fn start(
         parent_address: ParentAddress::default(),
         repo,
         workstation: network.workstation.clone().unwrap_or_else(hostname),
-        trust,
-        pr: (trust == Trust::Host).then(|| PrLookup::new(network.pr_command.clone(), PR_EVERY)),
+        pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
         association_file: network.workstation_association_file.clone(),
         reply,
     };
@@ -1927,7 +1926,7 @@ async fn reconcile(shared: &Arc<Shared>) {
         .ok()
         .flatten();
         if let Some((resolved, grant, parent_joins, cwd)) = resolved {
-            let link = start(shared, &sid, resolved, grant, parent_joins, cwd, trust);
+            let link = start(shared, &sid, resolved, grant, parent_joins, cwd);
             let mut joined = shared.agent_network.joined.lock().unwrap();
             match joined.get_mut(&sid) {
                 Some(slot) => *slot = link,

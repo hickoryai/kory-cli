@@ -19618,10 +19618,12 @@ async fn planner_child_streaming_failure_fences_initial_and_followup_receipts() 
         let delegate_id = shared.live_delegates.lock().unwrap().keys().next().cloned().unwrap();
         for (label, healthy) in [("failed-followup", false), ("healthy-followup", true)] {
             if healthy { db.execute_batch("DROP TRIGGER synthetic_child_write_failure;").unwrap(); }
-            let followup = format!("MCP_CALL:router-delegate delegate_followup {}", serde_json::json!({
+            // Not through the parent: a prompt can join the turn the router
+            // starts when a child ends, where the mock runs no tool.
+            let followup = serde_json::from_value(serde_json::json!({
                 "delegate_id": delegate_id, "message": format!("TEXT:{label}"), "input_ids": ["child-input"]
-            }));
-            prompt_text(&cx, &sid, &followup).await?;
+            })).unwrap();
+            let _ = kory_router::delegate_mcp::run_delegate_followup(&shared, &sid, followup).await;
             let expected = format!("Here's what I'd like you to do next.\n\nTEXT:{label}");
             let events = wait_for_mock_prompt(&log, &expected).await;
             assert!(events.iter().any(|event| {
@@ -28025,6 +28027,43 @@ async fn the_history_of_a_tickets_delegate_is_held_too() {
         shared.state.lock().unwrap().remove(&ordinary);
         let orphan = new_claimed_session(&cx, from(&ordinary_child)).await?;
         agent_prompt(&orphan, "continues an orphan", true).await;
+        Ok(())
+    })
+    .await;
+}
+
+/// A person's Continue makes an ordinary session, but the ticket's agents could
+/// still write that checkout, so the router goes on asking the recorded remote.
+#[tokio::test]
+async fn a_continued_ticket_keeps_its_checkout_untrusted() {
+    let host = GrantHost::new();
+    let log = temp_log("ticket-checkout");
+    host.set("granted");
+    let checkout = checkout_with("git@github.com:example/app.git", "http://127.0.0.1:9/mcp");
+    run_test_shared(host.yaml(&log), async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let ticket = new_claimed_session_at(&cx, checkout.path(), ids).await?;
+        let from = |source: &str| serde_json::json!({"continue_from": source});
+        let first = new_claimed_session_at(&cx, checkout.path(), from(&ticket)).await?;
+        prompt_text(&cx, &first, "a person continues").await?;
+        let again = new_claimed_session_at(&cx, checkout.path(), from(&first)).await?;
+        let elsewhere = new_claimed_session(&cx, from(&ticket)).await?;
+        let saved = |sid: &str| {
+            let saved = shared.state.lock().unwrap().get(sid).unwrap();
+            let config = saved.session_config.unwrap();
+            (
+                config["ticket_checkout"].clone(),
+                config["ticket_origin"].as_str().map(str::to_owned),
+            )
+        };
+        let origin = Some("git@github.com:example/app.git".to_owned());
+        assert_eq!(saved(&ticket), (false.into(), origin.clone()));
+        assert_eq!(saved(&first), (true.into(), origin.clone()));
+        assert_eq!(saved(&again), (true.into(), origin));
+        assert_eq!(saved(&elsewhere), (false.into(), None));
         Ok(())
     })
     .await;

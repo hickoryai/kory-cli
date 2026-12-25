@@ -248,6 +248,9 @@ pub struct RouterSession {
     /// The checkout's origin URL when a claimed session was created, before any
     /// agent could change it (`repo_git`).
     pub(crate) ticket_origin: Option<String>,
+    /// This ordinary session continues a ticket in the ticket's own checkout,
+    /// which that ticket's agents could write. `ticket_origin` is then the ticket's.
+    pub(crate) ticket_checkout: bool,
     /// Holds a ticket's history that no person has continued yet, so every step
     /// without one is refused (`restoration::release_history`).
     pub(crate) history_hold: bool,
@@ -576,6 +579,7 @@ impl RouterSession {
             kickoff: Default::default(),
             dispatch_claim_id: None,
             ticket_origin: None,
+            ticket_checkout: false,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -708,6 +712,7 @@ impl RouterSession {
             kickoff: Default::default(),
             dispatch_claim_id: None,
             ticket_origin: None,
+            ticket_checkout: false,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -13175,8 +13180,10 @@ fn on_session_new(
                 session.pending_history = crate::restoration::lookup_context(&shared, &router_sid);
             }
             session.dispatch_input_id = dispatch_input_id;
+            if dispatch_claim_id.is_some() {
+                session.ticket_origin = ticket_origin;
+            }
             session.dispatch_claim_id = dispatch_claim_id;
-            session.ticket_origin = ticket_origin;
             let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&shared, &session))
                 .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
             let state = shared.state.lock().unwrap();

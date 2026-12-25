@@ -461,12 +461,15 @@ const DEFERRED_CUSTODY_BATCH: usize = 50;
 /// workspace is cleared exactly as adoption would have; anything else stays owed.
 fn finish_deferred_custody(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::PlannerRun) {
     use std::sync::atomic::Ordering;
+    let batch = planner_workflow::deferred_custody(&run.works, DEFERRED_CUSTODY_BATCH);
+    if batch.is_empty() {
+        return;
+    }
     // A session closed meanwhile keeps its custody owed.
     let Ok(access) = crate::repo_git::Access::of(shared, sid) else {
         return;
     };
-    let batch = planner_workflow::deferred_custody(&run.works, DEFERRED_CUSTODY_BATCH);
-    if batch.is_empty() || DEFERRED_CUSTODY_RUNNING.swap(true, Ordering::SeqCst) {
+    if DEFERRED_CUSTODY_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     let shared = shared.clone();

@@ -854,14 +854,16 @@ and the router checks those from outside the sandbox. So it copies the commits
 into its own bare repository, `<state dir>/ticket-git/<session>/`, and checks
 HEAD, the clean tree, ancestry and release commits there. The remote is the
 origin URL the checkout had when the session was created. In the checkout itself
-it runs only `rev-parse` and `remote get-url`, which start no program. A
-workspace keeps this treatment when an ordinary session adopts its work. Each
+it runs only `rev-parse` and `remote get-url`, which start no program. The
+checkout and the workspaces keep this treatment when an ordinary session adopts
+the ticket's run, and the checkout when one continues the ticket there. Each
 check copies HEAD once and decides everything about that commit.
 
 The host's git configuration, and with it the host's sign-in, is used by one
 command only: `ls-remote` of the recorded URL, run in the private folder. An
 agent network's `pr_command` does not run for a ticket session, its delegates or
-its planner workers, so they register without a pull request number.
+its planner workers, nor for a session that took over a ticket's checkout, so
+they register without a pull request number.
 
 This relies on git's `upload-pack` never fetching an object the workspace lacks,
 which would run a program the workspace names. `upload-pack` sets
@@ -874,7 +876,7 @@ A check refuses by name:
 | Refusal | Cause |
 |---|---|
 | `nested-repository` | the work adds or moves a submodule, or something is in a submodule's folder |
-| `missing-object` | a commit or its history cannot be copied, also from a shallow clone |
+| `missing-object` | a commit or its history cannot be copied, also from a shallow clone. Git's own words follow |
 | `no-recorded-remote` | the checkout had no origin when the session was created |
 | `unsupported-remote` | that origin is not an `https://`, `ssh://` or `user@host:path` address |
 | `unsafe-folder` | a session or work id is not a plain name, or part of the private folder is a link |
@@ -883,7 +885,7 @@ The host's git configuration does not apply to the clean-tree check, so files
 that only `info/exclude` or `core.excludesFile` ignores, sparse checkouts and
 Git LFS files read as uncommitted changes. The launcher must hide the state
 directory. The first check waits while the repository's history is copied once
-for the session; each planner worker then adds only its own commits and an index.
+for the session, also one that adopted works; each planner worker then adds only its own commits and an index.
 Expect one full history per ticket session: about 800 MB for this repository and
 470 MB for one with 28,000 files, where the first check took one to two minutes.
 
