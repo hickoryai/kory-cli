@@ -14,7 +14,7 @@
 //! Host details are arguments. Nothing here knows Kory Code or Kory Source.
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod inside;
@@ -79,6 +79,14 @@ fn public_address(text: &str) -> Result<Ipv4Addr, String> {
     Ok(address)
 }
 
+/// The path of a program as `/proc/<pid>/exe` shows it, without the suffix of a
+/// file that has been replaced since.
+pub(crate) fn without_deleted(exe: &Path) -> PathBuf {
+    exe.to_str()
+        .and_then(|exe| exe.strip_suffix(" (deleted)"))
+        .map_or_else(|| exe.to_owned(), PathBuf::from)
+}
+
 /// Run the launcher when `args` ask for it. Called before any thread exists,
 /// because a process with threads cannot enter a new user namespace.
 pub fn entry(args: &[String]) -> Option<anyhow::Result<()>> {
@@ -112,6 +120,17 @@ pub fn entry(args: &[String]) -> Option<anyhow::Result<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_program_keeps_its_path() {
+        for (link, path) in [
+            ("/bin/kory", "/bin/kory"),
+            ("/bin/kory (deleted)", "/bin/kory"),
+            ("/bin/kory (deleted) (deleted)", "/bin/kory (deleted)"),
+        ] {
+            assert_eq!(without_deleted(Path::new(link)), Path::new(path));
+        }
+    }
 
     #[test]
     fn only_a_public_resolver_is_accepted() {

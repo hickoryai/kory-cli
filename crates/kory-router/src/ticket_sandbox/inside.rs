@@ -26,8 +26,10 @@ const FAILED: u8 = b'!';
 /// replaces it with the account's real token on every request.
 const PLACEHOLDER: &str = r#"{"claudeAiOauth":{"accessToken":"kory-ticket-placeholder","refreshToken":"","expiresAt":4102444800000,"scopes":["user:inference","user:profile"]}}"#;
 const HOST: &str = "ticket";
-/// slirp4netns's fixed gateway and guest address. The address is a /32 so the
-/// rest of that network, its resolver included, has no direct route.
+/// The sandbox's own address, which slirp4netns fixes.
+pub(super) const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 100);
+/// The address is a /32 so the rest of slirp4netns's network, its resolver
+/// included, has no direct route.
 const NETWORK: &str = "\
 link set lo up
 address add 10.0.2.100/32 dev tap0
@@ -130,6 +132,9 @@ pub(super) struct Sandbox {
     pub(super) hidden: Vec<PathBuf>,
     pub(super) cwd: PathBuf,
     pub(super) resolver: Ipv4Addr,
+    /// The machine's own addresses. slirp4netns connects from the machine, so
+    /// even a public one would reach its services without passing a firewall.
+    pub(super) machine: Vec<Ipv4Addr>,
     pub(super) ports: Vec<u16>,
     pub(super) ip: PathBuf,
     pub(super) command: String,
@@ -153,6 +158,8 @@ fn build(
     mut channel: &UnixStream,
 ) -> anyhow::Result<Infallible> {
     sys::die_with_parent()?;
+    // Whoever started the launcher may have a terminal, which the agent could open.
+    sys::check(unsafe { libc::setsid() })?;
     // An agent that were user 0 here would keep capabilities across an exec.
     let inner = |id: u32| if id == 0 { 1000 } else { id };
     std::fs::write("/proc/self/setgroups", "deny")?;
@@ -165,7 +172,12 @@ fn build(
     let mut byte = [0];
     channel.read_exact(&mut byte)?;
     ensure!(byte == [NETWORK_READY], "no network");
-    configure(&sandbox.ip, NETWORK).context("cannot set the network blocks")?;
+    let machine = sandbox
+        .machine
+        .iter()
+        .map(|address| format!("route add unreachable {address}/32\n"));
+    let network: String = std::iter::once(NETWORK.to_owned()).chain(machine).collect();
+    configure(&sandbox.ip, &network).context("cannot set the network blocks")?;
     // Fails where the kernel has no IPv6. The check below decides.
     let _ = configure(&sandbox.ip, NO_IPV6);
     let listeners = sandbox
@@ -178,6 +190,9 @@ fn build(
 
     mount_all(sandbox)?;
     sys::drop_privileges().context("cannot drop privileges")?;
+    // This process still runs kory from the machine's writable mount. The agent
+    // has the same user and could change the file through `/proc/1/exe`.
+    sys::hide_process()?;
     std::env::set_current_dir(&sandbox.cwd)?;
 
     let agent = sys::check(unsafe { libc::fork() })?;
@@ -270,6 +285,11 @@ impl Sandbox {
         }
         wrong(field("NoNewPrivs:") != Some("1"), "new privileges".into());
         wrong(unsafe { libc::geteuid() } == 0, "user 0".into());
+        wrong(std::fs::File::open("/dev/tty").is_ok(), "a terminal".into());
+        wrong(
+            std::fs::metadata("/proc/1/exe").is_ok(),
+            "the first process".into(),
+        );
 
         for process in std::fs::read_dir("/proc")? {
             let name = process?.file_name();
@@ -298,6 +318,9 @@ impl Sandbox {
         };
         for address in BLOCKED {
             wrong(route(address.parse()?).is_ok(), address.into());
+        }
+        for address in &self.machine {
+            wrong(route((*address, 53).into()).is_ok(), address.to_string());
         }
         route((self.resolver, 53).into()).context("no route to the resolver")?;
         Ok(found)

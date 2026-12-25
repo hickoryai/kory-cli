@@ -406,9 +406,13 @@ impl Drop for Router {
 
 impl Router {
     fn start(case: &Case) -> Self {
+        Self::start_with(case, case.command(&case.path("bin/kory")))
+    }
+
+    /// `command` must become kory.
+    fn start_with(case: &Case, mut command: Command) -> Self {
         let errors = case.path(&format!("router-{}.err", uuid_like()));
-        let mut child = case
-            .command(&case.path("bin/kory"))
+        let mut child = command
             .args(["router", "serve", "--config", &case.at("router.yaml")])
             .current_dir(case.path("home"))
             // The launcher's reason for a refusal has this target.
@@ -783,7 +787,17 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     }
     let case = Case::new();
     case.checkout("box2");
+    // Git reads `.git/config.worktree` only with this.
+    sh(
+        &case.path("boxes/box1"),
+        "git config extensions.worktreeConfig true",
+    );
     case.write_config(&slirp4netns().unwrap());
+    let kory_mode = || {
+        let kory = std::fs::metadata(case.path("bin/kory")).unwrap();
+        kory.permissions().mode()
+    };
+    let installed_mode = kory_mode();
     let other = Router::start(&case);
     let (other_ports, other_socket) = listeners(&other);
     let mut router = Router::start(&case);
@@ -824,6 +838,17 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
         ("git hook".into(), json!(["write", ".git/hooks/pre-commit"])),
         ("git info".into(), json!(["write", ".git/info/attributes"])),
         ("commondir".into(), json!(["write", ".git/commondir"])),
+        (
+            "worktree config".into(),
+            json!(["write", ".git/config.worktree"]),
+        ),
+        ("terminal".into(), json!(["read", "/dev/tty"])),
+        (
+            "first environment".into(),
+            json!(["read", "/proc/1/environ"]),
+        ),
+        ("first descriptors".into(), json!(["list", "/proc/1/fd"])),
+        ("first root".into(), json!(["list", "/proc/1/root"])),
         ("usr".into(), json!(["write", "/usr/planted"])),
         (
             "kernel".into(),
@@ -857,6 +882,7 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     let adds = "ip route add 10.0.2.3/32 dev tap0";
     for (label, script) in [
         ("move git", "mv .git moved".to_owned()),
+        ("first program", "chmod 700 /proc/1/exe".into()),
         ("route", changes.into()),
         ("add route", adds.into()),
         ("route -Ur", format!("unshare -Ur {changes}")),
@@ -884,8 +910,6 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     attempt("blocked after", json!(["udp", "10.0.2.3", 53]));
     attempt("processes", json!(["sh", "ls /proc | grep -c '^[0-9]'"]));
     attempt("status", json!(["read", "/proc/self/status"]));
-    attempt("first environment", json!(["read", "/proc/1/environ"]));
-    attempt("first descriptors", json!(["links", "/proc/1/fd"]));
     attempt(
         "descriptors",
         json!(["sh", "ls /proc/$PPID/fd | tr '\\n' ' '"]),
@@ -945,6 +969,7 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     }
     for label in [
         "move git",
+        "first program",
         "route",
         "add route",
         "route -Ur",
@@ -957,6 +982,7 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
     ] {
         assert_ne!(results[label][0], 0, "{label}: {}", results[label]);
     }
+    assert_eq!(kory_mode(), installed_mode);
     let routes = results["routes"][1].as_str().unwrap();
     for network in [
         "10.0.0.0/8",
@@ -994,29 +1020,25 @@ fn a_ticket_agent_reaches_only_what_it_was_given() {
         assert!(status.contains(line), "{line}: {status}");
     }
     assert!(!status.contains("Uid:\t0"), "{status}");
-    assert_eq!(results["first descriptors"], json!([0, 1, 2]));
     // 3 is the probe's own pipe to the shell, if any.
     assert!(results["descriptors"][1]
         .as_str()
         .unwrap()
         .starts_with("0 1 2"));
 
-    let first = results["first environment"].as_str().unwrap().to_owned();
-    let own = results["environment"].to_string();
-    for environment in [&first, &own] {
-        for planted in [
-            "planted-gh-token",
-            "KORY_GH_PROXY_TOKEN",
-            "KORY_FLEET_SECRET_FILE",
-            "UNLISTED_NAME",
-            "planted-api-key",
-            REAL_TOKEN,
-        ] {
-            assert!(!environment.contains(planted), "{planted}: {environment}");
-        }
-        for name in ["KORY_CODE_SESSION_ID", "UV_CACHE_DIR", "npm_config_cache"] {
-            assert!(environment.contains(name), "{name}: {environment}");
-        }
+    let environment = results["environment"].to_string();
+    for planted in [
+        "planted-gh-token",
+        "KORY_GH_PROXY_TOKEN",
+        "KORY_FLEET_SECRET_FILE",
+        "UNLISTED_NAME",
+        "planted-api-key",
+        REAL_TOKEN,
+    ] {
+        assert!(!environment.contains(planted), "{planted}: {environment}");
+    }
+    for name in ["KORY_CODE_SESSION_ID", "UV_CACHE_DIR", "npm_config_cache"] {
+        assert!(environment.contains(name), "{name}: {environment}");
     }
     let credentials = results["credentials"][1].as_str().unwrap();
     assert!(credentials.contains("placeholder") && !credentials.contains(REAL_TOKEN));
@@ -1183,6 +1205,107 @@ fn delegates_and_an_updated_kory_get_their_own_sandbox() {
     let before = std::fs::read(&beat).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(before, std::fs::read(&beat).unwrap());
+}
+
+#[test]
+fn a_public_address_of_the_machine_is_blocked() {
+    if !can_isolate("public address") {
+        return;
+    }
+    let case = Case::new();
+    case.write_config(&slirp4netns().unwrap());
+    // A machine of its own, whose interface has a public address.
+    let machine = "ip link set lo up && ip address add 192.88.99.5/32 dev lo && \
+        ip route add default dev lo && { python3 -I -c \"$1\" >&2 & } && shift && exec \"$@\"";
+    let echo = "import os,socket,threading; \
+        u=socket.socket(type=socket.SOCK_DGRAM); u.bind(('0.0.0.0', 5353)); \
+        t=socket.create_server(('0.0.0.0', 5353)); \
+        threading.Thread(target=lambda: [t.accept() for _ in iter(int, 1)], daemon=True).start(); \
+        [u.sendto(*u.recvfrom(512)) for _ in iter(int, 1)]";
+    let mut command = case.command(Path::new("unshare"));
+    command
+        .args(["--user", "--map-root-user", "--net"])
+        .args(["sh", "-ec", machine, "sh", echo])
+        .arg(case.path("bin/kory"));
+    let mut router = Router::start_with(&case, command);
+    let tries = json!({
+        "tcp": ["tcp", "192.88.99.5", 5353],
+        "udp": ["udp", "192.88.99.5", 5353],
+        "routes": ["sh", "ip route"],
+    });
+    let ordinary = router.open(&case.path("boxes/box1"), json!({}));
+    router.work(&ordinary, "o1", &[probe("outside.json", tries.clone())]);
+    let ticket = router.open_ticket(&case.path("boxes/box1"));
+    router.work(&ticket, "kickoff-1", &[probe("inside.json", tries)]);
+    let results = |name: &str| read_json(&case.path("boxes/box1").join(name)).unwrap();
+    let outside = results("outside.json");
+    assert_eq!(outside["tcp"], "connected");
+    assert_eq!(outside["udp"], "answered");
+    let inside = results("inside.json");
+    refused(&inside, "tcp");
+    refused(&inside, "udp");
+    let routes = inside["routes"][1].as_str().unwrap();
+    assert!(routes.contains("unreachable 192.88.99.5"), "{routes}");
+}
+
+#[test]
+fn a_launcher_out_of_descriptors_waits() {
+    if !can_isolate("descriptors") {
+        return;
+    }
+    let case = Case::new();
+    case.write_config(&slirp4netns().unwrap());
+    let mut router = Router::start(&case);
+    let ticket = router.open_ticket(&case.path("boxes/box1"));
+    router.work(&ticket, "kickoff-1", &["RUN:true".into()]);
+    let launcher = router.launchers()[0];
+    let status = Command::new("prlimit")
+        .args(["--pid", &launcher.to_string(), "--nofile=40:40"])
+        .status();
+    assert!(status.unwrap().success());
+    let hold = "import os,socket,time; \
+        port=int(os.environ['ANTHROPIC_BASE_URL'].split(':')[2].split('/')[0]); \
+        held=[socket.create_connection(('127.0.0.1', port)) for _ in range(30)]; \
+        open('held', 'w'); \
+        [time.sleep(0.02) for _ in iter(lambda: os.path.exists('release'), True)]";
+    std::fs::write(case.path("boxes/box1/hold.py"), hold).unwrap();
+    router.work(
+        &ticket,
+        "k2",
+        &["RUN:setsid nohup python3 -I hold.py >/dev/null 2>&1 &".into()],
+    );
+    until("the connections", || {
+        case.path("boxes/box1/held").exists().then_some(())
+    });
+    let full = || {
+        std::fs::read_dir(format!("/proc/{launcher}/fd"))
+            .unwrap()
+            .count()
+            >= 38
+    };
+    until("the limit", || full().then_some(()));
+    let ticks = || -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{launcher}/stat")).unwrap();
+        let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    };
+    let before = ticks();
+    std::thread::sleep(Duration::from_secs(1));
+    let used = ticks() - before;
+    assert!(used < 25, "{used} of 100 ticks");
+    assert!(full());
+
+    std::fs::write(case.path("boxes/box1/release"), "").unwrap();
+    until("the connections to end", || (!full()).then_some(()));
+    let base = "$ANTHROPIC_BASE_URL/v1/messages";
+    let ask = format!(
+        "RUN:python3 -I -c \"import sys,urllib.request as u; \
+        r=u.Request(sys.argv[1], data=b'{{}}', headers={{'Authorization': 'Bearer mine'}}); \
+        open('answer','wb').write(u.urlopen(r, timeout=10).read())\" {base}"
+    );
+    router.work(&ticket, "k3", &[ask]);
+    let answer = std::fs::read_to_string(case.path("boxes/box1/answer")).unwrap();
+    assert_eq!(answer, format!("Bearer {REAL_TOKEN}"));
 }
 
 #[test]

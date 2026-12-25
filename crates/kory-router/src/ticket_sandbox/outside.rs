@@ -7,7 +7,6 @@ use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -19,7 +18,7 @@ use serde::Deserialize;
 
 use super::inside::{self, Mount, Sandbox};
 use super::marker::{self, Marker};
-use super::{LaunchArgs, sys};
+use super::{LaunchArgs, sys, without_deleted};
 
 const MAX_REQUEST: usize = 1 << 20;
 /// What an agent receives from the router's environment, besides `LC_*` and the
@@ -42,7 +41,7 @@ const BASE_URL: &str = "ANTHROPIC_BASE_URL";
 const TOOLS: [&str; 4] = ["node", "claude", "uv", "uvx"];
 /// Git settings that would run programs for whoever uses the checkout next.
 /// `commondir` can point git at other settings, so it is pinned too.
-const GIT_SETTINGS: [&str; 4] = ["config", "hooks", "info", "commondir"];
+const GIT_SETTINGS: [&str; 5] = ["config", "config.worktree", "hooks", "info", "commondir"];
 const COMMONDIR: &str = ".\n";
 
 /// The line the router writes. Every field is required and no other is allowed.
@@ -149,9 +148,7 @@ struct Router {
     pid: libc::pid_t,
     /// `<pid>-<start time>`: one process, also after its pid is reused.
     record: String,
-    /// Where its program was started from, as the kernel shows it.
-    exe: PathBuf,
-    /// The same, without the suffix of a file that has been replaced.
+    /// Where its program was started from.
     program: PathBuf,
 }
 
@@ -176,7 +173,6 @@ impl Router {
         Ok(Self {
             pid,
             record: format!("{pid}-{birth}"),
-            exe,
             program,
         })
     }
@@ -197,12 +193,6 @@ impl Router {
             unix: unix_sockets(&read("unix")?, &sockets),
         })
     }
-}
-
-fn without_deleted(exe: &Path) -> PathBuf {
-    let bytes = exe.as_os_str().as_bytes();
-    let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
-    PathBuf::from(OsStr::from_bytes(bytes))
 }
 
 fn socket_inode(link: &str) -> Option<&str> {
@@ -398,10 +388,8 @@ impl Launch {
             .program
             .canonicalize()
             .context("kory is not installed where the router runs it")?;
-        // The delegate helper runs the path the router started from.
-        for path in BTreeSet::from([&router.program, &router.exe]) {
-            mounts.push(Mount::at(installed.clone(), path.clone(), true));
-        }
+        // The delegate helper runs this path.
+        mounts.push(Mount::at(installed, router.program.clone(), true));
         let adapter = find_program(&request.command).context("the adapter is not installed")?;
         let tools = TOOLS.iter().filter_map(|tool| find_program(tool));
         for program in std::iter::once(adapter).chain(tools) {
@@ -410,8 +398,13 @@ impl Launch {
                 continue;
             }
             mounts.push(Mount::read_only(&package(&real)));
-            if real != program {
-                links.push((program, real));
+            // Every link on the way, because the ones under /usr show inside.
+            let mut link = program;
+            while let Ok(target) = std::fs::read_link(&link) {
+                let next = link.parent().context("no folder")?.join(target);
+                links.push((link, real.clone()));
+                let folder = next.parent().context("no folder")?.canonicalize()?;
+                link = folder.join(next.file_name().context("no program name")?);
             }
         }
         let pythons = self.home.join(".local/share/uv/python");
@@ -437,6 +430,7 @@ impl Launch {
             hidden,
             cwd: self.cwd.clone(),
             resolver: args.resolver,
+            machine: machine_addresses(&args.ip)?,
             ports: listeners.tcp.iter().copied().collect(),
             ip: args.ip.clone(),
             command: request.command.clone(),
@@ -516,23 +510,62 @@ fn protect_git_settings(git: &Path) -> anyhow::Result<()> {
         }
     }
     let commondir = git.join("commondir");
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&commondir);
-    match created {
-        Ok(mut file) => file.write_all(COMMONDIR.as_bytes())?,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+    let worktree = git.join("config.worktree");
+    for (path, content) in [(&commondir, COMMONDIR), (&worktree, "")] {
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(path);
+        match created {
+            Ok(mut file) => file.write_all(content.as_bytes())?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let plain = is_plain_file(&git.join("config"))
+        && is_plain_file(&worktree)
         && is_plain_folder(&git.join("hooks"))
         && is_plain_folder(&git.join("info"))
         && is_plain_file(&commondir)
         && std::fs::read_to_string(&commondir)?.trim_end() == COMMONDIR.trim_end();
     ensure!(plain, "the checkout's git settings are not plain files");
     Ok(())
+}
+
+/// Every address this machine answers on, loopback aside.
+fn machine_addresses(ip: &Path) -> anyhow::Result<Vec<Ipv4Addr>> {
+    let output = Command::new(ip)
+        .args(["-4", "route", "show", "table", "local"])
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "cannot list this machine's addresses: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    local_addresses(&String::from_utf8(output.stdout)?)
+}
+
+fn local_addresses(table: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
+    let mut found = BTreeSet::new();
+    for line in table.lines() {
+        let Some(address) = line.strip_prefix("local ") else {
+            continue;
+        };
+        let address = address.split_whitespace().next().unwrap_or_default();
+        if address.starts_with("127.") {
+            continue;
+        }
+        let address: Ipv4Addr = address
+            .parse()
+            .with_context(|| format!("cannot block this machine's address {address}"))?;
+        // Inside, it names the sandbox itself.
+        if address != inside::ADDRESS {
+            found.insert(address);
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {
@@ -604,6 +637,8 @@ fn start(
         unsafe { libc::_exit(1) };
     }
     drop(theirs);
+    // Not before the fork: only the forwarding needs it, not the agent.
+    crate::transport::raise_open_file_limit();
     // The agent's streams are its own from here on. The router stops reading the
     // reason of a refusal once its output ends, so that stays open in every failure.
     let output = std::io::stdout()
@@ -703,7 +738,12 @@ fn start_network(slirp4netns: &Path, sandbox: libc::pid_t) -> anyhow::Result<std
 /// socket stays in the network it was made in. The connection onward is made
 /// in this process's network.
 fn forward(listener: &TcpListener, port: u16) {
-    for inside in listener.incoming().flatten() {
+    for inside in listener.incoming() {
+        let Ok(inside) = inside else {
+            // Out of descriptors, most likely. The connection stays queued.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        };
         std::thread::spawn(move || {
             let router = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
             let _ = (inside.set_nodelay(true), router.set_nodelay(true));
@@ -777,14 +817,15 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_program_keeps_its_path() {
-        for (link, path) in [
-            ("/bin/kory", "/bin/kory"),
-            ("/bin/kory (deleted)", "/bin/kory"),
-            ("/bin/kory (deleted) (deleted)", "/bin/kory (deleted)"),
-        ] {
-            assert_eq!(without_deleted(Path::new(link)), Path::new(path));
-        }
+    fn every_address_of_the_machine_is_found() {
+        let table = "local 203.0.113.5 dev ens4 proto kernel scope host src 203.0.113.5 \n\
+local 10.0.2.100 dev tap0 proto kernel scope host src 10.0.2.100 \n\
+local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1 \n\
+broadcast 203.0.113.255 dev ens4 proto kernel scope link src 203.0.113.5 \n\
+local 172.17.0.1 dev docker0 proto kernel scope host src 172.17.0.1 \n";
+        let found = [Ipv4Addr::new(172, 17, 0, 1), Ipv4Addr::new(203, 0, 113, 5)];
+        assert_eq!(local_addresses(table).unwrap(), found);
+        assert!(local_addresses("local 198.51.100.0/24 dev lo\n").is_err());
     }
 
     #[test]

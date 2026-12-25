@@ -47,8 +47,6 @@ def attempt(operation, *args):
         return "written"
     if operation == "list":
         return sorted(os.listdir(args[0]))
-    if operation == "links":
-        return sorted(int(fd) for fd in os.listdir(args[0]) if os.path.lexists(f"{args[0]}/{fd}"))
     if operation == "tcp":
         return connect(socket.SOCK_STREAM, *args)
     if operation == "udp":

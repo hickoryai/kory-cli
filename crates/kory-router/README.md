@@ -891,10 +891,11 @@ ticket_dispatch:
 and the shared `skills` and `plugins`, all read-only; its checkout and its own
 Claude runtime folder, writable; and an empty home and temp folder that end with
 it. A fixed placeholder covers `.credentials.json`; the launcher never opens the
-real file. Nothing else has a path inside. `.git/config`, `.git/hooks`,
-`.git/info` and `.git/commondir` are read-only. The launcher creates the last
-one with the content `.`, which changes nothing for git, because an agent could
-otherwise create it and point git at settings of its own. Git therefore cannot
+real file. Nothing else has a path inside. `.git/config`,
+`.git/config.worktree`, `.git/hooks`, `.git/info` and `.git/commondir` are
+read-only. The launcher creates `config.worktree` empty and `commondir` with the
+content `.`, which changes nothing for git, because an agent could otherwise
+create them with settings of its own. Git therefore cannot
 change the repository's settings inside, such as a branch's upstream.
 
 **It receives only these variables:** `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
@@ -905,9 +906,9 @@ proxy sets.
 
 **It reaches** the public IPv4 internet and the loopback ports and delegate
 socket its own router had open at launch. Private, link-local, shared,
-benchmark, multicast and reserved ranges and all IPv6 are blocked, the
-workstation's own addresses, its resolver and the cloud metadata address
-included. The agent has no capabilities and cannot change the blocks.
+benchmark, multicast and reserved ranges and all IPv6 are blocked, with the
+workstation's resolver and the cloud metadata address. So is every address the
+workstation has at launch, public ones included. The agent has no capabilities and cannot change the blocks.
 
 **A planner child** may work outside the ticket's checkout only in a folder that
 is a direct child of `--planner-workspaces` or `--checkout-root` and that the

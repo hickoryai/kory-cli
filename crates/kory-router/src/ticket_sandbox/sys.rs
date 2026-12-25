@@ -152,6 +152,12 @@ pub(super) fn drop_privileges() -> Result<()> {
     check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }).map(drop)
 }
 
+/// Keep other processes of this user out of this one's `/proc` entries. An exec
+/// ends it.
+pub(super) fn hide_process() -> Result<()> {
+    check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }).map(drop)
+}
+
 /// Leave the login session's keyring for an empty one.
 pub(super) fn new_keyring() -> Result<()> {
     const JOIN_SESSION_KEYRING: libc::c_int = 1;
