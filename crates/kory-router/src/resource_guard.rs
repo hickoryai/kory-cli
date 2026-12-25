@@ -615,6 +615,13 @@ pub fn descendant_identities(root: u32) -> Option<std::collections::BTreeSet<(i3
     Some(descendants_of(&rows, root))
 }
 
+/// The CPU time `pid` has used since it started, in units that only compare
+/// with another reading of the same process, or `None` when it cannot be read.
+#[allow(dead_code)]
+pub fn cpu_time(pid: i32) -> Option<u64> {
+    native::cpu_time(pid)
+}
+
 /// The descendants of `root` in one process-table sample, by parent links.
 #[allow(dead_code)]
 fn descendants_of(
@@ -866,6 +873,39 @@ mod native {
             group: p.pbi_pgid as i32,
             birth: p.pbi_start_tvsec * 1_000_000 + p.pbi_start_tvusec,
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub fn cpu_time(pid: i32) -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+        let returned = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        (returned == size).then(|| {
+            let info = unsafe { info.assume_init() };
+            info.pti_total_user.saturating_add(info.pti_total_system)
+        })
+    }
+
+    /// Nanoseconds on a CPU, summed over live threads. The clock ticks in
+    /// `stat` are too coarse to tell a light poll loop from a blocked process.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn cpu_time(pid: i32) -> Option<u64> {
+        let mut total = 0u64;
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+            let text = std::fs::read_to_string(task.ok()?.path().join("schedstat")).ok()?;
+            total = total.saturating_add(text.split_whitespace().next()?.parse().ok()?);
+        }
+        Some(total)
     }
 
     #[cfg(target_os = "macos")]

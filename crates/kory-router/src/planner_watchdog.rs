@@ -41,6 +41,10 @@
 //!    command is a live adapter descendant born during this turn; the
 //!    adapter's own resident children (its CLI, MCP bridges) predate the turn
 //!    and never count. Test duration is never a stall.
+//!    A command that used no CPU and started or ended no process for a whole
+//!    quiet window is blocked, not running, and the turn stalls as usual (live
+//!    2026-12-25: a parent's `head` got no file name and read the terminal for
+//!    40 minutes, holding back every wake while a release was due).
 //! 3. **Adapter without its tools** (every planner parent turn): grok-1.0.70 can
 //!    leave a session with an MCP catalog that stays empty for good (`search_tool`
 //!    answers "still connecting" and `use_tool` answers "Tool not found", for an
@@ -48,7 +52,7 @@
 //!    parent without the router's tools cannot admit or finish anything and
 //!    waiting does not help, so the first such failure replaces the adapter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -281,7 +285,12 @@ pub(crate) fn tools_seen(shared: &Shared, sid: &str) -> bool {
 pub(crate) struct CommandWatch {
     adapter: crate::transport::ProcessIdentity,
     before: BTreeSet<(i32, u64)>,
+    /// The commands and their CPU time when a quiet window last ended.
+    last: Option<CommandSample>,
 }
+
+/// Each running command process and the CPU time it has used.
+type CommandSample = BTreeMap<(i32, u64), u64>;
 
 impl CommandWatch {
     /// Snapshot the adapter running `process_key`, or `None` when its
@@ -296,8 +305,11 @@ impl CommandWatch {
         read: impl Fn(u32) -> Option<BTreeSet<(i32, u64)>>,
     ) -> Option<Self> {
         let before = read(adapter.pid)?;
-        (crate::resource_guard::process_birth(adapter.pid) == Some(adapter.birth))
-            .then_some(Self { adapter, before })
+        (crate::resource_guard::process_birth(adapter.pid) == Some(adapter.birth)).then_some(Self {
+            adapter,
+            before,
+            last: None,
+        })
     }
 
     /// The same adapter still runs a process it started after the snapshot.
@@ -306,6 +318,31 @@ impl CommandWatch {
             && self.running_in(crate::resource_guard::descendant_identities(
                 self.adapter.pid,
             ))
+    }
+
+    /// A command runs and did something since the previous call. Callers ask
+    /// once per quiet window, so an unchanged sample covers a whole window.
+    pub(crate) fn command_progressing(&mut self) -> bool {
+        self.command_running() && {
+            let sample = self.sample();
+            self.progressed(sample)
+        }
+    }
+
+    /// `None` when any command's CPU time cannot be read.
+    fn sample(&self) -> Option<CommandSample> {
+        crate::resource_guard::descendant_identities(self.adapter.pid)?
+            .difference(&self.before)
+            .map(|id| Some((*id, crate::resource_guard::cpu_time(id.0)?)))
+            .collect()
+    }
+
+    /// Only two equal readings prove a command idle. A first or unreadable
+    /// sample proves nothing, so the command counts as running.
+    fn progressed(&mut self, now: Option<CommandSample>) -> bool {
+        let idle = now.is_some() && now == self.last;
+        self.last = now;
+        !idle
     }
 
     fn running_in(&self, now: Option<BTreeSet<(i32, u64)>>) -> bool {
@@ -334,13 +371,14 @@ pub(crate) fn delegate_command_watch(shared: &Shared, sub_sid: &str) -> Option<C
 }
 
 /// A quiet turn still runs a foreground command: an open tool call backed by
-/// a process its adapter started during this turn.
+/// a process its adapter started during this turn, and that process is not
+/// blocked. Call it once per quiet window.
 pub(crate) fn foreground_command_running(
     shared: &Shared,
     sid: &str,
-    watch: Option<&CommandWatch>,
+    watch: Option<&mut CommandWatch>,
 ) -> bool {
-    tools_in_flight(shared, sid) && watch.is_some_and(CommandWatch::command_running)
+    tools_in_flight(shared, sid) && watch.is_some_and(CommandWatch::command_progressing)
 }
 
 pub(crate) fn tools_in_flight(shared: &Shared, sid: &str) -> bool {
@@ -554,7 +592,7 @@ where
             }
             let quiet = quiet_for(shared, sid, started);
             if quiet >= limit {
-                if foreground_command_running(shared, sid, commands.as_ref()) {
+                if foreground_command_running(shared, sid, commands.as_mut()) {
                     tracing::info!(
                         session = sid,
                         quiet_secs = quiet.as_secs(),
@@ -765,6 +803,7 @@ mod tests {
         let watch = CommandWatch {
             adapter: crate::transport::ProcessIdentity { pid: 1, birth: 1 },
             before: BTreeSet::from([(5, 50)]),
+            last: None,
         };
         assert!(!watch.running_in(Some(BTreeSet::from([(5, 50)]))));
         assert!(!watch.running_in(Some(BTreeSet::new())));
@@ -772,6 +811,73 @@ mod tests {
         assert!(watch.running_in(Some(BTreeSet::from([(5, 50), (9, 90)]))));
         // A recycled PID with a new birth is a new process.
         assert!(watch.running_in(Some(BTreeSet::from([(5, 51)]))));
+    }
+
+    // Two equal readings are the only proof that a command is blocked.
+    #[test]
+    fn only_an_unchanged_command_sample_is_idle() {
+        let mut watch = CommandWatch {
+            adapter: crate::transport::ProcessIdentity { pid: 1, birth: 1 },
+            before: BTreeSet::new(),
+            last: None,
+        };
+        let sample = |rows: &[((i32, u64), u64)]| Some(rows.iter().copied().collect());
+        assert!(watch.progressed(sample(&[((9, 90), 7)])), "first window");
+        assert!(!watch.progressed(sample(&[((9, 90), 7)])), "blocked");
+        assert!(watch.progressed(sample(&[((9, 90), 8)])), "used CPU");
+        // A poll loop replaces its `sleep` each round.
+        assert!(watch.progressed(sample(&[((9, 90), 8), ((10, 1), 1)])));
+        assert!(watch.progressed(sample(&[((9, 90), 8), ((11, 1), 1)])));
+        // An unreadable sample never proves a stall, nor does the one after it.
+        assert!(watch.progressed(None));
+        assert!(watch.progressed(None));
+        assert!(watch.progressed(sample(&[((9, 90), 8)])));
+        assert!(!watch.progressed(sample(&[((9, 90), 8)])));
+    }
+
+    // Live 2026-12-25: `head -n 20 $(ls missing-*)` waited for terminal input
+    // and held its parent's turn. A real blocked reader must read as idle
+    // while a light poll loop beside it does not.
+    #[test]
+    fn blocked_command_is_idle_and_a_poll_loop_is_not() {
+        use std::process::{Command, Stdio};
+        let idle_after = |script: &str| {
+            let mut adapter = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = adapter.id();
+            let mut watch = CommandWatch {
+                adapter: crate::transport::ProcessIdentity {
+                    pid,
+                    birth: crate::resource_guard::process_birth(pid).unwrap(),
+                },
+                before: BTreeSet::new(),
+                last: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !watch.command_running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(watch.command_running());
+            // Let the command finish starting before the first window ends.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(watch.command_progressing(), "one window proves nothing");
+            std::thread::sleep(Duration::from_millis(700));
+            let idle = !watch.command_progressing();
+            for child in crate::resource_guard::descendant_identities(pid).unwrap() {
+                unsafe { libc::kill(child.0, libc::SIGKILL) };
+            }
+            adapter.kill().unwrap();
+            adapter.wait().unwrap();
+            idle
+        };
+        assert!(idle_after("head -n 20; echo done"));
+        assert!(!idle_after(
+            "(while :; do sleep 0.05; done) & wait; echo done"
+        ));
     }
 
     // Live 2026-12-11: an Antigravity parent's fold test streamed nothing for
@@ -815,6 +921,7 @@ mod tests {
                 birth: identity.birth + 1,
             },
             before: watch.before.clone(),
+            last: None,
         };
         assert!(!stale.command_running());
         for child in crate::resource_guard::descendant_identities(pid).unwrap() {

@@ -3476,7 +3476,7 @@ async fn prompt_unless_stalled_inner(
     if let Some(parent_sid) = planner_parent
         && let Some(limit) = crate::planner_watchdog::stuck_limit(shared)
     {
-        let commands = crate::planner_watchdog::delegate_command_watch(shared, sub_sid);
+        let mut commands = crate::planner_watchdog::delegate_command_watch(shared, sub_sid);
         let mut window = sent_at;
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         let quiet = loop {
@@ -3500,7 +3500,7 @@ async fn prompt_unless_stalled_inner(
                 if crate::planner_watchdog::foreground_command_running(
                     shared,
                     sub_sid,
-                    commands.as_ref(),
+                    commands.as_mut(),
                 ) {
                     window = std::time::Instant::now();
                     continue;

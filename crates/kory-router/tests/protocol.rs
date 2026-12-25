@@ -24888,6 +24888,40 @@ async fn a_running_foreground_command_is_not_a_stalled_parent_turn() {
     .await;
 }
 
+/// Live 2026-12-25: a parent's `head` got no file name and waited for terminal
+/// input for 40 minutes. Its process counted as a running command, so nothing
+/// ended the turn and every wake waited while a release was due. A command
+/// that does nothing for a whole window stalls the turn, and its wakes run.
+#[tokio::test]
+async fn a_blocked_foreground_command_stalls_the_parent_and_frees_its_wakes() {
+    let state = temp_state_file("blocked-command");
+    let log = temp_log("blocked-command");
+    let repo = planner_wire_repository();
+    run_test_shared(
+        planner_watchdog_yaml(&state, &log, 1, 1),
+        async |cx, observed, shared| {
+            let sid = open_planner_parent(&cx, &repo).await?;
+            let blocked = {
+                let cx = cx.clone();
+                let sid = sid.clone();
+                tokio::spawn(async move { prompt_text(&cx, &sid, "RUN_BLOCKED").await })
+            };
+            wait_for_mock_event(&log, "run_silent").await;
+            insert_wake(&shared, &sid, "work-1:attempt-1");
+            let resp = tokio::time::timeout(Duration::from_secs(20), blocked)
+                .await
+                .expect("the blocked command's turn ends")
+                .unwrap()?;
+            assert_eq!(resp.stop_reason, StopReason::Cancelled);
+            let text = agent_text(&observed, &sid);
+            assert!(text.contains("parent turn stalled"), "{text}");
+            wait_for_prompt_index(&log, WAKE_MARKER).await;
+            Ok(())
+        },
+    )
+    .await;
+}
+
 /// An open tool call with no command behind it is still silence: the stuck
 /// limit cancels it, releases the turn and restarts the adapter.
 #[tokio::test]
