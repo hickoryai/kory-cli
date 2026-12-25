@@ -4592,7 +4592,10 @@ fn git_head(
     trust: crate::repo_git::Trust,
 ) -> (Option<String>, Option<String>) {
     use crate::repo_git::{Read, read};
-    (read(cwd, Read::Branch, trust), read(cwd, Read::Head, trust))
+    (
+        read(cwd, Read::Branch, trust.clone()),
+        read(cwd, Read::Head, trust),
+    )
 }
 
 /// Close any delegate sub-sessions kept open (`keep_open`) under a parent
@@ -7124,7 +7127,10 @@ async fn pin_ranked(
 
                 // Tag the run with its git branch/HEAD (best-effort) so it can be
                 // joined to a CI/merge outcome later.
-                let (branch, sha) = git_head(&cwd, crate::repo_git::Trust::of(shared, router_sid));
+                let trust = crate::repo_git::Trust::of(shared, router_sid);
+                let checkout = cwd.clone();
+                let head = tokio::task::spawn_blocking(move || git_head(&checkout, trust));
+                let (branch, sha) = head.await.unwrap_or_default();
                 if branch.is_some() || sha.is_some() {
                     shared.state.lock().unwrap().set_git(
                         router_sid,

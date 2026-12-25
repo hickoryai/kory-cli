@@ -11,6 +11,10 @@
 //! directory of files. The remote is the URL saved when the session was created,
 //! before any agent ran, and only the command that asks it reads the host's git
 //! configuration, for its sign-in. Ordinary sessions run git in their repository.
+//!
+//! Those agents can also make their git files name another repository, so each
+//! git process that reads their folders is confined to them (`confine`), and does
+//! not run where it cannot be.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -23,6 +27,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+mod landlock;
+
+use crate::planner_adopt::RunStore as _;
 use crate::planner_workflow::{PlannerRun, WorkStatus, Workspace};
 use crate::session::{RouterSession, Shared};
 
@@ -74,12 +82,22 @@ pub struct TicketRepository {
 
 impl TicketRepository {
     pub(crate) fn record(checkout: &Path) -> Self {
-        let common = read(checkout, Read::CommonDir, Trust::Ticket);
-        Self {
+        let recorded = Self {
             folder: real(checkout),
-            common_dir: common.map(|dir| real(&checkout.join(dir))),
-            origin: read(checkout, Read::OriginUrl, Trust::Ticket),
+            common_dir: common_dir(checkout),
+            origin: None,
+        };
+        let trust = Trust::Ticket(recorded.folders());
+        Self {
+            origin: read(checkout, Read::OriginUrl, trust),
+            ..recorded
         }
+    }
+
+    /// Where all of its git data is.
+    fn folders(&self) -> Vec<PathBuf> {
+        let folder = std::iter::once(&self.folder);
+        folder.chain(&self.common_dir).cloned().collect()
     }
 
     /// For a ticket of a router that recorded nothing. Asking now would ask its agents.
@@ -155,7 +173,16 @@ fn git_dirs(path: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
         .collect()
 }
 
-/// A `.git` file holds one path. An agent can make it any size.
+/// The folder every worktree of the repository at `path` shares.
+fn common_dir(path: &Path) -> Option<PathBuf> {
+    let git = git_dirs(path).into_iter().next()?.1?;
+    match one_path(&git.join("commondir")) {
+        Some(shared) => std::fs::canonicalize(git.join(shared.trim())).ok(),
+        None => Some(git),
+    }
+}
+
+/// The file holds one path. An agent can make it any size.
 const GIT_FILE_LIMIT: u64 = 16 * 1024;
 
 fn git_dir_of(root: &Path) -> Option<PathBuf> {
@@ -163,10 +190,16 @@ fn git_dir_of(root: &Path) -> Option<PathBuf> {
     if entry.is_dir() {
         return std::fs::canonicalize(entry).ok();
     }
+    let text = one_path(&entry)?;
+    let target = text.strip_prefix("gitdir:")?.trim();
+    std::fs::canonicalize(root.join(target)).ok()
+}
+
+fn one_path(file: &Path) -> Option<String> {
     let file = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(entry)
+        .open(file)
         .ok()?;
     let found = file.metadata().ok()?;
     if !found.is_file() || found.len() > GIT_FILE_LIMIT {
@@ -177,11 +210,7 @@ fn git_dir_of(root: &Path) -> Option<PathBuf> {
     file.take(GIT_FILE_LIMIT + 1)
         .read_to_string(&mut text)
         .ok()?;
-    if text.len() as u64 > GIT_FILE_LIMIT {
-        return None;
-    }
-    let target = text.strip_prefix("gitdir:")?.trim();
-    std::fs::canonicalize(root.join(target)).ok()
+    (text.len() as u64 <= GIT_FILE_LIMIT).then_some(text)
 }
 
 #[cfg(test)]
@@ -226,15 +255,16 @@ pub(crate) enum Read {
     Head,
     Toplevel,
     OriginUrl,
-    CommonDir,
 }
 
 /// Whether git may read the host's own configuration as well. Never in a folder a
 /// ticket's agents write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Trust {
     Host,
-    Ticket,
+    /// Git may read only the folder it is asked about and these, the ticket's
+    /// repository as it was recorded.
+    Ticket(Vec<PathBuf>),
 }
 
 impl Trust {
@@ -242,9 +272,30 @@ impl Trust {
     /// An ordinary session can hold a ticket's checkout or workspaces.
     pub(crate) fn of(shared: &Shared, sid: &str) -> Self {
         let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-        match written_checkout(shared, owner) {
+        Self::in_checkout(written_checkout(shared, owner))
+    }
+
+    /// `of` for a command that runs beside the router and has only its saved state.
+    pub(crate) fn saved(cfg: &crate::config::Config, state_file: &Path, sid: &str) -> Self {
+        use crate::state::StateStore;
+        if StateStore::state_absent(state_file) {
+            return Self::Host;
+        }
+        let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+        let store = StateStore::open_readonly(state_file, cfg.retention());
+        let written = store.map_err(|e| e.to_string()).and_then(|store| {
+            let own = store.ticket_repository(owner)?;
+            let run = || Ok::<_, String>(store.load(owner)?.and_then(|run| run.ticket_repository));
+            own.map_or_else(run, |own| Ok(Some(own)))
+        });
+        Self::in_checkout(written)
+    }
+
+    fn in_checkout(written: Result<Option<TicketRepository>, String>) -> Self {
+        match written {
             Ok(None) => Self::Host,
-            Ok(Some(_)) | Err(_) => Self::Ticket,
+            Ok(Some(repository)) => Self::Ticket(repository.folders()),
+            Err(_) => Self::Ticket(Vec::new()),
         }
     }
 }
@@ -256,19 +307,37 @@ impl Read {
             Self::Head => &["rev-parse", "HEAD"],
             Self::Toplevel => &["rev-parse", "--show-toplevel"],
             Self::OriginUrl => &["remote", "get-url", "origin"],
-            Self::CommonDir => &["rev-parse", "--git-common-dir"],
         }
     }
 }
 
 pub(crate) fn read(cwd: &Path, what: Read, trust: Trust) -> Option<String> {
     let mut command = in_repository(cwd, what.args());
-    if trust == Trust::Ticket {
-        isolate(&mut command);
-    }
-    let output = command.stderr(Stdio::null()).output().ok()?;
+    command.stderr(Stdio::null());
+    let output = match trust {
+        Trust::Host => command.output().ok()?,
+        Trust::Ticket(folders) => {
+            confine(&mut command, &reach(cwd, &folders), None).ok()?;
+            bounded(command, CHECKOUT_TIMEOUT)?
+        }
+    };
     let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
     (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// `contained` for a caller that cannot wait on a future.
+fn bounded(mut command: std::process::Command, limit: Duration) -> Option<std::process::Output> {
+    use std::os::unix::process::CommandExt as _;
+    let child = command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let _process = crate::transport::DownstreamPidGuard::new(Some(child.id()));
+    let (done, ended) = std::sync::mpsc::channel();
+    // Reads what git writes, and reaps it, also after the limit.
+    std::thread::spawn(move || done.send(child.wait_with_output()));
+    ended.recv_timeout(limit).ok()?.ok()
 }
 
 /// Set when a ticket's agents could write the checkout of the live session `sid`:
@@ -294,6 +363,8 @@ pub(crate) struct Access {
     /// share its configuration, so that is no safer.
     written: bool,
     origin: Option<String>,
+    /// The ticket's repository as recorded. Its workspaces may share its git data.
+    folders: Vec<PathBuf>,
 }
 
 impl Access {
@@ -305,6 +376,7 @@ impl Access {
             cwd: PathBuf::new(),
             written: false,
             origin: None,
+            folders: Vec::new(),
         }
     }
 
@@ -317,6 +389,10 @@ impl Access {
             session: sid.to_owned(),
             cwd: cwd.ok_or(CLOSED)?,
             written: checkout.is_some(),
+            folders: checkout
+                .as_ref()
+                .map(TicketRepository::folders)
+                .unwrap_or_default(),
             origin: checkout.and_then(|checkout| checkout.origin),
         })
     }
@@ -341,6 +417,7 @@ impl Access {
         let private = (self.written || source.is_some()).then(|| Private {
             folder: self.folder(child_id),
             lender: self.lender(),
+            folders: self.folders.clone(),
             origin: match source {
                 Some(source) => source.origin.clone(),
                 None => self.origin.clone(),
@@ -361,6 +438,7 @@ impl Access {
             private: self.written.then(|| Private {
                 folder: self.folder(CHECKOUT),
                 lender: None,
+                folders: self.folders.clone(),
                 origin: self.origin.clone(),
                 base: None,
             }),
@@ -389,6 +467,7 @@ impl Access {
         let private = Private {
             folder: self.folder(child_id),
             lender: self.lender(),
+            folders: self.folders.clone(),
             origin: None,
             base: None,
         };
@@ -405,7 +484,7 @@ impl Access {
         if !self.written && !adopted {
             return host(path, &["rev-parse", "--verify", "HEAD"], None).await;
         }
-        let listed = list_workspace_head(path).await?;
+        let listed = list_workspace_head(path, &self.folders).await?;
         listed
             .lines()
             .find_map(|line| line.strip_suffix("\tHEAD").filter(|sha| full_sha(sha)))
@@ -435,7 +514,10 @@ impl Access {
         ];
         let mut command = command(args);
         let output = if self.written {
-            isolate(&mut command);
+            // Made here, because the rules can only name a folder that exists.
+            std::fs::create_dir(path).map_err(|e| e.to_string())?;
+            confine(&mut command, &reach(cwd, &self.folders), Some(path))?;
+            command.current_dir("/");
             contained(command, PRIVATE_TIMEOUT, &["clone"]).await?
         } else {
             let mut command = tokio::process::Command::from(command);
@@ -458,7 +540,7 @@ impl Access {
         };
         if self.written {
             let mut command = in_repository(path, &args);
-            isolate(&mut command);
+            confine(&mut command, &[], Some(path))?;
             text(&args, contained(command, PRIVATE_TIMEOUT, &args).await?)?;
         } else {
             host(path, &args, None).await?;
@@ -669,6 +751,8 @@ pub(crate) struct Repo {
 struct Private {
     folder: Folder,
     lender: Option<Lender>,
+    /// The ticket's recorded repository, which the source may share data with.
+    folders: Vec<PathBuf>,
     origin: Option<String>,
     base: Option<String>,
 }
@@ -777,7 +861,7 @@ impl Repo {
     /// The branch HEAD is on, as `refs/heads/…`.
     pub(crate) async fn branch(&self) -> Option<String> {
         let branch = match &self.private {
-            Some(_) => list_workspace_head(&self.path)
+            Some(private) => list_workspace_head(&self.path, &private.folders)
                 .await
                 .ok()?
                 .lines()
@@ -902,6 +986,46 @@ fn isolate(command: &mut std::process::Command) {
         .env("GIT_ALLOW_PROTOCOL", "file");
 }
 
+/// `isolate`, and keep git from every file but the system's, those in `read` and
+/// those in `write`. There is no other way to read a ticket's folder.
+fn confine(
+    command: &mut std::process::Command,
+    read: &[&Path],
+    write: Option<&Path>,
+) -> Result<(), String> {
+    isolate(command);
+    #[cfg(target_os = "linux")]
+    let confined = {
+        let ignored = host_patterns();
+        let ignored: Vec<&Path> = ignored.iter().map(PathBuf::as_path).collect();
+        landlock::confine(command, read, &ignored, write)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let confined = {
+        let _ = (read, write);
+        Err::<(), _>(std::io::Error::from(ErrorKind::Unsupported))
+    };
+    confined.map_err(|e| format!("cannot confine git to the ticket's folders: {e}"))
+}
+
+/// What git reads of the host's when no configuration names it, for `status`.
+#[cfg(target_os = "linux")]
+fn host_patterns() -> Vec<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = || Some(PathBuf::from(set("HOME")?).join(".config"));
+    let config = set("XDG_CONFIG_HOME").map(PathBuf::from).or_else(home);
+    let file = |name| config.as_ref().map(|dir| dir.join("git").join(name));
+    ["ignore", "attributes"]
+        .into_iter()
+        .filter_map(file)
+        .collect()
+}
+
+fn reach<'a>(source: &'a Path, folders: &'a [PathBuf]) -> Vec<&'a Path> {
+    let folders = folders.iter().map(PathBuf::as_path);
+    std::iter::once(source).chain(folders).collect()
+}
+
 /// Its own process group, killed when it ends or times out: `fetch` starts
 /// `upload-pack`, which can outlive it.
 async fn contained(
@@ -924,7 +1048,7 @@ async fn contained(
 
 /// `upload-pack` reads the repository's configuration but honours no program from
 /// it: `uploadpack.packObjectsHook` counts only in the host's own configuration.
-async fn list_workspace_head(path: &Path) -> Result<String, String> {
+async fn list_workspace_head(path: &Path, folders: &[PathBuf]) -> Result<String, String> {
     let args: [&OsStr; 5] = [
         "ls-remote".as_ref(),
         "--symref".as_ref(),
@@ -933,7 +1057,7 @@ async fn list_workspace_head(path: &Path) -> Result<String, String> {
         "HEAD".as_ref(),
     ];
     let mut command = command(args);
-    isolate(&mut command);
+    confine(&mut command, &reach(path, folders), None)?;
     command.current_dir("/");
     let name = ["ls-remote"];
     text(&name, contained(command, PRIVATE_TIMEOUT, &name).await?)
@@ -957,6 +1081,14 @@ impl Private {
         isolate(&mut command);
         command.current_dir(&dir);
         Ok(command)
+    }
+
+    /// Let a command on this folder also read `source`, and what this one borrows.
+    fn reading(&self, command: &mut std::process::Command, source: &[&Path]) -> Result<(), String> {
+        let lender = self.lender.as_ref().map(|lender| lender.folder.path());
+        let lender = lender.transpose()?;
+        let read: Vec<&Path> = source.iter().copied().chain(lender.as_deref()).collect();
+        confine(command, &read, Some(&self.folder.path()?))
     }
 
     async fn output(&self, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1017,6 +1149,7 @@ impl Private {
         let mut command = self.command(&args)?;
         // `fetch_failure` reads what git says.
         command.env("LC_ALL", "C");
+        self.reading(&mut command, &reach(source, &self.folders))?;
         let output = contained(command, PRIVATE_TIMEOUT, &["fetch"]).await?;
         if !output.status.success() {
             return Err(fetch_failure(what, &output.stderr));
@@ -1036,6 +1169,7 @@ impl Private {
         let checkout = Private {
             folder: lender.folder.clone(),
             lender: None,
+            folders: self.folders.clone(),
             origin: None,
             base: None,
         };
@@ -1098,7 +1232,9 @@ impl Private {
             "--reset".as_ref(),
             head.as_ref(),
         ];
-        let output = contained(self.command(&args)?, PRIVATE_TIMEOUT, &name).await?;
+        let mut command = self.command(&args)?;
+        self.reading(&mut command, &[tree])?;
+        let output = contained(command, PRIVATE_TIMEOUT, &name).await?;
         text(&name, output)?;
         let args: [&OsStr; 5] = [
             &work_tree,
@@ -1108,7 +1244,9 @@ impl Private {
             "--ignore-submodules=all".as_ref(),
         ];
         let name = ["status"];
-        let output = contained(self.command(&args)?, PRIVATE_TIMEOUT, &name).await?;
+        let mut command = self.command(&args)?;
+        self.reading(&mut command, &[tree])?;
+        let output = contained(command, PRIVATE_TIMEOUT, &name).await?;
         text(&name, output)
     }
 

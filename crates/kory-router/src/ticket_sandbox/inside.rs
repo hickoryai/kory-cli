@@ -62,7 +62,7 @@ const BLOCKED: [&str; 13] = [
     "240.0.0.1:53",
     "[2001:4860:4860::8888]:53",
 ];
-pub(super) const SYSTEM: [&str; 7] = [
+pub(crate) const SYSTEM: [&str; 7] = [
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
 ];
 const SETTINGS: [&str; 24] = [

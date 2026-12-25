@@ -25,6 +25,9 @@ mod outside;
 #[cfg(target_os = "linux")]
 mod sys;
 
+#[cfg(target_os = "linux")]
+pub(crate) use inside::SYSTEM;
+
 pub const COMMAND: &str = "ticket-launch";
 
 #[derive(clap::Args, Debug, Clone)]

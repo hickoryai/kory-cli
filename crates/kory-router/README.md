@@ -863,6 +863,16 @@ its run. When the router cannot tell whether a folder belongs to it, the folder
 stays untrusted and gets no origin URL. Each check copies HEAD once and decides
 everything about that commit.
 
+Those git files can also name another repository of the same user, which the
+agents cannot read but the router can. So each git process that reads a ticket's
+folder is confined with Landlock to the system's folders, that folder, the
+recorded repository and the one folder it writes, and it ends after a time limit.
+This needs Linux 5.13 or later with Landlock enabled, and a git installed in the
+system's folders (`/usr`, `/bin`, `/lib`). Elsewhere these checks and the
+workspace clones of a ticket refuse, and a ticket session records no origin. They
+also refuse a ticket checkout that borrows objects from another repository
+(`alternates`).
+
 The host's git configuration, and with it the host's sign-in, is used by one
 command only: `ls-remote` of the recorded URL, run in the private folder.
 ([kory's launcher](#the-kory-ticket-sandbox) also reads the name and email from
