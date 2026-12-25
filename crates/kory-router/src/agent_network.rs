@@ -63,9 +63,10 @@
 //! A session without a network, or whose Source is unreachable, runs as
 //! before.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -765,6 +766,14 @@ pub trait Inbox: Send + Sync + 'static {
     fn metadata(&self) -> impl Future<Output = Option<Metadata>> + Send;
     /// Take one received message, durably. Must be idempotent by message id.
     fn accept(&self, message: &Value) -> Result<(), Refusal>;
+    /// What to acknowledge for a message `accept` took; none until its agent
+    /// has read it. By default, taking it is enough.
+    fn outcome(&self, _message_id: &str) -> Option<(&'static str, String)> {
+        Some(("accepted", String::new()))
+    }
+    /// The registration is ending: these messages are never delivered now,
+    /// unless their agent read them already.
+    fn end_unread(&self, _message_ids: &BTreeSet<String>) {}
     /// Hold the first registration: a delegate waits for its parent's
     /// address on the same network, so it registers with `parent_session`.
     fn awaiting_parent(&self) -> bool {
@@ -991,7 +1000,12 @@ pub struct Link<I> {
     verification: Mutex<Verification>,
     registration: Mutex<Option<registration::Registration>>,
     registration_cwd: Option<PathBuf>,
+    held: Held,
 }
+
+/// Messages a link took whose agent has not read them, by message id. Source
+/// keeps them queued.
+type Held = Arc<Mutex<BTreeSet<String>>>;
 
 impl<I: Inbox> Link<I> {
     pub fn new(source: Arc<Source>, book: AddressBook, sid: String, inbox: I) -> Self {
@@ -1004,6 +1018,7 @@ impl<I: Inbox> Link<I> {
             verification: Mutex::default(),
             registration: Mutex::default(),
             registration_cwd: None,
+            held: Held::default(),
         }
     }
 
@@ -1198,13 +1213,57 @@ impl<I: Inbox> Link<I> {
     fn deliver(&self, message: &Value) -> Option<(String, &'static str, String)> {
         let id = message.get("id").and_then(Value::as_str)?.to_string();
         match self.inbox.accept(message) {
-            Ok(()) => Some((id, "accepted", String::new())),
+            Ok(()) => match self.inbox.outcome(&id) {
+                Some((outcome, reason)) => {
+                    self.held.lock().unwrap().remove(&id);
+                    Some((id, outcome, reason))
+                }
+                None => {
+                    self.held.lock().unwrap().insert(id);
+                    None
+                }
+            },
             Err(Refusal::Rejected(why)) => Some((id, "rejected", why)),
             Err(Refusal::Later(why)) => {
                 tracing::warn!(sid = self.sid, %why, "agent network message left queued");
                 None
             }
         }
+    }
+
+    async fn acknowledge(
+        &self,
+        lease: &Lease,
+        id: &str,
+        outcome: &str,
+        reason: &str,
+    ) -> Result<(), SourceError> {
+        let args = json!({"session_id": lease.session_id, "lease": lease.lease,
+            "message_id": id, "outcome": outcome, "reason": reason});
+        self.source.call("ack_agent_message", args).await.map(drop)
+    }
+
+    /// Acknowledge the held messages whose outcome is known now.
+    async fn settle(&self, lease: &Lease) -> Result<(), SourceError> {
+        let held = self.held.lock().unwrap().clone();
+        for id in held {
+            let Some((outcome, reason)) = self.inbox.outcome(&id) else {
+                continue;
+            };
+            match self.acknowledge(lease, &id, outcome, &reason).await {
+                // Refused: Source no longer has the message.
+                Ok(()) | Err(SourceError::Refused(_)) => {
+                    self.held.lock().unwrap().remove(&id);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn end_unread(&self) {
+        let held = self.held.lock().unwrap().clone();
+        self.inbox.end_unread(&held);
     }
 
     async fn poll(&self, lease: &Lease) -> Result<(), SourceError> {
@@ -1217,9 +1276,7 @@ impl<I: Inbox> Link<I> {
             .flatten()
         {
             if let Some((id, outcome, reason)) = self.deliver(message) {
-                let args = json!({"session_id": lease.session_id, "lease": lease.lease,
-                    "message_id": id, "outcome": outcome, "reason": reason});
-                self.source.call("ack_agent_message", args).await?;
+                self.acknowledge(lease, &id, outcome, &reason).await?;
             }
         }
         Ok(())
@@ -1272,6 +1329,7 @@ impl<I: Inbox> Link<I> {
         let mut renew_due = Instant::now() + t.renew_every;
         let mut poll_due = Instant::now();
         let mut meta_due = Instant::now() + t.metadata_every;
+        let mut settle_due = Instant::now();
         let mut launch_woken: Option<String> = None;
         let mut ticker = tokio::time::interval(t.tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1386,6 +1444,14 @@ impl<I: Inbox> Link<I> {
                             _ => {}
                         }
                     }
+                    if now >= settle_due {
+                        match self.settle(lease).await {
+                            Ok(()) => {}
+                            Err(SourceError::Replaced) => return Exit::Obsolete,
+                            Err(SourceError::Ended) => return Exit::Ended,
+                            Err(_) => settle_due = now + t.poll_every,
+                        }
+                    }
                     if stream.is_none() && now >= poll_due {
                         poll_due = now + t.poll_every;
                         match self.poll(lease).await {
@@ -1445,6 +1511,8 @@ impl<I: Inbox> Link<I> {
             self.book.retire(&self.sid, &lease);
             match exit {
                 Exit::Stop => {
+                    self.end_unread();
+                    let _ = tokio::time::timeout(self.timing.close, self.settle(&lease)).await;
                     self.close(&lease).await;
                     return;
                 }
@@ -1457,7 +1525,11 @@ impl<I: Inbox> Link<I> {
                     );
                     return;
                 }
-                Exit::Ended => {}
+                // Source expired what it still had queued.
+                Exit::Ended => {
+                    self.end_unread();
+                    self.held.lock().unwrap().clear();
+                }
             }
         }
     }
@@ -1499,6 +1571,66 @@ struct SessionInbox {
     pr: PrLookup,
     association_file: Option<PathBuf>,
     reply: Reply,
+    /// The host ends the session with the turn it opened it for, so a saved
+    /// message may never be read: only a read one is acknowledged.
+    one_turn: bool,
+}
+
+/// Why a one-turn session's unread message is withdrawn. Source then expires
+/// it, so this withdrawal is never acknowledged.
+const SESSION_ENDED: &str = "the session ended before its agent read this message";
+
+/// What became of a message `queue_message` saved for `sid`.
+fn read_outcome(store: &StateStore, sid: &str, message_id: &str) -> Option<(&'static str, String)> {
+    let id = format!("{INPUT_PREFIX}{message_id}");
+    let (read, withdrawn) = match crate::session_input::status(store, sid, &id) {
+        Ok(input) => (input.acknowledged, input.withdrawn),
+        Err(_) => {
+            let input = crate::planner_input::status(store, sid, &id).ok()?;
+            (input.delivered || input.acknowledged, input.withdrawn)
+        }
+    };
+    match withdrawn {
+        _ if read => Some(("accepted", String::new())),
+        Some(withdrawn) if withdrawn.reason != SESSION_ENDED => {
+            Some(("rejected", withdrawn.reason))
+        }
+        _ => None,
+    }
+}
+
+/// Withdraw the messages no agent has read, so that no later resume shows a
+/// message whose sender was told it expired.
+fn withdraw_unread(store: &StateStore, sid: &str, message_ids: &BTreeSet<String>) {
+    for message_id in message_ids {
+        if read_outcome(store, sid, message_id).is_some() {
+            continue;
+        }
+        let id = format!("{INPUT_PREFIX}{message_id}");
+        let withdrawn = if crate::session_input::status(store, sid, &id).is_ok() {
+            crate::session_input::withdraw_unread(store, sid, &id, SESSION_ENDED)
+        } else {
+            store
+                .get(sid)
+                .ok_or_else(|| "router session missing".to_string())
+                .and_then(|session| {
+                    let cwd = &session.cwd;
+                    crate::planner_input::withdraw(
+                        store,
+                        sid,
+                        cwd,
+                        Some(&id),
+                        false,
+                        SESSION_ENDED,
+                        true,
+                    )
+                })
+                .map(drop)
+        };
+        if let Err(error) = withdrawn {
+            tracing::warn!(sid, %error, "an unread agent network message was not withdrawn");
+        }
+    }
 }
 
 /// The pull request of a checkout's branch: looked up again when the branch
@@ -1570,7 +1702,10 @@ async fn pr_number(command: &[String], cwd: &Path) -> Option<String> {
 impl Inbox for SessionInbox {
     async fn metadata(&self) -> Option<Metadata> {
         let live = match &self.parent {
-            Some(parent) => crate::delegate_message::runs(&self.shared, parent, &self.sid),
+            Some(parent) => {
+                crate::delegate_message::runs(&self.shared, parent, &self.sid)
+                    || self.one_turn && reassigned(&self.shared, &self.sid)
+            }
             None => self.shared.sessions.lock().unwrap().contains_key(&self.sid),
         };
         if !live {
@@ -1619,6 +1754,17 @@ impl Inbox for SessionInbox {
         )
     }
 
+    fn outcome(&self, message_id: &str) -> Option<(&'static str, String)> {
+        if !self.one_turn {
+            return Some(("accepted", String::new()));
+        }
+        read_outcome(&self.shared.state.lock().unwrap(), &self.sid, message_id)
+    }
+
+    fn end_unread(&self, message_ids: &BTreeSet<String>) {
+        withdraw_unread(&self.shared.state.lock().unwrap(), &self.sid, message_ids);
+    }
+
     fn attestation(&self) -> Attestation {
         Attestation {
             association: self
@@ -1659,7 +1805,16 @@ enum Joined {
         stop: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
         source: Arc<Source>,
+        held: Held,
     },
+}
+
+/// Whether the ended delegate `sid` has input that goes to its planner
+/// assignment instead, while this router still runs its parent.
+fn reassigned(shared: &Shared, sid: &str) -> bool {
+    crate::session_input::delegate_parent(sid)
+        .is_some_and(|parent| shared.sessions.lock().unwrap().contains_key(parent))
+        && crate::session_input::awaits_assignment(&shared.state.lock().unwrap(), sid)
 }
 
 /// A checkout's network, and what a messaging grant would do there.
@@ -1720,7 +1875,12 @@ pub struct Links {
     /// The messaging grant of each session, held in memory only. A session
     /// keeps the one its link started with.
     grants: Mutex<HashMap<String, Arc<str>>>,
+    /// The sessions their host opened for one turn. A link keeps the rule it
+    /// started with, and a delegate follows its parent.
+    one_turn: Mutex<HashSet<String>>,
     receipts: Receipts,
+    /// Set by `shutdown`, under the `joined` lock: no link starts after it.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl Links {
@@ -1751,8 +1911,9 @@ pub(crate) fn grant_mark(state_file: &Path, sid: &str) -> PathBuf {
     AddressBook::new(state_file, "granted").file(sid)
 }
 
-/// Hold the host's `_meta.router_acp` messaging grant and start request of a
-/// session/new, load or resume for that session's registration. Call under the `sessions` lock that
+/// Hold the host's `_meta.router_acp` messaging grant, start request and
+/// `one_turn` mark of a session/new, load or resume for that session's
+/// registration. Call under the `sessions` lock that
 /// makes the session visible, so its first registration already carries
 /// both and the supervisor's cleanup never drops them. A lease that registered
 /// earlier takes the start request on its next renewal; a grant that arrives
@@ -1782,6 +1943,19 @@ pub fn note_host_meta(
     let joined = links.joined.lock().unwrap();
     if joined.contains_key(sid) {
         return;
+    }
+    let one_turn = meta
+        .and_then(|m| m.get("router_acp"))
+        .and_then(|r| r.get("one_turn"))
+        .and_then(Value::as_bool)
+        .unwrap_or_default();
+    {
+        let mut marked = links.one_turn.lock().unwrap();
+        if one_turn {
+            marked.insert(sid.to_string());
+        } else {
+            marked.remove(sid);
+        }
     }
     let mark = grant_mark(&shared.cfg.state_file, sid);
     let Some(grant) = field("messaging_grant") else {
@@ -1843,12 +2017,19 @@ fn start(
         pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
         association_file: network.workstation_association_file.clone(),
         reply,
+        one_turn: shared
+            .agent_network
+            .one_turn
+            .lock()
+            .unwrap()
+            .contains(parent.unwrap_or(sid)),
     };
     let (stop, stopped) = watch::channel(false);
     let mut link = Link::new(source.clone(), book, sid.to_string(), inbox);
     link.registration_cwd = Some(cwd);
     Joined::Running {
         stop,
+        held: link.held.clone(),
         task: tokio::spawn(link.run(stopped)),
         source,
     }
@@ -1864,8 +2045,23 @@ async fn reconcile(shared: &Arc<Shared>) {
         .cloned()
         .collect();
     loaded.extend(crate::delegate_message::children(shared));
+    let holding: Vec<String> = shared
+        .agent_network
+        .joined
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, link)| {
+            matches!(link, Joined::Running { held, .. } if !held.lock().unwrap().is_empty())
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    loaded.extend(holding.into_iter().filter(|sid| reassigned(shared, sid)));
     let fresh: Vec<String> = {
         let mut joined = shared.agent_network.joined.lock().unwrap();
+        if shared.agent_network.ended.load(Ordering::SeqCst) {
+            return;
+        }
         let mut closing = shared.agent_network.closing.lock().unwrap();
         closing.retain(|task| !task.is_finished());
         joined.retain(|sid, link| {
@@ -1956,6 +2152,12 @@ async fn reconcile(shared: &Arc<Shared>) {
         .lock()
         .unwrap()
         .retain(|sid, _| sessions.contains_key(sid) || joined.contains_key(sid));
+    shared
+        .agent_network
+        .one_turn
+        .lock()
+        .unwrap()
+        .retain(|sid| sessions.contains_key(sid) || joined.contains_key(sid));
     shared.agent_network.receipts.retain(|sid| {
         let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
         sessions.contains_key(holder)
@@ -1986,8 +2188,20 @@ pub async fn shutdown(shared: &Shared, within: Duration) {
         .unwrap()
         .drain(..)
         .collect();
-    for (_, link) in shared.agent_network.joined.lock().unwrap().drain() {
-        if let Joined::Running { stop, task, .. } = link {
+    let running: Vec<(String, Joined)> = {
+        let mut joined = shared.agent_network.joined.lock().unwrap();
+        shared.agent_network.ended.store(true, Ordering::SeqCst);
+        joined.drain().collect()
+    };
+    for (sid, link) in running {
+        if let Joined::Running {
+            stop, task, held, ..
+        } = link
+        {
+            // Now, not when the link gets to it: a link busy with a slow
+            // Source must not leave the wake loop an unread message to start.
+            let held = held.lock().unwrap().clone();
+            withdraw_unread(&shared.state.lock().unwrap(), &sid, &held);
             let _ = stop.send(true);
             tasks.push(task);
         }

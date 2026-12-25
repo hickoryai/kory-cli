@@ -27830,6 +27830,134 @@ async fn a_delegate_registers_under_its_parent_and_closes_with_it() {
     .await;
 }
 
+/// The host marks a session it opens for one turn. Its messages, and its
+/// delegates', are accepted once read; unread ones stay queued at Source.
+#[tokio::test]
+async fn a_one_turn_session_and_its_delegate_accept_a_message_only_once_read() {
+    use kory_router::delegate_mcp::{
+        DelegateFollowupArgs, DelegateTaskArgs, run_delegate_followup, run_delegate_task,
+    };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let joined = checkout_with("git@github.com:example/app.git", &url);
+    let state = temp_state_file("agent-network-one-turn");
+    let log = temp_log("agent-network-one-turn");
+    let helper =
+        serde_json::to_string(&["-c", "cat >/dev/null; printf '{\"token\":\"t-1\"}'"]).unwrap();
+    let env = [("MOCK_LOG", log.to_str().unwrap())];
+    let yaml = format!(
+        "state_file: {}\ncordon: {{enabled: false}}\nauto_upgrade: {{enabled: false}}\n\
+         delegation: {{enabled: true, max_concurrent: 2}}\n\
+         mcp_credential_command: {{ command: /bin/sh, args: {helper}, servers: [source] }}\n\
+         agent_networks:\n  - server: source\n    repositories: [example/*]\nagents:\n{}{}",
+        state.display(),
+        agent_yaml("parent", &[("opus", 4)], &env),
+        agent_yaml("a", &[("haiku", 1)], &env),
+    );
+    let observer = fake.clone();
+    run_test_shared(yaml, async move |cx, _observed, shared| {
+        init(&cx).await?;
+        let mut open = NewSessionRequest::new(joined.path().to_path_buf());
+        open.meta =
+            serde_json::from_value(serde_json::json!({"router_acp": {"one_turn": true}})).unwrap();
+        let sid = cx
+            .send_request(open)
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/opus]\nprepare").await?;
+        let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+            "task": "check the build", "keep_open": true, "hints": {"candidate": "a/haiku"}
+        }))
+        .unwrap();
+        run_delegate_task(&shared, &sid, args).await.unwrap();
+        let delegate_id = shared
+            .live_delegates
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        eventually("both register", || {
+            observer.calls("register_agent_session").len() == 2
+        })
+        .await;
+        let send = |id: &str, to: &str| {
+            observer.messages.lock().unwrap().push((
+                id.into(),
+                to.into(),
+                format!("TEXT:body-of-{id}"),
+                "queue".into(),
+                "queued".into(),
+            ));
+        };
+        let saved = |id: &str| {
+            let input = format!("agent-network:{id}");
+            let state = shared.state.lock().unwrap();
+            let child = shared.live_delegates.lock().unwrap()[&delegate_id]
+                .sub_sid
+                .clone();
+            [&sid, &child]
+                .iter()
+                .any(|owner| kory_router::session_input::status(&state, owner, &input).is_ok())
+        };
+
+        let busy = async {
+            let followup = serde_json::from_value::<DelegateFollowupArgs>(serde_json::json!({
+                "delegate_id": delegate_id, "message": "keep checking\nSLEEP:9000"
+            }))
+            .unwrap();
+            let (parent, delegate) = tokio::join!(
+                prompt_text(&cx, &sid, "keep working\nSLEEP:9000"),
+                run_delegate_followup(&shared, &sid, followup)
+            );
+            parent.unwrap();
+            delegate.unwrap();
+        };
+        let held = async {
+            wait_for_mock_prompt(&log, "keep working").await;
+            wait_for_mock_prompt(&log, "keep checking").await;
+            send("m-parent", "s-1");
+            send("m-delegate", "s-2");
+            eventually("both are saved", || {
+                saved("m-parent") && saved("m-delegate")
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(observer.status("m-parent"), "queued");
+            assert_eq!(observer.status("m-delegate"), "queued");
+        };
+        tokio::join!(busy, held);
+        eventually("both are accepted", || {
+            observer.status("m-parent") == "accepted" && observer.status("m-delegate") == "accepted"
+        })
+        .await;
+        wait_for_mock_prompt(&log, "body-of-m-parent").await;
+        wait_for_mock_prompt(&log, "body-of-m-delegate").await;
+
+        let last = async {
+            wait_for_mock_prompt(&log, "finish up").await;
+            send("m-unread", "s-1");
+            eventually("it is saved", || saved("m-unread")).await;
+            kory_router::agent_network::shutdown(&shared, Duration::from_secs(5)).await;
+            assert_eq!(observer.calls("close_agent_session").len(), 2);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(kory_router::agent_network::joined_sessions(&shared).is_empty());
+        };
+        let (turn, ()) = tokio::join!(prompt_text(&cx, &sid, "finish up\nSLEEP:9000"), last);
+        turn?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(observer.status("m-unread"), "queued", "Source expires it");
+        assert!(mock_prompts(&log, "body-of-m-unread").is_empty());
+        assert_eq!(observer.calls("ack_agent_message").len(), 2);
+        Ok(())
+    })
+    .await;
+}
+
 /// The workstation's association reaches every registration; the start
 /// request the host launched a session for reaches only that session's, never
 /// a second session's or its delegate's.

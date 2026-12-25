@@ -80,6 +80,7 @@ impl PiAcpProvider {
                 terminal: true,
                 notification_callback: None,
                 messaging_grant: None,
+                one_turn: false,
             };
 
             let metadata = Self::metadata();

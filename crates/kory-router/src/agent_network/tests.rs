@@ -14,6 +14,8 @@ use axum::routing::{get, post};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod one_turn;
+
 #[derive(Debug, Clone)]
 struct FakeSession {
     lease: String,
@@ -2686,6 +2688,7 @@ impl Messaging {
         shared.agent_network.joined.lock().unwrap().insert(
             Self::SID.into(),
             Joined::Running {
+                held: Held::default(),
                 stop: watch::channel(false).0,
                 task: tokio::spawn(async {}),
                 source: source.clone(),
