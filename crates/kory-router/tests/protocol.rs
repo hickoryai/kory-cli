@@ -24891,7 +24891,8 @@ async fn a_running_foreground_command_is_not_a_stalled_parent_turn() {
 /// Live 2026-12-25: a parent's `head` got no file name and waited for terminal
 /// input for 40 minutes. Its process counted as a running command, so nothing
 /// ended the turn and every wake waited while a release was due. A command
-/// that does nothing for a whole window stalls the turn, and its wakes run.
+/// blocked on input for a whole window stalls the turn, and its wakes run.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_blocked_foreground_command_stalls_the_parent_and_frees_its_wakes() {
     let state = temp_state_file("blocked-command");

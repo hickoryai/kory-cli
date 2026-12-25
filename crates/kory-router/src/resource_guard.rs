@@ -622,6 +622,41 @@ pub fn cpu_time(pid: i32) -> Option<u64> {
     native::cpu_time(pid)
 }
 
+/// Whether nothing in one command can go on until input arrives: every process
+/// waits for a child or reads its own terminal or pipe, and at least one reads.
+/// An unreadable process, or any other wait (a timer, lock or socket), is `false`.
+#[allow(dead_code)]
+pub fn waiting_for_input(pids: impl IntoIterator<Item = i32>) -> bool {
+    let mut reads = false;
+    for pid in pids {
+        match native::command_wait(pid) {
+            Some(CommandWait::Input) => reads = true,
+            Some(CommandWait::Child) => {}
+            None => return false,
+        }
+    }
+    reads
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandWait {
+    Input,
+    Child,
+}
+
+/// Total run time in the `schedstat` text of each thread. The kernel prints
+/// zeros when it keeps no run time, so a zero total is unknown.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn schedstat_total(threads: impl IntoIterator<Item = String>) -> Option<u64> {
+    let mut total = 0u64;
+    for text in threads {
+        total = total.saturating_add(text.split_whitespace().next()?.parse().ok()?);
+    }
+    (total != 0).then_some(total)
+}
+
 /// The descendants of `root` in one process-table sample, by parent links.
 #[allow(dead_code)]
 fn descendants_of(
@@ -900,12 +935,48 @@ mod native {
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     pub fn cpu_time(pid: i32) -> Option<u64> {
-        let mut total = 0u64;
-        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
-            let text = std::fs::read_to_string(task.ok()?.path().join("schedstat")).ok()?;
-            total = total.saturating_add(text.split_whitespace().next()?.parse().ok()?);
+        schedstat_total(thread_files(pid, "schedstat")?)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_files(pid: i32, name: &str) -> Option<Vec<String>> {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .ok()?
+            .map(|task| std::fs::read_to_string(task.ok()?.path().join(name)).ok())
+            .collect()
+    }
+
+    /// macOS does not show another process's system call.
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub fn command_wait(_pid: i32) -> Option<CommandWait> {
+        None
+    }
+
+    /// What a single-threaded process waits for. Shells wait for a child in
+    /// `wait4`, `waitid` or, as zsh does, `rt_sigsuspend`.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn command_wait(pid: i32) -> Option<CommandWait> {
+        let threads = thread_files(pid, "syscall")?;
+        let [thread] = threads.as_slice() else {
+            return None;
+        };
+        let mut fields = thread.split_whitespace();
+        let call: libc::c_long = fields.next()?.parse().ok()?;
+        let first_argument = fields.next()?;
+        if [libc::SYS_wait4, libc::SYS_waitid, libc::SYS_rt_sigsuspend].contains(&call) {
+            return Some(CommandWait::Child);
         }
-        Some(total)
+        if call != libc::SYS_read || first_argument != "0x0" {
+            return None;
+        }
+        let stdin = std::path::PathBuf::from(format!("/proc/{pid}/fd/0"));
+        let target = std::fs::read_link(&stdin).ok()?;
+        let terminal = target.starts_with("/dev/pts") || target.starts_with("/dev/tty");
+        let pipe =
+            std::os::unix::fs::FileTypeExt::is_fifo(&std::fs::metadata(&stdin).ok()?.file_type());
+        (terminal || pipe).then_some(CommandWait::Input)
     }
 
     #[cfg(target_os = "macos")]
@@ -1236,6 +1307,16 @@ mod tests {
             group: pid,
             birth,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zero_run_time_total_is_unknown() {
+        let total = |threads: &[&str]| schedstat_total(threads.iter().map(|t| t.to_string()));
+        assert_eq!(total(&["0 0 0\n"]), None);
+        assert_eq!(total(&["1200 5 3\n"]), Some(1200));
+        assert_eq!(total(&["1200 5 3\n", "0 0 0\n"]), Some(1200));
+        assert_eq!(total(&["1200 5 3\n", ""]), None);
     }
 
     // A command the adapter's shell runs is a grandchild; unrelated processes

@@ -41,10 +41,13 @@
 //!    command is a live adapter descendant born during this turn; the
 //!    adapter's own resident children (its CLI, MCP bridges) predate the turn
 //!    and never count. Test duration is never a stall.
-//!    A command that used no CPU and started or ended no process for a whole
-//!    quiet window is blocked, not running, and the turn stalls as usual (live
-//!    2026-12-25: a parent's `head` got no file name and read the terminal for
-//!    40 minutes, holding back every wake while a release was due).
+//!    A command that waits for input that never comes is blocked, not running,
+//!    and the turn stalls as usual (live 2026-12-25: a parent's `head` got no
+//!    file name and read the terminal for 40 minutes, holding back every wake
+//!    while a release was due). It must have used no CPU and started or ended
+//!    no process for a whole quiet window, and be seen reading its own terminal
+//!    or pipe. A silent wait on a timer, lock, socket or remote job is running,
+//!    and so is every command on macOS, which does not show what it waits for.
 //! 3. **Adapter without its tools** (every planner parent turn): grok-1.0.70 can
 //!    leave a session with an MCP catalog that stays empty for good (`search_tool`
 //!    answers "still connecting" and `use_tool` answers "Tool not found", for an
@@ -320,13 +323,19 @@ impl CommandWatch {
             ))
     }
 
-    /// A command runs and did something since the previous call. Callers ask
-    /// once per quiet window, so an unchanged sample covers a whole window.
+    /// A command runs and is not blocked on input. Callers ask once per quiet
+    /// window, so an unchanged sample covers a whole window.
     pub(crate) fn command_progressing(&mut self) -> bool {
         self.command_running() && {
             let sample = self.sample();
-            self.progressed(sample)
+            self.progressed(sample) || !self.waiting_for_input()
         }
+    }
+
+    fn waiting_for_input(&self) -> bool {
+        self.last.as_ref().is_some_and(|commands| {
+            crate::resource_guard::waiting_for_input(commands.keys().map(|(pid, _)| *pid))
+        })
     }
 
     /// `None` when any command's CPU time cannot be read.
@@ -337,8 +346,8 @@ impl CommandWatch {
             .collect()
     }
 
-    /// Only two equal readings prove a command idle. A first or unreadable
-    /// sample proves nothing, so the command counts as running.
+    /// Only two equal readings show that a command did nothing. A first or
+    /// unreadable sample shows nothing, so the command counts as running.
     fn progressed(&mut self, now: Option<CommandSample>) -> bool {
         let idle = now.is_some() && now == self.last;
         self.last = now;
@@ -813,7 +822,6 @@ mod tests {
         assert!(watch.running_in(Some(BTreeSet::from([(5, 51)]))));
     }
 
-    // Two equal readings are the only proof that a command is blocked.
     #[test]
     fn only_an_unchanged_command_sample_is_idle() {
         let mut watch = CommandWatch {
@@ -823,7 +831,7 @@ mod tests {
         };
         let sample = |rows: &[((i32, u64), u64)]| Some(rows.iter().copied().collect());
         assert!(watch.progressed(sample(&[((9, 90), 7)])), "first window");
-        assert!(!watch.progressed(sample(&[((9, 90), 7)])), "blocked");
+        assert!(!watch.progressed(sample(&[((9, 90), 7)])), "unchanged");
         assert!(watch.progressed(sample(&[((9, 90), 8)])), "used CPU");
         // A poll loop replaces its `sleep` each round.
         assert!(watch.progressed(sample(&[((9, 90), 8), ((10, 1), 1)])));
@@ -836,8 +844,9 @@ mod tests {
     }
 
     // Live 2026-12-25: `head -n 20 $(ls missing-*)` waited for terminal input
-    // and held its parent's turn. A real blocked reader must read as idle
-    // while a light poll loop beside it does not.
+    // and held its parent's turn. Only a blocked reader is idle: a poll loop or
+    // a silent wait, even one that feeds a reader, is not.
+    #[cfg(target_os = "linux")]
     #[test]
     fn blocked_command_is_idle_and_a_poll_loop_is_not() {
         use std::process::{Command, Stdio};
@@ -875,6 +884,10 @@ mod tests {
             idle
         };
         assert!(idle_after("head -n 20; echo done"));
+        assert!(idle_after("head -n 20 | wc -l; echo done"));
+        assert!(!idle_after("sleep 30; echo done"));
+        assert!(!idle_after("sleep 30 | cat; echo done"));
+        assert!(!idle_after("cat | sleep 30; echo done"));
         assert!(!idle_after(
             "(while :; do sleep 0.05; done) & wait; echo done"
         ));
