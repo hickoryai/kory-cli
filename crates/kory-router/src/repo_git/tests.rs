@@ -882,6 +882,41 @@ fn a_ticket_run_without_the_mark_is_still_a_tickets() {
     assert_eq!(access.origin, Some(f.recorded_origin()));
 }
 
+/// An agent that can write a folder around the checkout can replace that one.
+#[tokio::test]
+async fn a_link_above_the_checkout_is_not_followed() {
+    let mut f = Fixture::new(true);
+    let outer = f.tmp.path().join("outer");
+    f.checkout = outer.join("packages/app");
+    repository(&f.checkout);
+    let theirs = f.tmp.path().join("theirs");
+    repository(&theirs.join("app"));
+    f.open("nested", Some("https://example.invalid/app.git".into()));
+    let access = Access::of(&f.shared, "nested").unwrap();
+    access.checkout(&f.checkout).head().await.unwrap();
+
+    std::fs::rename(outer.join("packages"), outer.join("aside")).unwrap();
+    std::os::unix::fs::symlink(&theirs, outer.join("packages")).unwrap();
+    let work = f.tmp.path().join("work");
+    assert!(access.clone(&f.checkout, &work).await.is_err());
+    assert!(access.checkout(&f.checkout).head().await.is_err());
+    let trust = Trust::of(&f.shared, "nested");
+    assert_eq!(read(&f.checkout, Read::Head, trust), None);
+}
+
+#[tokio::test]
+async fn a_checkout_the_host_names_by_a_link_still_works() {
+    let f = Fixture::new(true);
+    let link = f.tmp.path().join("link");
+    std::os::unix::fs::symlink(&f.checkout, &link).unwrap();
+    let recorded = TicketRepository::record(&link);
+    assert_eq!(recorded.origin, Some(f.recorded_origin()));
+    let access = Access::of(&f.shared, SID).unwrap();
+    access.checkout(&link).clean_head().await.unwrap();
+    let work = f.tmp.path().join("work");
+    access.clone(&link, &work).await.unwrap();
+}
+
 /// `send-input --to-agent` and `state-query` run beside the router.
 #[test]
 fn another_process_trusts_a_checkout_no_more_than_the_router() {
@@ -897,6 +932,24 @@ fn another_process_trusts_a_checkout_no_more_than_the_router() {
         assert_eq!(saved, Trust::of(&f.shared, sid), "{sid}");
         assert_eq!(saved == Trust::Host, sid == "plain", "{sid}");
     }
+
+    // A person's command knows the folder alone.
+    let folder = |path: &Path| Trust::saved_folder(cfg, &cfg.state_file, path);
+    let inside = f.checkout.join("inside");
+    let workspace = f.tmp.path().join("workspace");
+    for path in [&inside, &workspace] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let state = f.shared.state.lock().unwrap();
+    state
+        .claim_planner_workspace(&workspace, "adopter", "work-1", "lease")
+        .unwrap();
+    drop(state);
+    for path in [&f.checkout, &inside, &workspace] {
+        assert_eq!(folder(path), Trust::of(&f.shared, SID), "{path:?}");
+    }
+    assert_eq!(folder(f.tmp.path()), Trust::Host);
+
     let absent = f.tmp.path().join("absent.db");
     assert_eq!(Trust::saved(cfg, &absent, SID), Trust::Host);
 }
@@ -1160,6 +1213,34 @@ async fn no_git_file_of_a_ticket_leads_to_another_repository() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// The workstation's sign-in must not speak for a session with a grant, even when
+/// its agent makes the folder unreadable.
+#[test]
+fn an_unreadable_ticket_folder_still_holds_its_grant() {
+    use crate::agent_network::holds_grant;
+    let f = Fixture::new(true);
+    f.save_config(SID);
+    f.open("plain", None);
+    let mut cfg = f.shared.cfg.clone();
+    let network = serde_json::json!({"server": "source", "repositories": ["theirs/*"]});
+    cfg.agent_networks = vec![serde_json::from_value(network).unwrap()];
+    let other = f.tmp.path().join("other");
+    repository(&other);
+    let url = "https://github.com/theirs/app.git";
+    setup(&other, &["remote", "add", "origin", url]);
+    lead_to(&other, &f.checkout, "git-file");
+    let holds = |sid: &str| holds_grant(&cfg, &cfg.state_file, sid, &f.checkout);
+    assert!(!holds(SID));
+    for sid in [SID, "plain"] {
+        let mark = crate::agent_network::grant_mark(&cfg.state_file, sid);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(mark, "").unwrap();
+    }
+    assert!(holds(SID) && holds(&format!("{SID}::delegate-d1")));
+    assert!(!holds("plain"));
+    assert!(crate::agent_network::remote_source(&cfg, &f.checkout).is_err());
 }
 
 #[tokio::test]

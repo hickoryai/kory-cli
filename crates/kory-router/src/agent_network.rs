@@ -1747,7 +1747,7 @@ pub(crate) fn note_update(shared: &Shared, sid: &str, params: &Value) {
 
 /// The mark that `sid` holds a grant, for the `send-input` command, which runs
 /// outside this process. It says nothing about the grant.
-fn grant_mark(state_file: &Path, sid: &str) -> PathBuf {
+pub(crate) fn grant_mark(state_file: &Path, sid: &str) -> PathBuf {
     AddressBook::new(state_file, "granted").file(sid)
 }
 
@@ -2274,9 +2274,13 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
 /// on the network of `cwd`: the workstation's sign-in then never speaks for it.
 pub fn holds_grant(cfg: &Config, state_file: &Path, sid: &str, cwd: &Path) -> bool {
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    grant_mark(state_file, holder).exists()
-        && route(&cfg.agent_networks, cwd, Trust::saved(cfg, state_file, sid))
-            .is_some_and(|route| route.grants != Grants::Ignored)
+    if !grant_mark(state_file, holder).exists() {
+        return false;
+    }
+    let trust = Trust::saved(cfg, state_file, sid);
+    // Its agent can make a ticket's folder unreadable, which proves nothing.
+    let unknown = trust != Trust::Host;
+    route(&cfg.agent_networks, cwd, trust).map_or(unknown, |route| route.grants != Grants::Ignored)
 }
 
 /// This command's caller names the sender, so it never speaks for a session
@@ -2331,7 +2335,7 @@ fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<()
 /// The Source a checkout's agent network names, reached with the sign-in the
 /// router already holds. No decision evidence travels on this path.
 pub fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
-    source_as(cfg, cwd, Trust::Host)
+    source_as(cfg, cwd, Trust::saved_folder(cfg, &cfg.state_file, cwd))
 }
 
 fn source_as(cfg: &Config, cwd: &Path, trust: Trust) -> Result<Source, String> {

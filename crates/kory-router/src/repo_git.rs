@@ -283,10 +283,24 @@ impl Trust {
         }
         let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
         let store = StateStore::open_readonly(state_file, cfg.retention());
+        let store = store.map_err(|e| e.to_string());
+        Self::in_checkout(store.and_then(|store| saved_checkout(&store, owner)))
+    }
+
+    /// `saved` for a person's command, which has a folder and no session.
+    pub(crate) fn saved_folder(cfg: &crate::config::Config, state_file: &Path, cwd: &Path) -> Self {
+        use crate::state::StateStore;
+        if StateStore::state_absent(state_file) {
+            return Self::Host;
+        }
+        let store = StateStore::open_readonly(state_file, cfg.retention());
         let written = store.map_err(|e| e.to_string()).and_then(|store| {
-            let own = store.ticket_repository(owner)?;
-            let run = || Ok::<_, String>(store.load(owner)?.and_then(|run| run.ticket_repository));
-            own.map_or_else(run, |own| Ok(Some(own)))
+            for sid in store.ticket_folder_holders(cwd)? {
+                if let Some(repository) = saved_checkout(&store, &sid)? {
+                    return Ok(Some(repository));
+                }
+            }
+            Ok(None)
         });
         Self::in_checkout(written)
     }
@@ -351,6 +365,18 @@ fn written_checkout(shared: &Shared, sid: &str) -> Result<Option<TicketRepositor
     }
     let run = crate::planner_workflow::load(shared, sid)?;
     Ok(run.and_then(|run| run.ticket_repository))
+}
+
+/// `written_checkout` of a saved session.
+fn saved_checkout(
+    store: &crate::state::StateStore,
+    sid: &str,
+) -> Result<Option<TicketRepository>, String> {
+    let own = store.ticket_repository(sid)?;
+    if own.is_some() {
+        return Ok(own);
+    }
+    Ok(store.load(sid)?.and_then(|run| run.ticket_repository))
 }
 
 /// How the router may use the repositories of one session.
@@ -990,16 +1016,13 @@ fn isolate(command: &mut std::process::Command) {
 /// those in `write`. There is no other way to read a ticket's folder.
 fn confine(
     command: &mut std::process::Command,
-    read: &[&Path],
+    read: &[PathBuf],
     write: Option<&Path>,
 ) -> Result<(), String> {
     isolate(command);
+    let write = write.map(own).transpose()?;
     #[cfg(target_os = "linux")]
-    let confined = {
-        let ignored = host_patterns();
-        let ignored: Vec<&Path> = ignored.iter().map(PathBuf::as_path).collect();
-        landlock::confine(command, read, &ignored, write)
-    };
+    let confined = landlock::confine(command, read, &host_patterns(), write.as_deref());
     #[cfg(not(target_os = "linux"))]
     let confined = {
         let _ = (read, write);
@@ -1021,9 +1044,30 @@ fn host_patterns() -> Vec<PathBuf> {
         .collect()
 }
 
-fn reach<'a>(source: &'a Path, folders: &'a [PathBuf]) -> Vec<&'a Path> {
-    let folders = folders.iter().map(PathBuf::as_path);
-    std::iter::once(source).chain(folders).collect()
+/// `source` and `folders`, as `confine` takes them: without a link in any path.
+fn reach(source: &Path, folders: &[PathBuf]) -> Vec<PathBuf> {
+    let source = std::iter::once(unlinked(source, folders));
+    source.chain(folders.iter().cloned()).collect()
+}
+
+/// A host may name a checkout by a link. That is followed only into `folders`,
+/// which were resolved before an agent ran: anywhere else an agent may have made it.
+fn unlinked(source: &Path, folders: &[PathBuf]) -> PathBuf {
+    let found = real(source);
+    if folders.iter().any(|folder| found.starts_with(folder)) {
+        found
+    } else {
+        source.to_owned()
+    }
+}
+
+/// A folder of the router's own. Only the host can have linked its parents.
+fn own(path: &Path) -> Result<PathBuf, String> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(unsafe_folder("it has no parent folder"));
+    };
+    let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+    Ok(parent.join(name))
 }
 
 /// Its own process group, killed when it ends or times out: `fetch` starts
@@ -1084,11 +1128,15 @@ impl Private {
     }
 
     /// Let a command on this folder also read `source`, and what this one borrows.
-    fn reading(&self, command: &mut std::process::Command, source: &[&Path]) -> Result<(), String> {
-        let lender = self.lender.as_ref().map(|lender| lender.folder.path());
-        let lender = lender.transpose()?;
-        let read: Vec<&Path> = source.iter().copied().chain(lender.as_deref()).collect();
-        confine(command, &read, Some(&self.folder.path()?))
+    fn reading(
+        &self,
+        command: &mut std::process::Command,
+        mut source: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        if let Some(lender) = &self.lender {
+            source.extend(own(&lender.folder.path()?));
+        }
+        confine(command, &source, Some(&self.folder.path()?))
     }
 
     async fn output(&self, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1149,7 +1197,7 @@ impl Private {
         let mut command = self.command(&args)?;
         // `fetch_failure` reads what git says.
         command.env("LC_ALL", "C");
-        self.reading(&mut command, &reach(source, &self.folders))?;
+        self.reading(&mut command, reach(source, &self.folders))?;
         let output = contained(command, PRIVATE_TIMEOUT, &["fetch"]).await?;
         if !output.status.success() {
             return Err(fetch_failure(what, &output.stderr));
@@ -1233,7 +1281,7 @@ impl Private {
             head.as_ref(),
         ];
         let mut command = self.command(&args)?;
-        self.reading(&mut command, &[tree])?;
+        self.reading(&mut command, vec![unlinked(tree, &self.folders)])?;
         let output = contained(command, PRIVATE_TIMEOUT, &name).await?;
         text(&name, output)?;
         let args: [&OsStr; 5] = [
@@ -1245,7 +1293,7 @@ impl Private {
         ];
         let name = ["status"];
         let mut command = self.command(&args)?;
-        self.reading(&mut command, &[tree])?;
+        self.reading(&mut command, vec![unlinked(tree, &self.folders)])?;
         let output = contained(command, PRIVATE_TIMEOUT, &name).await?;
         text(&name, output)
     }

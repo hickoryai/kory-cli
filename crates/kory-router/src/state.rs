@@ -611,6 +611,24 @@ impl StateStore {
         }
     }
 
+    /// Saved sessions that may make `cwd` a ticket's folder: tickets that work in it
+    /// or in a folder around it, and the planner that holds it as a workspace.
+    pub(crate) fn ticket_folder_holders(&self, cwd: &Path) -> Result<Vec<String>, String> {
+        let cwd = canonical_cwd(cwd);
+        let mut holders = Vec::new();
+        for folder in cwd.ancestors() {
+            holders.extend(self.legacy.tickets_in(folder).map_err(|e| e.to_string())?);
+            let tag = tag_for_cwd(folder);
+            if self.open_shard(&tag).map_err(|e| e.to_string())? {
+                let found = self.shards.borrow()[&tag].tickets_in(folder);
+                holders.extend(found.map_err(|e| e.to_string())?);
+            }
+            let planner = self.legacy.planner_workspace_holder(folder)?;
+            holders.extend(planner.map(|(sid, _)| sid));
+        }
+        Ok(holders)
+    }
+
     /// The marks in one row, and whether it has a session configuration. An
     /// unreadable row is an error, not an ordinary session.
     fn saved_marks(
@@ -2402,6 +2420,17 @@ impl StateFile {
                 "workspace {canonical} is held by another durable assignment"
             ))
         }
+    }
+
+    fn tickets_in(&self, cwd: &Path) -> rusqlite::Result<Vec<String>> {
+        let mut found = self.conn.prepare(
+            "SELECT router_session_id FROM sessions WHERE cwd = ?1 AND ( \
+             json_extract(session_config, '$.ticket_repository') IS NOT NULL OR \
+             json_extract(session_config, '$.dispatch_claim_id') IS NOT NULL OR \
+             COALESCE(json_extract(session_config, '$.history_hold'), 0))",
+        )?;
+        let ids = found.query_map([cwd.display().to_string()], |row| row.get(0))?;
+        ids.collect()
     }
 
     fn planner_workspace_holder(&self, path: &Path) -> Result<Option<(String, String)>, String> {

@@ -6,9 +6,9 @@
 
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const EXECUTE: u64 = 1;
@@ -36,6 +36,18 @@ fn descriptor(result: libc::c_long) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(result as libc::c_int) })
 }
 
+/// `path` itself. A link anywhere in it is refused: an agent may have put it there.
+fn open_unlinked(path: &Path) -> Result<OwnedFd> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let size = size_of::<libc::open_how>();
+    descriptor(unsafe {
+        libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, name.as_ptr(), &how, size)
+    })
+}
+
 impl Rules {
     fn new() -> Result<Self> {
         const VERSION: libc::c_uint = 1;
@@ -55,8 +67,8 @@ impl Rules {
         })
     }
 
-    /// Grant `rights` on `path` and all below it. A link is refused: an agent may
-    /// have put it there. Nothing is granted on what does not exist.
+    /// Grant `rights` on `path` and all below it. Nothing is granted on what does
+    /// not exist.
     fn allow(&self, path: &Path, rights: u64) -> Result<()> {
         #[repr(C, packed)]
         struct Beneath {
@@ -64,19 +76,13 @@ impl Rules {
             folder: libc::c_int,
         }
         const BENEATH: libc::c_uint = 1;
-        let opened = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(path);
-        let opened = match opened {
+        let opened = match open_unlinked(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            opened => opened?,
+            Err(e) => return Err(Error::new(e.kind(), format!("{}: {e}", path.display()))),
+            Ok(opened) => std::fs::File::from(opened),
         };
-        let kind = opened.metadata()?.file_type();
-        if kind.is_symlink() {
-            return Err(Error::other(format!("{} is a link", path.display())));
-        }
-        let possible = if kind.is_dir() { u64::MAX } else { OF_A_FILE };
+        let folder = opened.metadata()?.is_dir();
+        let possible = if folder { u64::MAX } else { OF_A_FILE };
         let rule = Beneath {
             rights: rights & self.handled & possible,
             folder: opened.as_raw_fd(),
@@ -102,15 +108,19 @@ impl Rules {
 /// Let `command` read `read` and the system's folders, and write `write`.
 pub(super) fn confine(
     command: &mut Command,
-    read: &[&Path],
-    host: &[&Path],
+    read: &[PathBuf],
+    host: &[PathBuf],
     write: Option<&Path>,
 ) -> Result<()> {
     let rules = Rules::new()?;
     for folder in crate::ticket_sandbox::SYSTEM {
         rules.allow_host(Path::new(folder), READ | EXECUTE)?;
     }
-    for file in FILES.iter().map(Path::new).chain(host.iter().copied()) {
+    for file in FILES
+        .iter()
+        .map(Path::new)
+        .chain(host.iter().map(PathBuf::as_path))
+    {
         rules.allow_host(file, READ)?;
     }
     rules.allow_host(Path::new("/dev/null"), READ | WRITE_FILE | TRUNCATE)?;
