@@ -890,7 +890,7 @@ mod tests {
             while !watch.command_running() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(watch.command_running());
+            assert!(watch.command_running(), "{script}");
             // Let the command finish starting before the first window ends.
             std::thread::sleep(Duration::from_millis(500));
             assert!(watch.command_progressing(), "one window proves nothing");
@@ -914,17 +914,18 @@ mod tests {
         assert!(!idle_after("cat | sleep 30; echo done"));
         assert!(!idle_after("(sleep 5 &) | cat; echo done"));
         let fifo = std::env::temp_dir().join(format!("kory-watchdog-{}", std::process::id()));
-        let fifo = fifo.to_str().unwrap();
-        assert!(!idle_after(&format!(
-            "rm -f {fifo}; mkfifo {fifo}; exec 3<>{fifo}; rm {fifo}; cat <&3; echo done"
-        )));
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let pipe = fifo.display();
+        assert!(!idle_after(&format!("exec 3<>{pipe}; cat <&3; echo done")));
         // `cat` has input left and waits for the reader of its output.
         assert!(!idle_after(&format!(
-            "rm -f {fifo}; mkfifo {fifo}; exec 3<>{fifo}; rm {fifo}; head -c 100000 /dev/zero | cat >&3; echo done"
+            "exec 3<>{pipe}; head -c 100000 /dev/zero | cat >&3; echo done"
         )));
         assert!(!idle_after(
             "(while :; do sleep 0.05; done) & wait; echo done"
         ));
+        std::fs::remove_file(fifo).unwrap();
     }
 
     // Live 2026-12-11: an Antigravity parent's fold test streamed nothing for
