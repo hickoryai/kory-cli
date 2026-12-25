@@ -1278,31 +1278,39 @@ fn a_launcher_out_of_descriptors_waits() {
     let ticket = router.open_ticket(&case.path("boxes/box1"));
     router.work(&ticket, "kickoff-1", &["RUN:true".into()]);
     let launcher = router.launchers()[0];
-    let status = Command::new("prlimit")
-        .args(["--pid", &launcher.to_string(), "--nofile=40:40"])
-        .status();
-    assert!(status.unwrap().success());
-    let hold = "import os,socket,time; \
-        port=int(os.environ['ANTHROPIC_BASE_URL'].split(':')[2].split('/')[0]); \
-        held=[socket.create_connection(('127.0.0.1', port)) for _ in range(30)]; \
-        open('held', 'w'); \
-        [time.sleep(0.02) for _ in iter(lambda: os.path.exists('release'), True)]";
-    std::fs::write(case.path("boxes/box1/hold.py"), hold).unwrap();
+    // The waiting accept already has a descriptor, so one connection still gets in.
+    let ask = "import http.client,os,socket,time,urllib.parse as p
+url=p.urlsplit(os.environ['ANTHROPIC_BASE_URL'])
+while not os.path.exists('go'): time.sleep(0.02)
+first=socket.create_connection((url.hostname, url.port))
+try: first.recv(1)
+except ConnectionResetError: pass
+c=http.client.HTTPConnection(url.hostname, url.port)
+c.connect()
+open('connected', 'w').close()
+c.request('POST', url.path+'/v1/messages', b'{}', {'Authorization': 'Bearer mine'})
+answer=c.getresponse().read()
+open('answer.part', 'wb').write(answer)
+os.rename('answer.part', 'answer')
+";
+    std::fs::write(case.path("boxes/box1/ask.py"), ask).unwrap();
     router.work(
         &ticket,
         "k2",
-        &["RUN:setsid nohup python3 -I hold.py >/dev/null 2>&1 &".into()],
+        &["RUN:setsid nohup python3 -I ask.py >/dev/null 2>&1 &".into()],
     );
-    until("the connections", || {
-        case.path("boxes/box1/held").exists().then_some(())
-    });
-    let full = || {
-        std::fs::read_dir(format!("/proc/{launcher}/fd"))
-            .unwrap()
-            .count()
-            >= 38
+    let limit = |soft: u32| {
+        let status = Command::new("prlimit")
+            .args(["--pid", &launcher.to_string(), &format!("--nofile={soft}:")])
+            .status();
+        assert!(status.unwrap().success());
     };
-    until("the limit", || full().then_some(()));
+    // Its three streams fill this, so every accept fails.
+    limit(3);
+    std::fs::write(case.path("boxes/box1/go"), "").unwrap();
+    until("the connection", || {
+        case.path("boxes/box1/connected").exists().then_some(())
+    });
     let ticks = || -> u64 {
         let stat = std::fs::read_to_string(format!("/proc/{launcher}/stat")).unwrap();
         let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
@@ -1312,18 +1320,11 @@ fn a_launcher_out_of_descriptors_waits() {
     std::thread::sleep(Duration::from_secs(1));
     let used = ticks() - before;
     assert!(used < 25, "{used} of 100 ticks");
-    assert!(full());
+    let answer = case.path("boxes/box1/answer");
+    assert!(!answer.exists());
 
-    std::fs::write(case.path("boxes/box1/release"), "").unwrap();
-    until("the connections to end", || (!full()).then_some(()));
-    let base = "$ANTHROPIC_BASE_URL/v1/messages";
-    let ask = format!(
-        "RUN:python3 -I -c \"import sys,urllib.request as u; \
-        r=u.Request(sys.argv[1], data=b'{{}}', headers={{'Authorization': 'Bearer mine'}}); \
-        open('answer','wb').write(u.urlopen(r, timeout=10).read())\" {base}"
-    );
-    router.work(&ticket, "k3", &[ask]);
-    let answer = std::fs::read_to_string(case.path("boxes/box1/answer")).unwrap();
+    limit(1024);
+    let answer = until("the answer", || std::fs::read_to_string(&answer).ok());
     assert_eq!(answer, format!("Bearer {REAL_TOKEN}"));
 }
 
