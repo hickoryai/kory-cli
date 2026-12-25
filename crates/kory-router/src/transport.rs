@@ -376,6 +376,7 @@ pub struct ProcessTransport {
     pub instance_pids: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
     pub process_identities: Option<ProcessIdentities>,
     pub scrub_auth_env: bool,
+    pub launch: Option<crate::ticket_launch::TicketLaunch>,
 }
 
 impl ProcessTransport {
@@ -449,8 +450,12 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         self,
         client: impl ConnectTo<R::Counterpart>,
     ) -> Result<(), agent_client_protocol::Error> {
-        let mut cmd = tokio::process::Command::new(&self.command);
-        cmd.args(&self.args)
+        let (command, args) = match &self.launch {
+            Some(launch) => (&launch.launcher.command, &launch.launcher.args),
+            None => (&self.command, &self.args),
+        };
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(args)
             .stdin(ProcessStdio::piped())
             .stdout(ProcessStdio::piped())
             .stderr(ProcessStdio::piped())
@@ -483,14 +488,14 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         }
         let mut child = cmd.spawn().map_err(|e| {
             agent_client_protocol::Error::internal_error()
-                .data(format!("failed to spawn `{}`: {e}", self.command))
+                .data(format!("failed to spawn `{command}`: {e}"))
         })?;
         // Track the PID and unregister when this connection future is dropped.
         let pid = child.id();
         let _pid_guard = DownstreamPidGuard::with_instance(pid, self.instance_pids.clone())
             .with_identity(&self.name, self.process_identities.clone());
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
 
         // Surface downstream stderr in our logs. This never resolves: only
@@ -511,7 +516,15 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
             }
             std::future::pending::<()>().await
         };
+        tokio::pin!(stderr_task);
 
+        if let Some(launch) = &self.launch {
+            // Drained meanwhile: a full stderr pipe would block the launcher.
+            tokio::select! {
+                confirmed = launch.confirm(&self.command, &self.args, &mut stdin, &mut stdout) => confirmed?,
+                () = &mut stderr_task => {}
+            }
+        }
         let protocol = process_lines::<R>(stdin, stdout, client);
         tokio::pin!(protocol);
 
@@ -534,7 +547,7 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
                     .await
                     .unwrap_or(result)
             },
-            () = stderr_task => Ok(()),
+            () = &mut stderr_task => Ok(()),
         }
     }
 }
@@ -731,6 +744,25 @@ mod tests {
     async fn kill_all_downstreams_reaps_the_whole_process_group() {
         use std::io::Read;
         use std::time::Duration;
+        // It kills what every other test in this process has running.
+        if std::env::var_os("ROUTER_TEST_KILL_ALL").is_none() {
+            let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+            alone
+                .args([
+                    "--exact",
+                    "transport::tests::kill_all_downstreams_reaps_the_whole_process_group",
+                    "--nocapture",
+                ])
+                .env("ROUTER_TEST_KILL_ALL", "1")
+                .kill_on_drop(true);
+            let output = alone.output().await.unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
         // A group leader (sh) that spawns a grandchild (sleep) — the shape of
         // an agent running a Bash `git commit`. Only kill_all_downstreams (a
         // process-group kill) should reap the grandchild; kill_on_drop would

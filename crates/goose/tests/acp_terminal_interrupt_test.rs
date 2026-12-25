@@ -59,6 +59,7 @@ async fn terminal_wait_cancellation_preserves_terminal_for_later_collection() {
             model_config_option_id: None,
             mode_mapping: HashMap::new(),
             terminal: true,
+            messaging_grant: None,
             notification_callback: None,
         },
         ByteStreams::new(client_write.compat_write(), client_read.compat()),

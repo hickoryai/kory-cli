@@ -208,6 +208,8 @@ pub enum RouterSubcommand {
         #[arg(long)]
         token: String,
     },
+    /// Start one ticket agent in a Linux sandbox. For `ticket_dispatch.launcher`.
+    TicketLaunch(Box<crate::ticket_sandbox::LaunchArgs>),
     /// Validate a configuration file and print the resolved candidates.
     CheckConfig {
         #[arg(long)]
@@ -398,6 +400,11 @@ pub enum StateQueryV1 {
         #[arg(long)]
         input_id: String,
     },
+    /// The last owner-authorization check of a workstation ticket session.
+    DispatchAuthorization {
+        #[arg(long)]
+        session: String,
+    },
     /// Compact work inventory, without loading or interrupting the planner owner.
     PlannerCensus {
         #[arg(long)]
@@ -560,6 +567,10 @@ fn init_stderr_tracing(default_filter: &str) {
 }
 
 pub fn main_entry() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(result) = crate::ticket_sandbox::entry(&args) {
+        return result;
+    }
     crate::transport::raise_open_file_limit();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -622,6 +633,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                 .map_err(anyhow::Error::msg)?;
             println!("{}", path.display());
             Ok(())
+        }
+        RouterSubcommand::TicketLaunch(_) => {
+            unreachable!("handled before any thread starts")
         }
         RouterSubcommand::AccountStatus { config } => {
             let (_, cfg) = load_selected_config(config.as_deref())?;
@@ -863,7 +877,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             let (_, cfg) = load_selected_config(config.as_deref())?;
             let scores =
                 crate::candidate::ScoreTable::configured(&cfg).map_err(anyhow::Error::msg)?;
-            let cfg = crate::model_discovery::cached_view(cfg, scores);
+            let mut cfg = crate::model_discovery::cached_view(cfg, scores);
+            // Deleted accounts remain in the validated config as Add Account templates.
+            cfg.agents.retain(|agent| !agent.account_disabled);
             println!("configuration OK: {} agent(s)", cfg.agents.len());
             println!("{}", crate::model_catalog::status_line(&cfg));
             for id in cfg.declared_candidates() {
@@ -1298,6 +1314,15 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
                         crate::dispatch_receipt::status(&cfg.state_file, session, input_id);
                     Some(("input_receipt", serde_json::json!({"status": status})))
                 }
+                StateQueryV1::DispatchAuthorization { session } => {
+                    let store =
+                        crate::state::StateStore::open_readonly(&cfg.state_file, cfg.retention());
+                    let data = match store {
+                        Ok(store) => crate::dispatch_authorization::last(&store, session),
+                        Err(_) => serde_json::json!({"status": "unknown"}),
+                    };
+                    Some(("dispatch_authorization", data))
+                }
                 _ => None,
             };
             if let Some((command, data)) = proof {
@@ -1319,7 +1344,9 @@ pub async fn execute_subcommand(command: RouterSubcommand) -> anyhow::Result<()>
             }
             let store = crate::state::StateStore::open_readonly(&cfg.state_file, cfg.retention())?;
             let (command, data) = match query {
-                StateQueryV1::Registration { .. } | StateQueryV1::InputReceipt { .. } => {
+                StateQueryV1::Registration { .. }
+                | StateQueryV1::InputReceipt { .. }
+                | StateQueryV1::DispatchAuthorization { .. } => {
                     unreachable!()
                 }
                 StateQueryV1::PlannerCensus { session, offset } => {

@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::config::PlannerPhase;
 use crate::planner_skills::{PlannerRole, ResolvedPlanner, ResolvedSkill, content_hash};
+use crate::repo_git::{Access, Repo};
 use crate::session::Shared;
 use crate::state::StateStore;
 
@@ -148,6 +149,10 @@ pub struct PlannerRun {
     /// keep running. A hold saved on a non-coordinator run is inert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_stop_at: Option<i64>,
+    /// Set from the run's start when a ticket's agents could write its checkout.
+    /// Adoption and Continue carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_repository: Option<crate::repo_git::TicketRepository>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -229,6 +234,14 @@ pub enum RunStatus {
 }
 
 impl PlannerRun {
+    /// The run as JSON, through the byte serializer the store uses: a second
+    /// compiled serializer for this type costs about 11 KB of the lean binary.
+    pub(crate) fn document(&self) -> Result<Value, String> {
+        serde_json::to_vec(self)
+            .and_then(|bytes| serde_json::from_slice(&bytes))
+            .map_err(|e| e.to_string())
+    }
+
     // CI observations are addressed to the parent, so retiring the child's
     // own notifications misses them. An audit can also finish after retirement.
     // Keep the observation and wake as history without claiming a passing build.
@@ -481,6 +494,9 @@ pub struct Workspace {
     /// Client-specific tools rebound by the trusted host allocator.
     #[serde(default)]
     pub mcp_servers: Vec<agent_client_protocol::schema::v1::McpServer>,
+    /// Set by the router, never by the allocator (`repo_git`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<crate::repo_git::TicketSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -997,8 +1013,11 @@ pub fn ensure(shared: &Shared, sid: &str) -> Result<PlannerRun, String> {
     if let Some(run) = load(shared, sid)? {
         return Ok(run);
     }
-    let (cwd, coordinator) = shared
-        .with_session(sid, |s| (s.cwd.clone(), s.coordinator))
+    let (cwd, coordinator, ticket_repository) = shared
+        .with_session(sid, |s| {
+            let ticket = crate::repo_git::TicketRepository::of(shared, s);
+            (s.cwd.clone(), s.coordinator, ticket)
+        })
         .ok_or("planner session no longer exists")?;
     let mut run = PlannerRun {
         revision: 0,
@@ -1027,6 +1046,7 @@ pub fn ensure(shared: &Shared, sid: &str) -> Result<PlannerRun, String> {
         continuation: None,
         checkpoint: None,
         client_stop_at: None,
+        ticket_repository,
     };
     if let Err(e) = save(shared, sid, &mut run) {
         if concurrent(&e) {
@@ -1225,9 +1245,8 @@ fn user_command_once(
         // A clean, unchanged tree needs nothing. No probe runs here (this can run inside
         // a save-retry loop, like adoption's merge): every markable work is deferred at
         // once, and the background custody pass checks it.
-        let deadline = std::time::Instant::now();
         for work in run.works.values_mut() {
-            mark_adopted_reconciliation_by(work, Some(deadline));
+            mark_adopted_reconciliation(work);
         }
     }
     run.phase = phase;
@@ -2054,8 +2073,9 @@ pub async fn operate(
     actor: Option<&WorkerIdentity>,
     operation: Operation,
 ) -> Result<String, String> {
+    let mut checked_wake = None;
     for _ in 0..16 {
-        match operate_once(shared, sid, actor, operation.clone()).await {
+        match operate_once(shared, sid, actor, operation.clone(), &mut checked_wake).await {
             Err(e) if concurrent(&e) => continue,
             result => return result,
         }
@@ -2068,6 +2088,7 @@ async fn operate_once(
     sid: &str,
     actor: Option<&WorkerIdentity>,
     operation: Operation,
+    checked_wake: &mut Option<crate::planner_guard::CheckedWake>,
 ) -> Result<String, String> {
     let mut run = ensure(shared, sid)?;
     if let Operation::AuditFindings {
@@ -2346,7 +2367,7 @@ async fn operate_once(
                     .finish
                     .as_ref()
                     .is_some_and(|finish| finished_revision(&existing, &finish.revision));
-            let proof_wait_reopen = verified_proof_wait
+            let watch_correction = existing.status == WorkStatus::Watching
                 && work.external_id == existing.spec.external_id
                 && work.plan_id == existing.spec.plan_id
                 && work.scope != existing.spec.scope
@@ -2354,12 +2375,17 @@ async fn operate_once(
                     .attempt
                     .as_ref()
                     .is_none_or(|attempt| attempt.ended)
+                && !evidence.is_empty()
+                && evidence.iter().all(|item| valid_evidence(item));
+            let access = Access::of(shared, sid)?;
+            let proof_wait_reopen = watch_correction
+                && verified_proof_wait
                 && existing
                     .artifact
                     .as_ref()
-                    .is_some_and(|artifact| artifact.revision == source_revision)
-                && !evidence.is_empty()
-                && evidence.iter().all(|item| valid_evidence(item));
+                    .is_some_and(|artifact| artifact.revision == source_revision);
+            let archived_watch = watch_correction
+                && archived_watch_source(&access, &existing, &work, &source_revision).await;
             // The trusted allocator's existing lease is the other authority on
             // a contract: an unfinished work may be restated under the version
             // that lease holds (Chordzy 2026-11-21: session-insert-deadlock and
@@ -2430,14 +2456,15 @@ async fn operate_once(
                 .filter(|(_, active, stage, _, _)| *active && *stage == Stage::ProductionPassed)
                 .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
                 .collect();
+            let reopen_watch = proof_wait_reopen || archived_watch;
             let historical_custody =
-                !terminal_correction && !proof_wait_reopen && !memberships.is_empty();
+                !terminal_correction && !reopen_watch && !memberships.is_empty();
             let frozen_release = memberships
                 .iter()
                 .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed);
             if !terminal_correction
                 && (frozen_release
-                    || (!proof_wait_reopen
+                    || (!reopen_watch
                         && matches!(
                             existing.status,
                             WorkStatus::Finished
@@ -2462,6 +2489,15 @@ async fn operate_once(
                 )
             }) && work.external_id == existing.spec.external_id;
             let mut resume_custody = None;
+            if archived_watch {
+                let repo =
+                    access.workspace(&existing.child_id, existing.workspace.as_ref().unwrap());
+                for (_, _, _, deployed, revision) in &memberships {
+                    if *deployed && !repo.is_ancestor(revision, &source_revision).await? {
+                        return Err("watch source must carry every deployed revision".into());
+                    }
+                }
+            }
             if historical_custody {
                 if (!same_assignment && !rescoping_requested)
                     || !existing.attempt.as_ref().is_some_and(|a| a.ended)
@@ -2473,8 +2509,8 @@ async fn operate_once(
                     .as_ref()
                     .ok_or("historical release custody requires the existing worktree")?;
                 workspace_available(workspace)?;
-                let path = workspace.path.clone();
-                let origin_revision = verify_resume_revision(&path, &source_revision).await?;
+                let repo = access.workspace(&existing.child_id, workspace);
+                let origin_revision = verify_resume_revision(&repo, &source_revision).await?;
                 // An artifact the worker built on its pinned source is the newer
                 // custody head, not a competing claim (Chordzy 2026-11-28:
                 // affiliate-v3 and music-styles-v3 could never be handed back).
@@ -2492,7 +2528,7 @@ async fn operate_once(
                 let artifact_claim = artifact_revision.filter(|_| !rejected_artifact);
                 let artifact_is_newer = match (artifact_claim, pinned_source) {
                     (Some(artifact), Some(pinned)) => {
-                        artifact == pinned || is_ancestor(&path, pinned, artifact).await
+                        artifact == pinned || repo.is_ancestor(pinned, artifact).await?
                     }
                     (Some(_), None) => true,
                     _ => false,
@@ -2500,7 +2536,7 @@ async fn operate_once(
                 let artifact_carried = match artifact_claim {
                     Some(artifact) => {
                         artifact == &source_revision
-                            || is_ancestor(&path, artifact, &source_revision).await
+                            || repo.is_ancestor(artifact, &source_revision).await?
                     }
                     None => false,
                 };
@@ -2529,13 +2565,13 @@ async fn operate_once(
                 let carried = match recorded_source {
                     Some(recorded) => {
                         recorded == &source_revision
-                            || is_ancestor(&path, recorded, &source_revision).await
+                            || repo.is_ancestor(recorded, &source_revision).await?
                     }
                     None => {
                         let mut all = true;
                         for (_, _, _, _, revision) in &memberships {
                             all &= revision == &source_revision
-                                || is_ancestor(&path, revision, &source_revision).await;
+                                || repo.is_ancestor(revision, &source_revision).await?;
                         }
                         all
                     }
@@ -2547,15 +2583,19 @@ async fn operate_once(
                     );
                 }
                 if let Some(artifact) = older_artifact.filter(|_| deployed) {
-                    verify_source_revision(&path, artifact).await.map_err(|_| {
-                        "historical release custody would drop the released artifact revision"
-                            .to_string()
+                    verify_carried(&repo, artifact, &source_revision).await.map_err(|error| {
+                        named_or(
+                            error,
+                            "historical release custody would drop the released artifact revision",
+                        )
                     })?;
                 }
                 for revision in shipped.values() {
-                    verify_source_revision(&path, revision).await.map_err(|_| {
-                        "reconciled source must carry its production-passed release revision"
-                            .to_string()
+                    verify_carried(&repo, revision, &source_revision).await.map_err(|error| {
+                        named_or(
+                            error,
+                            "reconciled source must carry its production-passed release revision",
+                        )
                     })?;
                 }
                 let (router_pid, router_started_at_ms) = process_identity();
@@ -2617,7 +2657,11 @@ async fn operate_once(
                     allocate_workspace(shared, sid, &allocation, &run.policy).await?
                 }
             };
-            verify_source_revision(&workspace.path, &source_revision).await?;
+            // The other two already found HEAD at exactly this revision.
+            if !historical_custody && !archived_watch {
+                let repo = access.workspace(&existing.child_id, &workspace);
+                verify_source_revision(&repo, &source_revision).await?;
+            }
             let changed = work != existing.spec
                 || existing
                     .artifact
@@ -2763,9 +2807,10 @@ async fn operate_once(
                 .workspace
                 .as_ref()
                 .ok_or("assignment has no isolated workspace")?;
-            verify_revision(&workspace.path, &artifact.revision).await?;
+            let repo = Access::of(shared, sid)?.workspace(&work.child_id, workspace);
+            repo.verify_revision(&artifact.revision).await?;
             if let Some(source) = &work.reconciliation.source_revision {
-                verify_source_revision(&workspace.path, source).await?;
+                verify_carried(&repo, source, &artifact.revision).await?;
             }
             if artifact.evidence.is_empty() || artifact.evidence.iter().any(|v| !valid_evidence(v))
             {
@@ -2828,11 +2873,7 @@ async fn operate_once(
             // work after it changes, so the owner can submit fresh evidence.
             // The recorded artifact identity above still fences stale reviews.
             if accepted {
-                verify_revision(
-                    &work.workspace.as_ref().ok_or("workspace missing")?.path,
-                    &revision,
-                )
-                .await?;
+                verify_revision(&Access::of(shared, sid)?, work, &revision).await?;
             }
             if evidence.is_empty() || evidence.iter().any(|v| !valid_evidence(v)) {
                 return Err("review requires independent evidence".into());
@@ -2870,11 +2911,7 @@ async fn operate_once(
         } => {
             let work = require_worker(&mut run, &work_id, &attempt_id, actor)?;
             accepted_revision(work, &receipt.revision)?;
-            verify_revision(
-                &work.workspace.as_ref().ok_or("workspace missing")?.path,
-                &receipt.revision,
-            )
-            .await?;
+            verify_revision(&Access::of(shared, sid)?, work, &receipt.revision).await?;
             if receipt.evidence.is_empty() || receipt.evidence.values().any(|v| !valid_evidence(v))
             {
                 return Err("finishing requires durable handoff and custody evidence".into());
@@ -2908,11 +2945,7 @@ async fn operate_once(
                     "parent finalization requires an accepted revision and an ended attempt".into(),
                 );
             }
-            verify_revision(
-                &work.workspace.as_ref().ok_or("workspace missing")?.path,
-                &receipt.revision,
-            )
-            .await?;
+            verify_revision(&Access::of(shared, sid)?, work, &receipt.revision).await?;
             if receipt.evidence.is_empty() || receipt.evidence.values().any(|v| !valid_evidence(v))
             {
                 return Err("finalization requires durable handoff and custody evidence".into());
@@ -2938,11 +2971,7 @@ async fn operate_once(
             if work.attempt.as_ref().is_some_and(|a| !a.ended) {
                 return Err("integration waits until the child has handed back its turn".into());
             }
-            verify_revision(
-                &work.workspace.as_ref().ok_or("workspace missing")?.path,
-                &receipt.revision,
-            )
-            .await?;
+            verify_revision(&Access::of(shared, sid)?, work, &receipt.revision).await?;
             if receipt.evidence.is_empty() || receipt.evidence.values().any(|v| !valid_evidence(v))
             {
                 return Err("integration requires verified disposition evidence".into());
@@ -3041,7 +3070,7 @@ async fn operate_once(
                 &mut run,
                 &release_id,
                 &checkpoint,
-                &cwd,
+                &Access::of(shared, sid)?.checkout(&cwd),
                 attestation.as_ref().map(|a| (sid, a)),
                 batch_target,
             )
@@ -3113,7 +3142,8 @@ async fn operate_once(
             acknowledge_input(&mut run, sid, &input_id, owner)?;
         }
         Operation::AcknowledgeWake { wake_id, .. } => {
-            crate::planner_guard::acknowledgement_check(shared, sid, &run, &wake_id).await?;
+            crate::planner_guard::check_wake_for_save(shared, sid, &run, &wake_id, checked_wake)
+                .await?;
             if let Some(id) = wake_id.strip_prefix("input:") {
                 let owner = run
                     .inputs
@@ -3224,84 +3254,96 @@ async fn operate_once(
     Ok(json!({"revision":run.revision,"next_role":next_role,"instructions":next_role.map(|r| run.policy.instructions(r))}).to_string())
 }
 
-/// Every router git call runs without fsmonitor. Chordzy 2026-11-19: a host-wide
-/// `core.fsmonitor=true` started a daemon per worktree, and two router git calls on
-/// worker trees waited on one for 22 minutes. That hung the parent's `planner_workflow`
-/// call and held a worktree's index.lock.
-pub(crate) const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
-
-async fn git(path: &Path, args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .args(NO_FSMONITOR)
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+async fn verify_revision(access: &Access, work: &Work, revision: &str) -> Result<(), String> {
+    let workspace = work.workspace.as_ref().ok_or("workspace missing")?;
+    let repo = access.workspace(&work.child_id, workspace);
+    repo.verify_revision(revision).await
 }
 
-async fn verify_revision(path: &Path, revision: &str) -> Result<(), String> {
-    if git(path, &["rev-parse", "HEAD"]).await? != revision {
-        return Err("workspace HEAD changed; submit its current artifact for fresh review".into());
-    }
-    if !git(
-        path,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-        ],
-    )
-    .await?
-    .is_empty()
+async fn verify_resume_revision(repo: &Repo, revision: &str) -> Result<String, String> {
+    repo.verify_revision(revision).await?;
+    origin_revision(repo, revision).await
+}
+
+// A terminal correction archives the finish and clears the current artifact.
+// Reopening that correction must never promote the old review to current proof.
+async fn archived_watch_source(
+    access: &Access,
+    existing: &Work,
+    work: &WorkSpec,
+    source: &str,
+) -> bool {
+    let Some(workspace) = &existing.workspace else {
+        return false;
+    };
+    if existing.paused
+        || existing.reconciliation.required
+        || existing.reason.as_ref().is_none_or(|r| r.trim().is_empty())
+        || existing.artifact.is_some()
+        || existing.review.is_some()
+        || existing.finish.is_some()
+        || existing.integration.is_some()
+        || existing.reconciliation.source_revision.as_deref() != Some(source)
+        || work.external_id.is_none()
+        || (WorkSpec {
+            scope: existing.spec.scope.clone(),
+            ..work.clone()
+        }) != existing.spec
     {
-        return Err(
-            "workspace has uncommitted changes; reviewed artifact is not the current workspace"
-                .into(),
-        );
+        return false;
     }
-    Ok(())
+    let Some(prior) = existing.reconciliation.prior_completions.last() else {
+        return false;
+    };
+    let Some(artifact) = &prior.artifact else {
+        return false;
+    };
+    let repo = access.workspace(&existing.child_id, workspace);
+    prior.status == WorkStatus::Finished
+        && prior.spec.work_id == work.work_id
+        && prior.spec.plan_id == work.plan_id
+        && prior.spec.external_id == work.external_id
+        && prior
+            .review
+            .as_ref()
+            .is_some_and(|r| r.accepted && r.revision == artifact.revision)
+        && prior
+            .finish
+            .as_ref()
+            .is_some_and(|f| f.revision == artifact.revision)
+        && artifact.unresolved.is_empty()
+        && prior.spec.required_checks.iter().all(|check| {
+            artifact
+                .checks
+                .get(check)
+                .is_some_and(|result| result == "pass")
+        })
+        && repo.is_ancestor(&artifact.revision, source).await == Ok(true)
+        && origin_revision(&repo, source).await.as_deref() == Ok(source)
+        && repo.head().await.as_deref() == Ok(source)
 }
 
-async fn verify_resume_revision(path: &Path, revision: &str) -> Result<String, String> {
-    verify_revision(path, revision).await?;
+async fn origin_revision(repo: &Repo, revision: &str) -> Result<String, String> {
     const UNVERIFIED: &str =
         "historical release custody requires HEAD to contain the actual origin branch tip";
-    let branch = git(path, &["symbolic-ref", "--quiet", "HEAD"])
+    let branch = repo.branch().await.ok_or(UNVERIFIED)?;
+    let tip = repo
+        .remote_tip(&branch)
         .await
-        .ok()
-        .filter(|branch| branch.starts_with("refs/heads/"))
-        .ok_or(UNVERIFIED)?;
-    // Read the actual remote; a stale tracking ref can hide a changed branch.
-    let tip = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        git(
-            path,
-            &["ls-remote", "--exit-code", "--refs", "origin", &branch],
-        ),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or(UNVERIFIED)?;
-    let (remote_revision, remote_branch) = tip.split_once('\t').ok_or(UNVERIFIED)?;
-    if remote_branch != branch
-        || (remote_revision != revision && !is_ancestor(path, remote_revision, revision).await)
-    {
+        .map_err(|error| named_or(error, UNVERIFIED))?;
+    if tip != revision && !repo.is_ancestor(&tip, revision).await? {
         return Err(UNVERIFIED.into());
     }
-    Ok(remote_revision.to_owned())
+    Ok(tip)
+}
+
+/// Keep a ticket refusal's own name; an ordinary git failure reads as `otherwise`.
+fn named_or(error: String, otherwise: &str) -> String {
+    if crate::repo_git::is_named(&error) {
+        error
+    } else {
+        otherwise.into()
+    }
 }
 
 pub(crate) fn process_identity() -> (u32, u64) {
@@ -3401,20 +3443,12 @@ fn continuation_role(work: &Work) -> PlannerRole {
 /// attempt is still alive, the workspace is a clean git tree, and a submitted
 /// artifact is still exactly its HEAD. Anything else (dirty, moved, missing,
 /// live) is still marked, so the parent reconciles exactly what could be lost.
-#[cfg(test)]
+///
+/// Nothing is probed here: `finish_deferred_custody` checks it after the parent
+/// has started. Chordzy 2026-11-19: with the operator's global
+/// `core.fsmonitor=true` every probed tree started a daemon, and adopting 830
+/// works took 5 min 42 s while Kory sat at a blank screen.
 pub(crate) fn mark_adopted_reconciliation(work: &mut Work) {
-    mark_adopted_reconciliation_by(work, None);
-}
-
-/// As `mark_adopted_reconciliation`, but once `deadline` has passed no more
-/// custody is probed: the work is marked as before this optimization. Chordzy
-/// 2026-11-19: with the operator's global `core.fsmonitor=true` every probed
-/// tree started a daemon, and adopting 830 works took 5 min 42 s while Kory
-/// sat at a blank screen. Adoption must stay bounded on any host.
-pub(crate) fn mark_adopted_reconciliation_by(
-    work: &mut Work,
-    deadline: Option<std::time::Instant>,
-) {
     let mut probe = work.clone();
     mark_reconciliation_required(&mut probe);
     if !probe.reconciliation.required {
@@ -3443,24 +3477,11 @@ pub(crate) fn mark_adopted_reconciliation_by(
         work.reconciliation.evidence = vec!["router: never started; nothing in custody".into()];
         return;
     }
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        mark_reconciliation_required(work);
-        // `finish_deferred_custody` checks it after the parent has started.
-        work.reconciliation.evidence = vec![DEFERRED_CUSTODY.into()];
-        return;
-    }
-    match adopted_custody_head(work) {
-        Some(head) => {
-            work.reconciliation.required = false;
-            work.reconciliation.source_revision = Some(head);
-            work.reconciliation.evidence =
-                vec!["router: clean workspace with unchanged HEAD at adoption".into()];
-        }
-        None => mark_reconciliation_required(work),
-    }
+    mark_reconciliation_required(work);
+    work.reconciliation.evidence = vec![DEFERRED_CUSTODY.into()];
 }
 
-/// Evidence on a work whose custody check the adoption budget cut off.
+/// Evidence on an adopted work whose custody is not checked yet.
 pub(crate) const DEFERRED_CUSTODY: &str = "router: custody check deferred past the adoption budget";
 
 /// Evidence on an adopted work that still carries an unanswered ownership/reassignment request.
@@ -3526,7 +3547,7 @@ pub(crate) fn settle_deferred_custody(work: &mut Work, head: Option<String>) {
 }
 
 /// The workspace HEAD when adoption can verify unchanged custody, else None.
-pub(crate) fn adopted_custody_head(work: &Work) -> Option<String> {
+pub(crate) async fn adopted_custody_head(access: &Access, work: &Work) -> Option<String> {
     if work
         .attempt
         .as_ref()
@@ -3534,28 +3555,13 @@ pub(crate) fn adopted_custody_head(work: &Work) -> Option<String> {
     {
         return None;
     }
-    let path = &work.workspace.as_ref()?.path;
-    if !path.is_dir() {
+    let workspace = work.workspace.as_ref()?;
+    if !workspace.path.is_dir() {
         return None;
     }
-    // A read only: no fsmonitor daemon (a global `core.fsmonitor=true` starts
-    // one per tree) and no optional index lock (a killed status strands it).
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .args(["-c", "core.fsmonitor=false", "-C"])
-            .arg(path)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    if !git(&["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
-        return None;
-    }
-    let head = git(&["rev-parse", "HEAD"])?;
-    if head.len() != 40 {
+    let repo = access.workspace(&work.child_id, workspace);
+    let head = repo.clean_head().await.ok()?;
+    if !crate::repo_git::full_sha(&head) {
         return None;
     }
     if let Some(artifact) = &work.artifact
@@ -3581,19 +3587,25 @@ pub(crate) fn mark_reconciliation_required(work: &mut Work) {
     }
 }
 
-async fn is_ancestor(path: &Path, ancestor: &str, descendant: &str) -> bool {
-    git(path, &["merge-base", "--is-ancestor", ancestor, descendant])
-        .await
-        .is_ok()
+const NOT_CARRIED: &str = "reconciled source is not carried in workspace HEAD; preserve and integrate it before proceeding";
+
+/// Returns the HEAD that carries `revision`.
+async fn verify_source_revision(repo: &Repo, revision: &str) -> Result<String, String> {
+    let head = repo.head().await;
+    let head = head.map_err(|error| named_or(error, NOT_CARRIED))?;
+    verify_carried(repo, revision, &head).await?;
+    Ok(head)
 }
 
-async fn verify_source_revision(path: &Path, revision: &str) -> Result<(), String> {
-    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+async fn verify_carried(repo: &Repo, revision: &str, head: &str) -> Result<(), String> {
+    if !crate::repo_git::full_sha(revision) {
         return Err("reconciliation source_revision must be a full commit SHA".into());
     }
-    git(path, &["merge-base", "--is-ancestor", revision, "HEAD"]).await
-        .map_err(|_| "reconciled source is not carried in workspace HEAD; preserve and integrate it before proceeding".to_string())?;
-    Ok(())
+    match repo.is_ancestor(revision, head).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(NOT_CARRIED.into()),
+        Err(error) => Err(named_or(error, NOT_CARRIED)),
+    }
 }
 
 pub(crate) fn dependencies_ready(run: &PlannerRun, work: &Work) -> Result<(), String> {
@@ -3719,10 +3731,13 @@ async fn begin_work_once(
     ) {
         return Err("assignment is waiting for parent review or integration, not another implementation attempt".into());
     }
+    let access = Access::of(shared, sid)?;
+    let mut head = None;
     if let Some(workspace) = &snapshot.workspace {
         workspace_available(workspace)?;
         if let Some(source) = &snapshot.reconciliation.source_revision {
-            verify_source_revision(&workspace.path, source).await?;
+            let repo = access.workspace(&snapshot.child_id, workspace);
+            head = Some(verify_source_revision(&repo, source).await?);
         }
     }
     let role = continuation_role(&snapshot);
@@ -3731,11 +3746,13 @@ async fn begin_work_once(
             .artifact
             .as_ref()
             .ok_or("accepted artifact missing")?;
-        verify_revision(
-            &snapshot.workspace.as_ref().ok_or("workspace missing")?.path,
-            &artifact.revision,
-        )
-        .await?;
+        match (&head, &snapshot.workspace) {
+            (Some(head), Some(workspace)) => {
+                let repo = access.workspace(&snapshot.child_id, workspace);
+                repo.verify_head(head, &artifact.revision).await?;
+            }
+            _ => verify_revision(&access, &snapshot, &artifact.revision).await?,
+        }
     }
     let (router_pid, router_started_at_ms) = process_identity();
     let attempt_id = uuid::Uuid::new_v4().to_string();
@@ -3898,6 +3915,7 @@ async fn allocate_workspace(
     let cwd = shared
         .with_session(sid, |s| s.cwd.clone())
         .ok_or("parent session missing")?;
+    let access = Access::of(shared, sid)?;
     let workspace = if let Some(allocator) = &policy.workspace {
         // The run's first allocation first takes over an active native
         // implement-all run, so its workers and these never collide.
@@ -3946,30 +3964,7 @@ async fn allocate_workspace(
             .await
             .map_err(|e| e.to_string())?;
         if !path.exists() {
-            let output = tokio::process::Command::new("git")
-                .args(NO_FSMONITOR)
-                .args(["clone", "--no-hardlinks", "--quiet"])
-                .arg(&cwd)
-                .arg(&path)
-                .output()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !output.status.success() {
-                return Err(format!(
-                    "cannot allocate isolated clone: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
-            // Clone from the session repository, then restore its upstream.
-            // Pushing must never target the parent's non-bare checkout.
-            match git(&cwd, &["remote", "get-url", "origin"]).await {
-                Ok(origin) => {
-                    git(&path, &["remote", "set-url", "origin", &origin]).await?;
-                }
-                Err(_) => {
-                    git(&path, &["remote", "remove", "origin"]).await?;
-                }
-            }
+            access.clone(&cwd, &path).await?;
         }
         Workspace {
             path,
@@ -3977,6 +3972,7 @@ async fn allocate_workspace(
             completion_contract_version: None,
             environment: BTreeMap::new(),
             mcp_servers: Vec::new(),
+            ticket: None,
         }
     };
     let path = std::fs::canonicalize(&workspace.path)
@@ -3988,9 +3984,12 @@ async fn allocate_workspace(
             "allocator must return an isolated workspace and nonempty durable lease".into(),
         );
     }
-    git(&path, &["rev-parse", "--show-toplevel"]).await?;
+    let ticket = access
+        .allocated(&work.child_id, &cwd, &path, work.workspace.as_ref())
+        .await?;
     Ok(Workspace {
         path,
+        ticket,
         lease: workspace.lease,
         completion_contract_version: workspace.completion_contract_version,
         environment: workspace.environment,
@@ -4265,6 +4264,13 @@ mod adoption_custody_tests {
         assert!(ok, "git {args:?} failed");
     }
 
+    /// Adoption, then the background check it defers to.
+    async fn adopt(work: &mut Work) {
+        mark_adopted_reconciliation(work);
+        let head = adopted_custody_head(&Access::ordinary(), work).await;
+        settle_deferred_custody(work, head);
+    }
+
     fn work(dir: &std::path::Path, artifact: Option<&str>) -> Work {
         let mut work: Work = serde_json::from_value(serde_json::json!({
             "spec": {"work_id": "w", "plan_id": "p", "scope": "s", "external_id": null},
@@ -4288,8 +4294,8 @@ mod adoption_custody_tests {
     /// 2026-11-18: a restart marked all 117 adopted works for one-by-one
     /// reconciliation. A clean tree whose HEAD is its artifact is resumable at
     /// once; dirty, moved or missing custody is still owed reconciliation.
-    #[test]
-    fn adoption_reconciles_only_custody_that_could_be_lost() {
+    #[tokio::test]
+    async fn adoption_reconciles_only_custody_that_could_be_lost() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         git(path, &["init", "-q"]);
@@ -4323,7 +4329,7 @@ mod adoption_custody_tests {
         .to_string();
 
         let mut clean = work(path, Some(&head));
-        mark_adopted_reconciliation(&mut clean);
+        adopt(&mut clean).await;
         assert!(
             !clean.reconciliation.required,
             "a clean tree at its artifact was marked"
@@ -4335,7 +4341,7 @@ mod adoption_custody_tests {
 
         // 2026-11-19: past the adoption budget nothing is probed; the work reconciles as before.
         let mut late = work(path, Some(&head));
-        mark_adopted_reconciliation_by(&mut late, Some(std::time::Instant::now()));
+        mark_adopted_reconciliation(&mut late);
         assert!(
             late.reconciliation.required && late.reconciliation.source_revision.is_none(),
             "a work past the custody budget was probed instead of marked"
@@ -4348,7 +4354,8 @@ mod adoption_custody_tests {
             1,
             "a deferred work was not listed for the background check"
         );
-        settle_deferred_custody(&mut late, adopted_custody_head(&deferred[0].1));
+        let late_head = adopted_custody_head(&Access::ordinary(), &deferred[0].1).await;
+        settle_deferred_custody(&mut late, late_head);
         assert!(
             !late.reconciliation.required,
             "a clean deferred work stayed owed"
@@ -4360,7 +4367,7 @@ mod adoption_custody_tests {
         // 2026-11-19: a work already owed on a clean, unchanged tree is checked again and cleared.
         let mut owed_clean = work(path, Some(&head));
         owed_clean.reconciliation.required = true;
-        mark_adopted_reconciliation_by(&mut owed_clean, None);
+        adopt(&mut owed_clean).await;
         assert!(
             !owed_clean.reconciliation.required,
             "an owed work on a clean tree stayed owed"
@@ -4368,20 +4375,20 @@ mod adoption_custody_tests {
         // A never-started work whose reserved tree does not exist has nothing in custody.
         let mut never = work(&path.join("never-created"), None);
         never.status = WorkStatus::Admitted;
-        mark_adopted_reconciliation_by(&mut never, None);
+        adopt(&mut never).await;
         assert!(
             !never.reconciliation.required,
             "a never-started work without a tree was owed"
         );
         // A deferred work whose custody is not clean stays owed, and is not rechecked.
         let mut owed = work(path, Some(&"0".repeat(40)));
-        mark_adopted_reconciliation_by(&mut owed, Some(std::time::Instant::now()));
-        let owed_head = adopted_custody_head(&owed);
+        mark_adopted_reconciliation(&mut owed);
+        let owed_head = adopted_custody_head(&Access::ordinary(), &owed).await;
         settle_deferred_custody(&mut owed, owed_head);
         assert!(owed.reconciliation.required && owed.reconciliation.evidence.is_empty());
 
         let mut moved = work(path, Some(&"0".repeat(40)));
-        mark_adopted_reconciliation(&mut moved);
+        adopt(&mut moved).await;
         assert!(
             moved.reconciliation.required,
             "a HEAD past its artifact was not marked"
@@ -4389,11 +4396,11 @@ mod adoption_custody_tests {
 
         std::fs::write(path.join("b.txt"), "uncommitted").unwrap();
         let mut dirty = work(path, Some(&head));
-        mark_adopted_reconciliation(&mut dirty);
+        adopt(&mut dirty).await;
         assert!(dirty.reconciliation.required, "a dirty tree was not marked");
 
         let mut missing = work(&path.join("gone"), None);
-        mark_adopted_reconciliation(&mut missing);
+        adopt(&mut missing).await;
         assert!(
             missing.reconciliation.required,
             "a missing tree was not marked"
@@ -4401,7 +4408,7 @@ mod adoption_custody_tests {
 
         let mut finished = work(path, Some(&head));
         finished.status = WorkStatus::Finished;
-        mark_adopted_reconciliation(&mut finished);
+        adopt(&mut finished).await;
         assert!(
             !finished.reconciliation.required && finished.reconciliation.evidence.is_empty(),
             "a finished work was touched"
@@ -4411,8 +4418,8 @@ mod adoption_custody_tests {
     /// Chordzy 2026-12-10 (synth-physical-models-follow): an ended attempt handed off
     /// `reassignment_required` for parent retirement; adoption saw a clean tree, cleared
     /// reconciliation, and the work was offered for redispatch instead of the parent.
-    #[test]
-    fn adoption_keeps_an_unanswered_ownership_request_owed() {
+    #[tokio::test]
+    async fn adoption_keeps_an_unanswered_ownership_request_owed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         git(path, &["init", "-q"]);
@@ -4432,7 +4439,9 @@ mod adoption_custody_tests {
                 "a",
             ],
         );
-        let head = adopted_custody_head(&work(path, None)).expect("clean tree has a head");
+        let head = adopted_custody_head(&Access::ordinary(), &work(path, None))
+            .await
+            .expect("clean tree has a head");
         let requested = |kind: &str| {
             let mut w = work(path, Some(&head));
             w.attempt = Some(Attempt {
@@ -4450,7 +4459,7 @@ mod adoption_custody_tests {
         };
         for kind in ["reassignment_required", "ownership_requested"] {
             let mut adopted = requested(kind);
-            mark_adopted_reconciliation_by(&mut adopted, None);
+            adopt(&mut adopted).await;
             assert!(
                 adopted.reconciliation.required
                     && adopted.reconciliation.evidence == vec![PARENT_OWNERSHIP_OWED.to_string()],
@@ -4458,7 +4467,7 @@ mod adoption_custody_tests {
             );
             // Past the budget it is not deferred to a check that would clear it.
             let mut late = requested(kind);
-            mark_adopted_reconciliation_by(&mut late, Some(std::time::Instant::now()));
+            mark_adopted_reconciliation(&mut late);
             assert!(late.reconciliation.required);
             assert!(deferred_custody(&BTreeMap::from([("w".to_string(), late)]), 50).is_empty());
             // A deferral an older owner already recorded stays owed when it settles.
@@ -4475,7 +4484,7 @@ mod adoption_custody_tests {
         // Neighbors: other handoffs (and no handoff) on a clean tree still clear at adoption.
         for kind in ["waiting", "commit_paths_ready"] {
             let mut neighbor = requested(kind);
-            mark_adopted_reconciliation_by(&mut neighbor, None);
+            adopt(&mut neighbor).await;
             assert!(
                 !neighbor.reconciliation.required,
                 "a clean {kind} work was owed reconciliation"
@@ -4483,7 +4492,7 @@ mod adoption_custody_tests {
         }
         let mut answered = requested("reassignment_required");
         answered.handoff = None;
-        mark_adopted_reconciliation_by(&mut answered, None);
+        adopt(&mut answered).await;
         assert!(
             !answered.reconciliation.required,
             "an answered request stayed owed"

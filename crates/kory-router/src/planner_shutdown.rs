@@ -79,6 +79,7 @@ const POLL: Duration = Duration::from_millis(500);
 /// One active drain, in process.
 #[derive(Default)]
 pub struct Drain {
+    id: uuid::Uuid,
     /// Workers cancelled after their drain bound.
     pub cancelled: HashSet<String>,
 }
@@ -96,7 +97,10 @@ pub fn request(shared: &Arc<Shared>, params: &Value) -> Result<Value, String> {
         if rt.drain.is_some() {
             return false;
         }
-        rt.drain = Some(Drain::default());
+        rt.drain = Some(Drain {
+            id: uuid::Uuid::new_v4(),
+            ..Default::default()
+        });
         true
     });
     if start {
@@ -144,9 +148,27 @@ fn notify(
         .values()
         .filter(|s| matches!(s.as_str(), "stopped" | "cancelled"))
         .count();
-    let params = json!({"sessionId":sid,"phase":phase,"message":message,"saved":saved,
+    let mut params = json!({"sessionId":sid,"phase":phase,"saved":saved,
         "workersTotal":workers.len(),"workersStopped":stopped,
         "workers":workers.iter().map(|(id, status)| json!({"workId":id,"status":status})).collect::<Vec<_>>()});
+    // Commit before notifying the client, which can exit on drained. Keep host
+    // summaries and stderr out of the durable receipt.
+    let drain_id = with_runtime(shared, sid, |rt| {
+        rt.drain.as_ref().map(|d| d.id.to_string())
+    });
+    let mut detail = params.clone();
+    detail["drainId"] = json!(drain_id);
+    let entry = crate::state::LogEntry {
+        kind: "shutdown_progress".into(),
+        role: "router".into(),
+        summary: phase.into(),
+        detail: Some(detail),
+        ..Default::default()
+    };
+    if let Err(error) = shared.state.lock().unwrap().log_checked(sid, &entry) {
+        tracing::warn!(session = sid, phase, %error, "could not record shutdown progress");
+    }
+    params["message"] = json!(message);
     tracing::warn!(session = sid, phase, message, "planner shutdown");
     with_runtime(shared, sid, |rt| rt.progress.push(params.clone()));
     if let Some(upstream) = shared.upstream()
@@ -290,7 +312,6 @@ pub async fn run_drain(shared: &Arc<Shared>, sid: &str) {
         run.status = end;
         Ok(())
     });
-    with_runtime(shared, sid, |rt| rt.drain = None);
     match paused {
         Ok(_) => notify(
             shared,
@@ -312,6 +333,7 @@ pub async fn run_drain(shared: &Arc<Shared>, sid: &str) {
             &workers,
         ),
     }
+    with_runtime(shared, sid, |rt| rt.drain = None);
 }
 
 async fn save_state(
@@ -382,7 +404,7 @@ pub(crate) async fn save_checkpoint(
         .ok_or("the parent session is not loaded")?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let input = json!({"event":event,"session_id":sid,"cwd":cwd,"run_status":prior,
-        "run_revision":run.revision,"native_state":run,
+        "run_revision":run.revision,"native_state":run.document()?,
         "continuation": continuation,
         "works":planner_guard::works_json(run),"holds":planner_guard::active_holds(run, now_ms)});
     let out = planner_guard::run_host(
@@ -500,6 +522,15 @@ async fn prompt_parent_once(
         saved,
         workers,
     );
+    let step = crate::dispatch_authorization::Step::Continuation;
+    let authorized = match crate::dispatch_authorization::check(shared, sid, step).await {
+        Ok(authorized) => authorized,
+        Err(refusal) => {
+            return format!(
+                "the parent was not prompted: {refusal}; the saved resume state stands"
+            );
+        }
+    };
     let prompt = PromptRequest::new(
         sid.to_string(),
         vec![ContentBlock::from(parent_prompt(
@@ -516,7 +547,7 @@ async fn prompt_parent_once(
     let task_sid = sid.to_string();
     let mut turn = tokio::spawn(async move {
         let _activity = activity;
-        crate::session::run_primary_turn(task_shared, task_sid, prompt, None).await
+        crate::session::run_primary_turn(task_shared, task_sid, prompt, authorized).await
     });
     let remaining = PARENT_TURN_LIMIT.saturating_sub(started.elapsed());
     match tokio::time::timeout(remaining, &mut turn).await {
@@ -584,7 +615,9 @@ async fn drain_worker(
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         matches!(tokio::time::timeout(remaining.min(Duration::from_secs(3)),
                             crate::steering::send(shared, &child_sid, &process, &conn,
-                                json!({"sessionId":child,"prompt":[ContentBlock::from(WORKER_PROMPT)]}))
+                                json!({"sessionId":child,"prompt":[ContentBlock::from(WORKER_PROMPT)]}),
+                                // Only tells the worker to save its state and stop.
+                                (crate::dispatch_authorization::Proof::NONE, sid))
                         ).await, Ok(Ok(reply)) if reply["outcome"] == "injected")
                     } else {
                         false

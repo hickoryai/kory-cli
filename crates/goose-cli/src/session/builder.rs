@@ -5,6 +5,7 @@ use super::{
     derive_extension_name_from_command, session_provider, split_extension_name_prefix, CliSession,
 };
 use console::style;
+use goose::acp::MessagingGrant;
 use goose::agents::final_output_tool::FinalOutputTool;
 use goose::agents::{Agent, Container, ExtensionError};
 use goose::config::extensions::name_to_key;
@@ -195,6 +196,8 @@ pub struct SessionBuilderConfig {
     pub container: Option<Container>,
     /// Print generation statistics after headless runs.
     pub stats: bool,
+    /// The host's messaging grant for this session
+    pub messaging_grant: Option<MessagingGrant>,
 }
 
 /// Manual implementation of Default to ensure proper initialization of output_format
@@ -222,6 +225,7 @@ impl Default for SessionBuilderConfig {
             output_format: "text".to_string(),
             container: None,
             stats: false,
+            messaging_grant: None,
         }
     }
 }
@@ -696,6 +700,13 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
         process::exit(1);
     }
 
+    if let Some(grant) = session_config.messaging_grant.clone() {
+        agent
+            .config
+            .providers
+            .set_messaging_grant(&session_id, grant);
+    }
+
     let (_new_provider, effective_provider_name, effective_model_name, effective_model_config) =
         match session_provider(
             &agent,
@@ -1078,6 +1089,7 @@ mod tests {
             output_format: "text".to_string(),
             container: None,
             stats: false,
+            messaging_grant: None,
         };
 
         assert_eq!(config.extensions.len(), 1);

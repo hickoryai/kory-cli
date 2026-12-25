@@ -17,13 +17,14 @@ activities:
   - Test load tool for knowledge injection and discovery
   - Test delegate tool for task delegation
   - Validate live child-session model and elapsed-time labels
+  - Validate named Kory Source links and their plain-terminal form
   - Test multi-turn thinking preservation for providers that reject replayed reasoning_content
   - Test Z.AI Coding Plan streamed tool calls and interruption recovery
   - Validate ACP thinking-effort discovery, forwarding, and provider switching
   - Validate native ACP steering and non-cancelling queued follow-ups
   - Validate agent-network registration and credential isolation without project MCP configuration
   - Validate per-session messaging grants on shared workstations
-  - Validate workstation dispatch registration proofs and kickoff reservations
+  - Validate workstation dispatch registration proofs, kickoff reservations and owner-grant checks
   - Validate coordinator isolation from incidental skill routing
   - Validate GDK observability hook lifecycle events and payload opt-in
   - Validate capped and uncapped auto-compaction thresholds and Desktop editing
@@ -36,7 +37,7 @@ parameters:
     input_type: string
     requirement: optional
     default: "all"
-    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, nightly-parity, advanced"
+    description: "Which test phases to run: all, basic, extensions, delegation, code-mode, children-ui, source-links, declared-vision, reasoning, zai-coding-plan, acp-effort, acp-steering, agent-network, compaction, headless-check, ticket-sandbox, nightly-parity, advanced"
 
   - key: test_depth
     input_type: string
@@ -103,7 +104,10 @@ instructions: |
   and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol an_idle_session_receives_a_message_from_another_workstation`,
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol sessions_with_messaging_grants`,
   `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_receipt_`,
-  and `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test state_query_cli dispatch_proof_queries`
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test protocol dispatch_authorization_`,
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p kory-router --test state_query_cli dispatch_proof_queries`,
+  `GOOSE_DISABLE_KEYRING=1 cargo test -p goose --lib messaging_grant`,
+  and `GOOSE_DISABLE_KEYRING=1 cargo test -p goose-cli --test run_messaging_grant`
   from the checkout after sourcing bin/activate-hermit and setting OPENSSL_ROOT_DIR
   on macOS. Run the tests with a temporary XDG_STATE_HOME and a clean
   environment that retains HOME, PATH, TMPDIR, GOOSE_DISABLE_KEYRING, and
@@ -111,9 +115,9 @@ instructions: |
   resolution with and without project MCP, the exact credential helper request,
   no provider MCP gateway, one persisted registration address, idle delivery,
   a second delivery after forced reconnect, that a session with a messaging
-  grant sends only as itself, that another process with its connection token cannot, the verified workstation binding,
-  durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, and read-only behavior. Report exit statuses and test
-  counts. Run all five commands sequentially in one shell invocation, printing each
+  grant sends only as itself, that `kory run --messaging-grant-stdin` keeps its grant private and still runs without messaging when the grant is unusable, that another process with its connection token cannot, the verified workstation binding,
+  durable admission and rejection, kickoff priority over competing ACP and queued inputs across router restarts, isolation from ordinary ACP sessions, refusal of a missing, revoked or mismatched owner grant without exposing it to the agent, and read-only behavior. Report exit statuses and test
+  counts. Run all eight commands sequentially in one shell invocation, printing each
   command's exit status before starting the next. Use the local fixtures only.
   Do not delegate or run other phases.
 
@@ -245,6 +249,13 @@ prompt: |
   then finish. Do not execute the initialization or other phases below, delegate, edit source,
   or call external services. The tests must cover validator success, failure, missing executable,
   timeout, literal arguments, and invalid metadata.
+  {% endif %}
+
+  {% if test_phases == "ticket-sandbox" %}
+  Run only `KORY_REQUIRE_PROCESS_ISOLATION=1 cargo test -p goose-cli --test ticket_launcher`
+  on Linux with slirp4netns installed. Report its actual exit status and test counts, then
+  finish. Do not execute the initialization or other phases below, delegate, or edit source.
+  The tests use synthetic credentials and a probe adapter, and need public DNS at 8.8.8.8.
   {% endif %}
 
   ## 🚀 INITIALIZATION
@@ -567,6 +578,21 @@ prompt: |
      `reasoning_content` on subsequent tool-result turns. Never log API keys.
 
   Log results to: {{ workspace_dir }}/zai_coding_plan.md
+  {% endif %}
+
+  {% if test_phases == "all" or "source-links" in test_phases %}
+  ## Named Kory Source Links
+
+  From a source checkout, run `GOOSE_DISABLE_KEYRING=1 cargo test -p goose-cli --lib source_links`.
+  Verify references read as an icon and title on every surface, that a terminal without labeled
+  links gets the whole address (below the row when it does not fit), that an address Kory Source
+  has not vouched for is never shown as its item, that during a cold outage work ids and addresses
+  marked as Kory Source's read "Kory Source item" while tracker links and ordinary words stay as
+  written, and that code, JSON and piped output keep the
+  original ids. These tests use a fake Kory Source; do not call the live one.
+  Record the interactive click check as NOT RUN when no interactive terminal is available.
+
+  Log results to: {{ workspace_dir }}/source_links.md
   {% endif %}
 
   {% if test_phases == "all" or "clipboard" in test_phases %}

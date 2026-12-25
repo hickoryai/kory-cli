@@ -78,8 +78,10 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 
 use crate::config::{AgentNetworkConfig, Config, TicketRule};
+use crate::dispatch_authorization::{Guard, Step, check_live};
 use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
+use crate::repo_git::{Read, Trust, read};
 use crate::session::Shared;
 use crate::state::StateStore;
 
@@ -178,28 +180,23 @@ pub fn participates(network: &AgentNetworkConfig, repo: &str) -> bool {
     network.repositories.iter().any(|p| glob_match(p, repo))
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (output.status.success() && !text.is_empty()).then_some(text)
-}
-
 /// The network a checkout joins, its server and its repository.
 pub fn resolve(
     networks: &[AgentNetworkConfig],
     cwd: &Path,
 ) -> Option<(AgentNetworkConfig, RemoteServer, String)> {
+    resolve_as(networks, cwd, Trust::Host)
+}
+
+fn resolve_as(
+    networks: &[AgentNetworkConfig],
+    cwd: &Path,
+    trust: Trust,
+) -> Option<(AgentNetworkConfig, RemoteServer, String)> {
     if networks.is_empty() {
         return None;
     }
-    let repo = repo_slug(&git(cwd, &["remote", "get-url", "origin"])?)?;
+    let repo = repo_slug(&read(cwd, Read::OriginUrl, trust)?)?;
     let legacy = std::cell::OnceCell::new();
     let project = std::cell::OnceCell::new();
     networks.iter().find_map(|network| {
@@ -208,7 +205,7 @@ pub fn resolve(
         }
         let server = if let Some(url) = &network.gateway_url {
             let mut server = match project
-                .get_or_init(|| gateway_project_servers(cwd))
+                .get_or_init(|| gateway_project_servers(cwd, trust))
                 .as_ref()?
             {
                 Some(servers) => servers
@@ -233,8 +230,11 @@ pub fn resolve(
 
 /// The inner option represents confirmed absence. Inspection and read
 /// failures must never authorize a gateway fallback.
-fn gateway_project_servers(cwd: &Path) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
-    let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
+fn gateway_project_servers(
+    cwd: &Path,
+    trust: Trust,
+) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
+    let root = PathBuf::from(read(cwd, Read::Toplevel, trust)?);
     let cwd = cwd.canonicalize().ok()?;
     let root = root.canonicalize().ok()?;
     cwd.strip_prefix(&root).ok()?;
@@ -475,6 +475,15 @@ impl std::fmt::Display for SourceError {
     }
 }
 
+fn answer(tool: &str, outcome: Result<ToolCall, CallFailure>) -> Result<Value, SourceError> {
+    match outcome {
+        Ok(call) if call.is_error => Err(classify(&tool_text(&call.result))),
+        Ok(call) => tool_payload(&call.result)
+            .ok_or_else(|| SourceError::InvalidPayload(format!("{tool} answered no payload"))),
+        Err(failure) => Err(SourceError::Unavailable(failure.message().to_string())),
+    }
+}
+
 fn classify(text: &str) -> SourceError {
     if text.contains("replaced by a newer registration")
         || text.contains("may only act for its own session")
@@ -577,11 +586,23 @@ impl Source {
         }
     }
 
+    /// The name the project gives the server, which sessions see on its tools.
+    pub fn server_name(&self) -> &str {
+        &self.server.name
+    }
+
     async fn call_tool(&self, tool: &str, arguments: &Value) -> Result<ToolCall, CallFailure> {
         if let Some(credentials) = &self.session {
             return self
                 .broker
-                .call_as_session(&self.server, credentials, tool, arguments, CALL_TIMEOUT)
+                .call_as_session(
+                    &self.server,
+                    credentials,
+                    tool,
+                    arguments,
+                    CALL_TIMEOUT,
+                    None,
+                )
                 .await;
         }
         self.broker
@@ -596,12 +617,31 @@ impl Source {
     }
 
     pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, SourceError> {
-        match self.call_tool(tool, &arguments).await {
-            Ok(call) if call.is_error => Err(classify(&tool_text(&call.result))),
-            Ok(call) => tool_payload(&call.result)
-                .ok_or_else(|| SourceError::InvalidPayload(format!("{tool} answered no payload"))),
-            Err(failure) => Err(SourceError::Unavailable(failure.message().to_string())),
-        }
+        answer(tool, self.call_tool(tool, &arguments).await)
+    }
+
+    /// Send a message as this session, if `guard` still stands when it leaves.
+    async fn send_as_session(
+        &self,
+        arguments: Value,
+        guard: Guard<'_>,
+    ) -> Result<Value, SourceError> {
+        const TOOL: &str = "send_agent_message";
+        let credentials = self.session.as_ref().ok_or_else(|| {
+            SourceError::Unavailable("this session has no messaging credential".into())
+        })?;
+        let sent = self
+            .broker
+            .call_as_session(
+                &self.server,
+                credentials,
+                TOOL,
+                &arguments,
+                CALL_TIMEOUT,
+                Some(guard),
+            )
+            .await;
+        answer(TOOL, sent)
     }
 
     /// The stream URL and its bearer. `rejected` is a bearer the stream
@@ -1454,6 +1494,8 @@ struct SessionInbox {
     parent_address: ParentAddress,
     repo: String,
     workstation: String,
+    /// Not asked in a ticket's folder: the command runs outside its isolation,
+    /// and `gh` obeys the git configuration it finds there.
     pr: PrLookup,
     association_file: Option<PathBuf>,
     reply: Reply,
@@ -1537,14 +1579,19 @@ impl Inbox for SessionInbox {
         let session = self.shared.state.lock().unwrap().get(&self.sid)?;
         let task = session.title.unwrap_or_default();
         let cwd = session.cwd;
+        // Asked each time: a session can adopt a ticket's run after it joined.
+        let trust = Trust::of(&self.shared, &self.sid);
         let branch = {
             let cwd = cwd.clone();
-            tokio::task::spawn_blocking(move || git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]))
+            tokio::task::spawn_blocking(move || read(&cwd, Read::Branch, trust))
                 .await
                 .ok()
                 .flatten()
         };
-        let pr = self.pr.number(branch.as_deref(), &cwd).await;
+        let pr = match trust {
+            Trust::Host => self.pr.number(branch.as_deref(), &cwd).await,
+            Trust::Ticket => String::new(),
+        };
         let parent_session = self
             .parent_address
             .current(&self.book, self.parent.as_deref());
@@ -1644,8 +1691,8 @@ impl Route {
     }
 }
 
-fn route(networks: &[AgentNetworkConfig], cwd: &Path) -> Option<Route> {
-    let (network, server, repo) = resolve(networks, cwd)?;
+fn route(networks: &[AgentNetworkConfig], cwd: &Path, trust: Trust) -> Option<Route> {
+    let (network, server, repo) = resolve_as(networks, cwd, trust)?;
     let grants = if network.messaging_credential_command.is_none() {
         Grants::Ignored
     } else if crate::mcp_oauth::account_chosen(cwd, &server) {
@@ -1847,12 +1894,16 @@ async fn reconcile(shared: &Arc<Shared>) {
         let parent = crate::session_input::delegate_parent(&sid);
         let grant = shared.agent_network.grant(parent.unwrap_or(&sid));
         let parent_granted = parent.and_then(|parent| shared.agent_network.granted(parent));
+        let trust = Trust::of(shared, &sid);
         let parent_cwd = parent
             .and_then(|parent| shared.state.lock().unwrap().get(parent))
             .map(|s| s.cwd);
+        let parent_checkout = parent
+            .zip(parent_cwd)
+            .map(|(parent, cwd)| (Trust::of(shared, parent), cwd));
         let networks = shared.cfg.agent_networks.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            let own = route(&networks, &cwd)?;
+            let own = route(&networks, &cwd, trust)?;
             let has_grant = grant.is_some();
             let Some(granted) = own.joins_with(has_grant) else {
                 tracing::warn!(
@@ -1863,8 +1914,8 @@ async fn reconcile(shared: &Arc<Shared>) {
                 return None;
             };
             let grant = grant.filter(|_| granted);
-            let parent_joins = parent_cwd
-                .and_then(|cwd| route(&networks, &cwd))
+            let parent_joins = parent_checkout
+                .and_then(|(trust, cwd)| route(&networks, &cwd, trust))
                 .is_some_and(|parent| {
                     parent.server.store_key() == own.server.store_key()
                         && parent_granted.or_else(|| parent.joins_with(has_grant)) == Some(granted)
@@ -1973,7 +2024,8 @@ pub(crate) const SESSION_TOOLS: [&str; 3] = [SEND_TOOL_NAME, STATUS_TOOL_NAME, F
 /// `cwd`: its router connection then carries the tools.
 pub(crate) fn sends_with_grant(shared: &Shared, sid: &str, cwd: &Path) -> bool {
     shared.agent_network.grant(sid).is_some()
-        && route(&shared.cfg.agent_networks, cwd).is_some_and(|route| route.grants == Grants::Used)
+        && route(&shared.cfg.agent_networks, cwd, Trust::of(shared, sid))
+            .is_some_and(|route| route.grants == Grants::Used)
 }
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
@@ -2119,10 +2171,15 @@ pub(crate) async fn call_session_tool(
                 .call("find_agent_sessions", json!(args))
                 .await
                 .map_err(|error| error.to_string()),
-            SessionCall::Send(args) => send_as(shared, sid, &args).await,
+            SessionCall::Send(args) => {
+                let sending = caller.track_send(&args.id);
+                let result = send_as(shared, sid, &args).await;
+                sending.end(result.clone());
+                result
+            }
             SessionCall::Status(args) => {
                 let id = match caller.send_result(&args.message_id).await {
-                    Some(sent) => sent?["id"].as_str().map(str::to_string),
+                    Some(sent) => sent?["message_id"].as_str().map(str::to_string),
                     None => None,
                 };
                 status_via(&source, "", id.as_deref().unwrap_or(&args.message_id)).await
@@ -2155,7 +2212,7 @@ pub(crate) async fn call_session_tool(
         if proven {
             caller.prove();
         }
-        if let Some((ended, args)) = sending {
+        if let Some((sending, args)) = sending {
             let result = if proven {
                 send_as(&shared, &sid, &args).await
             } else {
@@ -2164,7 +2221,7 @@ pub(crate) async fn call_session_tool(
             if let Err(error) = &result {
                 tracing::warn!(sid, error, "an agent message was not sent");
             }
-            ended.send_replace(Some(result));
+            sending.end(result);
         }
     });
     Ok(answer)
@@ -2183,20 +2240,44 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
     let from = AddressBook::new(&state_file, &source.key())
         .live(sid)
         .ok_or("this session is not registered on the agent network yet; try again shortly")?;
-    send_via(
-        &source,
+    // A delegate acts under its parent's claim. Each send asks for itself, so
+    // one that waited for its receipt is asked about after that wait.
+    let owner = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    let proof = check_live(shared, owner, Step::Message)
+        .await
+        .map_err(|refusal| refusal.to_string())?
+        .proof();
+    let guard = Guard {
+        shared,
+        owner,
+        proof,
+    };
+    let message = message_args(
         Some(&from),
         &args.to,
         &args.id,
         &args.message,
         args.interrupt,
-    )
-    .await
+    );
+    let sent = source
+        .send_as_session(message, guard)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(report(&args.to, &sent))
 }
 
 // ----------------------------------------------------------------------
 // Sending (`send-input --to-agent`)
 // ----------------------------------------------------------------------
+
+/// Whether `sid`, or the session it is a delegate of, holds a messaging grant
+/// on the network of `cwd`: the workstation's sign-in then never speaks for it.
+pub fn holds_grant(cfg: &Config, state_file: &Path, sid: &str, cwd: &Path) -> bool {
+    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
+    grant_mark(state_file, holder).exists()
+        && route(&cfg.agent_networks, cwd, Trust::Host)
+            .is_some_and(|route| route.grants != Grants::Ignored)
+}
 
 /// This command's caller names the sender, so it never speaks for a session
 /// with a messaging grant, or its delegate, on a network that takes grants.
@@ -2206,10 +2287,7 @@ fn refuse_granted_sender(
     sid: &str,
     cwd: &Path,
 ) -> Result<(), String> {
-    let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    if grant_mark(state_file, holder).exists()
-        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
-    {
+    if holds_grant(cfg, state_file, sid, cwd) {
         return Err(format!(
             "session {sid} sends agent messages only through its own router tools \
              `{SEND_TOOL_NAME}` and `{STATUS_TOOL_NAME}`"
@@ -2218,7 +2296,41 @@ fn refuse_granted_sender(
     Ok(())
 }
 
-fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
+/// This command never speaks for a ticket session or its delegate: a separate
+/// process has no live session to bind the grant owner's answer to. Nor for one
+/// that holds a ticket's history, which only a person continues.
+fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<(), String> {
+    if StateStore::state_absent(state_file) {
+        return Ok(());
+    }
+    // A delegate that was opened as a session has marks of its own, and still
+    // belongs to its parent.
+    let marks = StateStore::open_readonly(state_file, cfg.retention())
+        .and_then(|store| {
+            std::iter::once(sid)
+                .chain(crate::session_input::delegate_parent(sid))
+                .map(|id| store.ticket_marks(id))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| format!("cannot tell whether {sid} is a ticket session: {error}"))?;
+    if marks.iter().any(|marks| marks.is_held(cfg)) {
+        return Err(format!(
+            "session {sid} holds a ticket's history (ticket-history): a person must continue it \
+             before it sends agent messages"
+        ));
+    }
+    if marks.iter().any(|marks| marks.is_ticket(cfg)) {
+        return Err(format!(
+            "session {sid} is a ticket session: it sends agent messages only through its own \
+             router tool `{SEND_TOOL_NAME}`"
+        ));
+    }
+    Ok(())
+}
+
+/// The Source a checkout's agent network names, reached with the sign-in the
+/// router already holds. No decision evidence travels on this path.
+pub fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
     let (network, server, _) = resolve(&cfg.agent_networks, cwd)
         .ok_or("this checkout joins no agent network under the router's `agent_networks` policy")?;
     let broker = Broker::new(
@@ -2256,9 +2368,23 @@ pub async fn send_remote(
     interrupt: bool,
 ) -> Result<Value, String> {
     refuse_granted_sender(cfg, state_file, sid, cwd)?;
+    refuse_ticket_sender(cfg, state_file, sid)?;
     let source = remote_source(cfg, cwd)?;
     let from = AddressBook::new(state_file, &source.key()).get(sid);
     send_via(&source, from.as_deref(), to, id, message, interrupt).await
+}
+
+fn message_args(from: Option<&str>, to: &str, id: &str, message: &str, interrupt: bool) -> Value {
+    let mut args = json!({
+        "to": to,
+        "body": message,
+        "mode": if interrupt { "interrupt" } else { "queue" },
+        "message_id": id,
+    });
+    if let Some(from) = from {
+        args["from_session"] = json!(from);
+    }
+    args
 }
 
 pub async fn send_via(
@@ -2269,15 +2395,7 @@ pub async fn send_via(
     message: &str,
     interrupt: bool,
 ) -> Result<Value, String> {
-    let mut args = json!({
-        "to": to,
-        "body": message,
-        "mode": if interrupt { "interrupt" } else { "queue" },
-        "message_id": id,
-    });
-    if let Some(from) = from {
-        args["from_session"] = json!(from);
-    }
+    let args = message_args(from, to, id, message, interrupt);
     let sent = source
         .call("send_agent_message", args)
         .await

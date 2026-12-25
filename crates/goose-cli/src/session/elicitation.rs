@@ -1,3 +1,4 @@
+use super::source_links;
 use console::style;
 use rmcp::model::ElicitationAction;
 use serde_json::Value;
@@ -64,7 +65,7 @@ fn collect_elicitation_input_inner(
     cancel_token: &CancellationToken,
 ) -> io::Result<ElicitationInput> {
     if !message.is_empty() {
-        println!("\n{}", style(message).cyan());
+        println!("\n{}", style(source_links::text(message)).cyan());
     }
 
     let properties = schema.get("properties").and_then(|p| p.as_object());
@@ -153,7 +154,7 @@ fn collect_elicitation_input_inner(
 
         if field_type == "boolean" {
             let label = match description {
-                Some(desc) => format!("{} ({})", name, desc),
+                Some(desc) => format!("{} ({})", name, source_links::text(desc)),
                 None => name.clone(),
             };
             let default_bool = default.and_then(|v| v.as_bool()).unwrap_or(false);
@@ -183,7 +184,10 @@ fn collect_elicitation_input_inner(
 
         print!("{}", style(name).yellow());
         if let Some(desc) = description {
-            print!(" {}", style(format!("({})", desc)).dim());
+            print!(
+                " {}",
+                style(format!("({})", source_links::text(desc))).dim()
+            );
         }
         if is_required {
             print!("{}", style("*").red());
@@ -277,8 +281,8 @@ fn field_label(name: &str, field: &Value) -> String {
     let title = field.get("title").and_then(Value::as_str);
     let description = field.get("description").and_then(Value::as_str);
     match (title, description) {
-        (Some(title), Some(description)) => format!("{title}: {description}"),
-        (Some(text), None) | (None, Some(text)) => text.to_string(),
+        (Some(title), Some(description)) => source_links::text(&format!("{title}: {description}")),
+        (Some(text), None) | (None, Some(text)) => source_links::text(text),
         (None, None) => name.replace('_', " "),
     }
 }
@@ -293,7 +297,7 @@ fn choices(field: &Value) -> Option<Vec<(String, String, String)>> {
         .iter()
         .map(|value| {
             let value = value.as_str()?;
-            Some((value.to_string(), value.to_string(), String::new()))
+            Some((value.to_string(), source_links::text(value), String::new()))
         })
         .collect()
 }
@@ -318,7 +322,11 @@ fn enum_option(option: &Value) -> Option<(String, String, String)> {
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Some((value.to_string(), label.to_string(), hint.to_string()))
+    Some((
+        value.to_string(),
+        source_links::text(label),
+        source_links::text(hint),
+    ))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -447,7 +455,10 @@ fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
                 .map(|option| {
                     let value = option.get("const")?.as_str()?;
                     let label = option.get("title").and_then(Value::as_str).unwrap_or(value);
-                    Some((SelectChoice::Value(value.to_string()), label.to_string()))
+                    Some((
+                        SelectChoice::Value(value.to_string()),
+                        source_links::text(label),
+                    ))
                 })
                 .collect::<Option<_>>()?
         } else {
@@ -457,7 +468,10 @@ fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
                 .iter()
                 .map(|value| {
                     let value = value.as_str()?;
-                    Some((SelectChoice::Value(value.to_string()), value.to_string()))
+                    Some((
+                        SelectChoice::Value(value.to_string()),
+                        source_links::text(value),
+                    ))
                 })
                 .collect::<Option<_>>()?
         };
@@ -503,7 +517,7 @@ fn prompt_single_select(select: SingleSelect<'_>) -> io::Result<ElicitationInput
         .collect();
     // The message above already asks the question; a field id like `choice` says nothing.
     let label = match select.description {
-        Some(desc) => format!("{desc} (↑↓ to move, Enter to choose)"),
+        Some(desc) => format!("{} (↑↓ to move, Enter to choose)", source_links::text(desc)),
         None => "Choose one (↑↓ to move, Enter to choose)".to_string(),
     };
     let mut prompt = cliclack::select(label).items(&items);
@@ -1003,5 +1017,34 @@ mod tests {
     }); "oneOf branch without const")]
     fn unsupported_schema_does_not_build_select(schema: Value) {
         assert!(single_select(&schema).is_none());
+    }
+
+    #[test_case(true; "labeled links")]
+    #[test_case(false; "title and address")]
+    fn choices_read_as_titles_and_answer_with_the_original_value(labeled: bool) {
+        use super::super::source_links::testing::{assert_no_raw_id, with_records, PERSON};
+        with_records(labeled, || {
+            let field = json!({"type": "string", "title": format!("Follow {PERSON}?"),
+                "oneOf": [{"const": PERSON, "title": format!("Use {PERSON}"),
+                    "description": format!("Set by {PERSON}")}]});
+            let label = field_label("pick", &field);
+            let (value, title, hint) = choices(&field).unwrap().remove(0);
+            assert_eq!(value, PERSON);
+            for shown in [label, title, hint] {
+                assert_no_raw_id(&shown);
+                assert!(shown.contains("Keep the review"), "{shown:?}");
+            }
+
+            let listed = json!({"type": "array", "items": {"enum": [PERSON]}});
+            let (value, title, _) = array_choices(&listed).unwrap().remove(0);
+            assert_eq!(value, PERSON);
+            assert_no_raw_id(&title);
+
+            let schema = json!({"type": "object", "required": ["pick"],
+                "properties": {"pick": field}});
+            let select = single_select(&schema).unwrap();
+            assert_eq!(select.options[0].0, SelectChoice::Value(PERSON.to_string()));
+            assert_no_raw_id(&select.options[0].1);
+        });
     }
 }

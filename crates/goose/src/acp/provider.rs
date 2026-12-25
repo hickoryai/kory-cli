@@ -38,6 +38,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as TokioMutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
+use crate::acp::messaging_grant::MessagingGrant;
 use crate::acp::terminal::TerminalManager;
 use crate::acp::{map_permission_response, PermissionDecision};
 use crate::config::{Config, ExtensionConfig, GooseMode};
@@ -86,6 +87,8 @@ pub struct AcpProviderConfig {
     pub mode_mapping: HashMap<GooseMode, Vec<String>>,
     pub terminal: bool,
     pub notification_callback: Option<Arc<dyn Fn(SessionNotification) + Send + Sync>>,
+    /// Sent on every session this provider opens.
+    pub messaging_grant: Option<MessagingGrant>,
 }
 
 enum ClientRequest {
@@ -2430,7 +2433,14 @@ async fn handle_requests(
                 let mcp_servers = filter_supported_servers(&config.mcp_servers, &mcp_capabilities);
                 let session = cx
                     .send_request(
-                        NewSessionRequest::new(config.work_dir.clone()).mcp_servers(mcp_servers),
+                        NewSessionRequest::new(config.work_dir.clone())
+                            .mcp_servers(mcp_servers)
+                            .meta(
+                                config
+                                    .messaging_grant
+                                    .as_ref()
+                                    .map(MessagingGrant::session_meta),
+                            ),
                     )
                     .block_task()
                     .await;
@@ -5126,6 +5136,7 @@ mod tests {
             mode_mapping,
             terminal: false,
             notification_callback: None,
+            messaging_grant: None,
         }
     }
 

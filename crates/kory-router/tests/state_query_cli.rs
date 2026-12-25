@@ -98,6 +98,26 @@ fn dispatch_proof_queries_leave_absent_legacy_and_unreadable_state_untouched() {
 }
 
 #[test]
+fn dispatch_authorization_query_is_unknown_without_a_recorded_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let config = dir.path().join("router.yaml");
+    write_config(&config, &state);
+    let check = || {
+        let last = query(&config, &["dispatch-authorization", "--session", "rtr-old"]);
+        assert_envelope(&last, "dispatch_authorization");
+        assert_eq!(last["data"], json!({"status": "unknown"}));
+    };
+    check();
+    assert!(!state.exists(), "a lookup creates no state");
+    StateStore::load(&state, Retention::default()).upsert(
+        "rtr-old".into(),
+        session(None, "primary", "no ticket", DAY_START),
+    );
+    check();
+}
+
+#[test]
 fn default_state_keeps_legacy_history_when_kory_also_has_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

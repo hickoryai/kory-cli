@@ -62,6 +62,8 @@ use crate::session::Shared;
 #[derive(Debug, Clone)]
 pub struct TurnProgress {
     pub at: Instant,
+    /// Only a watched planner child waiting for its first task activity.
+    starting_account: Option<String>,
     /// Actual agent output or tool activity in this prompt, excluding adapter notices.
     pub agent_activity: bool,
     /// When the last such agent output or tool activity arrived.
@@ -85,6 +87,7 @@ impl TurnProgress {
     fn new(at: Instant) -> Self {
         Self {
             at,
+            starting_account: None,
             agent_activity: false,
             agent_at: None,
             autonomous_result_at: None,
@@ -92,6 +95,26 @@ impl TurnProgress {
             tools_seen: false,
             missing_router_tool: None,
             adapter_notice: None,
+        }
+    }
+
+    fn update(&mut self, params: &Value, now: Instant) {
+        self.at = now;
+        if is_agent_activity(params) {
+            self.agent_activity = true;
+            self.agent_at = Some(now);
+            self.starting_account = None;
+        }
+        self.autonomous_result_at = is_autonomous_result(params).then_some(now);
+        self.note_tool(params);
+        self.note_adapter_notice(params);
+    }
+
+    fn quiet_since(&self, started: Instant) -> Instant {
+        if self.starting_account.is_some() {
+            started
+        } else {
+            self.at.max(started)
         }
     }
 
@@ -205,20 +228,12 @@ pub fn note_progress(shared: &Shared, sid: &str) {
 /// is the adapter's result frame; its `_claude/origin` says whose cycle it
 /// closed.
 pub fn note_update(shared: &Shared, sid: &str, params: &Value) {
-    let autonomous = is_autonomous_result(params);
     let now = Instant::now();
     let mut progress = shared.turn_progress.lock().unwrap();
     let current = progress
         .entry(sid.to_string())
         .or_insert_with(|| TurnProgress::new(now));
-    current.at = now;
-    if is_agent_activity(params) {
-        current.agent_activity = true;
-        current.agent_at = Some(now);
-    }
-    current.autonomous_result_at = autonomous.then_some(now);
-    current.note_tool(params);
-    current.note_adapter_notice(params);
+    current.update(params, now);
 }
 
 /// The adapter notice recorded for the current (or just-ended) turn of `sid`.
@@ -375,11 +390,30 @@ fn is_autonomous_result(params: &Value) -> bool {
 
 /// The turn for `sid` starts now: earlier frames belong to earlier turns.
 pub fn begin(shared: &Shared, sid: &str) {
+    begin_turn(shared, sid, None);
+}
+
+pub(crate) fn begin_turn(shared: &Shared, sid: &str, starting_account: Option<&str>) {
+    let mut turn = TurnProgress::new(Instant::now());
+    turn.starting_account = starting_account.map(str::to_owned);
     shared
         .turn_progress
         .lock()
         .unwrap()
-        .insert(sid.to_string(), TurnProgress::new(Instant::now()));
+        .insert(sid.to_string(), turn);
+}
+
+/// Consult only live prompts. Progress records outlive their delegate turns.
+pub(crate) fn pending_starts(shared: &Shared) -> std::collections::HashMap<String, usize> {
+    let active = shared.delegate_turns.lock().unwrap();
+    let progress = shared.turn_progress.lock().unwrap();
+    let mut counts = std::collections::HashMap::new();
+    for sid in active.keys() {
+        if let Some(account) = progress.get(sid).and_then(|p| p.starting_account.as_ref()) {
+            *counts.entry(account.clone()).or_default() += 1;
+        }
+    }
+    counts
 }
 
 pub fn last_progress(shared: &Shared, sid: &str) -> Option<Instant> {
@@ -389,8 +423,12 @@ pub fn last_progress(shared: &Shared, sid: &str) -> Option<Instant> {
 /// How long `sid` has made no downstream progress, counted from `started`
 /// at the earliest.
 pub fn quiet_for(shared: &Shared, sid: &str, started: Instant) -> Duration {
-    last_progress(shared, sid)
-        .map_or(started, |at| at.max(started))
+    shared
+        .turn_progress
+        .lock()
+        .unwrap()
+        .get(sid)
+        .map_or(started, |turn| turn.quiet_since(started))
         .elapsed()
 }
 
@@ -871,6 +909,34 @@ mod tests {
         let running = serde_json::json!({"status": "in_progress",
             "rawOutput": {"message": "Tool not found: router-delegate__x"}});
         assert!(missing_router_tool(&running).is_none());
+    }
+
+    #[test]
+    fn planner_startup_ignores_metadata_until_work_begins() {
+        let sent = Instant::now();
+        let mut turn = TurnProgress::new(sent);
+        turn.starting_account = Some("seat".into());
+        for (secs, kind) in [
+            (33, "available_commands_update"),
+            (280, "session_info_update"),
+            (599, "usage_update"),
+        ] {
+            turn.update(
+                &json_update(json!({"sessionUpdate":kind})),
+                sent + Duration::from_secs(secs),
+            );
+        }
+        let deadline = sent + Duration::from_secs(600);
+        assert_eq!(deadline - turn.quiet_since(sent), Duration::from_secs(600));
+        turn.update(
+            &json_update(json!({"sessionUpdate":"tool_call","toolCallId":"build"})),
+            deadline,
+        );
+        let later = deadline + Duration::from_secs(30);
+        turn.update(&json_update(json!({"sessionUpdate":"usage_update"})), later);
+        assert_eq!(turn.quiet_since(sent), later);
+        assert!(turn.active_tools.contains("build"));
+        assert!(turn.starting_account.is_none());
     }
 
     #[test]

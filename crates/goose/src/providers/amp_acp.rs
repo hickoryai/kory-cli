@@ -88,6 +88,7 @@ impl ProviderDef for AmpAcpProvider {
                 mode_mapping,
                 terminal: false,
                 notification_callback: None,
+                messaging_grant: None,
             };
 
             let metadata = Self::metadata();

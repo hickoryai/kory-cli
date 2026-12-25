@@ -79,6 +79,7 @@ impl PiAcpProvider {
                 mode_mapping: HashMap::new(),
                 terminal: true,
                 notification_callback: None,
+                messaging_grant: None,
             };
 
             let metadata = Self::metadata();

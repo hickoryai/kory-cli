@@ -2,11 +2,16 @@ use crate::config::paths::Paths;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+use tracing::subscriber::Interest;
 use tracing_appender::rolling::Rotation;
 use tracing_subscriber::{
-    filter::LevelFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer,
-    Registry,
+    filter::{dynamic_filter_fn, LevelFilter},
+    fmt,
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+    EnvFilter, Layer, Registry,
 };
 
 /// Configuration for the shared logging setup.
@@ -23,6 +28,24 @@ pub struct LoggingConfig<'a> {
     /// Whether the file layer should use JSON formatting. When false, uses plain text
     /// with source file path included.
     pub json: bool,
+}
+
+static WITHHOLD_PROTOCOL_MESSAGES: AtomicBool = AtomicBool::new(false);
+
+/// Stop every log and export in this process from recording whole ACP
+/// messages, which the protocol library prints below `info`. Called by a run
+/// that sends a secret in one.
+pub fn withhold_protocol_messages() {
+    WITHHOLD_PROTOCOL_MESSAGES.store(true, Ordering::Relaxed);
+}
+
+fn prints_protocol_messages(metadata: &tracing::Metadata<'_>) -> bool {
+    *metadata.level() > tracing::Level::INFO
+        && metadata.target().starts_with("agent_client_protocol")
+}
+
+fn may_record(metadata: &tracing::Metadata<'_>) -> bool {
+    !prints_protocol_messages(metadata) || !WITHHOLD_PROTOCOL_MESSAGES.load(Ordering::Relaxed)
 }
 
 /// Build the `EnvFilter`. If `RUST_LOG` is set, use it as-is. Otherwise build a
@@ -103,7 +126,16 @@ pub fn build_logging_subscriber(
         layers.push(langfuse.with_filter(LevelFilter::DEBUG).boxed());
     }
 
-    Ok(Registry::default().with(layers))
+    // Only these callsites are checked each time, so other filtered-out
+    // callsites keep their cached answer.
+    let guard =
+        dynamic_filter_fn(|metadata, _| may_record(metadata)).with_callsite_filter(|metadata| {
+            match prints_protocol_messages(metadata) {
+                true => Interest::sometimes(),
+                false => Interest::always(),
+            }
+        });
+    Ok(Registry::default().with(layers).with(guard))
 }
 
 /// Returns the directory where log files should be stored for a specific component.

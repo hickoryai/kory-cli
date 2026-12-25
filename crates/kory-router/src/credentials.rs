@@ -1248,6 +1248,19 @@ pub fn present(agent: &AgentConfig) -> bool {
     read(agent).is_some()
 }
 
+/// A managed provider needs either a stored login or its own key in the seat's
+/// `command.env`. Another provider's key cannot sign it in, and neither can an
+/// inherited one: every provider seat is spawned with those removed.
+pub(crate) fn missing_login(agent: &AgentConfig) -> bool {
+    crate::accounts::provider(agent).is_some_and(|provider| {
+        !present(agent)
+            && !crate::accounts::login_env(provider).iter().any(|var| {
+                let declared = agent.command.env.iter().rev().find(|e| e.name == *var);
+                declared.is_some_and(|e| !e.value.is_empty())
+            })
+    })
+}
+
 /// OS locks release on cancellation, crash and process exit. There is no
 /// stale-age lock breaking that could permit two live repair owners.
 pub(crate) async fn lock(agent: &AgentConfig) -> Result<crate::local_state::HeldLocks, String> {

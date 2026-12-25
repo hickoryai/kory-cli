@@ -5,9 +5,11 @@ use anyhow::{anyhow, Result};
 use goose_providers::model::ModelConfig;
 use tracing::warn;
 
+use crate::acp::MessagingGrant;
 use crate::config::Config;
 use crate::providers::base::Provider;
 use crate::providers::provider_registry::ProviderEntry;
+use crate::providers::router_acp::{connect_granted_session, is_kory_router};
 use crate::session::extension_data::EnabledExtensionsState;
 use crate::session::Session;
 
@@ -18,6 +20,7 @@ type SharedProviders = HashMap<String, (u64, Arc<dyn Provider>)>;
 pub struct ProviderManager {
     shared: tokio::sync::Mutex<SharedProviders>,
     sessions: Mutex<HashMap<String, SessionSlot>>,
+    messaging_grants: Mutex<HashMap<String, MessagingGrant>>,
 }
 
 impl ProviderManager {
@@ -40,9 +43,18 @@ impl ProviderManager {
             Some(&session.extension_data),
             Config::global(),
         );
-        let provider = entry
-            .create_with_working_dir(extensions, session.working_dir.clone())
-            .await?;
+        let working_dir = session.working_dir.clone();
+        let grant = self.messaging_grant(&session.id);
+        let provider: Arc<dyn Provider> = match grant.filter(|_| is_kory_router(&name)) {
+            Some(grant) => {
+                Arc::new(connect_granted_session(&name, extensions, working_dir, grant).await?)
+            }
+            None => {
+                entry
+                    .create_with_working_dir(extensions, working_dir)
+                    .await?
+            }
+        };
         let model_config = entry.normalize_model_config(model_config_for(session)?)?;
         if let Err(e) = provider.apply_model_selection(&model_config).await {
             warn!("Failed to apply model selection to provider: {e}");
@@ -67,6 +79,25 @@ impl ProviderManager {
 
     pub async fn set_provider(&self, session_id: &str, provider: Arc<dyn Provider>) {
         *self.slot(session_id).lock().await = Some(provider);
+    }
+
+    /// Set before the session's provider is built. Other sessions, subagents
+    /// included, get `MessagingGrant::unavailable` instead.
+    pub fn set_messaging_grant(&self, session_id: &str, grant: MessagingGrant) {
+        self.messaging_grants
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), grant);
+    }
+
+    fn messaging_grant(&self, session_id: &str) -> Option<MessagingGrant> {
+        let grants = self.messaging_grants.lock().unwrap();
+        if grants.is_empty() {
+            return None;
+        }
+        // With no grant at all, a subagent would use a personal sign-in.
+        let grant = grants.get(session_id).cloned();
+        Some(grant.unwrap_or_else(MessagingGrant::unavailable))
     }
 
     pub fn release(&self, session_id: &str) {
@@ -116,4 +147,22 @@ pub fn model_config_for(session: &Session) -> Result<ModelConfig> {
         .map_err(|_| anyhow!("Could not resolve model config: missing model"))?;
     crate::model_config::model_config_from_user_config(&provider_name, &model_name)
         .map_err(|e| anyhow!("Could not resolve model config: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_session_it_was_given_to_holds_a_messaging_grant() {
+        let providers = ProviderManager::default();
+        assert_eq!(providers.messaging_grant("run"), None);
+        let grant = MessagingGrant::new("grant");
+        providers.set_messaging_grant("run", grant.clone());
+        assert_eq!(providers.messaging_grant("run"), Some(grant));
+        assert_eq!(
+            providers.messaging_grant("subagent"),
+            Some(MessagingGrant::unavailable())
+        );
+    }
 }

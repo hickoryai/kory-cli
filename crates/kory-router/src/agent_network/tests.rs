@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::mcp_oauth::tests::{serve, server, signed_in, token_endpoint, tokens};
+use agent_client_protocol::schema::v1::NewSessionRequest;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -41,6 +42,8 @@ struct FakeState {
     registration_payload: Option<Value>,
     messages: Vec<FakeMessage>,
     calls: Vec<(String, Value)>,
+    /// The whole `params` of each `tools/call`, as received.
+    params: Vec<Value>,
     counter: usize,
     stream_opens: usize,
     /// The Authorization header of each stream handshake.
@@ -349,6 +352,7 @@ fn call(state: &mut FakeState, name: &str, args: &Value) -> Value {
                 .collect();
             tool_ok(json!({"items": items}))
         }
+        "get_live_decisions" => tool_ok(json!({"scoped_by": "ids", "groups": [], "history": []})),
         _ => tool_error("unknown tool"),
     }
 }
@@ -365,6 +369,7 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, body: String) -> Resp
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
             let mut state = fake.state.lock().unwrap();
+            state.params.push(message["params"].clone());
             state.tool_auth.push(bearer.clone());
             if state.expired.contains(&bearer) {
                 return axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": {
@@ -1275,6 +1280,22 @@ async fn two_sources_stay_isolated() {
     stop_b.send(true).unwrap();
     task_a.await.unwrap();
     task_b.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_record_read_sends_only_the_tool_and_its_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, source) = fake_source(root.path(), "source").await;
+    let asked = json!({"ids": ["dec_0123456789ab"]});
+    let answer = source
+        .call("get_live_decisions", asked.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer["scoped_by"], "ids");
+    assert_eq!(
+        fake.state.lock().unwrap().params,
+        [json!({"name": "get_live_decisions", "arguments": asked})]
+    );
 }
 
 #[tokio::test]
@@ -2599,7 +2620,8 @@ async fn a_granted_registration_reports_registered_without_a_workstation() {
 #[test]
 fn a_chosen_account_conflicts_with_a_grant_and_neither_replaces_the_other() {
     let checkout = git_checkout("git@github.com:example/app.git", None);
-    let routed = |network: AgentNetworkConfig| route(&[network], checkout.path()).unwrap();
+    let routed =
+        |network: AgentNetworkConfig| route(&[network], checkout.path(), Trust::Host).unwrap();
     let with_command = || AgentNetworkConfig {
         messaging_credential_command: Some(grant_helper(checkout.path())),
         ..configured_network()
@@ -2628,4 +2650,169 @@ fn a_chosen_account_conflicts_with_a_grant_and_neither_replaces_the_other() {
             "{account}"
         );
     }
+}
+
+/// One tool connection of a session that messages with a grant.
+struct Messaging {
+    root: tempfile::TempDir,
+    fake: Fake,
+    shared: Arc<Shared>,
+    source: Arc<Source>,
+    caller: Arc<Caller>,
+}
+
+impl Messaging {
+    const SID: &str = "ada";
+
+    async fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let (fake, base) = fake_source(root.path(), "source").await;
+        let mut cfg = Config::from_yaml(
+            "agents:\n  - name: mock\n    command: { type: stdio, command: mock-agent }\n    \
+             model_selection: { type: config-option }\n    models:\n      - { id: m1, cost_rank: 1 }",
+        )
+        .unwrap();
+        cfg.state_file = root.path().join("state.db");
+        let shared = Shared::new(cfg).unwrap();
+        // A send is refused for a session that is not live.
+        let request = NewSessionRequest::new(root.path());
+        let session = crate::session::RouterSession::new(&shared.cfg, &request);
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(Self::SID.into(), session);
+        let source = granted(&base, root.path(), "ada");
+        shared.agent_network.joined.lock().unwrap().insert(
+            Self::SID.into(),
+            Joined::Running {
+                stop: watch::channel(false).0,
+                task: tokio::spawn(async {}),
+                source: source.clone(),
+            },
+        );
+        Self {
+            root,
+            fake,
+            shared,
+            source,
+            caller: Arc::default(),
+        }
+    }
+
+    fn lease() -> Lease {
+        Lease {
+            session_id: "s-ada".into(),
+            lease: "lease-ada".into(),
+        }
+    }
+
+    fn book(&self) -> AddressBook {
+        AddressBook::new(&self.root.path().join("state.db"), &self.source.key())
+    }
+
+    async fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
+        call_session_tool(&self.shared, &self.caller, Self::SID, tool, arguments).await
+    }
+
+    async fn send(&self) -> Result<Value, String> {
+        self.send_id("n-1").await
+    }
+
+    async fn send_id(&self, id: &str) -> Result<Value, String> {
+        let message = json!({"to": "s-peer", "message": "hi", "id": id});
+        self.call(SEND_TOOL_NAME, message).await
+    }
+
+    async fn status(&self) -> Result<Value, String> {
+        self.status_of("n-1").await
+    }
+
+    async fn status_of(&self, id: &str) -> Result<Value, String> {
+        self.call(STATUS_TOOL_NAME, json!({"message_id": id})).await
+    }
+
+    /// The session's adapter reports `answer` as the result of its send call.
+    fn answer_reaches_the_agent(&self, answer: &Value) {
+        let tool = format!(
+            "mcp__{}__{SEND_TOOL_NAME}",
+            crate::delegate_mcp::DELEGATE_SERVER_NAME
+        );
+        for (kind, status) in [("tool_call", "pending"), ("tool_call_update", "completed")] {
+            let update = json!({"sessionUpdate": kind, "toolCallId": "t", "status": status,
+                "_meta": {"claudeCode": {"toolName": tool}},
+                "rawOutput": [{"type": "text", "text": answer.to_string()}]});
+            self.shared.agent_network.receipts.note(Self::SID, &update);
+        }
+    }
+
+    fn sends(&self) -> usize {
+        self.fake.calls("send_agent_message").len()
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_send_whose_receipt_stays_out_never_hides_the_one_that_went() {
+    let session = Messaging::new().await;
+    session.book().publish(Messaging::SID, &Messaging::lease());
+    // The second call only waits for the first one's receipt.
+    tokio::time::pause();
+    let first = session.send().await.unwrap();
+    let second = session.send().await.unwrap();
+    tokio::time::resume();
+    assert_ne!(first["receipt"], second["receipt"]);
+    session.answer_reaches_the_agent(&first);
+    until("the send", || session.sends() == 1).await;
+    // While the second receipt is still out, and after its time is over.
+    let status = tokio::time::timeout(Duration::from_secs(20), session.status()).await;
+    assert_eq!(
+        status.expect("a prompt answer").unwrap()["status"],
+        "queued"
+    );
+    tokio::time::pause();
+    tokio::time::advance(RECEIPT_LIFE + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+    assert_eq!(session.sends(), 1);
+
+    session.book().retire(Messaging::SID, &Messaging::lease());
+    assert!(session.send().await.is_err());
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+}
+
+#[tokio::test]
+async fn a_failed_send_that_is_retried_reports_the_retry() {
+    let session = Messaging::new().await;
+    let answer = session.send().await.unwrap();
+    session.answer_reaches_the_agent(&answer);
+    let failed = session.status().await.unwrap_err();
+    assert!(failed.contains("not registered"), "{failed}");
+    assert_eq!(session.sends(), 0);
+
+    session.book().publish(Messaging::SID, &Messaging::lease());
+    assert_eq!(session.send().await.unwrap()["status"], "queued");
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+    assert_eq!(session.sends(), 1);
+}
+
+#[tokio::test]
+async fn a_message_first_sent_on_a_proven_connection_keeps_its_source_id() {
+    let session = Messaging::new().await;
+    session.book().publish(Messaging::SID, &Messaging::lease());
+    let answer = session.send().await.unwrap();
+    session.answer_reaches_the_agent(&answer);
+    assert_eq!(session.status().await.unwrap()["status"], "queued");
+
+    let second = session.send_id("n-2").await.unwrap();
+    assert_eq!(second["message_id"], "m-2");
+    let asked = || {
+        let calls = session.fake.calls("get_agent_message_status");
+        calls.last().unwrap()["message_ids"].clone()
+    };
+    for id in ["n-2", "m-2"] {
+        assert_eq!(session.status_of(id).await.unwrap()["status"], "queued");
+        assert_eq!(asked(), json!(["m-2"]), "{id}");
+    }
+    assert_eq!(session.sends(), 2);
 }

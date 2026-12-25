@@ -43,6 +43,8 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct AuthTracker {
     agents: HashMap<String, Entry>,
+    // A rejected delegate request can guide retries without proving logout.
+    delegate_failures: HashMap<String, (Option<String>, Instant)>,
     /// The generation most recently observed by a passive credential read.
     /// Generations are opaque fingerprints, so arrival order cannot be used
     /// to infer which one is newer.
@@ -51,6 +53,14 @@ pub struct AuthTracker {
 }
 
 impl AuthTracker {
+    pub(crate) fn delegate_succeeded(&mut self, agent: &str, generation: Option<&str>) {
+        if let Some((failed, _)) = self.delegate_failures.get(agent)
+            && failed.as_deref() == generation
+        {
+            self.delegate_failures.remove(agent);
+        }
+    }
+
     pub fn availability(&self, agent: &str) -> AuthAvailability {
         let Some(entry) = self.agents.get(agent) else {
             return AuthAvailability::Unknown;
@@ -522,6 +532,46 @@ pub async fn note_auth_failure_for_request(
     let outcome = crate::credentials::repair(&configured, request_generation).await;
     sync_from_manager(shared, &configured);
     outcome
+}
+
+pub(crate) async fn delegate_auth_failure(
+    shared: &Arc<Shared>,
+    agent: &str,
+    generation: Option<&str>,
+) {
+    let outcome =
+        note_auth_failure_for_request(shared, agent, "Authentication unavailable", generation)
+            .await;
+    if outcome == crate::credentials::RepairOutcome::Unknown {
+        shared.auth.lock().unwrap().delegate_failures.insert(
+            agent.to_owned(),
+            (generation.map(str::to_owned), Instant::now()),
+        );
+    }
+}
+
+/// Prefer other eligible accounts only while the rejected credential is unchanged.
+/// Read the credential manager outside the tracker lock.
+pub(crate) fn recent_delegate_failures(shared: &Arc<Shared>) -> Vec<String> {
+    let recent = {
+        let mut tracker = shared.auth.lock().unwrap();
+        tracker
+            .delegate_failures
+            .retain(|_, (_, at)| at.elapsed() < NEGATIVE_TTL);
+        tracker.delegate_failures.clone()
+    };
+    if recent.is_empty() {
+        return Vec::new();
+    }
+    shared
+        .agent_configs()
+        .into_iter()
+        .filter_map(|agent| {
+            let (generation, _) = recent.get(&agent.name)?;
+            (crate::credentials::request_generation(&agent) == *generation)
+                .then_some(agent.name.clone())
+        })
+        .collect()
 }
 
 pub(crate) fn sync_from_manager(shared: &Arc<Shared>, agent: &crate::config::AgentConfig) {

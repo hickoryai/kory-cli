@@ -28,6 +28,23 @@ A failed checkpoint or cancelled initial route releases its pin reservation so t
 delegates use the existing account failover route and preserve their continuation
 history; quota warning text is never treated as a summary or successful worker result.
 
+Planner workers apply the implementation pool, skill restrictions and failed
+account exclusions before account priority. A confirmed cap costs no retry,
+so a later eligible account can continue the assignment. When all matching
+accounts are capped, workers pause or report exhaustion with waiting disabled.
+Team credit refusals cover the whole login. A Grok billing snapshot cannot
+clear that refusal. Accounts lacking both login material and their own
+provider's key in `command.env` remain listed with routing unavailable.
+
+For watched planner workers, the first task output, thought or tool activity
+must arrive within `routers.planner.stuck_turn_secs` of the prompt. Titles,
+command lists and adapter notices do not extend startup. After task activity
+the ordinary silence and foreground-command checks apply. Among eligible
+routes, the router prefers accounts with fewer prompts still starting and
+keeps the configured ranking for ties. A startup timeout can continue the
+same assignment on another account only after the adapter confirms cancellation
+without task activity. Exact pins and failover limits still apply.
+
 Machine-local credential, MCP, configuration and runtime-allocation locks use
 the selected state root. A workstation with only `router-acp` keeps using that
 root, and a fresh installation uses `kory`. When both roots exist, the router
@@ -394,6 +411,8 @@ Clients with ACP form support show menus and Claude's code entry as forms. Other
 
 The provider's ACP adapter must be configured. The router validates and atomically saves membership in the selected configuration. It makes a new login available in the current router too. Deleting from a standalone configuration removes membership and the router-owned credential; deleting from a project overlay retains the shared credential. A deleted adapter template remains available for **Add Account**. Other router processes load configuration changes when they restart.
 
+`check-config` validates the full configuration and excludes disabled account templates from its agent count and candidate list. It still lists models for registered accounts with a full reserve or an expired login.
+
 A host that generates this configuration never opens the file. It uses router commands, which print JSON:
 
 - `router-acp config-show --config <path>` returns `{revision, config}`.
@@ -500,7 +519,7 @@ publishes the existing cancellable usage-cap wait; it does not repeatedly send t
 the exhausted account. Quoted diagnostics and ordinary quota discussion remain
 assistant text.
 
-- **Token/usage limits cordon the agent until reset.** When a downstream reports a rate/usage limit, the router parses the reset time out of the error — Claude Code's `usage limit reached|<epoch>`, Codex's `try again in 2 hours 30 minutes`, `retry-after: 120`, `resets_in_seconds`, epoch and ISO-8601 timestamps are all understood and unit-tested (`src/limits.rs`). The agent is cordoned off from routing until that reset (or `headroom.cordon_default_secs` when no time was reported), and later routing disclosures include the cordon and its remaining time.
+- **Token/usage limits cordon the agent until reset.** When a downstream reports a rate/usage limit, the router parses the reset time out of the error — Claude Code's `usage limit reached|<epoch>`, Codex's `try again in 2 hours 30 minutes`, `retry-after: 120`, `resets_in_seconds`, epoch and ISO-8601 timestamps are all understood and unit-tested (`src/limits.rs`). The agent is cordoned off from routing until that reset (or `headroom.cordon_default_secs` when no time was reported), and later routing disclosures include the cordon and its remaining time. The limit is also saved with the account for later routers: until the reported reset, or for at most 5 minutes when none was reported. A router that starts while an account is limited leaves its adapter down and starts it when the limit ends, so it does not delay `initialize` for the other accounts.
 - **Auth-aware availability.** A provider still advertises models from a static manifest when its account cannot serve work. The router tracks authentication per account as authenticated, unauthenticated, or unknown. Unknown fails open. A probe result, a 401 alone, a timeout, a parse error, or a network failure cannot prove logout. The first authentication rejection requests repair. The router uses a per-credential OS lock only while login, automatic repair, or removal changes that credential. It never holds the lock during a session or turn. Concurrent waiters re-read and reuse the completed repair result. Credential generation and router epoch guard every completion. Only a definitive refresh rejection for the current generation durably marks an account unauthenticated. A stale failure or success cannot alter a newer credential. Native adapters get private access-only runtime stores, so adapter refreshers cannot write canonical credentials. Different accounts remain eligible for concurrent sessions.
 - **Proactive per-candidate usage cordons.** Beyond reacting to errors, the router can read a provider's own usage state and cordon an *exhausted model* before it's ever tried. Enable per-agent with `usage_source`: `anthropic-oauth` polls the Claude usage API (`GET /api/oauth/usage`); `codex-rollout` polls Codex live over one `codex app-server` JSON-RPC round-trip (`account/rateLimits/read`), sharing that result box-wide through a snapshot cache, and falls back to Codex's own on-disk rollout-file snapshots only if the RPC itself fails (no binary, signed out) — either way, the reactive cordon above is the backstop for staleness or a parse miss. A model-scoped weekly cap at 100% cordons just that candidate; an all-models or session cap cordons the whole agent — but only when the overage/credit pool has no *usable* headroom (Anthropic: overage/spend not exhausted; Codex: `unlimited` credits or a positive `balance` — a bare `has_credits` flag doesn't count). It's **generic** (which models are exhausted is read from the API, never hardcoded), **fails open** (a usage-endpoint hiccup never makes a model unroutable), and self-lifts at the reported reset. **Grok**'s ACP stream carries no usage meter, so for routing the router instead watches Grok's own subscription **access gate** in its ACP stream and cordons the agent the moment Grok reports the gate closed — the same effect, driven by the only signal Grok gives (no reset time, so it uses `cordon_default_secs`). Grok's default `usage_source: grok-billing` reads the signed-in seat's credit percent from the Grok CLI chat proxy (`GET /v1/billing?format=credits`) for `account-status` only: it never cordons or grades the seat. Cordoned candidates are excluded from `auto`, skipped by failover, and an explicit pin to one is refused with a fallback (disclosed as `router-acp · failover: cordon → claude/sonnet · task … (Weekly Fable limit reached, resets …)`). If every eligible candidate is unavailable, the router reports why it cannot continue; it never bypasses a cordon or reserve. Each candidate's cordon state rides the `router.candidate` picker option (`_meta.router_acp.available/unavailable_reason/resets_at`) at `session/new`, and the full current cordon set also rides every turn's routing metadata as `_meta.router_acp.usage_cordons` so a client that cached the candidate list can refresh availability mid-session. Gate the whole mechanism with `cordon.enabled`.
 - **Cordon recovery.** When a usage cordon moves a session off its model (even one a human picked), the router remembers the displaced model and switches back as soon as it is routeable again, independently of `auto_upgrade`. A later explicit pick of a different model cancels the return. An explicit `opus:`-style shorthand still resolves while its target is cordoned or down; the switch then fails visibly instead of passing the prompt through as prose.
@@ -508,7 +527,7 @@ assistant text.
 - The shared usage snapshots are safe to consume across credential changes: `account` identifies the seat, while the additive optional `access_generation` identifies the access credential used for that fetch. Missing or legacy generation data, malformed credentials, and cache contention are unknown. A 401 or probe result alone is unknown. Only a definitive current-generation refresh rejection is durable authentication evidence.
 - **Outage failover.** If the pinned model fails mid-session (process death, connection loss, provider overload) or hits a limit, the router fails the session over to the next best candidate: the failure and its reason are announced in the transcript, the strategy re-ranks the remaining pool, a fresh downstream session is opened (mode re-applied), and the prompt is retried there, given the same SQLite history lookup reference a switch falls back to (the failed model is in no state to summarize), so the replacement continues the work. Hot failover also works after partial output: the replacement looks up the partial response and tool statuses with continuation instructions to inspect uncertain effects and avoid repeating completed actions. Availability is watched during the turn, so an account or model cordon interrupts that session and triggers the same handoff. A model the provider reports at capacity is cordoned on its own and the session fails over to the eligible model nearest its quality; a human pick follows that substitute for the rest of the session, and a handoff never accepts the capacity notice as a summary (`failover.on_model_capacity`). Client cancellation never triggers failover. Configure with `failover.enabled` / `failover.max_attempts`.
 - **Outage cordons and waits.** A provider outage (HTTP 5xx, overloaded, transport failure) cordons that exact model on every account of its lineage for `failover.outage_cordon_secs`: the same model on another account is down too, so failover moves to a different model, across families when needed, and a human pick is no exception. A local adapter failure (process exited, connection closed) only respawns that process. When nothing else can serve, the prompt stays open: the router announces the wait, retries the old model when its cordon ends (within `failover.max_wait_secs`), and announces the retry. A completed turn resets the per-prompt `max_attempts` budget, so a long prompt that runs through background waits does not inherit the failures of turns it already recovered from.
-- **`seat_exhausted` error.** When usage limits leave no account able to serve a turn and the router does not wait (`failover.pause: false` with `max_wait_secs: 0`, for non-interactive callers), the prompt fails at once with a typed error, after every account was tried. `message` starts with `seat exhausted:` and names the earliest retry and each account's reason; `data` is `{state: "seat_exhausted", retry_at, accounts: [{account, models, reason, retry_at}]}`, with RFC 3339 times or null when no reset is known. Signed-out accounts are listed beside the limited ones and do not turn the error into a sign-in request. Interactive sessions keep the default wait.
+- **`seat_exhausted` error.** When usage limits leave no account able to serve a turn and the router does not wait (`failover.on_usage_limit: fail`, or `failover.pause: false` with `max_wait_secs: 0`, for non-interactive callers), the prompt fails at once with a typed error, after every account was tried. `message` starts with `seat exhausted:` and names the earliest retry and each account's reason; `data` is `{state: "seat_exhausted", retry_at, accounts: [{account, models, cause, reason, retry_at}]}`, with RFC 3339 times or null when no reset is known. `cause` is `usage_cap`, `at_capacity`, `outage` or `signed_out`, or null when waiting does not cure it; read it instead of the wording of `reason`. Signed-out accounts are listed beside the limited ones and do not turn the error into a sign-in request. Interactive sessions keep the default wait.
 - **Hard and soft cordons.** A usage cordon is **soft** when the configured `reserve_capacity` is reached while plan or overage headroom remains; true exhaustion, a member limit, and error-driven cordons are **hard**. Both interrupt active parent and delegate requests as soon as the router observes the threshold, without waiting for a turn boundary. Each request continues on an eligible account with a SQLite history lookup, preserving partial work and checking uncertain tool effects. The reserved account is not asked for a summary. Idle delegates migrate before their next request. Worker identity, assignment, attempt, workspace and public `delegate_id` survive the handoff; cancellation never starts a replacement. Recovery honors `failover.enabled`, `failover.max_attempts`, model constraints and concurrency limits. `soft` describes the reason, not permission to consume the reserve.
 - **Labeled notices.** Every failover, cordon switch, per-request fallback and retry leads its `router-acp ·` block with a labeled headline (`GPT-6.1 Sol outage: switching to Claude Opus 5.5`, `Reserve reached: switching to …`, `GPT-6.1 Sol outage: no other model can serve; retrying GPT-6.1 Sol in 5m (at …)`). The block starts on a fresh paragraph, never glued to the model's sentence. The same chunk carries a typed copy in `_meta.router_acp.notices[]`: `{kind: failover|switch|retry|retry_wait, reason: outage|account_limit|reserve|capacity|context_overflow|auth|rejected, cordon: hard|soft, label, headline, from, to, handoff: summary|lookup|null, retry_at, detail}`. Each delivered block is logged as a `router_notice` row, and `session/load` replays it with its typed copy. A Codex transport error printed as reply text is held out of the prose and carried in the notice detail (`provider: …`) when the turn fails over on it.
 - **New-model notice.** The first time a router process pins a model that borrows an older version's scores or settings, it says so once. `_meta.router_acp.notices[]` carries `{kind: provisional_model, reason: unscored|discovered, model, inherited_from, headline}`: `unscored` is a catalogued model without benchmark results, `discovered` one the provider offered before the catalog listed it. Under `disclosure: chunk` the headline is also shown in the reply. Under `disclosure: meta` it is not, so a reply that must be JSON stays exactly what the model wrote. `session/load` replays it the same way.
@@ -570,9 +589,9 @@ Per-class quality scores, coding tiers/percentiles, and context windows live on 
 
 ## Per-request LLM routing
 
-ACP routing normally sees one `session/prompt`; a coding agent may make hundreds of provider calls while executing it. The optional `llm_proxy` interposes those calls. router-acp binds a loopback-only HTTP listener before spawning adapters, replaces each configured adapter's inference base URL, and forwards the original method, path, application headers (including authorization), body, and streamed response. It requests an identity-encoded upstream response so usage can be accounted while streaming; only an inference request's top-level `model` field may change.
+ACP routing normally sees one `session/prompt`; a coding agent may make hundreds of provider calls while executing it. The optional `llm_proxy` interposes those calls. router-acp binds a loopback-only HTTP listener before spawning adapters, replaces each configured adapter's inference base URL, and forwards the original method, path, application headers (including authorization), body, and streamed response. For inference POSTs without a Range header, the proxy advertises gzip and decodes compressed responses incrementally before usage accounting and relay. Providers can still send plain responses. Other requests continue to ask for identity encoding.
 
-Large JSON inference requests use gzip for Claude (`ANTHROPIC_BASE_URL`), and zstd for Codex's ChatGPT provider and both Grok overrides (`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`), when compression reduces the body size. Bodies below 4 KiB, already-encoded bodies, and non-inference calls pass through without added compression. If an upstream rejects a compressed request with HTTP 400 or 415, the proxy retries the same body uncompressed once. Only a successful plain retry disables compression for that upstream base URL until the router restarts; other upstreams retain compression. This preserves compatibility with endpoints that do not accept the encoding, but those endpoints receive no compression savings. Response streaming remains unchanged.
+Large JSON inference requests use gzip level 6 for Claude (`ANTHROPIC_BASE_URL`), and zstd for Codex's ChatGPT provider and both Grok overrides (`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`), when compression reduces the body size. Bodies below 4 KiB, already-encoded bodies, and non-inference calls pass through without added compression. If an upstream rejects a compressed request with HTTP 400 or 415, the proxy retries the same body uncompressed once. Only a successful plain retry disables compression for that upstream base URL until the router restarts; other upstreams retain compression. This preserves compatibility with endpoints that do not accept the encoding, but those endpoints receive no compression savings. Compression runs on the blocking pool to keep other streams responsive.
 
 For transport verification, `RUST_LOG=off,router_acp::request_compression=debug` reports the agent, original and compressed byte counts, and upstream HTTP status for compressed attempts, without request content or credentials. Installing an updated binary affects newly started router processes; restart an existing client session to use it.
 
@@ -705,6 +724,7 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-opera
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-census --session rtr-… --offset 0
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 registration --session rtr-… --network source
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 input-receipt --session rtr-… --input-id launch-…
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 dispatch-authorization --session rtr-…
 ```
 
 `registration` takes the configured `agent_networks[].server` name. A
@@ -741,10 +761,353 @@ keeps the original session reserved and the start unconfirmed.
 `proven_unsent` means the router durably rejected a malformed routing directive
 before dispatch. A refused non-work prompt leaves the designated kickoff
 eligible, and replaying an admitted ID preserves its `accepted` receipt.
+
+A kickoff that fails before the router starts handing it to a provider is not
+used up. The error reads `first ticket prompt did not start: <code>; retry
+with the same input ID`. The codes are `no-provider-available`,
+`provider-unavailable`, `sign-in-required`, `request-refused` and
+`setup-failed`; the cause goes to the router's log.
+
+`retryable` means that error was sent and its offer is stored: the input
+reached no provider, and this router or a restarted one accepts the same
+session, claim and input ID in an ordinary `session/prompt`. It is an answer
+about the past, not a reservation. The launch itself claims the input in one
+transaction, so of two launches one is refused, and asks for ticket
+authorization afresh. The receipt leaves `retryable` as soon as a launch
+claims it.
+
+The input stays used and reads `unknown` when handoff may have begun, when a
+routing classifier may have read the prompt (a pre-classifier evaluator was
+asked, or a `local-model` classifier is configured), when the receipt could
+not be reset, and when the router died during the launch or before it stored
+the offer. A Stop during the launch or after its error does the same; it
+withdraws an offer already stored. The router records that Stop in both the
+session log and the receipt, and either one is enough to hold the input after
+a restart; a log that cannot be read holds it too. An unused reservation also
+reads `unknown`.
+
 An interrupted admission, mismatched ID, replay after `proven_unsent`, or
 unreadable evidence yields `unknown`. Keep the original assignment and session
-on hold when evidence is uncertain. These lookups provide no permission to
-retry or submit another prompt.
+on hold when evidence is uncertain. Only `retryable` permits launching the same
+input again; no answer permits submitting another prompt.
+
+#### Ticket authorization
+
+With `ticket_dispatch.authorization` set, the router asks the host that owns
+the owner's grant before each step it takes on a workstation ticket session
+without a person: the kickoff, an agent-origin message (`send-input`, Agents
+messages, prompts marked `agent_origin`), and a turn the router starts itself
+(goal and managed-background continuations, planner wakes, the shutdown note).
+Human prompts and Stop are never gated, and a running turn is not cancelled.
+
+Inside a running turn it also asks before each `tools/call` that the session,
+or a delegate of it, sends through the router's MCP broker (project servers
+the router is signed in to). It asks about every call, reads included: MCP
+gives no reliable way to tell a write apart, and the router does not guess.
+
+**Nothing else inside a turn is checked.** Commands, file edits, `git` and
+`gh`, MCP servers the broker does not serve (stdio, their own credentials, not
+signed in, or sent by the client) and the router's own tools can still act
+after a revocation. Starting delegates and sending agent messages are the
+exceptions, described below. A host that needs those covered must isolate the agent.
+
+**A ticket session starts only through `ticket_dispatch.launcher`.** Without
+one, or without its exact confirmation, no agent starts for the ticket and none
+receives its prompt. This covers the first agent, failover, delegates, planner
+children, routing evaluators and titles. There is no fallback to an agent's
+ordinary process, and nothing the agent, its `command` or the session request
+says counts as isolation. Each of these provider sessions gets a process of its
+own, which ends with it. Closing or deleting the ticket session ends all of
+them, including one that is still launching. No agent session opens for a
+session that is not live, because nothing then shows whether it was a ticket.
+
+The router runs the launcher with the agent's environment and writes one line:
+
+```json
+{"event":"ticket_launch","launch_id":"…","claim_id":"…","session":"rtr-…","checkout":"/…","cwd":"/…","command":"…","args":[]}
+```
+
+Once isolated, and before running `command`, the launcher prints one line with
+the same values, then runs `command` on the same stdin and stdout:
+
+```json
+{"isolated":true,"launch_id":"…","claim_id":"…","session":"rtr-…","checkout":"/…","cwd":"/…"}
+```
+
+Any other first line, a missing or extra field, an exit or a timeout refuses the
+launch and kills the launcher's process group. The cause goes to the router's
+log. What this does not do:
+
+- The router believes the launcher. It cannot tell a false confirmation from a
+  true one, so the launcher must be a program that agents cannot change.
+- Ordinary agent processes still start with the router, to list their models.
+  They never receive ticket content.
+- File callbacks (`fs/read_text_file`, `fs/write_text_file`) are not covered. The
+  router forwards them, and a client that offers file access reads and writes in
+  its own process, outside the sandbox. It must confine them itself.
+- Stop ends the turn, not the process. What an agent detached runs until its
+  session closes.
+
+**The router never trusts a ticket's git configuration.** The ticket's agents
+can write their checkout and their planner workers' workspaces, `.git` included,
+and the router checks those from outside the sandbox. So it copies the commits
+into its own bare repository, `<state dir>/ticket-git/<session>/`, and checks
+HEAD, the clean tree, ancestry and release commits there. The remote is the
+origin URL the checkout had when the session was created. In the checkout itself
+it runs only `rev-parse` and `remote get-url`, which start no program. The
+checkout and every workspace made from it keep this treatment when an ordinary
+session adopts the ticket's run, even one without works, or continues the ticket
+in any folder of that repository. Which repository that is gets recorded when the
+ticket session is created, before an agent runs, and saved with the session and
+its run. When the router cannot tell whether a folder belongs to it, the folder
+stays untrusted and gets no origin URL. Each check copies HEAD once and decides
+everything about that commit.
+
+The host's git configuration, and with it the host's sign-in, is used by one
+command only: `ls-remote` of the recorded URL, run in the private folder.
+([kory's launcher](#the-kory-ticket-sandbox) also reads the name and email from
+`~/.gitconfig`, and no sign-in.) An
+agent network's `pr_command` does not run for a ticket session, its delegates or
+its planner workers, nor for a session that took over a ticket's checkout, so
+they register without a pull request number.
+
+The operator's own planner commands (workspace allocator, audit, capacity,
+integrate-check and shutdown) start in the ticket's checkout, outside the
+sandbox. They must not run `git` or `gh` there, or load code or settings from
+that folder.
+
+This relies on git's `upload-pack` never fetching an object the workspace lacks,
+which would run a program the workspace names. `upload-pack` sets
+`GIT_NO_LAZY_FETCH` for this since the May 2024 security releases (2.39.4 and
+2.45.1, not 2.45.0; distributions backport it, such as Ubuntu's
+2.34.1-1ubuntu1.20). Do not run ticket sessions with a git that lacks it.
+
+A check refuses by name:
+
+| Refusal | Cause |
+|---|---|
+| `nested-repository` | the work adds or moves a submodule, or something is in a submodule's folder |
+| `missing-object` | a commit or its history cannot be copied, also from a shallow clone. Git's own words follow |
+| `no-recorded-remote` | the checkout had no origin when the session was created |
+| `unsupported-remote` | that origin is not an `https://`, `ssh://` or `user@host:path` address |
+| `unsafe-folder` | a session or work id is not a plain name, or part of the private folder is a link |
+
+The host's git configuration does not apply to the clean-tree check, so files
+that only `info/exclude` or `core.excludesFile` ignores, sparse checkouts and
+Git LFS files read as uncommitted changes. The launcher must hide the state
+directory; [kory's launcher](#the-kory-ticket-sandbox) does. The first check waits while the repository's history is copied once
+for the session, also one that adopted works; each planner worker then adds only its own commits and an index.
+Expect one full history per ticket session: about 800 MB for this repository and
+470 MB for one with 28,000 files, where the first check took one to two minutes.
+
+Closing the session removes the copies, except those of work whose custody is
+still owed (not integrated or retired) and the history they borrow. Those go when
+another session adopts the work or the session is deleted. A later check copies
+again. A router that ends without closing its sessions leaves their copies until
+they are next closed or deleted.
+
+**A ticket session has no client-run terminals.** The client would run them
+outside the sandbox. The router refuses every `terminal/*` request from the
+ticket's agents and their delegates, and `background_start`, which it neither
+lists nor mentions to them. It tells their adapters that the client has no
+terminal, so they use their own shell inside the sandbox. This is always on.
+Ordinary sessions keep both.
+
+`tests/process_isolation.rs` uses a test-only launcher. kory ships a real one,
+below. Neither runs unless `ticket_dispatch.launcher` names it.
+
+##### The kory ticket sandbox
+
+`kory router ticket-launch` is a launcher for Linux. It needs unprivileged user
+namespaces, `slirp4netns` and iproute2, and runs only when a kory router starts
+it. It serves Claude through the router's model proxy and refuses every other
+adapter, because those need their real sign-in inside.
+
+```yaml
+ticket_dispatch:
+  launcher:
+    command: /usr/local/bin/kory
+    args: [router, ticket-launch, --marker-dir, /srv/marks, --checkout-root, /srv/checkouts,
+      --planner-workspaces, /home/me/.local/state/router-acp/planner-workspaces,
+      --adapter, /usr/bin/claude-agent-acp, --slirp4netns, /usr/bin/slirp4netns,
+      --ip, /usr/sbin/ip, --resolver, 8.8.8.8, --refuse-checkout, /srv/serving,
+      --pass-env, UV_CACHE_DIR]
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--marker-dir` | Where it records used checkouts. Never visible inside |
+| `--checkout-root` | A ticket's checkout must be a direct child of this folder, named by its real path, with its own `.git` folder |
+| `--planner-workspaces` | `<state dir>/planner-workspaces` |
+| `--adapter` | The agent's `command`, exactly as the router resolves it |
+| `--slirp4netns`, `--ip` | Absolute paths of the two tools |
+| `--resolver` | Public IPv4 address of the DNS server used inside. No default |
+| `--refuse-checkout` | A folder no ticket may use, or a link to it. Followed at every launch; one that does not resolve refuses the launch. Repeatable |
+| `--pass-env` | One more variable the agent receives. Repeatable |
+
+**The agent sees** the system folders, the adapter, kory, `node`, `claude`, `uv`
+and the shared `skills` and `plugins`, all read-only; its checkout and its own
+Claude runtime folder, writable; and an empty home and temp folder that end with
+it. A fixed placeholder covers `.credentials.json`; the launcher never opens the
+real file. Nothing else has a path inside, the router's state directory and its
+[copies of the ticket's commits](#ticket-authorization) included. `.git/config`,
+`.git/config.worktree`, `.git/hooks`, `.git/info` and `.git/commondir` are
+read-only. The launcher creates `config.worktree` empty and `commondir` with the
+content `.`, which changes nothing for git, because an agent could otherwise
+create them with settings of its own. Git therefore cannot
+change the repository's settings inside, such as a branch's upstream.
+
+**It receives only these variables:** `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
+`LANG`, `LC_*`, `TZ`, `TERM`, `TMPDIR`, `CLAUDE_CONFIG_DIR`,
+`ANTHROPIC_BASE_URL` and the `--pass-env` names. Provider sign-in variables never
+pass, even when listed. List `ENABLE_TOOL_SEARCH` to keep the value the model
+proxy sets.
+
+**It reaches** the public IPv4 internet and the loopback ports and delegate
+socket its own router had open at launch. Private, link-local, shared,
+benchmark, multicast and reserved ranges and all IPv6 are blocked, with the
+workstation's resolver and the cloud metadata address. So is every address the
+workstation has at launch, public ones included. The agent has no capabilities and cannot change the blocks.
+
+**A planner child** may work outside the ticket's checkout only in a folder that
+is a direct child of `--planner-workspaces` or `--checkout-root` and that the
+router has recorded as a workspace of this session. The parent's checkout is
+hidden from it.
+
+**A used checkout is marked** before the sandbox is built, in
+`<marker-dir>/<folder name>.json` (mode 0600), or in `<marker-dir>/workspaces/`
+for a folder under `--planner-workspaces`:
+
+```json
+{"version":1,"path":"<real path>","session":"rtr-…","claim_id":"…","launch_id":"<first launch>","marked_at":"<UTC time>"}
+```
+
+Treat a marked folder as untrusted: do not run git or its programs outside a
+sandbox. The mark stays when the session ends, and a launch for another session
+is refused. Only a launch whose agent never started takes its own mark back.
+`<marker-dir>/routers/` records the one session each router process serves.
+
+A refusal is one `ERROR ticket launch refused: …` line, logged with the target
+`downstream_stderr`. `kory router serve` hides that target by default. Set
+`RUST_LOG=kory_router=info,downstream_stderr=warn` to see the reasons.
+
+**A claim is protected whatever the configuration says.** A session with a
+`dispatch_claim_id` needs both `ticket_dispatch.authorization` and
+`ticket_dispatch.launcher`. If either is missing, the router refuses to create,
+load or resume it. The saved session and its unused first prompt are not
+changed, so it can be resumed once both are configured. Loading or resuming it
+with another checkout is refused too: the grant and every launch name the real
+path of the one it was created in, whatever alias a client uses. Without
+`ticket_dispatch`, a `dispatch_input_id` alone still only reserves the first
+prompt, and other sessions are not affected.
+
+With `ticket_dispatch` set, `session/new` must carry
+`_meta.router_acp.dispatch_claim_id`, a
+non-secret ID in the same format as `dispatch_input_id`, for the assignment
+the session runs. It is saved with the session across load, resume and
+restart. The command reads one JSON object on stdin:
+
+```json
+{"event":"ticket_dispatch_authorization","claim_id":"…","session":"rtr-…","input_id":"…","checkout":"/…","step":"kickoff|message|continuation|tool_call"}
+```
+
+For `tool_call` the request also has `action_id`, new for every question, and
+`action`:
+
+```json
+{"server":"…","url":"…","tool":"…","arguments":{…},"context":{"session":"…","protocol_version":"…","model":"…","account":"…"},"omitted":[]}
+```
+
+The host decides what the call would change and whether the grant covers it. It
+must return the same `action_id`, or the call is refused as `action-mismatch`.
+The router stores the server and tool names, never the arguments.
+
+The router rebuilds every request of a ticket session, so nothing the agent
+sent can steer a call without the host seeing it:
+
+- `context.session` is the router's own name for the upstream MCP session. Only
+  a session that the same entry opened is accepted, never one from the parent, a
+  delegate or elsewhere. The real session ID is not shown. `null` means none.
+- Redirects are not followed.
+- `_meta`, `Accept`, `Last-Event-ID`, client info and client capabilities from
+  the agent are dropped. `omitted` lists `params._meta` when the router attached
+  its own decision evidence, which is private.
+- A call is refused if it has parameters besides `name` and `arguments`, or if
+  the server's URL has a query or credentials. So is any answer to a question
+  from the server, such as an elicitation, because it could change a call that
+  was already approved. Only an empty result, the reply to a `ping`, is sent.
+- Besides `tools/call`, only `initialize`, `ping`, `tools/list`,
+  `resources/list`, `resources/templates/list`, `resources/read`,
+  `prompts/list`, `prompts/get` and the `initialized` and `cancelled`
+  notifications are sent, plus GET and DELETE for a session the entry opened.
+  The host is **not** asked about these.
+
+It exits 0 and prints `{"authorized":true,"claim_id":"…","session":"rtr-…"}`.
+The step proceeds only when `authorized` is `true` and the claim and session
+are the ones asked about. A denial may add `reason`, a code of lowercase
+letters, digits and `-`. A denial, another claim or session, a malformed
+answer, a failed or slow command and a session without a claim all refuse. The
+answer covers the one step it was asked about and is never cached. If the
+pending work changes to another step while the command runs, the router asks
+again. A Stop, or closing and resuming the session, voids an answer that was
+still pending or not yet used; input that stays queued needs a new check. An
+answer that repeats a field is malformed.
+
+A refused kickoff leaves its receipt unused, so the same session and input ID
+can be tried again. A refused message or wake stays pending and is asked about
+again after 30 seconds, then 2 and 5 minutes. A refused continuation ends the
+turn; a finished background result is kept for the next turn.
+
+The command runs in the router process, in the state directory. It must read
+its own credentials: the agent receives no grant, claim or host detail, and
+its stderr is never logged.
+
+Starting a delegate of the ticket session, a follow-up turn the agent asks for,
+a turn the lifecycle hook sends it back for, and `send-input` to a delegate are
+asked about as a `message` of the ticket session, just before they happen. A
+message a person types to a delegate is not.
+
+Each `agent_message_send` of the ticket session or of a delegate is asked about
+the same way, as a `message` of the ticket session. A send that waited for its
+receipt is asked about after that wait, and a Stop, close or resume before it
+leaves sends nothing. The host sees neither recipient nor text.
+`agent_message_find` and `agent_message_status` are not asked about.
+`kory send-input --to-agent` refuses to send for a ticket session or its
+delegate, because a separate process has no live session to bind an answer to.
+A session saved with only a `dispatch_input_id` counts as a ticket session there
+when `ticket_dispatch` is configured, as it does while it is live. It also refuses
+for a session that holds a ticket's history (below), and for its delegates.
+
+The same step is asked about again before each fallback launch or mid-turn
+escalation, and after a wait for an account or the network. Input queued for a session or a delegate counts
+as delivered only once it has been sent to the agent.
+
+**Only a person continues a ticket's history.** A session created with
+`continue_from` a ticket session (with a claim, or with only a
+`dispatch_input_id` where `ticket_dispatch` is configured) has no claim and no
+grant, and cannot carry `dispatch_input_id` or `dispatch_claim_id`. Until a
+person's first prompt it is held: every step without a person is refused as `ticket-history`, and no host is
+asked. The hold survives close, resume and restart, and passes to a session
+continued from a held one. The first prompt from a person ends it for good, saved
+before the turn starts; if the save fails, the prompt is refused and the hold
+stays. From then on it is an ordinary session, also for whoever continues it.
+The same hold applies to a session that continues, resumes or loads a delegate of
+a ticket session. History continued from an unclaimed ticket on a router without
+`ticket_dispatch` stays marked, so a router that has it holds it until a person's
+prompt. It also holds a delegate whose parent session was deleted, because nothing
+then shows whether that was a ticket, and `kory send-input --to-agent` refuses to
+send for it.
+"A person" means what it means for every prompt here: one the client did not mark
+as an agent's (`_meta.router_acp.agent_origin`, `origin` or `planner_role`). The
+router trusts that marking, so an unmarked prompt counts as a person's.
+
+Not covered: `_session/steering` that the client does not mark
+`_meta.router_acp.agent_origin: true` (a marked one is declined, so the client
+resends it as a prompt).
+
+`dispatch-authorization` returns the last check as `status: checked` with
+`claim_id`, `step`, `outcome`, `reason` and `checked_at`, or `status: unknown`.
+It is evidence of a past answer and authorizes nothing.
 
 `planner-works` also returns `run_status`, `owner` and `superseded_by` from the
 same durable snapshot as the selected works. Recovery hosts must establish live
@@ -878,6 +1241,9 @@ For **review → fix → re-review** loops, a delegated sub-session can be kept 
 
 For **parallel** subtasks there is a background mode: MCP clients execute tool calls one at a time, so N plain `delegate_task` calls run the subtasks serially no matter what the router allows. `delegate_task` with `background: true` instead returns a `b-…` job id immediately and runs the subtask on its own task; `delegate_await` collects results — it waits up to `timeout_seconds` (default 600, clamped to 5–1500) for the given ids (default: all pending), returns every finished job's output exactly once, and lists the ones still running so the caller polls with short, idle-timeout-safe calls. `background` composes with `keep_open` (the collected result carries the `delegate_id`), and `delegation.max_concurrent` still bounds how many jobs execute at once.
 
+Background job summaries and delegate session titles fit within 60 bytes and
+preserve UTF-8 character boundaries. The worker receives the full task.
+
 A background `delegate_followup` validates its recipient before returning a job ID.
 An unknown, closed, or foreign handle is rejected immediately, with no job created.
 A completed `b-…` job is a result handle; use the still-open `d-…` delegate handle
@@ -910,6 +1276,13 @@ keep-open sessions never receive shutdown prompts. An adapter that declines the 
 is cancelled with its already recorded state preserved. Shutdown never asks for commits,
 pushes, builds or audits. The default child grace is 20 seconds; the parent's final update
 is bounded at 30 seconds and is cancelled if it overruns.
+
+Read shutdown progress after disconnect with
+`kory router state-query v1 logs --session <planner-id> --kind shutdown_progress`.
+Each row's `detail` holds the notification's phase, session, saved paths and worker
+state plus a `drainId` shared by that shutdown. Free-form messages stay out of the
+journal. Check for `saved` followed by `drained` under the same ID. A failed save
+can still end in `drained`.
 
 ### Automatic parent-context handoffs
 
@@ -1527,6 +1900,27 @@ logical session, and a different one for every other session. Keep it out of the
 session's environment and files. The router holds it in memory, passes it only
 to the helper's stdin, and never logs or stores it.
 
+**One-shot runs.** `kory run` opens its own session, so a host passes the grant
+on standard input with `--messaging-grant-stdin`:
+
+- Write one line ended by `\n`: the grant itself, not JSON, 1 to 1024 visible
+  ASCII characters. The pipe may stay open; later bytes are ignored.
+- The line must arrive within 10 seconds. If it is late, missing or malformed,
+  or standard input is a terminal, the run prints one warning that never quotes
+  the input, sends the grant `unavailable`, and works without messaging. A
+  helper must decline that grant. A host that cannot make a grant writes
+  `unavailable` itself.
+- The flag exits with status 2, before anything starts, with
+  `--instructions -`, `--interactive`, `--resume`, `--session-id`, `--path`,
+  `--explain` or `--render-recipe`.
+- The grant goes only to the run's own session. Its goose subagents get
+  `unavailable`, so they work without messaging and never use a personal
+  sign-in.
+- A flagged run keeps the protocol library's message logs out of every log and
+  trace export, whatever `RUST_LOG` says.
+- The process exits when its turn ends. A message accepted during that turn is
+  saved but may never reach the agent.
+
 **Helper.** It runs once per token and reads one JSON object on stdin:
 
 | Field | Value |
@@ -1613,7 +2007,9 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `probe_timeout_ms` | `120000` | Timeout for downstream initialize/probe/session-open calls. |
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
-| `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run again when the branch changes and once a minute while it does not) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. |
+| `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset refuses every session with a `dispatch_claim_id` and checks nothing else. See [Ticket authorization](#ticket-authorization). |
+| `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch; [`kory router ticket-launch`](#the-kory-ticket-sandbox) does on Linux. Unset refuses every session with a `dispatch_claim_id`; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
+| `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run in the session's folder, again when the branch changes and once a minute while it does not; never for a ticket session) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. In a participating checkout the terminal also shows Kory Source ids and addresses as the item's title, linked to its page (`goose-cli` `session/source_links.rs`): titles are read with `get_live_decisions` and the page address with one `search_decisions` row, over this same server and sign-in. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |
 | `classifier.backend` | `heuristic` | `heuristic` or `local-model`. |
@@ -1634,7 +2030,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `headroom.window_secs` | `18000` | Sliding-window length (5 h). |
 | `headroom.quarantine_failures` | `3` | Pre-prompt failures in the window before quarantine. |
 | `headroom.quarantine_cooloff_secs` | `600` | Quarantine cool-off. |
-| `headroom.cordon_default_secs` | `900` | Cordon length for a rate/usage-limited agent when the error carries no parseable reset time. |
+| `headroom.cordon_default_secs` | `900` | Cordon length for a rate/usage-limited agent when the error carries no parseable reset time. Later routers remember such a limit for at most 5 minutes. |
 | `cordon.enabled` | `true` | Master switch for proactive usage-cap cordons (inert unless an agent has a `usage_source`). Also gates the usage polling that feeds `availability_preference`. |
 | `cordon.poll_secs` | `300` | Usage poll interval / cache TTL. |
 | `cordon.min_refresh_secs` | `60` | Box-wide floor between upstream usage-endpoint fetches, enforced through a shared snapshot cache — every `router-acp` process on the box together makes at most one fetch per interval. |
@@ -1665,6 +2061,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `failover.outage_cordon_secs` | `300` | How long a provider outage cordons the failed model on every account of its lineage. `0` keeps only the per-candidate quarantine. |
 | `failover.max_wait_secs` | `1800` | When no other model can serve a failed turn, how long the prompt may stay open waiting for the old model's cordon to end before the turn fails. |
 | `failover.pause` | `true` | Hold a turn while the network is gone or no candidate is routeable, and continue it when that ends: offline is measured with connection probes, nothing is cordoned for a lost network, the proxy holds and resends the failed request, and planner workers continue in their own sub-session. A capped seat spends no failover attempt; a dead local adapter or a refusal only a person can clear keeps the budget. The hold is published as `_meta.routerAcp.paused` (`{reason, label, since}`, null on resume) beside `busy`. `false` fails the turn once `max_wait_secs` cannot cover the wait. A non-interactive caller that must never wait sets `pause: false` and `max_wait_secs: 0`, and gets the `seat_exhausted` error at once. |
+| `failover.on_usage_limit` | `wait` | `wait` or `fail`. `fail` ends a turn at once with the `seat_exhausted` error when usage limits are the only reason no account can serve it, including a limit remembered from an earlier router. An outage, a crashed adapter on an account that is not limited, a model at capacity, a signed-out account or a lost network, alone or beside a limit, still waits as with `wait`. |
 | `failover.connectivity_probes` | `[]` | `host:port` addresses that decide whether the network is gone (it is when none accepts a connection). Empty uses the configured providers. |
 | `auto_upgrade.enabled` | `false` | Opt in to auto-switching a pinned session up to a more capable model when confidence drops. Off by default: a quality verdict should not re-pin a live session (explicit `[router: switch=…]`, skill routes, and cordon failover always work). |
 | `auto_upgrade.confidence_threshold` | `0.55` | Upgrade when confidence (fraction of task capability demand met − struggle) falls below this. Higher = more eager; `0` ≈ never. |
@@ -1877,7 +2274,19 @@ and direct users to this single login flow.
 An adapter authentication error requests credential repair before the router
 marks an account auth-pending. A definitive refresh rejection for the current
 credential generation removes that account from routing. Unknown failures stay
-retryable. Successful login restores the account and hands existing sessions
+retryable. Fresh and kept-open delegate prompts can continue on another eligible
+candidate within the turn's failover budget. They retain the assignment and
+history lookup. After an authentication rejection, a delegate skips every
+model on that account for the rest of the turn. If repair is inconclusive,
+the running router prefers other eligible accounts for new delegate attempts
+for up to 15 minutes. A changed credential or a successful turn on the account
+ends that preference. It never overrides an exact pin or removes the last
+eligible account from a new attempt. When the proxy exhausts its temporary credential retries and
+Claude returns a managed-credential 503, the delegate skips all models on that
+account for the rest of the turn. The next turn can use the account again.
+An exact candidate hint still forbids substitution. If no
+alternative remains after a credential error, the worker reports the
+failure for reconciliation. Successful login restores the account and hands existing sessions
 back to its replacement adapter. Other accounts continue concurrently.
 
 Do not launch a provider CLI against canonical credentials outside the router.
@@ -1886,7 +2295,7 @@ Do not launch a provider CLI against canonical credentials outside the router.
 
 `session/list`, `session/load`, `session/resume`, `session/delete`, and `session/close` are router capabilities. They do not depend on provider lifecycle support:
 
-- `session/new` saves the router id and configuration before the first prompt. `_meta.router_acp.continue_from` snapshots another router conversation into the new id. The new id keeps the source's human choices (strategy, a user-picked model, effort, version, exclusions, coordinator role) and drops what the source's own work derived (planner phase, pre-class verdict, skill elevation, an automatically chosen model, escalation counters), so its first turn routes the new request afresh. Resuming the same id keeps everything.
+- `session/new` saves the router id and configuration before the first prompt. `_meta.router_acp.continue_from` snapshots another router conversation into the new id. The new id keeps the source's human choices (strategy, a user-picked model, effort, version, exclusions, coordinator role) and drops what the source's own work derived (planner phase, pre-class verdict, skill elevation, an automatically chosen model, escalation counters), so its first turn routes the new request afresh. Continuing a workstation ticket session starts held until a person's first prompt ([Ticket authorization](#ticket-authorization)). Resuming the same id keeps everything.
 - Every user content block and downstream update is stored in SQLite without a row or character cap.
 - `load` and `resume` require a known router id. They restore routing settings and open a fresh private adapter runtime. The incoming agent receives the router session id, SQLite database path, and a runnable history lookup command, then retrieves the records it needs itself. Provider-local session files are optional.
 - `load` also replays saved ACP updates to the client. `resume` restores model context without duplicating a host's existing UI transcript.

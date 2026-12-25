@@ -6,6 +6,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest};
 use serde_json::{Value, json};
 
+use crate::dispatch_authorization::{Authorized, Queue, Step};
 use crate::planner_guard::{ACTIONABLE_GATE, AuditSnapshot};
 use crate::planner_skills::PlannerRole;
 use crate::planner_workflow::{self, RunStatus, WorkerIdentity};
@@ -177,9 +178,18 @@ pub(crate) fn approval_answered(shared: &Arc<Shared>, sid: &str, id: &str) -> Re
     .map(|_| ())
 }
 
+/// `tokio::spawn` through one boxed future type. Each distinct type spawned
+/// directly compiles its own copy of Tokio's task code into every binary.
+pub(crate) fn spawn_task(
+    task: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let task: futures::future::BoxFuture<'static, ()> = Box::pin(task);
+    tokio::spawn(task)
+}
+
 pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let shared = shared.clone();
-    tokio::spawn(async move {
+    spawn_task(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tick.tick().await;
@@ -251,71 +261,134 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                     observe_delivery(&shared, &sid, "client-stop-hold", None);
                     continue;
                 }
-                let queued_input = run.parent_queue.first().is_some_and(|input| {
-                    run.wakes
-                        .get(&format!("input:{}", input.input_id))
-                        .is_some_and(|wake| wake.retry_after <= chrono::Utc::now().timestamp())
-                });
-                if !run.parent_queue.is_empty() && !queued_input {
-                    observe_delivery(&shared, &sid, "input-backoff", None);
-                    continue;
-                }
-                // Planner wakes never give up: an undelivered or unanswered
-                // wake is retried on a capped backoff, not dropped.
-                if run.status != RunStatus::Running
-                    || !run.approval_waits.is_empty()
-                    || (!queued_input && run.pending_wakes().next().is_none())
-                {
-                    observe_delivery(&shared, &sid, "run-or-approval-gate", None);
-                    continue;
-                }
-                // Dropping an idle claim records a turn end. A retry timer
-                // alone must not keep moving the gate's post-turn audit fence.
-                if !queued_input
-                    && shared.with_session(&sid, |s| s.prompt_activity == 0) == Some(true)
-                    && !run.pending_wakes().any(|(id, wake)| due(wake, id, now))
-                {
-                    observe_delivery(&shared, &sid, "run-or-approval-gate", None);
-                    continue;
-                }
-                let activity = match PromptActivity::try_idle(&shared, &sid) {
-                    Ok(activity) => activity,
-                    Err(reason @ ("protected-turn" | "prompt-activity")) => {
-                        steer_pending(&shared, &sid, &run, reason);
-                        continue;
-                    }
-                    Err(reason) => {
-                        observe_delivery(&shared, &sid, reason, None);
-                        continue;
-                    }
-                };
-                observe_delivery(&shared, &sid, "idle-dispatch-started", None);
-                // Agent corrections, like wakes, must yield to live operator
-                // input. Only an actual operator request owns a protected turn.
-                let router_owned = run
-                    .parent_queue
-                    .first()
-                    .is_none_or(|input| !planner_workflow::human_prompt(&input.request));
-                if router_owned {
-                    crate::planner_preempt::begin_router_turn(&shared, &sid);
-                }
-                let shared = shared.clone();
-                tokio::spawn(async move {
-                    let _activity = activity;
-                    match deliver(&shared, &sid).await {
-                        Ok(()) => crate::session::clear_delivery_failure(&shared, &sid),
-                        Err(error) => {
-                            crate::session::record_delivery_failure(&shared, &sid, &error);
-                            tracing::warn!(session = sid, %error, "planner wake remains pending for bounded retry or explicit resume");
-                        }
-                    }
-                    if router_owned {
-                        crate::planner_preempt::end_router_turn(&shared, &sid);
-                    }
-                });
+                let authorized = Authorized::exempt(&shared, &sid);
+                dispatch_pending(&shared, &sid, &run, authorized);
             }
         }
     })
+}
+
+/// Deliver what is due now: as a turn when the parent is idle, as a steer when
+/// its model is parked. A ticket session without `authorized` asks first.
+fn dispatch_pending(
+    shared: &Arc<Shared>,
+    sid: &str,
+    run: &planner_workflow::PlannerRun,
+    authorized: Option<Authorized>,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let queued_input = run.parent_queue.first().is_some_and(|input| {
+        run.wakes
+            .get(&format!("input:{}", input.input_id))
+            .is_some_and(|wake| wake.retry_after <= now)
+    });
+    if !run.parent_queue.is_empty() && !queued_input {
+        observe_delivery(shared, sid, "input-backoff", None);
+        return;
+    }
+    // Planner wakes never give up: an undelivered or unanswered
+    // wake is retried on a capped backoff, not dropped.
+    if run.status != RunStatus::Running
+        || !run.approval_waits.is_empty()
+        || (!queued_input && run.pending_wakes().next().is_none())
+    {
+        observe_delivery(shared, sid, "run-or-approval-gate", None);
+        return;
+    }
+    // Dropping an idle claim records a turn end. A retry timer
+    // alone must not keep moving the gate's post-turn audit fence.
+    if !queued_input
+        && shared.with_session(sid, |s| s.prompt_activity == 0) == Some(true)
+        && !run.pending_wakes().any(|(id, wake)| due(wake, id, now))
+    {
+        observe_delivery(shared, sid, "run-or-approval-gate", None);
+        return;
+    }
+    let human_input = run
+        .parent_queue
+        .first()
+        .is_some_and(|input| planner_workflow::human_prompt(&input.request));
+    let idle = shared.with_session(sid, |s| {
+        s.prompt_activity == 0 && s.pin.is_some() && !s.pinning
+    });
+    let step = pending_step(run, now);
+    if !human_input && idle == Some(true) && !covers(&authorized, shared, sid, step) {
+        ask_first(shared, sid, step);
+        return;
+    }
+    let activity = match PromptActivity::try_idle(shared, sid) {
+        Ok(activity) => activity,
+        Err(reason @ ("protected-turn" | "prompt-activity")) => {
+            steer_pending(shared, sid, run, reason, authorized);
+            return;
+        }
+        Err(reason) => {
+            observe_delivery(shared, sid, reason, None);
+            return;
+        }
+    };
+    observe_delivery(shared, sid, "idle-dispatch-started", None);
+    // Agent corrections, like wakes, must yield to live operator
+    // input. Only an actual operator request owns a protected turn.
+    let router_owned = run
+        .parent_queue
+        .first()
+        .is_none_or(|input| !planner_workflow::human_prompt(&input.request));
+    if router_owned {
+        crate::planner_preempt::begin_router_turn(shared, sid);
+    }
+    let shared = shared.clone();
+    let sid = sid.to_string();
+    spawn_task(async move {
+        let _activity = activity;
+        match deliver(&shared, &sid, authorized).await {
+            Ok(()) => crate::session::clear_delivery_failure(&shared, &sid),
+            Err(error) => {
+                crate::session::record_delivery_failure(&shared, &sid, &error);
+                tracing::warn!(session = sid, %error, "planner wake remains pending for bounded retry or explicit resume");
+            }
+        }
+        if router_owned {
+            crate::planner_preempt::end_router_turn(&shared, &sid);
+        }
+    });
+}
+
+/// A wake that carries a stored input delivers a message.
+fn wake_step(id: &str) -> Step {
+    if id.starts_with("input:") {
+        Step::Message
+    } else {
+        Step::Continuation
+    }
+}
+
+fn pending_step(run: &planner_workflow::PlannerRun, now: i64) -> Step {
+    let message = !run.parent_queue.is_empty()
+        || run
+            .pending_wakes()
+            .any(|(id, wake)| wake_step(id) == Step::Message && due(wake, id, now));
+    if message {
+        Step::Message
+    } else {
+        Step::Continuation
+    }
+}
+
+fn covers(authorized: &Option<Authorized>, shared: &Shared, sid: &str, step: Step) -> bool {
+    authorized
+        .as_ref()
+        .is_some_and(|authorized| authorized.covers(shared, sid, step))
+}
+
+fn ask_first(shared: &Arc<Shared>, sid: &str, step: Step) {
+    crate::dispatch_authorization::defer(shared, sid, Queue::Session, step, |shared, sid, ok| {
+        if let Ok(Some(run)) = planner_workflow::load(shared, sid)
+            && !run.stopped_by_client()
+        {
+            dispatch_pending(shared, sid, &run, Some(ok));
+        }
+    });
 }
 
 /// A loaded parent whose run another session adopted: say so once. The run
@@ -389,20 +462,24 @@ const DEFERRED_CUSTODY_BATCH: usize = 50;
 fn finish_deferred_custody(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::PlannerRun) {
     use std::sync::atomic::Ordering;
     let batch = planner_workflow::deferred_custody(&run.works, DEFERRED_CUSTODY_BATCH);
-    if batch.is_empty() || DEFERRED_CUSTODY_RUNNING.swap(true, Ordering::SeqCst) {
+    if batch.is_empty() {
+        return;
+    }
+    // A session closed meanwhile keeps its custody owed.
+    let Ok(access) = crate::repo_git::Access::of(shared, sid) else {
+        return;
+    };
+    if DEFERRED_CUSTODY_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
-        let checked = tokio::task::spawn_blocking(move || {
-            batch
-                .into_iter()
-                .map(|(id, work)| (id, planner_workflow::adopted_custody_head(&work)))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
+    spawn_task(async move {
+        let mut checked = Vec::new();
+        for (id, work) in batch {
+            let head = planner_workflow::adopted_custody_head(&access, &work).await;
+            checked.push((id, head));
+        }
         let cleared = checked.iter().filter(|(_, head)| head.is_some()).count();
         let saved = planner_workflow::mutate(&shared, &sid, |run| {
             for (id, head) in &checked {
@@ -442,12 +519,15 @@ fn finish_deferred_custody(shared: &Arc<Shared>, sid: &str, run: &planner_workfl
 /// the flood as operator speech.
 const STEER_INTERVAL_SECS: u64 = 60;
 
-fn claim_steer(rt: &mut crate::planner_guard::SessionRuntime, now: std::time::Instant) -> bool {
-    if rt.steering
-        || rt
+fn steer_ready(rt: &crate::planner_guard::SessionRuntime, now: std::time::Instant) -> bool {
+    !rt.steering
+        && rt
             .last_steer
-            .is_some_and(|last| now.saturating_duration_since(last).as_secs() < STEER_INTERVAL_SECS)
-    {
+            .is_none_or(|last| now.saturating_duration_since(last).as_secs() >= STEER_INTERVAL_SECS)
+}
+
+fn claim_steer(rt: &mut crate::planner_guard::SessionRuntime, now: std::time::Instant) -> bool {
+    if !steer_ready(rt, now) {
         return false;
     }
     rt.steering = true;
@@ -460,6 +540,7 @@ fn steer_pending(
     sid: &str,
     run: &planner_workflow::PlannerRun,
     refusal: &str,
+    authorized: Option<Authorized>,
 ) {
     let command_turn = !crate::planner_preempt::router_turn_in_flight(shared, sid)
         && crate::planner_guard::with_runtime(shared, sid, |rt| rt.command_turn);
@@ -517,6 +598,18 @@ fn steer_pending(
         observe_delivery(shared, sid, "active-turn-boundary", Some(&key));
         return;
     }
+    let step = wake_step(&key);
+    if !covers(&authorized, shared, sid, step) {
+        let ready = crate::planner_guard::with_runtime(shared, sid, |rt| {
+            (interrupt && !rt.steering) || steer_ready(rt, std::time::Instant::now())
+        });
+        if !ready {
+            observe_delivery(shared, sid, "steer-in-flight-or-backoff", Some(&key));
+            return;
+        }
+        ask_first(shared, sid, step);
+        return;
+    }
     let release_audit = key.starts_with("audit:release:");
     let ownership = run
         .wakes
@@ -557,16 +650,20 @@ fn steer_pending(
     });
     let shared = shared.clone();
     let sid = sid.to_string();
-    tokio::spawn(async move {
+    spawn_task(async move {
         // Recheck foreground work before waking a parked model; the atomic
         // parked channel below also protects a turn that resumes after this check.
-        if !interrupt && crate::planner_watchdog::tools_in_flight(&shared, &sid) {
+        // A Stop since the check leaves the item pending for a new answer.
+        if !covers(&authorized, &shared, &sid, step)
+            || (!interrupt && crate::planner_watchdog::tools_in_flight(&shared, &sid))
+        {
             crate::planner_guard::with_runtime(&shared, &sid, |rt| {
                 rt.steering = false;
                 rt.last_steer = None;
             });
             return;
         }
+        let proof = authorized.as_ref().map(|a| a.proof()).unwrap_or_default();
         let blocks = vec![ContentBlock::from(text.clone())];
         // Agent-origin corrections redirect the parent, not its already-owned
         // proof or install. A parked parent can read them immediately through
@@ -578,10 +675,13 @@ fn steer_pending(
             &sid,
             &blocks,
             Some((&key, ordinary)),
-        ) {
+            proof,
+        )
+        .await
+        {
             true
         } else if interrupt {
-            crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks).await
+            crate::planner_preempt::steer_interrupting(&shared, &sid, &blocks, proof).await
         } else {
             // If the parked wait settled after selection, do not fall through
             // to adapter steering or cancellation of the newly active turn.
@@ -632,6 +732,7 @@ fn steer_pending(
                 );
             }
         } else if interrupt
+            && covers(&authorized, &shared, &sid, step)
             && crate::planner_guard::with_runtime(&shared, &sid, |rt| {
                 preempt_allowed(
                     &rt.turn_cancels,
@@ -1449,7 +1550,11 @@ fn deliverable(run: &planner_workflow::PlannerRun) -> bool {
     run.status == RunStatus::Running && run.approval_waits.is_empty() && !run.stopped_by_client()
 }
 
-async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
+async fn deliver(
+    shared: &Arc<Shared>,
+    sid: &str,
+    authorized: Option<Authorized>,
+) -> Result<(), String> {
     let run = planner_workflow::load(shared, sid)?.ok_or("planner state missing")?;
     if !deliverable(&run) {
         return Ok(());
@@ -1458,9 +1563,18 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         if planner_workflow::human_prompt(&input.request) {
             // Actual operator turns stay protected; monitor input does not.
             crate::planner_preempt::end_router_turn(shared, sid);
+            crate::restoration::release_history(shared, sid).map_err(|e| e.to_string())?;
         }
-        return deliver_queued_input(shared, sid, input.clone()).await;
+        let authorized = Authorized::human(&input.request)
+            .or(authorized.filter(|a| a.covers(shared, sid, Step::Message)));
+        let Some(authorized) = authorized else {
+            return Ok(());
+        };
+        return deliver_queued_input(shared, sid, input.clone(), authorized).await;
     }
+    let Some(authorized) = authorized else {
+        return Ok(());
+    };
     let now = chrono::Utc::now().timestamp();
     let (pid, started) = planner_workflow::process_identity();
     let mut ids = Vec::new();
@@ -1485,7 +1599,7 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         });
         for id in ordered {
             let wake = run.wakes.get_mut(&id).expect("listed above");
-            if !due(wake, &id, now) {
+            if !due(wake, &id, now) || !authorized.covers(shared, sid, wake_step(&id)) {
                 continue;
             }
             wake.claim_pid = pid;
@@ -1547,7 +1661,7 @@ async fn deliver(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         },
     );
     let result =
-        crate::session::run_primary_turn(shared.clone(), sid.to_string(), prompt, None).await;
+        crate::session::run_primary_turn(shared.clone(), sid.to_string(), prompt, authorized).await;
     let acted = crate::planner_watchdog::tools_seen(shared, sid);
     // Cancelled for operator input, or by the stuck-turn watchdog: this turn
     // answered nothing, so its wakes stay pending and go again right after
@@ -1651,6 +1765,7 @@ async fn deliver_queued_input(
     shared: &Arc<Shared>,
     sid: &str,
     input: planner_workflow::QueuedParentInput,
+    authorized: Authorized,
 ) -> Result<(), String> {
     let agent_input = !planner_workflow::human_prompt(&input.request);
     let wake_id = format!("input:{}", input.input_id);
@@ -1674,7 +1789,9 @@ async fn deliver_queued_input(
         sid.into(),
         input.request,
     ) {
-        Ok(req) => crate::session::run_primary_turn(shared.clone(), sid.into(), req, None).await,
+        Ok(req) => {
+            crate::session::run_primary_turn(shared.clone(), sid.into(), req, authorized).await
+        }
         Err(error) => Err(error),
     };
     // Cancellation can return Ok(Cancelled). Keep an interrupted correction
@@ -1797,6 +1914,18 @@ mod steer_tests {
             .unwrap()
             .parent_queue[0]
             .clone();
+        // An authorization for a continuation, or one a Stop outdated, never
+        // claims the message that arrived while the host was answering.
+        let queued = planner_workflow::load(&shared, sid).unwrap().unwrap();
+        assert_eq!(pending_step(&queued, i64::MAX), Step::Message);
+        let continuation = Authorized::checked(&shared, sid, Step::Continuation);
+        assert!(continuation.covers(&shared, sid, Step::Continuation));
+        deliver(&shared, sid, Some(continuation)).await.unwrap();
+        let stopped = Authorized::checked(&shared, sid, Step::Message);
+        shared.with_session(sid, |s| s.cancels += 1);
+        deliver(&shared, sid, Some(stopped)).await.unwrap();
+        let after = planner_workflow::load(&shared, sid).unwrap().unwrap();
+        assert_eq!(after.revision, queued.revision, "nothing was claimed");
         for state in [
             RunStatus::Draining,
             RunStatus::Paused,
@@ -1809,7 +1938,9 @@ mod steer_tests {
             })
             .unwrap();
             let before = planner_workflow::load(&shared, sid).unwrap().unwrap();
-            deliver(&shared, sid).await.unwrap();
+            deliver(&shared, sid, Authorized::exempt(&shared, sid))
+                .await
+                .unwrap();
             // Also exercise a delivery scheduled before shutdown changed state.
             assert!(claim_queued_input(&shared, sid, &input).is_err());
             let after = planner_workflow::load(&shared, sid).unwrap().unwrap();
@@ -1833,7 +1964,13 @@ mod steer_tests {
                 "sessionUpdate": "tool_call", "toolCallId": "proof", "status": "in_progress"
             }}),
         );
-        steer_pending(&shared, sid, &running, "prompt-activity");
+        steer_pending(
+            &shared,
+            sid,
+            &running,
+            "prompt-activity",
+            Authorized::exempt(&shared, sid),
+        );
         assert!(crate::planner_guard::with_runtime(&shared, sid, |rt| rt
             .wake_delivery_observation
             .as_ref()
@@ -1848,18 +1985,40 @@ mod steer_tests {
             }}),
         );
         // A parked boundary, unlike an active turn, is eligible for automatic delivery.
-        let (parked, _receiver) = tokio::sync::oneshot::channel();
+        let (parked, mut receiver) = tokio::sync::oneshot::channel();
         shared
             .background_interrupts
             .lock()
             .unwrap()
             .insert(sid.into(), parked);
+        // A Stop between scheduling the steer and its delivery keeps the item.
+        let stopped = Authorized::checked(&shared, sid, Step::Message);
+        steer_pending(&shared, sid, &running, "prompt-activity", Some(stopped));
+        assert!(crate::planner_guard::with_runtime(&shared, sid, |rt| rt.steering));
+        shared.with_session(sid, |s| s.cancels += 1);
+        while crate::planner_guard::with_runtime(&shared, sid, |rt| rt.steering) {
+            tokio::task::yield_now().await;
+        }
+        assert!(receiver.try_recv().is_err(), "nothing reached the agent");
+        assert!(
+            shared
+                .background_interrupts
+                .lock()
+                .unwrap()
+                .contains_key(sid)
+        );
         // Keep this test on the synchronous delivery decision; an outstanding
         // attempt defers retry, but the actionable correction stays visible.
         crate::planner_guard::with_runtime(&shared, sid, |rt| {
             rt.steering = true;
         });
-        steer_pending(&shared, sid, &running, "prompt-activity");
+        steer_pending(
+            &shared,
+            sid,
+            &running,
+            "prompt-activity",
+            Authorized::exempt(&shared, sid),
+        );
         assert!(crate::planner_guard::with_runtime(&shared, sid, |rt| rt
             .wake_delivery_observation
             .as_ref()
@@ -1869,7 +2028,13 @@ mod steer_tests {
         crate::planner_guard::with_runtime(&shared, sid, |rt| {
             rt.steered.insert("input:correction".into());
         });
-        steer_pending(&shared, sid, &running, "prompt-activity");
+        steer_pending(
+            &shared,
+            sid,
+            &running,
+            "prompt-activity",
+            Authorized::exempt(&shared, sid),
+        );
         assert!(crate::planner_guard::with_runtime(&shared, sid, |rt| rt
             .wake_delivery_observation
             .as_ref()
@@ -1954,7 +2119,9 @@ mod steer_tests {
         assert!(deliverable(&child));
         let input = held.parent_queue[0].clone();
         assert!(claim_queued_input(&shared, sid, &input).is_err());
-        deliver(&shared, sid).await.unwrap();
+        deliver(&shared, sid, Authorized::exempt(&shared, sid))
+            .await
+            .unwrap();
         let after = planner_workflow::load(&shared, sid).unwrap().unwrap();
         assert_eq!(after.revision, held.revision, "nothing was delivered");
         assert_eq!(after.wakes["input:relay"].deliveries, 0);

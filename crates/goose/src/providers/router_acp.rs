@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::acp::{
     configured_model_for_provider, extension_configs_to_mcp_servers, AcpProvider,
-    AcpProviderConfig, ACP_CURRENT_MODEL,
+    AcpProviderConfig, MessagingGrant, ACP_CURRENT_MODEL,
 };
 use crate::config::{Config, ConfigError};
 use crate::providers::base::{
@@ -612,6 +612,7 @@ pub async fn connect_completion_session(
         mode_mapping: HashMap::new(),
         terminal: false,
         notification_callback: None,
+        messaging_grant: None,
     };
     AcpProvider::connect_with_transport(
         KORY_PROVIDER_NAME.to_string(),
@@ -622,11 +623,27 @@ pub async fn connect_completion_session(
     .await
 }
 
+/// The built-in router for one session that holds the host's messaging grant.
+pub(crate) async fn connect_granted_session(
+    provider_name: &str,
+    extensions: Vec<crate::config::ExtensionConfig>,
+    working_dir: PathBuf,
+    grant: MessagingGrant,
+) -> Result<AcpProvider> {
+    let provider_name = if provider_name == ROUTER_ACP_PROVIDER_NAME {
+        ROUTER_ACP_PROVIDER_NAME
+    } else {
+        KORY_PROVIDER_NAME
+    };
+    create_in_process(provider_name, extensions, working_dir, false, Some(grant)).await
+}
+
 fn create_in_process(
     provider_name: &'static str,
     extensions: Vec<crate::config::ExtensionConfig>,
     working_dir: PathBuf,
     use_default_model: bool,
+    messaging_grant: Option<MessagingGrant>,
 ) -> BoxFuture<'static, Result<AcpProvider>> {
     Box::pin(async move {
         let config = Config::global();
@@ -653,15 +670,6 @@ fn create_in_process(
         };
 
         let shared = build_in_process_shared(router_config, explicit, working_dir.clone()).await?;
-        let (server_chan, client_chan) = agent_client_protocol::Channel::duplex();
-        tokio::spawn(async move {
-            if let Err(err) = kory_router::session::serve_shared(shared, server_chan).await {
-                if !kory_router::transport::is_disconnect(&err) {
-                    tracing::warn!(%err, "in-process kory router exited with error");
-                }
-            }
-        });
-
         let provider_config = AcpProviderConfig {
             command: current_kory_exe(),
             args: vec![],
@@ -675,16 +683,33 @@ fn create_in_process(
             mode_mapping: HashMap::new(),
             terminal: true,
             notification_callback: None,
+            messaging_grant,
         };
-
-        AcpProvider::connect_with_transport(
-            provider_name.to_string(),
-            goose_mode,
-            provider_config,
-            client_chan,
-        )
-        .await
+        connect_shared(provider_name, goose_mode, provider_config, shared).await
     })
+}
+
+async fn connect_shared(
+    provider_name: &str,
+    goose_mode: crate::config::GooseMode,
+    provider_config: AcpProviderConfig,
+    shared: Arc<kory_router::session::Shared>,
+) -> Result<AcpProvider> {
+    let (server_chan, client_chan) = agent_client_protocol::Channel::duplex();
+    tokio::spawn(async move {
+        if let Err(err) = kory_router::session::serve_shared(shared, server_chan).await {
+            if !kory_router::transport::is_disconnect(&err) {
+                tracing::warn!(%err, "in-process kory router exited with error");
+            }
+        }
+    });
+    AcpProvider::connect_with_transport(
+        provider_name.to_string(),
+        goose_mode,
+        provider_config,
+        client_chan,
+    )
+    .await
 }
 
 impl ProviderDef for KoryProvider {
@@ -704,14 +729,20 @@ impl ProviderDef for KoryProvider {
         working_dir: PathBuf,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        create_in_process(KORY_PROVIDER_NAME, extensions, working_dir, false)
+        create_in_process(KORY_PROVIDER_NAME, extensions, working_dir, false, None)
     }
 
     fn from_env_with_default_model(
         extensions: Vec<crate::config::ExtensionConfig>,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        create_in_process(KORY_PROVIDER_NAME, extensions, current_working_dir(), true)
+        create_in_process(
+            KORY_PROVIDER_NAME,
+            extensions,
+            current_working_dir(),
+            true,
+            None,
+        )
     }
 }
 
@@ -732,7 +763,13 @@ impl ProviderDef for RouterAcpProvider {
         working_dir: PathBuf,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        create_in_process(ROUTER_ACP_PROVIDER_NAME, extensions, working_dir, false)
+        create_in_process(
+            ROUTER_ACP_PROVIDER_NAME,
+            extensions,
+            working_dir,
+            false,
+            None,
+        )
     }
 
     fn from_env_with_default_model(
@@ -744,9 +781,13 @@ impl ProviderDef for RouterAcpProvider {
             extensions,
             current_working_dir(),
             true,
+            None,
         )
     }
 }
+
+#[cfg(all(test, unix))]
+mod messaging_grant_tests;
 
 #[cfg(test)]
 mod tests {
