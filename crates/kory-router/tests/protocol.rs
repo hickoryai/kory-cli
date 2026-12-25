@@ -10105,7 +10105,7 @@ async fn a_ticket_keeps_the_origin_its_checkout_had_before_any_agent() {
         let sid = new_claimed_session_at(&cx, &checkout, ids).await?;
         let saved = || {
             let session = shared.state.lock().unwrap().get(&sid).unwrap();
-            session.session_config.unwrap()["ticket_origin"].clone()
+            session.session_config.unwrap()["ticket_repository"]["origin"].clone()
         };
         assert_eq!(saved(), "https://example.invalid/first.git");
 
@@ -28069,19 +28069,15 @@ async fn a_continued_ticket_keeps_its_checkout_untrusted() {
         let saved = |sid: &str| {
             let saved = shared.state.lock().unwrap().get(sid).unwrap();
             let config = saved.session_config.unwrap();
-            (
-                config["ticket_checkout"].clone(),
-                config["ticket_origin"].as_str().map(str::to_owned),
-            )
+            config["ticket_repository"]["origin"]
+                .as_str()
+                .map(str::to_owned)
         };
         let origin = Some("git@github.com:example/app.git".to_owned());
-        assert_eq!(saved(&ticket), (false.into(), origin.clone()));
-        assert_eq!(saved(&first), (true.into(), origin.clone()));
-        assert_eq!(saved(&again), (true.into(), origin.clone()));
-        for sid in &nearby {
-            assert_eq!(saved(sid), (true.into(), origin.clone()));
+        for sid in [&ticket, &first, &again].into_iter().chain(&nearby) {
+            assert_eq!(saved(sid), origin);
         }
-        assert_eq!(saved(&elsewhere), (false.into(), None));
+        assert_eq!(saved(&elsewhere), None);
         Ok(())
     })
     .await;

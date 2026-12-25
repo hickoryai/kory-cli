@@ -46,6 +46,7 @@ use agent_client_protocol::schema::v1::PromptRequest;
 use serde::Serialize;
 
 use crate::planner_workflow::{PlannerRun, RunStatus, Wake};
+use crate::repo_git::TicketRepository;
 
 /// With no recorded owner (a run saved before owners were recorded), no
 /// live attempt or wake claim and no session activity for this long, the
@@ -74,11 +75,16 @@ pub trait RunStore {
     /// The session is loaded in this process (so its owner is alive).
     fn loaded_here(&self, sid: &str) -> bool;
     fn session_exists(&self, sid: &str) -> bool;
+    /// The saved session's mark, for a run saved before runs carried one.
+    fn ticket_repository(&self, sid: &str) -> Result<Option<TicketRepository>, String>;
 }
 
 impl RunStore for crate::session::Shared {
     fn session_exists(&self, sid: &str) -> bool {
         self.state.lock().unwrap().get(sid).is_some()
+    }
+    fn ticket_repository(&self, sid: &str) -> Result<Option<TicketRepository>, String> {
+        self.state.lock().unwrap().ticket_repository(sid)
     }
     fn load(&self, sid: &str) -> Result<Option<PlannerRun>, String> {
         crate::planner_workflow::load(self, sid)
@@ -111,6 +117,21 @@ impl RunStore for crate::session::Shared {
 impl RunStore for crate::state::StateStore {
     fn session_exists(&self, sid: &str) -> bool {
         self.get(sid).is_some()
+    }
+    fn ticket_repository(&self, sid: &str) -> Result<Option<TicketRepository>, String> {
+        let Some(saved) = self.get(sid) else {
+            return Ok(None);
+        };
+        let recorded = saved
+            .session_config
+            .and_then(|mut config| config.get_mut("ticket_repository").map(|v| v.take()))
+            .map(serde_json::from_value::<Option<TicketRepository>>)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let marks = self.ticket_marks(sid).map_err(|e| e.to_string())?;
+        let ticket = marks.claim || marks.history_hold;
+        Ok(recorded.or_else(|| ticket.then(|| TicketRepository::unrecorded(&saved.cwd))))
     }
     fn load(&self, sid: &str) -> Result<Option<PlannerRun>, String> {
         self.planner_run(sid)?
@@ -458,8 +479,8 @@ fn merge(
         into: into_sid.into(),
         ..Default::default()
     };
-    if into.ticket_checkout.is_none() {
-        into.ticket_checkout = from.ticket_checkout.clone();
+    if into.ticket_repository.is_none() {
+        into.ticket_repository = from.ticket_repository.clone();
     }
     for policy in from
         .prior_policies
@@ -934,6 +955,9 @@ pub fn adopt_at(
         let mut from = store
             .load(from_sid)?
             .ok_or_else(|| format!("no planner run for session {from_sid}"))?;
+        if from.ticket_repository.is_none() {
+            from.ticket_repository = store.ticket_repository(from_sid)?;
+        }
         let into = store.load(into_sid)?.ok_or_else(|| {
             format!("no planner run for session {into_sid}; run /implement there first")
         })?;

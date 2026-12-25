@@ -744,6 +744,25 @@ mod tests {
     async fn kill_all_downstreams_reaps_the_whole_process_group() {
         use std::io::Read;
         use std::time::Duration;
+        // It kills what every other test in this process has running.
+        if std::env::var_os("ROUTER_TEST_KILL_ALL").is_none() {
+            let mut alone = tokio::process::Command::new(std::env::current_exe().unwrap());
+            alone
+                .args([
+                    "--exact",
+                    "transport::tests::kill_all_downstreams_reaps_the_whole_process_group",
+                    "--nocapture",
+                ])
+                .env("ROUTER_TEST_KILL_ALL", "1")
+                .kill_on_drop(true);
+            let output = alone.output().await.unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
         // A group leader (sh) that spawns a grandchild (sleep) — the shape of
         // an agent running a Bash `git commit`. Only kill_all_downstreams (a
         // process-group kill) should reap the grandchild; kill_on_drop would

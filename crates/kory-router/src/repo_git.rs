@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -60,41 +62,102 @@ pub struct TicketSource {
     base: Option<String>,
 }
 
-/// Saved with a run whose checkout a ticket's agents could write.
+/// The repository a ticket's agents could write, recorded before the first of them
+/// ran. Kept by the ticket, and by a session or run that took over its checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TicketCheckout {
+pub struct TicketRepository {
+    folder: PathBuf,
+    /// Holds the configuration every worktree of the repository obeys.
+    common_dir: Option<PathBuf>,
     pub(crate) origin: Option<String>,
 }
 
-impl TicketCheckout {
+impl TicketRepository {
+    pub(crate) fn record(checkout: &Path) -> Self {
+        let common = read(checkout, Read::CommonDir, Trust::Ticket);
+        Self {
+            folder: real(checkout),
+            common_dir: common.map(|dir| real(&checkout.join(dir))),
+            origin: read(checkout, Read::OriginUrl, Trust::Ticket),
+        }
+    }
+
+    /// For a ticket of a router that recorded nothing. Asking now would ask its agents.
+    pub(crate) fn unrecorded(checkout: &Path) -> Self {
+        Self {
+            folder: real(checkout),
+            common_dir: None,
+            origin: None,
+        }
+    }
+
     pub(crate) fn of(shared: &Shared, session: &RouterSession) -> Option<Self> {
-        let written =
-            session.ticket_checkout || crate::dispatch_authorization::protected(shared, session);
-        written.then(|| Self {
-            origin: session.ticket_origin.clone(),
+        let ticket = || crate::dispatch_authorization::protected(shared, session);
+        let recorded = session.ticket_repository.clone();
+        recorded.or_else(|| ticket().then(|| Self::unrecorded(&session.cwd)))
+    }
+
+    /// What a session in `to` keeps of this when it continues one in `from`. `None`
+    /// only when `to` is surely another repository. The origin stays only when it
+    /// is surely this one: workers push there.
+    pub(crate) fn continued(self, from: &Path, to: &Path) -> Option<Self> {
+        let (from, to) = (real(from), real(to));
+        let found = git_dirs(&to);
+        let same = match (&self.common_dir, found.first()) {
+            (Some(ours), Some(Some(dir))) => dir == ours || dir.starts_with(ours.join("worktrees")),
+            _ => false,
+        };
+        if same || from == to {
+            return Some(self);
+        }
+        let within = |folder: &Path| to.starts_with(folder);
+        let related = |dir: &Option<PathBuf>| match (&self.common_dir, dir) {
+            (Some(ours), Some(dir)) => dir.starts_with(ours) || ours.starts_with(dir),
+            _ => true,
+        };
+        let unsure = within(&self.folder)
+            || within(&from)
+            || self.common_dir.as_deref().is_some_and(within)
+            || found.iter().any(related);
+        unsure.then_some(Self {
+            origin: None,
+            ..self
         })
     }
 }
 
-/// Whether git in `other` could read configuration that agents working in the
-/// `ticket` folder wrote. Unsure is yes.
-pub(crate) fn same_repository(ticket: &Path, other: &Path) -> bool {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let (ticket, other) = (real(ticket), real(other));
-    if other.starts_with(&ticket) {
-        return true;
-    }
-    let common = |path: &Path| {
-        let dir = read(path, Read::CommonDir, Trust::Ticket)?;
-        Some(real(&path.join(dir)))
-    };
-    let Some(theirs) = common(&other) else {
-        return false;
-    };
-    // The ticket's own answer can be planted, so these two do not need it.
-    ticket.starts_with(&other)
-        || theirs.starts_with(&ticket)
-        || common(&ticket).is_none_or(|own| own == theirs)
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Where each `.git` in `path` and above it leads, nearest first; `None` for one
+/// that cannot be followed. Starts no git: broken configuration would silence it
+/// and a planted FIFO would hang it.
+fn git_dirs(path: &Path) -> Vec<Option<PathBuf>> {
+    let entries = path.ancestors().map(|dir| dir.join(".git"));
+    let present = entries.filter(|entry| match std::fs::symlink_metadata(entry) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    });
+    present
+        .map(|entry| {
+            if entry.is_dir() {
+                return std::fs::canonicalize(entry).ok();
+            }
+            let mut file = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&entry)
+                .ok()?;
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut text = String::new();
+            file.read_to_string(&mut text).ok()?;
+            let target = text.strip_prefix("gitdir:")?.trim();
+            std::fs::canonicalize(entry.parent()?.join(target)).ok()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -172,15 +235,15 @@ pub(crate) fn read(cwd: &Path, what: Read, trust: Trust) -> Option<String> {
 
 /// Set when a ticket's agents could write the checkout of the live session `sid`:
 /// it is a ticket, continues one, or adopted a run that carries the mark.
-fn written_checkout(shared: &Shared, sid: &str) -> Result<Option<TicketCheckout>, String> {
+fn written_checkout(shared: &Shared, sid: &str) -> Result<Option<TicketRepository>, String> {
     let own = shared
-        .with_session(sid, |s| TicketCheckout::of(shared, s))
+        .with_session(sid, |s| TicketRepository::of(shared, s))
         .ok_or(CLOSED)?;
     if own.is_some() {
         return Ok(own);
     }
     let run = crate::planner_workflow::load(shared, sid)?;
-    Ok(run.and_then(|run| run.ticket_checkout))
+    Ok(run.and_then(|run| run.ticket_repository))
 }
 
 /// How the router may use the repositories of one session.
@@ -750,7 +813,8 @@ fn fetch_failure(what: &str, stderr: &[u8]) -> String {
     ];
     let stderr = String::from_utf8_lossy(stderr);
     let said: String = stderr.trim().chars().take(500).collect();
-    if OWN_FOLDER.iter().any(|fault| stderr.contains(fault)) {
+    // Git always names a missing object. Silence means it was killed.
+    if said.is_empty() || OWN_FOLDER.iter().any(|fault| stderr.contains(fault)) {
         format!("git fetch failed: {said}")
     } else {
         format!("{}: {said}", missing(what))

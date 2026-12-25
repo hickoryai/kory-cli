@@ -245,12 +245,9 @@ pub struct RouterSession {
     pub(crate) kickoff: KickoffProgress,
     /// The assignment the host's owner grant must name (`dispatch_authorization`).
     pub(crate) dispatch_claim_id: Option<String>,
-    /// The checkout's origin URL when a claimed session was created, before any
-    /// agent could change it (`repo_git`).
-    pub(crate) ticket_origin: Option<String>,
-    /// This ordinary session continues a ticket in the ticket's own checkout,
-    /// which that ticket's agents could write. `ticket_origin` is then the ticket's.
-    pub(crate) ticket_checkout: bool,
+    /// Set for a claimed session, and for an ordinary one that continues a ticket
+    /// in its repository.
+    pub(crate) ticket_repository: Option<crate::repo_git::TicketRepository>,
     /// Holds a ticket's history that no person has continued yet, so every step
     /// without one is refused (`restoration::release_history`).
     pub(crate) history_hold: bool,
@@ -578,8 +575,7 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
-            ticket_origin: None,
-            ticket_checkout: false,
+            ticket_repository: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -711,8 +707,7 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
-            ticket_origin: None,
-            ticket_checkout: false,
+            ticket_repository: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -13116,7 +13111,7 @@ fn on_session_new(
     };
     cx.spawn(async move {
         // A ticket keeps the real path of its checkout: an alias can be repointed.
-        let mut ticket_origin = None;
+        let mut ticket_repository = None;
         if dispatch_claim_id.is_some() {
             match tokio::fs::canonicalize(&req.cwd).await {
                 Ok(checkout) => req.cwd = checkout,
@@ -13127,13 +13122,8 @@ fn on_session_new(
                 }
             }
             let checkout = req.cwd.clone();
-            ticket_origin = tokio::task::spawn_blocking(move || {
-                use crate::repo_git::{Read, Trust, read};
-                read(&checkout, Read::OriginUrl, Trust::Ticket)
-            })
-            .await
-            .ok()
-            .flatten();
+            let record = move || crate::repo_git::TicketRepository::record(&checkout);
+            ticket_repository = tokio::task::spawn_blocking(record).await.ok();
         }
         crate::auth::refresh_before_selection(&shared).await;
         // Management commands must remain accessible when every login is
@@ -13180,7 +13170,7 @@ fn on_session_new(
             }
             session.dispatch_input_id = dispatch_input_id;
             if dispatch_claim_id.is_some() {
-                session.ticket_origin = ticket_origin;
+                session.ticket_repository = ticket_repository;
             }
             session.dispatch_claim_id = dispatch_claim_id;
             let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&shared, &session))

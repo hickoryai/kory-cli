@@ -857,8 +857,11 @@ origin URL the checkout had when the session was created. In the checkout itself
 it runs only `rev-parse` and `remote get-url`, which start no program. The
 checkout and every workspace made from it keep this treatment when an ordinary
 session adopts the ticket's run, even one without works, or continues the ticket
-in any folder of that repository. The mark is saved with the run and the session
-and passes on when they are adopted or continued again. Each check copies HEAD once and decides everything about that commit.
+in any folder of that repository. Which repository that is gets recorded when the
+ticket session is created, before an agent runs, and saved with the session and
+its run. When the router cannot tell whether a folder belongs to it, the folder
+stays untrusted and gets no origin URL. Each check copies HEAD once and decides
+everything about that commit.
 
 The host's git configuration, and with it the host's sign-in, is used by one
 command only: `ls-remote` of the recorded URL, run in the private folder. An

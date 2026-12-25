@@ -42,6 +42,10 @@ fn setup(path: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+fn set_origin(session: &mut RouterSession, origin: Option<String>) {
+    session.ticket_repository.as_mut().unwrap().origin = origin;
+}
+
 fn commit(path: &Path, file: &str, text: &str) -> String {
     std::fs::write(path.join(file), text).unwrap();
     setup(path, &["add", "--", file]);
@@ -119,13 +123,22 @@ impl Fixture {
         if ticket.is_some() {
             session.dispatch_input_id = Some("kickoff-1".into());
             session.dispatch_claim_id = Some("claim-1".into());
-            session.ticket_origin = ticket;
+            session.ticket_repository = Some(TicketRepository {
+                origin: ticket,
+                ..TicketRepository::record(&self.checkout)
+            });
         }
         let state = self.shared.state.lock().unwrap();
         state.upsert(sid.into(), persisted);
         drop(state);
         let mut sessions = self.shared.sessions.lock().unwrap();
         sessions.insert(sid.into(), session);
+    }
+
+    fn recorded_origin(&self) -> String {
+        let of = |s: &mut RouterSession| s.ticket_repository.clone();
+        let repository = self.shared.with_session(SID, of).flatten();
+        repository.unwrap().origin.unwrap()
     }
 
     fn canary(&self) -> PathBuf {
@@ -201,6 +214,16 @@ impl Fixture {
             .append(true)
             .open(repo.join("README.md"));
         readme.unwrap().set_modified(now).unwrap();
+    }
+
+    fn save_config(&self, sid: &str) {
+        let capture = |s: &mut RouterSession| {
+            let config = crate::restoration::SessionConfig::capture(&self.shared, s);
+            serde_json::to_value(config).unwrap()
+        };
+        let config = self.shared.with_session(sid, capture).unwrap();
+        let state = self.shared.state.lock().unwrap();
+        state.set_session_config(sid, &config).unwrap();
     }
 
     /// `into` takes over the run of a router that is gone.
@@ -600,7 +623,7 @@ async fn the_remote_is_the_recorded_one_whatever_the_agent_configures() {
             "unsupported-remote",
         ),
     ] {
-        f.shared.with_session(SID, |s| s.ticket_origin = origin);
+        f.shared.with_session(SID, |s| set_origin(s, origin));
         let access = Access::of(&f.shared, SID).unwrap();
         let refused = access.checkout(&f.checkout).remote_tip(staging).await;
         assert!(refused.unwrap_err().starts_with(refusal));
@@ -684,8 +707,7 @@ async fn an_ordinary_session_that_adopts_a_ticket_work_keeps_its_distance() {
 async fn an_ordinary_session_never_trusts_a_checkout_it_took_from_a_ticket() {
     let f = Fixture::new(true);
     let tip = setup(&f.checkout, &["rev-parse", "HEAD"]);
-    let recorded = f.shared.with_session(SID, |s| s.ticket_origin.clone());
-    let recorded = recorded.unwrap().unwrap();
+    let recorded = f.recorded_origin();
     // Neither has a work, so only the run's own mark can tell.
     workflow::ensure(&f.shared, SID).unwrap();
     f.open("adopter", None);
@@ -741,29 +763,92 @@ async fn an_ordinary_session_never_trusts_a_checkout_it_took_from_a_ticket() {
     assert_eq!(trust("plain"), Trust::Host);
 }
 
+fn linked_worktree(repo: &Path, path: PathBuf) -> PathBuf {
+    let at = path.to_str().unwrap();
+    setup(repo, &["worktree", "add", "--quiet", "--detach", at]);
+    path
+}
+
+/// Whatever the ticket's agents did to it since, and without asking git there.
 #[test]
 fn every_folder_of_a_tickets_repository_is_that_repository() {
-    for how in [Plant::Nothing, Plant::Config, Plant::CommonDir] {
-        let f = Fixture::new(true);
-        let (inside, linked) = (f.checkout.join("inside"), f.tmp.path().join("linked"));
-        let other = f.tmp.path().join("other");
-        std::fs::create_dir(&inside).unwrap();
-        repository(&other);
-        let args = ["worktree", "add", "--quiet", "--detach"];
-        setup(
-            &f.checkout,
-            &[&args[..], &[linked.to_str().unwrap()]].concat(),
-        );
-        f.plant(&f.checkout, how);
-        for folder in [&f.checkout, &inside, &linked] {
-            assert!(same_repository(&f.checkout, folder), "{how:?} {folder:?}");
+    let f = Fixture::new(false);
+    let (inside, other) = (f.checkout.join("inside"), f.tmp.path().join("other"));
+    std::fs::create_dir(&inside).unwrap();
+    repository(&other);
+    let ticket = linked_worktree(&f.checkout, f.tmp.path().join("ticket"));
+    let linked = linked_worktree(&f.checkout, f.tmp.path().join("linked"));
+    let recorded = TicketRepository::record(&ticket);
+    assert!(recorded.origin.is_some() && recorded.common_dir.is_some());
+    let kept = |to: &Path| recorded.clone().continued(&ticket, to);
+
+    let config = f.checkout.join(".git/config");
+    let steps: [&dyn Fn(); 5] = [
+        &|| {},
+        &|| std::fs::write(&config, "[broken").unwrap(),
+        &|| {
+            std::fs::remove_file(&config).unwrap();
+            let fifo = std::process::Command::new("mkfifo").arg(&config).status();
+            assert!(fifo.unwrap().success());
+        },
+        &|| {
+            let decoy = format!("gitdir: {}", other.join(".git").display());
+            std::fs::write(ticket.join(".git"), decoy).unwrap();
+        },
+        &|| std::fs::remove_dir_all(&ticket).unwrap(),
+    ];
+    for (step, change) in steps.iter().enumerate() {
+        change();
+        for folder in [&ticket, &f.checkout, &inside, &linked] {
+            assert_eq!(kept(folder).as_ref(), Some(&recorded), "{step} {folder:?}");
         }
-        assert!(same_repository(&inside, &f.checkout), "{how:?}");
-        assert!(!same_repository(&f.checkout, &other), "{how:?}");
+        assert_eq!(kept(&other), None, "{step}");
         // It holds the checkout but is no repository itself.
-        assert!(!same_repository(&f.checkout, f.tmp.path()), "{how:?}");
-        assert_eq!(f.ran(), "", "{how:?}");
+        assert_eq!(kept(f.tmp.path()), None, "{step}");
     }
+}
+
+/// Distrust costs little; another repository's work pushed to this origin does not.
+#[test]
+fn an_unproven_match_keeps_the_distrust_but_not_the_origin() {
+    let f = Fixture::new(false);
+    let other = f.tmp.path().join("other");
+    repository(&other);
+    let unproven = |kept: Option<TicketRepository>| kept.unwrap().origin.is_none();
+
+    // A repository of its own inside the ticket's folder.
+    let recorded = TicketRepository::record(&f.checkout);
+    let nested = f.checkout.join("nested");
+    repository(&nested);
+    assert!(unproven(recorded.clone().continued(&f.checkout, &nested)));
+
+    // A `.git` that leads nowhere.
+    let lost = f.tmp.path().join("lost");
+    std::fs::create_dir(&lost).unwrap();
+    std::fs::write(lost.join(".git"), "gitdir: /nowhere\n").unwrap();
+    assert!(unproven(recorded.clone().continued(&f.checkout, &lost)));
+
+    // Nothing on record to compare with.
+    let unrecorded = TicketRepository {
+        common_dir: None,
+        ..recorded
+    };
+    assert!(unproven(unrecorded.continued(&f.checkout, &other)));
+}
+
+/// Its run was saved before runs carried the mark.
+#[test]
+fn a_ticket_run_without_the_mark_is_still_a_tickets() {
+    let f = Fixture::new(true);
+    let mut run = workflow::ensure(&f.shared, SID).unwrap();
+    run.ticket_repository = None;
+    workflow::save(&f.shared, SID, &mut run).unwrap();
+    f.save_config(SID);
+    f.open("adopter", None);
+    f.adopt(SID, "adopter");
+    assert_eq!(Trust::of(&f.shared, "adopter"), Trust::Ticket);
+    let access = Access::of(&f.shared, "adopter").unwrap();
+    assert_eq!(access.origin, Some(f.recorded_origin()));
 }
 
 /// Adopting allocates nothing, so the first check has to fill what the works borrow.
@@ -801,8 +886,7 @@ async fn adopted_works_borrow_one_copy_of_the_history() {
 #[tokio::test]
 async fn a_clone_that_fails_partway_is_made_again() {
     let f = Fixture::new(true);
-    let recorded = f.shared.with_session(SID, |s| s.ticket_origin.clone());
-    let recorded = recorded.unwrap().unwrap();
+    let recorded = f.recorded_origin();
     let folder = f.tmp.path().join("workspaces");
     std::fs::create_dir(&folder).unwrap();
     let path = folder.join("work");
@@ -861,6 +945,7 @@ async fn a_fault_of_the_private_folder_is_not_a_missing_object() {
     );
     let full = b"fatal: write error: No space left on device\n";
     assert!(!is_named(&fetch_failure("HEAD", full)));
+    assert!(!is_named(&fetch_failure("HEAD", b"")));
 }
 
 #[tokio::test]
@@ -1243,7 +1328,7 @@ async fn only_the_remote_question_uses_the_hosts_sign_in() {
     let url = guarded_remote(&head);
     LOCAL_REMOTES.lock().unwrap().insert(url.clone());
     f.shared
-        .with_session(SID, |s| s.ticket_origin = Some(url.clone()));
+        .with_session(SID, |s| set_origin(s, Some(url.clone())));
     let (identity, workspace) = f.start().await.unwrap();
     f.plant(&f.checkout, Plant::Config);
     f.plant(&workspace, Plant::Config);
@@ -1269,7 +1354,7 @@ async fn the_first_check_of_a_real_checkout() {
     let mut f = Fixture::new(true);
     f.checkout = std::env::var_os("TICKET_GIT_CHECKOUT").unwrap().into();
     let origin = read(&f.checkout, Read::OriginUrl, Trust::Ticket);
-    f.shared.with_session(SID, |s| s.ticket_origin = origin);
+    f.shared.with_session(SID, |s| set_origin(s, origin));
     let checkout = Access::of(&f.shared, SID).unwrap().checkout(&f.checkout);
     for what in ["first", "second"] {
         let at = std::time::Instant::now();

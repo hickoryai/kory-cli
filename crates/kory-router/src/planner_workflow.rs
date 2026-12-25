@@ -152,7 +152,7 @@ pub struct PlannerRun {
     /// Set from the run's start when a ticket's agents could write its checkout.
     /// Adoption and Continue carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket_checkout: Option<crate::repo_git::TicketCheckout>,
+    pub ticket_repository: Option<crate::repo_git::TicketRepository>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1013,9 +1013,9 @@ pub fn ensure(shared: &Shared, sid: &str) -> Result<PlannerRun, String> {
     if let Some(run) = load(shared, sid)? {
         return Ok(run);
     }
-    let (cwd, coordinator, ticket_checkout) = shared
+    let (cwd, coordinator, ticket_repository) = shared
         .with_session(sid, |s| {
-            let ticket = crate::repo_git::TicketCheckout::of(shared, s);
+            let ticket = crate::repo_git::TicketRepository::of(shared, s);
             (s.cwd.clone(), s.coordinator, ticket)
         })
         .ok_or("planner session no longer exists")?;
@@ -1046,7 +1046,7 @@ pub fn ensure(shared: &Shared, sid: &str) -> Result<PlannerRun, String> {
         continuation: None,
         checkpoint: None,
         client_stop_at: None,
-        ticket_checkout,
+        ticket_repository,
     };
     if let Err(e) = save(shared, sid, &mut run) {
         if concurrent(&e) {
