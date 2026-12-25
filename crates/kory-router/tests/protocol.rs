@@ -26414,8 +26414,628 @@ async fn an_interactive_turn_every_account_refuses_still_waits() {
     .await;
 }
 
+fn limit(shared: &kory_router::session::Shared, accounts: &[(&str, &str)]) {
+    shared.headroom.lock().unwrap().set_usage_cordons(
+        accounts
+            .iter()
+            .map(|(agent, model)| (CandidateId::new(*agent, *model), far_cordon()))
+            .collect(),
+    );
+}
+
+async fn ends_seat_exhausted(
+    turn: impl Future<Output = Result<PromptResponse, AcpError>>,
+) -> serde_json::Value {
+    let error = tokio::time::timeout(Duration::from_secs(20), turn)
+        .await
+        .expect("the turn does not wait")
+        .unwrap_err();
+    let data = error.data.clone().unwrap_or_default();
+    assert_eq!(data["state"], "seat_exhausted", "{error:?}");
+    data
+}
+
+/// Under `on_usage_limit: fail` a turn that only usage limits stop ends at
+/// once, whether the limit is met during the turn or before it.
+#[tokio::test]
+async fn a_turn_only_usage_limits_stop_ends_at_once_when_asked() {
+    let yaml = capped_accounts_yaml("limit-fail", "{ on_usage_limit: fail }", &["a", "b"], "");
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        for turn in ["the limit is met in this turn", "and remembered here"] {
+            let data = ends_seat_exhausted(prompt_text(&cx, &sid, turn)).await;
+            assert!(data["retry_at"].is_string(), "{data}");
+            assert_eq!(data["accounts"].as_array().unwrap().len(), 2, "{data}");
+            assert!(!shared.pause.is_held(&sid));
+        }
+        let fresh = new_session(&cx).await?.session_id.0.to_string();
+        ends_seat_exhausted(prompt_text(&cx, &fresh, "before the first pin")).await;
+        let text = agent_text(&observed, &sid) + &agent_text(&observed, &fresh);
+        assert!(!text.contains("paused:"), "{text}");
+        assert!(!text.contains("no other model can serve"), "{text}");
+        assert!(paused_labels(&observed, &sid).iter().all(Option::is_none));
+        Ok(())
+    })
+    .await;
+}
+
+/// A 100% reserve takes the account out of routing, but its adapter still
+/// starts and reports that it is signed out.
+#[tokio::test]
+async fn a_disabled_signed_out_account_beside_a_limit_ends_at_once_when_asked() {
+    let disabled = agent_yaml("off", &[("m2", 2)], &[("MOCK_AUTH_REQUIRED", "1")]).replace(
+        "  - name: off\n",
+        "  - name: off\n    reserve_capacity: { weekly: 100 }\n",
+    );
+    let yaml = capped_accounts_yaml(
+        "limit-fail-disabled",
+        "{ on_usage_limit: fail }",
+        &["a"],
+        &disabled,
+    );
+    run_test(yaml, async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        Ok(())
+    })
+    .await;
+}
+
+fn crash(shared: &kory_router::session::Shared, agent: &str, model: &str) {
+    let key = shared
+        .candidate_runtime(&CandidateId::new(agent, model))
+        .unwrap()
+        .process_key;
+    shared
+        .targets
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .last_respawn = Some(std::time::Instant::now());
+    shared.mark_target_dead(&key, "adapter exited while idle");
+}
+
+/// The router starts a crashed adapter again after the cooldown, so it is not
+/// only a usage limit that stops the turn.
+#[tokio::test]
+async fn a_crashed_adapter_beside_a_limit_waits_and_recovers_when_limits_fail() {
+    let yaml = capped_accounts_yaml(
+        "limit-fail-crashed",
+        "{ on_usage_limit: fail, respawn_cooldown_secs: 5 }",
+        &[],
+        &(agent_yaml("a", &[("m1", 1)], &[]) + &agent_yaml("b", &[("m2", 2)], &[])),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("a", "m1")]);
+        crash(&shared, "b", "m2");
+        let turn = prompt_text(&cx, &sid, "keep going");
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("a crashed adapter did not wait: {early:?}"),
+            _ = until("held", || shared.pause.is_held(&sid)) => {}
+        }
+        let result = tokio::time::timeout(Duration::from_secs(60), turn)
+            .await
+            .expect("the turn continues on the restarted adapter")?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m2:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// Starting this adapter again cannot serve the turn: its own account is limited.
+#[tokio::test]
+async fn a_crashed_adapter_on_a_limited_account_ends_at_once_when_asked() {
+    let yaml = capped_accounts_yaml(
+        "limit-fail-crashed-limited",
+        "{ on_usage_limit: fail, respawn_cooldown_secs: 3600 }",
+        &[],
+        &(agent_yaml("a", &[("m1", 1)], &[]) + &agent_yaml("b", &[("m2", 2)], &[])),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("a", "m1"), ("b", "m2")]);
+        crash(&shared, "b", "m2");
+        ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_crashed_disabled_account_beside_a_limit_ends_at_once_when_asked() {
+    let disabled = agent_yaml("off", &[("m2", 2)], &[]).replace(
+        "  - name: off\n",
+        "  - name: off\n    reserve_capacity: { weekly: 100 }\n",
+    );
+    let yaml = capped_accounts_yaml(
+        "limit-fail-crashed-off",
+        "{ on_usage_limit: fail, respawn_cooldown_secs: 3600 }",
+        &["a"],
+        &disabled,
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        crash(&shared, "off", "m2");
+        ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        Ok(())
+    })
+    .await;
+}
+
+/// An adapter the router never started, because its account is at a limit, has
+/// no process either, but it did not crash.
+#[tokio::test]
+async fn an_adapter_held_for_a_limit_beside_a_limit_ends_at_once_when_asked() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-fail-held");
+    let yaml = format!(
+        "failover: {{ on_usage_limit: fail }}\n{}",
+        limited_account_yaml(
+            "limit-fail-held",
+            home.path(),
+            &log,
+            &[],
+            &agent_yaml("b", &[("m2", 2)], &[]),
+        )
+    );
+    save_limit(&yaml, "claude@a", Duration::from_secs(240));
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("b", "m2")]);
+        let held = shared
+            .candidate_runtime(&CandidateId::new("claude@a", "opus"))
+            .unwrap()
+            .process_key;
+        {
+            let targets = shared.targets.lock().unwrap();
+            assert!(targets[&held].held_for_limit && targets[&held].conn.is_none());
+        }
+        let data = ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 2, "{data}");
+        Ok(())
+    })
+    .await;
+    assert_eq!(adapter_starts(&log), 0);
+}
+
+#[tokio::test]
+async fn a_pinned_model_only_usage_limits_stop_ends_at_once_when_asked() {
+    let yaml = capped_accounts_yaml(
+        "limit-fail-pin",
+        "{ on_usage_limit: fail }",
+        &["a"],
+        &agent_yaml("b", &[("m2", 2)], &[]),
+    );
+    run_test_shared(yaml, async |cx, observed, _shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("a/m1"),
+        ))
+        .block_task()
+        .await?;
+        let data = ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 1, "{data}");
+        assert!(!agent_text(&observed, &sid).contains("echo:m2:"));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limited_planning_pool_ends_a_coordinator_turn_at_once_when_asked() {
+    let yaml = format!(
+        "failover: {{ on_usage_limit: fail }}\n{}",
+        coordinator_yaml("limit-fail-coordinator", PLANNING_PRECLASS, "", &[])
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        limit(&shared, &[("plan", "sol")]);
+        let sid = new_coordinator_session(&cx).await?;
+        let data = ends_seat_exhausted(coordinator_prompt(&cx, &sid, "plan the epic")).await;
+        assert_eq!(data["accounts"][0]["account"], "plan", "{data}");
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 1, "{data}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_automated_turn_only_usage_limits_stop_ends_at_once_when_asked() {
+    let fixture = neon_fixture(
+        "limit-fail-neon",
+        "failover: { on_usage_limit: fail }\n",
+        "",
+    );
+    run_test_shared(fixture.yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=neon/fable] plan it").await?;
+        limit(&shared, &[("work", "opus")]);
+        let data = ends_seat_exhausted(automated_text(&cx, &sid, "automated step")).await;
+        assert_eq!(data["accounts"][0]["account"], "work", "{data}");
+        assert_eq!(prompt_count(&fixture.neon), 1);
+        Ok(())
+    })
+    .await;
+}
+
+/// Anything but a usage limit among the causes keeps the wait, with either
+/// setting: an outage, a model at capacity, a signed-out account.
+#[tokio::test]
+async fn mixed_and_other_causes_wait_and_recover_with_either_setting() {
+    for setting in ["wait", "fail"] {
+        for case in [
+            "outage",
+            "limit+outage",
+            "limit+capacity",
+            "limit+signed-out",
+        ] {
+            let signed_out: &[(&str, &str)] = if case == "limit+signed-out" {
+                &[("MOCK_AUTH_REQUIRED", "1")]
+            } else {
+                &[]
+            };
+            let yaml = capped_accounts_yaml(
+                &format!("cause-{setting}"),
+                &format!("{{ on_usage_limit: {setting} }}"),
+                &[],
+                &(agent_yaml("a", &[("m1", 1)], &[]) + &agent_yaml("b", &[("m2", 2)], signed_out)),
+            );
+            run_test_shared(yaml, async |cx, observed, shared| {
+                init(&cx).await?;
+                let sid = new_session(&cx).await?.session_id.0.to_string();
+                {
+                    let mut headroom = shared.headroom.lock().unwrap();
+                    let mut cordons = std::collections::HashMap::new();
+                    if case != "outage" {
+                        cordons.insert(CandidateId::new("a", "m1"), far_cordon());
+                    }
+                    if case == "limit+capacity" {
+                        let mut full = far_cordon();
+                        full.reason = "the selected model is at capacity".into();
+                        cordons.insert(CandidateId::new("b", "m2"), full);
+                    }
+                    headroom.set_usage_cordons(cordons);
+                    if case.ends_with("outage") {
+                        let until = std::time::SystemTime::now() + Duration::from_secs(600);
+                        headroom.cordon_model_outage("a", "m1", "overloaded", until);
+                        headroom.cordon_model_outage("b", "m2", "overloaded", until);
+                    }
+                }
+                let turn = prompt_text(&cx, &sid, "keep going");
+                tokio::pin!(turn);
+                tokio::select! {
+                    early = &mut turn => panic!("{setting}/{case} did not wait: {early:?}"),
+                    _ = until("held", || shared.pause.is_held(&sid)) => {}
+                }
+                tokio::select! {
+                    early = &mut turn => panic!("{setting}/{case} ended by itself: {early:?}"),
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+                {
+                    let mut headroom = shared.headroom.lock().unwrap();
+                    headroom.set_usage_cordons(Default::default());
+                    headroom.forgive_outages(Duration::from_secs(3600), Duration::ZERO);
+                }
+                let result = tokio::time::timeout(Duration::from_secs(20), turn)
+                    .await
+                    .expect("the turn continues once a model is back")?;
+                assert_eq!(result.stop_reason, StopReason::EndTurn);
+                let text = agent_text(&observed, &sid);
+                assert!(text.contains("echo:m"), "{setting}/{case}: {text}");
+                Ok(())
+            })
+            .await;
+        }
+    }
+}
+
+/// The same for causes the turn itself meets, after it had an account.
+#[tokio::test]
+async fn a_cause_met_in_the_turn_beside_a_limit_waits_with_either_setting() {
+    for setting in ["wait", "fail"] {
+        for failure in [
+            "503 overloaded",
+            "Selected model is at capacity. Please try a different model.",
+            "Authentication required",
+            // The account that failed is healthy, so a limit is not all that is wrong.
+            "prompt is too long",
+        ] {
+            let yaml = capped_accounts_yaml(
+                &format!("met-{setting}"),
+                &format!("{{ on_usage_limit: {setting} }}"),
+                &[],
+                &(agent_yaml(
+                    "a",
+                    &[("m1", 1)],
+                    &[
+                        ("MOCK_FAIL_PROMPT_MSG", failure),
+                        ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                    ],
+                ) + &agent_yaml("b", &[("m2", 2)], &[])),
+            );
+            run_test_shared(yaml, async |cx, observed, shared| {
+                init(&cx).await?;
+                let sid = new_session(&cx).await?.session_id.0.to_string();
+                limit(&shared, &[("b", "m2")]);
+                let turn = prompt_text(&cx, &sid, "keep going");
+                tokio::pin!(turn);
+                tokio::select! {
+                    early = &mut turn => panic!("{setting}/{failure} did not wait: {early:?}"),
+                    _ = until("held", || shared.pause.is_held(&sid)) => {}
+                }
+                limit(&shared, &[]);
+                let result = tokio::time::timeout(Duration::from_secs(40), turn)
+                    .await
+                    .expect("the turn continues once an account is back")?;
+                assert_eq!(result.stop_reason, StopReason::EndTurn);
+                let text = agent_text(&observed, &sid);
+                assert!(text.contains("echo:m"), "{setting}/{failure}: {text}");
+                Ok(())
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_signed_out_account_alone_asks_for_sign_in_with_either_setting() {
+    for setting in ["wait", "fail"] {
+        let yaml = capped_accounts_yaml(
+            &format!("signed-out-{setting}"),
+            &format!("{{ on_usage_limit: {setting} }}"),
+            &[],
+            &agent_yaml("out", &[("m1", 1)], &[("MOCK_AUTH_REQUIRED", "1")]),
+        );
+        run_test(yaml, async |cx, _observed| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let error = prompt_text(&cx, &sid, "go").await.unwrap_err();
+            assert_eq!(error.code, AcpError::auth_required().code, "{error}");
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_limited_pin_still_moves_to_an_idle_account_when_limits_fail() {
+    let yaml = capped_accounts_yaml(
+        "limit-fail-sibling",
+        "{ on_usage_limit: fail }",
+        &["a", "b", "c", "d"],
+        &agent_yaml("e", &[("m2", 9)], &[]),
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let result = prompt_text(&cx, &sid, "[router: prefer=a/m1]\nreview this").await?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m2:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// A cordon an earlier router saved, for a limit whose reset time the provider
+/// never gave, is a usage limit too.
+#[tokio::test]
+async fn a_remembered_limit_ends_the_turn_at_once_when_asked() {
+    let home = named_claude_account(None);
+    let log = temp_log("limit-fail-remembered");
+    let yaml = format!(
+        "failover: {{ on_usage_limit: fail }}\n{}",
+        limited_account_yaml("limit-fail-remembered", home.path(), &log, &[], "")
+    );
+    save_limit(&yaml, "claude@a", Duration::from_secs(240));
+    run_test(yaml, async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let data = ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        assert_eq!(data["accounts"][0]["account"], "claude@a", "{data}");
+        assert_eq!(data["accounts"][0]["cause"], "usage_cap", "{data}");
+        Ok(())
+    })
+    .await;
+    assert_eq!(adapter_starts(&log), 0);
+}
+
+/// An adapter that prints a lost request as its reply is resumed, not believed.
+#[tokio::test]
+async fn a_lost_request_is_still_caught_when_limits_fail() {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let yaml = capped_accounts_yaml(
+        "limit-fail-lost",
+        &format!("{{ on_usage_limit: fail, connectivity_probes: ['{address}'] }}"),
+        &[],
+        &agent_yaml(
+            "a",
+            &[("m1", 1)],
+            &[
+                ("MOCK_FAIL_PROMPT_MSG", "API Error: 503 Connection error."),
+                ("MOCK_FAIL_PROMPT_TIMES", "1"),
+                ("MOCK_FAIL_AS_TEXT", "1"),
+            ],
+        ),
+    );
+    run_test_shared(yaml, async move |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        assert!(kory_router::pause::confirm_offline(&shared).await);
+        let turn = prompt_text(&cx, &sid, "keep going");
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("the lost request ended the turn: {early:?}"),
+            _ = until("held", || shared.pause.is_held(&sid)) => {}
+        }
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(30), turn)
+            .await
+            .expect("continues when a provider answers")?;
+        drop(listener);
+        assert_eq!(result.stop_reason, StopReason::EndTurn);
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m1:"), "{text}");
+        Ok(())
+    })
+    .await;
+}
+
+/// Each account row types its cause, so a caller never reads the sentence.
+#[tokio::test]
+async fn seat_exhausted_rows_carry_a_typed_cause() {
+    let disabled = agent_yaml("disabled", &[("m1", 1)], &[("MOCK_AUTH_REQUIRED", "1")]).replace(
+        "  - name: disabled\n",
+        "  - name: disabled\n    reserve_capacity: { weekly: 100 }\n",
+    );
+    let yaml = capped_accounts_yaml(
+        "typed-cause",
+        "{ pause: false, max_wait_secs: 0 }",
+        &[],
+        &(agent_yaml("limited", &[("m1", 1), ("m2", 2)], &[])
+            + &agent_yaml("down", &[("m1", 1)], &[])
+            + &agent_yaml("full", &[("m1", 1)], &[])
+            + &agent_yaml("out", &[("m1", 1)], &[("MOCK_AUTH_REQUIRED", "1")])
+            + &disabled),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        {
+            let mut headroom = shared.headroom.lock().unwrap();
+            let mut full = far_cordon();
+            full.reason = "the selected model is at capacity".into();
+            headroom.set_usage_cordons(
+                [
+                    (CandidateId::new("limited", "m1"), far_cordon()),
+                    (CandidateId::new("limited", "m2"), far_cordon()),
+                    (CandidateId::new("full", "m1"), full),
+                ]
+                .into(),
+            );
+            let until = std::time::SystemTime::now() + Duration::from_secs(600);
+            headroom.cordon_model_outage("down", "m1", "overloaded", until);
+        }
+        let data = ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        let causes: std::collections::BTreeMap<_, _> = data["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["account"].as_str().unwrap(), row["cause"].clone()))
+            .collect();
+        let expected = [
+            ("disabled", serde_json::Value::Null),
+            ("down", "outage".into()),
+            ("full", "at_capacity".into()),
+            ("limited", "usage_cap".into()),
+            ("out", "signed_out".into()),
+        ];
+        assert_eq!(causes, expected.into(), "{data}");
+        let limited = &data["accounts"][3];
+        assert_eq!(limited["models"], serde_json::json!(["m1", "m2"]), "{data}");
+        assert!(limited["retry_at"].is_string(), "{data}");
+        assert!(
+            limited["reason"].as_str().unwrap().contains("weekly limit"),
+            "{data}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limited_worker_pool_ends_the_assignment_at_once_when_asked() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    for mixed in [false, true] {
+        let state = temp_state_file("limit-fail-worker");
+        let log = temp_log("limit-fail-worker");
+        let repo = planner_wire_repository();
+        let yaml = planner_wire_yaml(&state, &log)
+            .replace(
+                "implementation_candidates: [\"planner/sol\"]",
+                "implementation_candidates: [\"worker/opus\", \"other/opus\"]",
+            )
+            .replace(
+                "router: planner",
+                "router: planner\nfailover: { on_usage_limit: fail }",
+            )
+            + &agent_yaml("worker", &[("opus", 3)], &[])
+            + &agent_yaml("other", &[("opus", 3)], &[]);
+        run_test_shared(yaml, async |cx, _observed, shared| {
+            init(&cx).await?;
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.path().join("repo")))
+                .block_task()
+                .await?
+                .session_id
+                .0
+                .to_string();
+            prompt_text(&cx, &sid, "/implement prepare the assignment").await?;
+            prompt_text(&cx, &sid, planner_admit_wire_prompt()).await?;
+            let args = serde_json::from_value::<DelegateTaskArgs>(serde_json::json!({
+                "work_id":"work-1", "task":"finish this assignment"
+            }))
+            .unwrap();
+            if mixed {
+                limit(&shared, &[("worker", "opus")]);
+                shared.headroom.lock().unwrap().cordon_model_outage(
+                    "other",
+                    "opus",
+                    "overloaded",
+                    std::time::SystemTime::now() + Duration::from_secs(600),
+                );
+            } else {
+                limit(&shared, &[("worker", "opus"), ("other", "opus")]);
+            }
+            let assignment = run_delegate_task(&shared, &sid, args);
+            tokio::pin!(assignment);
+            if mixed {
+                tokio::select! {
+                    early = &mut assignment => panic!("a mixed cause did not wait: {early:?}"),
+                    _ = until("worker hold", || shared.pause.is_held(&sid)) => {}
+                }
+                limit(&shared, &[]);
+                assert!(assignment.await.unwrap().contains("worker/opus"));
+            } else {
+                let error = tokio::time::timeout(Duration::from_secs(20), assignment)
+                    .await
+                    .expect("the assignment does not wait")
+                    .unwrap_err();
+                assert!(error.contains("seat exhausted"), "{error}");
+            }
+            assert!(!shared.pause.is_held(&sid));
+            Ok(())
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn a_request_the_network_refuses_is_held_and_sent_again() {
+    for setting in ["wait", "fail"] {
+        network_refusal_is_held(setting).await;
+    }
+}
+
+async fn network_refusal_is_held(on_usage_limit: &str) {
     use axum::{Router, http::StatusCode, routing::any};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -26429,7 +27049,7 @@ async fn a_request_the_network_refuses_is_held_and_sent_again() {
     let log = temp_log("pause-offline");
     let yaml = format!(
         "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\n\
-         failover: {{ connectivity_probes: ['{address}'] }}\n\
+         failover: {{ on_usage_limit: {on_usage_limit}, connectivity_probes: ['{address}'] }}\n\
          llm_proxy: {{ enabled: true, listen: '127.0.0.1:0' }}\nagents:\n{}\
          \x20   llm_proxy:\n      base_url_env: OPENAI_BASE_URL\n\
          \x20     upstream_base_url: 'http://{address}'\n      protocol: openai\n",
