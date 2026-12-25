@@ -115,23 +115,19 @@ impl TicketRepository {
         if same {
             return Some(self);
         }
-        let written = |path: &Path| path.starts_with(&self.folder) || path.starts_with(&from);
-        let related = |(root, dir): &(PathBuf, Option<PathBuf>)| {
-            // `status` in an outer repository also runs in the ones it holds.
-            let encloses = self.folder.starts_with(root) || from.starts_with(root);
-            encloses
-                || match (&self.common_dir, dir) {
-                    (Some(ours), Some(dir)) => {
-                        written(dir) || dir.starts_with(ours) || ours.starts_with(dir)
-                    }
-                    _ => true,
-                }
+        // `status` in an outer repository also runs in the ones it holds, so a
+        // repository around any of these counts as much as one inside.
+        let mut written = vec![&self.folder, &from];
+        written.extend(&self.common_dir);
+        let overlaps = |path: &PathBuf| {
+            let mut written = written.iter();
+            written.any(|ours| path.starts_with(ours) || ours.starts_with(path))
         };
-        let unsure = written(&to)
-            || self
-                .common_dir
-                .as_ref()
-                .is_some_and(|ours| to.starts_with(ours))
+        let related = |(root, dir): &(PathBuf, Option<PathBuf>)| {
+            overlaps(root) || dir.as_ref().is_none_or(overlaps)
+        };
+        let unsure = written.iter().any(|ours| to.starts_with(ours))
+            || (self.common_dir.is_none() && !found.is_empty())
             || found.iter().any(related);
         unsure.then_some(Self {
             origin: None,

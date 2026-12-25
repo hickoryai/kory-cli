@@ -843,9 +843,13 @@ fn an_unproven_match_keeps_the_distrust_but_not_the_origin() {
     std::fs::create_dir(&beside).unwrap();
     let embedded = outer.join("embedded");
     repository(&embedded);
-    let inner = TicketRepository::record(&embedded);
-    for to in [&outer, &beside] {
-        assert!(unproven(inner.clone().continued(&embedded, to)), "{to:?}");
+    let apart = linked_worktree(&embedded, f.tmp.path().join("apart"));
+    for ticket in [&embedded, &apart] {
+        let inner = TicketRepository::record(ticket);
+        for to in [&outer, &beside] {
+            let kept = inner.clone().continued(ticket, to);
+            assert!(unproven(kept), "{ticket:?} {to:?}");
+        }
     }
 
     // A `.git` that leads nowhere.
