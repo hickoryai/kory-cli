@@ -204,6 +204,20 @@ fn in_repository(path: &Path, args: &[&str]) -> std::process::Command {
     command(all)
 }
 
+/// One value of a git configuration file, which git only parses. The ticket
+/// launcher calls this before it forks, so it must start no thread.
+#[cfg(target_os = "linux")]
+pub(crate) fn config_value(file: &Path, key: &str) -> Option<String> {
+    let args = ["config", "--file"].map(OsStr::new).into_iter();
+    let output = command(args.chain([file.as_os_str(), "--get".as_ref(), key.as_ref()]))
+        .current_dir("/")
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
 /// The reads that start no program whatever the repository's configuration says,
 /// so they may run in any checkout. Keep the regression test with this list.
 #[derive(Debug, Clone, Copy)]

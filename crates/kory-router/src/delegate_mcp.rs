@@ -707,11 +707,7 @@ fn parent_server_entry(
         return None;
     }
     let socket = shared.delegate_socket.get()?.clone();
-    let exe = std::env::var("KORY_HELPER_EXE")
-        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
-        .map(PathBuf::from)
-        .or_else(|_| std::env::current_exe())
-        .ok()?;
+    let exe = helper_exe(shared, router_sid)?;
 
     let token = uuid::Uuid::new_v4().to_string();
     // Freeze the decision against the candidate being pinned, not against
@@ -3601,6 +3597,27 @@ pub struct WorkerBinding {
     pub sub_sid: Option<String>,
 }
 
+/// The program a session's adapter starts as its delegate helper. A ticket's
+/// sandbox shows kory only where it is installed, also after an update has
+/// replaced the file this router runs.
+fn helper_exe(shared: &Shared, router_sid: &str) -> Option<PathBuf> {
+    let exe = std::env::var("KORY_HELPER_EXE")
+        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
+        .map(PathBuf::from)
+        .or_else(|_| std::env::current_exe())
+        .ok()?;
+    let ticket = shared
+        .with_session(router_sid, |s| {
+            crate::dispatch_authorization::protected(shared, s)
+        })
+        .unwrap_or(false);
+    Some(if ticket {
+        crate::ticket_sandbox::without_deleted(&exe)
+    } else {
+        exe
+    })
+}
+
 /// The `router-worker` MCP server for one delegate: a host-directed one's
 /// identity and structured-handoff tools and a granted one's agent messages,
 /// over the same socket as the parent's delegate tools but bound to the worker
@@ -3612,11 +3629,7 @@ fn worker_server_entry(
     messaging: bool,
 ) -> Option<(McpServer, String)> {
     let socket = shared.delegate_socket.get()?.clone();
-    let exe = std::env::var("KORY_HELPER_EXE")
-        .or_else(|_| std::env::var("ROUTER_ACP_HELPER_EXE"))
-        .map(PathBuf::from)
-        .or_else(|_| std::env::current_exe())
-        .ok()?;
+    let exe = helper_exe(shared, router_sid)?;
     let token = uuid::Uuid::new_v4().to_string();
     shared.delegate_tokens.lock().unwrap().insert(
         token.clone(),

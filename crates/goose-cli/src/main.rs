@@ -28,6 +28,9 @@ fn main() -> Result<()> {
     if let Some(result) = kory_router::resource_guard::internal_entry(&args) {
         return result.map_err(Into::into);
     }
+    if let Some(result) = kory_router::ticket_sandbox::entry(&args) {
+        return result;
+    }
 
     if let Some(stem) = args
         .first()

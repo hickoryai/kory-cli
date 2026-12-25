@@ -864,7 +864,9 @@ stays untrusted and gets no origin URL. Each check copies HEAD once and decides
 everything about that commit.
 
 The host's git configuration, and with it the host's sign-in, is used by one
-command only: `ls-remote` of the recorded URL, run in the private folder. An
+command only: `ls-remote` of the recorded URL, run in the private folder.
+([kory's launcher](#the-kory-ticket-sandbox) also reads the name and email from
+`~/.gitconfig`, and no sign-in.) An
 agent network's `pr_command` does not run for a ticket session, its delegates or
 its planner workers, nor for a session that took over a ticket's checkout, so
 they register without a pull request number.
@@ -893,7 +895,7 @@ A check refuses by name:
 The host's git configuration does not apply to the clean-tree check, so files
 that only `info/exclude` or `core.excludesFile` ignores, sparse checkouts and
 Git LFS files read as uncommitted changes. The launcher must hide the state
-directory. The first check waits while the repository's history is copied once
+directory; [kory's launcher](#the-kory-ticket-sandbox) does. The first check waits while the repository's history is copied once
 for the session, also one that adopted works; each planner worker then adds only its own commits and an index.
 Expect one full history per ticket session: about 800 MB for this repository and
 470 MB for one with 28,000 files, where the first check took one to two minutes.
@@ -911,8 +913,83 @@ lists nor mentions to them. It tells their adapters that the client has no
 terminal, so they use their own shell inside the sandbox. This is always on.
 Ordinary sessions keep both.
 
-No isolation backend is provided. `tests/process_isolation.rs` uses a test-only
-one.
+`tests/process_isolation.rs` uses a test-only launcher. kory ships a real one,
+below. Neither runs unless `ticket_dispatch.launcher` names it.
+
+##### The kory ticket sandbox
+
+`kory router ticket-launch` is a launcher for Linux. It needs unprivileged user
+namespaces, `slirp4netns` and iproute2, and runs only when a kory router starts
+it. It serves Claude through the router's model proxy and refuses every other
+adapter, because those need their real sign-in inside.
+
+```yaml
+ticket_dispatch:
+  launcher:
+    command: /usr/local/bin/kory
+    args: [router, ticket-launch, --marker-dir, /srv/marks, --checkout-root, /srv/checkouts,
+      --planner-workspaces, /home/me/.local/state/router-acp/planner-workspaces,
+      --adapter, /usr/bin/claude-agent-acp, --slirp4netns, /usr/bin/slirp4netns,
+      --ip, /usr/sbin/ip, --resolver, 8.8.8.8, --refuse-checkout, /srv/serving,
+      --pass-env, UV_CACHE_DIR]
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--marker-dir` | Where it records used checkouts. Never visible inside |
+| `--checkout-root` | A ticket's checkout must be a direct child of this folder, named by its real path, with its own `.git` folder |
+| `--planner-workspaces` | `<state dir>/planner-workspaces` |
+| `--adapter` | The agent's `command`, exactly as the router resolves it |
+| `--slirp4netns`, `--ip` | Absolute paths of the two tools |
+| `--resolver` | Public IPv4 address of the DNS server used inside. No default |
+| `--refuse-checkout` | A folder no ticket may use, or a link to it. Followed at every launch; one that does not resolve refuses the launch. Repeatable |
+| `--pass-env` | One more variable the agent receives. Repeatable |
+
+**The agent sees** the system folders, the adapter, kory, `node`, `claude`, `uv`
+and the shared `skills` and `plugins`, all read-only; its checkout and its own
+Claude runtime folder, writable; and an empty home and temp folder that end with
+it. A fixed placeholder covers `.credentials.json`; the launcher never opens the
+real file. Nothing else has a path inside, the router's state directory and its
+[copies of the ticket's commits](#ticket-authorization) included. `.git/config`,
+`.git/config.worktree`, `.git/hooks`, `.git/info` and `.git/commondir` are
+read-only. The launcher creates `config.worktree` empty and `commondir` with the
+content `.`, which changes nothing for git, because an agent could otherwise
+create them with settings of its own. Git therefore cannot
+change the repository's settings inside, such as a branch's upstream.
+
+**It receives only these variables:** `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
+`LANG`, `LC_*`, `TZ`, `TERM`, `TMPDIR`, `CLAUDE_CONFIG_DIR`,
+`ANTHROPIC_BASE_URL` and the `--pass-env` names. Provider sign-in variables never
+pass, even when listed. List `ENABLE_TOOL_SEARCH` to keep the value the model
+proxy sets.
+
+**It reaches** the public IPv4 internet and the loopback ports and delegate
+socket its own router had open at launch. Private, link-local, shared,
+benchmark, multicast and reserved ranges and all IPv6 are blocked, with the
+workstation's resolver and the cloud metadata address. So is every address the
+workstation has at launch, public ones included. The agent has no capabilities and cannot change the blocks.
+
+**A planner child** may work outside the ticket's checkout only in a folder that
+is a direct child of `--planner-workspaces` or `--checkout-root` and that the
+router has recorded as a workspace of this session. The parent's checkout is
+hidden from it.
+
+**A used checkout is marked** before the sandbox is built, in
+`<marker-dir>/<folder name>.json` (mode 0600), or in `<marker-dir>/workspaces/`
+for a folder under `--planner-workspaces`:
+
+```json
+{"version":1,"path":"<real path>","session":"rtr-…","claim_id":"…","launch_id":"<first launch>","marked_at":"<UTC time>"}
+```
+
+Treat a marked folder as untrusted: do not run git or its programs outside a
+sandbox. The mark stays when the session ends, and a launch for another session
+is refused. Only a launch whose agent never started takes its own mark back.
+`<marker-dir>/routers/` records the one session each router process serves.
+
+A refusal is one `ERROR ticket launch refused: …` line, logged with the target
+`downstream_stderr`. `kory router serve` hides that target by default. Set
+`RUST_LOG=kory_router=info,downstream_stderr=warn` to see the reasons.
 
 **A claim is protected whatever the configuration says.** A session with a
 `dispatch_claim_id` needs both `ticket_dispatch.authorization` and
@@ -1931,7 +2008,7 @@ See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete anno
 | `mcp_credential_command` | unset | Host helper that supplies a bearer for a project MCP server the router has no sign-in for (see Project MCP servers). |
 | `decision_evidence` | unset | `gateways` (exact MCP URLs) and `meta_key` (`<namespace>/<name>`): a `put_decision`, `supersede_decision`, `resolve_conflict`, `link_work` or `link_anchor` call through the MCP broker to one of the gateways carries the session's person events under `params._meta[meta_key]`, and session-sent `_meta` in that namespace is stripped from every brokered request. Unset attaches and strips nothing. See `AGENTS.md`. |
 | `ticket_dispatch.authorization` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the grant owner's command, asked before each router-started step on a workstation ticket session. Unset refuses every session with a `dispatch_claim_id` and checks nothing else. See [Ticket authorization](#ticket-authorization). |
-| `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch. Unset refuses every session with a `dispatch_claim_id`; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
+| `ticket_dispatch.launcher` | unset | `command` (absolute path), `args`, `timeout_ms` (default 30000): the only way to start an agent for a workstation ticket session once `ticket_dispatch` is set. It must isolate the agent and confirm the exact launch; [`kory router ticket-launch`](#the-kory-ticket-sandbox) does on Linux. Unset refuses every session with a `dispatch_claim_id`; ordinary sessions never use it. See [Ticket authorization](#ticket-authorization). |
 | `agent_networks` | `[]` | Kory Source instances whose agent network sessions join. Each entry: `server` (the project `.mcp.json` server with the agent-network tools), `repositories` (`owner/name` globs matched against `origin`), optional `gateway_url` (router-owned registration without project MCP; see Agent-network gateway), optional `stream_url` (default: the server's `/mcp` + `/agent-stream`), `stream_token_tool` (a tool answering `{token, stream_url?}`; without it the stream carries the server's own bearer, only on the server's origin), `pr_command` (argv printing the branch's PR number; run in the session's folder, again when the branch changes and once a minute while it does not; never for a ticket session) `workstation` (default: host name), `workstation_association_file` (a file the workstation integration keeps current with Kory Source's `{token, expires_at}` association) and `messaging_credential_command` (see [Session messaging grants](#session-messaging-grants)). A loaded session in a participating checkout, and each of its delegates (its own address, `parent_session` naming the parent's), registers its title, repository, workstation, ticket and PR, each cut to 300 characters (the owner comes from the token), keeps one receive stream with bounded reconnects (polling `receive_agent_messages` while the stream is down), takes each message as `send-input` (`queue` at the next idle boundary, `interrupt` at once; applied once per message id), and closes its registration with the session. With `workstation_association_file`, every registration (reconnects and restarts included) reads the token fresh and sends it whole as `workstation_association`, so Source lists the session under its verified workstation; a missing, malformed or expired file registers unverified without delay. While Source answers `workstation_id: ""`, a newer token goes out on one renewal; verified renewals omit it, which keeps the association. A session opened with `_meta.router_acp.launch_request` on `session/new`, `session/load` or `session/resume` sends that start request id as `launch_request` on its own registrations and catch-up renewal; one handed over after a verified registration goes out alone on the next renewal of the same lease (held in memory only; never another session's or a delegate's). Neither value is logged or stored. `send-input --to-agent <address>` sends to another agent; `--status --id <message_id>` reads its delivery status. A checkout without a network, or an unreachable Source, runs as before. In a participating checkout the terminal also shows Kory Source ids and addresses as the item's title, linked to its page (`goose-cli` `session/source_links.rs`): titles are read with `get_live_decisions` and the page address with one `search_decisions` row, over this same server and sign-in. |
 | `effort.default` | unset | Reasoning effort (`low` … `max`) used for primary sessions instead of the automatic class/complexity recommendation when nobody asked explicitly (the `router.effort` option or `[router: effort=…]`). See [Reasoning effort](#task-classification). |
 | `effort.max_automatic` | unset | Ceiling on any effort the router picks by itself (automatic or `effort.default`). Explicit requests are never capped. `effort.default` above `effort.max_automatic` is a config error. |
