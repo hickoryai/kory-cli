@@ -990,7 +990,7 @@ mod native {
         if [libc::SYS_wait4, libc::SYS_waitid, libc::SYS_rt_sigsuspend].contains(&call) {
             return Some(CommandWait::Child);
         }
-        if call != libc::SYS_read {
+        if call != libc::SYS_read && call != libc::SYS_splice {
             return None;
         }
         // Some readers, such as the Rust coreutils, read a duplicate of stdin.
@@ -1000,7 +1000,19 @@ mod native {
         if target(descriptor)? != stdin {
             return None;
         }
-        input_wait(stdin.to_str()?)
+        let wait = input_wait(stdin.to_str()?)?;
+        // `splice` also waits for a slow reader of its output.
+        if call == libc::SYS_splice {
+            let channel = std::fs::read_to_string(format!("/proc/{pid}/wchan")).ok()?;
+            let input_channel = match wait {
+                CommandWait::Terminal => "wait_woken",
+                _ => "pipe_wait_readable",
+            };
+            if channel != input_channel {
+                return None;
+            }
+        }
+        Some(wait)
     }
 
     /// Whether a process that is neither in `command` nor started it can write

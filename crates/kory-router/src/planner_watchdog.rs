@@ -889,7 +889,9 @@ mod tests {
         };
         assert!(idle_after("head -n 20; echo done"));
         assert!(idle_after("head -n 20 | wc -l; echo done"));
-        // Ubuntu 26.04's `head` reads a duplicate of its input descriptor.
+        // Ubuntu 26.04's `cat` waits in `splice`, and its `head` reads a
+        // duplicate of its input descriptor.
+        assert!(idle_after("cat; echo done"));
         assert!(idle_after("bash -c 'read -r -u 3 line 3<&0'; echo done"));
         assert!(!idle_after("sleep 30; echo done"));
         assert!(!idle_after("sleep 30 | cat; echo done"));
@@ -899,6 +901,10 @@ mod tests {
         let fifo = fifo.to_str().unwrap();
         assert!(!idle_after(&format!(
             "rm -f {fifo}; mkfifo {fifo}; exec 3<>{fifo}; rm {fifo}; cat <&3; echo done"
+        )));
+        // `cat` has input left and waits for the reader of its output.
+        assert!(!idle_after(&format!(
+            "rm -f {fifo}; mkfifo {fifo}; exec 3<>{fifo}; rm {fifo}; head -c 100000 /dev/zero | cat >&3; echo done"
         )));
         assert!(!idle_after(
             "(while :; do sleep 0.05; done) & wait; echo done"
