@@ -4035,6 +4035,7 @@ async fn allocate_workspace(
                 .args(["clone", "--no-hardlinks", "--quiet"])
                 .arg(&cwd)
                 .arg(&new.0)
+                .kill_on_drop(true)
                 .output()
                 .await
                 .map_err(|e| e.to_string())?;

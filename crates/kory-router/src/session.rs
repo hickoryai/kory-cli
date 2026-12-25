@@ -7149,7 +7149,9 @@ async fn pin_ranked(
 
                 // Tag the run with its git branch/HEAD (best-effort) so it can be
                 // joined to a CI/merge outcome later.
-                let (branch, sha) = git_head(&cwd);
+                let checkout = cwd.clone();
+                let head = tokio::task::spawn_blocking(move || git_head(&checkout));
+                let (branch, sha) = head.await.unwrap_or_default();
                 if branch.is_some() || sha.is_some() {
                     shared.state.lock().unwrap().set_git(
                         router_sid,
