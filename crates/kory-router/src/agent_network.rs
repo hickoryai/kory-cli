@@ -1213,11 +1213,10 @@ impl<I: Inbox> Link<I> {
     fn deliver(&self, message: &Value) -> Option<(String, &'static str, String)> {
         let id = message.get("id").and_then(Value::as_str)?.to_string();
         match self.inbox.accept(message) {
+            // Delivered again: `settle` acknowledges it.
+            Ok(()) if self.held.lock().unwrap().contains(&id) => None,
             Ok(()) => match self.inbox.outcome(&id) {
-                Some((outcome, reason)) => {
-                    self.held.lock().unwrap().remove(&id);
-                    Some((id, outcome, reason))
-                }
+                Some((outcome, reason)) => Some((id, outcome, reason)),
                 None => {
                     self.held.lock().unwrap().insert(id);
                     None
@@ -1243,22 +1242,33 @@ impl<I: Inbox> Link<I> {
         self.source.call("ack_agent_message", args).await.map(drop)
     }
 
-    /// Acknowledge the held messages whose outcome is known now.
+    /// Acknowledge the held messages whose outcome is known now. One that
+    /// fails or hangs stays held and holds up no other: this may be the last
+    /// pass before the registration closes.
     async fn settle(&self, lease: &Lease) -> Result<(), SourceError> {
         let held = self.held.lock().unwrap().clone();
+        let mut due: Vec<futures::future::BoxFuture<'_, _>> = Vec::new();
         for id in held {
-            let Some((outcome, reason)) = self.inbox.outcome(&id) else {
-                continue;
-            };
-            match self.acknowledge(lease, &id, outcome, &reason).await {
+            if let Some((outcome, reason)) = self.inbox.outcome(&id) {
+                due.push(Box::pin(async move {
+                    let result = self.acknowledge(lease, &id, outcome, &reason).await;
+                    (id, result)
+                }));
+            }
+        }
+        let mut acknowledged = futures::stream::iter(due).buffer_unordered(8);
+        let mut failed = Ok(());
+        while let Some((id, result)) = acknowledged.next().await {
+            match result {
                 // Refused: Source no longer has the message.
                 Ok(()) | Err(SourceError::Refused(_)) => {
                     self.held.lock().unwrap().remove(&id);
                 }
-                Err(error) => return Err(error),
+                Err(error @ (SourceError::Replaced | SourceError::Ended)) => return Err(error),
+                Err(error) => failed = Err(error),
             }
         }
-        Ok(())
+        failed
     }
 
     fn end_unread(&self) {
@@ -1610,22 +1620,7 @@ fn withdraw_unread(store: &StateStore, sid: &str, message_ids: &BTreeSet<String>
         let withdrawn = if crate::session_input::status(store, sid, &id).is_ok() {
             crate::session_input::withdraw_unread(store, sid, &id, SESSION_ENDED)
         } else {
-            store
-                .get(sid)
-                .ok_or_else(|| "router session missing".to_string())
-                .and_then(|session| {
-                    let cwd = &session.cwd;
-                    crate::planner_input::withdraw(
-                        store,
-                        sid,
-                        cwd,
-                        Some(&id),
-                        false,
-                        SESSION_ENDED,
-                        true,
-                    )
-                })
-                .map(drop)
+            crate::planner_input::withdraw_unread(store, sid, &id, SESSION_ENDED)
         };
         if let Err(error) = withdrawn {
             tracing::warn!(sid, %error, "an unread agent network message was not withdrawn");

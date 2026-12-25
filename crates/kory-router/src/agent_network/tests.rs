@@ -55,6 +55,8 @@ struct FakeState {
     /// Drop acknowledgements on the floor, as a connection lost right
     /// after the router accepted would.
     ignore_acks: bool,
+    /// Answer the acknowledgement of this message with a server error.
+    fail_ack: Option<String>,
     /// Stream acknowledgements received, applied or not.
     stream_acks: usize,
     /// Close every open stream with this code (0 drops it without a frame).
@@ -380,6 +382,11 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, body: String) -> Resp
             }
             let mut args = message["params"]["arguments"].clone();
             let sent = args.clone();
+            if name == "ack_agent_message"
+                && args["message_id"].as_str() == state.fail_ack.as_deref()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let refused = state
                 .workstation_tokens
                 .then(|| pin_workstation(&state, name, &mut args, &bearer))

@@ -210,3 +210,34 @@ async fn a_lapsed_registration_withdraws_what_source_expired() {
     assert!(inputs[0].1.get("withdrawn").is_some());
     assert!(fake.calls("ack_agent_message").is_empty());
 }
+
+#[tokio::test]
+async fn one_failed_acknowledgement_does_not_cost_the_other_read_messages_theirs() {
+    let job = Job::start(false).await;
+    let failing = job.send("the first", 1).await;
+    let others = [
+        job.send("the second", 2).await,
+        job.send("the third", 3).await,
+    ];
+    job.fake.state.lock().unwrap().fail_ack = Some(failing.clone());
+    {
+        // The link cannot settle before the stop while the store is locked.
+        let store = job.session.store.clone();
+        let store = store.lock().unwrap();
+        for message in [&failing, &others[0], &others[1]] {
+            let id = format!("{INPUT_PREFIX}{message}");
+            let (revision, mut input) =
+                store.session_input(&job.session.sid, &id).unwrap().unwrap();
+            input["acknowledged_at_ms"] = json!(1);
+            store
+                .save_session_input(&job.session.sid, &id, revision, &input)
+                .unwrap();
+        }
+        job.stop.send(true).unwrap();
+    }
+    let (fake, _) = job.end().await;
+    assert_eq!(fake.status(&failing), "queued");
+    for id in &others {
+        assert_eq!(fake.status(id), "accepted");
+    }
+}
