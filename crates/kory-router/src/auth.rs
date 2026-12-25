@@ -259,7 +259,12 @@ pub async fn refresh_before_selection(shared: &Arc<Shared>) {
             }
         }
     }));
-    tokio::join!(probes, crate::usage::refresh_and_install(shared));
+    if shared.starts_on_pick() && crate::usage::begin_first_check(shared) {
+        // Nothing starts before the first pick, which waits for these limits.
+        probes.await;
+    } else {
+        tokio::join!(probes, crate::usage::refresh_and_install(shared));
+    }
     shared.auth.lock().unwrap().mark_refreshed();
 }
 

@@ -31688,3 +31688,531 @@ async fn listing_held_accounts_never_blocks_an_account_being_added() {
     })
     .await;
 }
+
+type AccountSpec<'a> = (&'a str, &'a str, u32, &'a [(&'a str, &'a str)]);
+
+/// Accounts for `adapter_start` tests: `(name, model, cost_rank, extra env)`, ranked
+/// by cost, each with its own adapter log.
+struct Accounts {
+    yaml: String,
+    logs: Vec<PathBuf>,
+}
+
+impl Accounts {
+    fn new(label: &str, settings: &str, accounts: &[AccountSpec]) -> Self {
+        let mut yaml = format!(
+            "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\n\
+             {settings}\nagents:\n",
+            temp_state_file(label).display(),
+        );
+        let mut logs = Vec::new();
+        for (name, model, cost, env) in accounts {
+            let log = temp_log(label);
+            let path = log.display().to_string();
+            let mut all = vec![("MOCK_LOG", path.as_str())];
+            all.extend_from_slice(env);
+            yaml.push_str(&agent_yaml(name, &[(model, *cost)], &all));
+            logs.push(log);
+        }
+        Self { yaml, logs }
+    }
+
+    fn starts(&self) -> Vec<usize> {
+        self.logs.iter().map(adapter_starts).collect()
+    }
+}
+
+const ON_PICK: &str = "adapter_start: on-pick";
+
+fn on_pick_seats(label: &str, first: &[(&str, &str)]) -> Accounts {
+    let mut accounts = Accounts::new(
+        label,
+        &format!("{ON_PICK}\nprobe_timeout_ms: 3000\nfailover: {{ respawn_cooldown_secs: 0 }}"),
+        &[
+            ("claude@one", "opus", 3, first),
+            ("claude@two", "opus", 3, &[]),
+            ("other", "m9", 9, &[]),
+        ],
+    );
+    for (name, priority) in [("claude@one", 1), ("claude@two", 2)] {
+        accounts.yaml = accounts.yaml.replace(
+            &format!("  - name: {name}\n"),
+            &format!("  - name: {name}\n    account_priority: {priority}\n"),
+        );
+    }
+    accounts
+}
+
+#[tokio::test]
+async fn eager_starts_every_account_with_the_router() {
+    for setting in ["", "adapter_start: eager"] {
+        let accounts = Accounts::new(
+            "start-eager",
+            setting,
+            &[
+                ("a", "m1", 1, &[]),
+                ("b", "m2", 2, &[]),
+                ("c", "m3", 3, &[]),
+            ],
+        );
+        run_test(accounts.yaml.clone(), async |cx, _observed| {
+            init(&cx).await?;
+            assert_eq!(accounts.starts(), [1, 1, 1]);
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "review this").await?;
+            assert_eq!(accounts.starts(), [1, 1, 1]);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn on_pick_starts_nothing_at_initialize_and_one_adapter_at_the_first_prompt() {
+    let accounts = Accounts::new(
+        "start-pick",
+        ON_PICK,
+        &[
+            ("a", "m1", 1, &[]),
+            ("b", "m2", 2, &[]),
+            ("c", "m3", 3, &[]),
+        ],
+    );
+    run_test_shared(accounts.yaml.clone(), async |cx, observed, shared| {
+        let caps = init(&cx).await?.agent_capabilities;
+        assert!(
+            caps.prompt_capabilities.image,
+            "a waiting account may take images"
+        );
+        assert!(caps.mcp_capabilities.http);
+        let created = new_session(&cx).await?;
+        assert_eq!(accounts.starts(), [0, 0, 0]);
+        let options = serde_json::to_string(&created.config_options).unwrap();
+        for id in ["a/m1", "b/m2", "c/m3"] {
+            assert!(options.contains(id), "{options}");
+        }
+        assert!(!options.contains("\"available\":false"), "{options}");
+        assert_eq!(shared.routeable_or_held_candidates().len(), 3);
+
+        let sid = created.session_id.0.to_string();
+        prompt_text(&cx, &sid, "review this").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:"));
+        assert_eq!(accounts.starts().iter().sum::<usize>(), 1);
+        prompt_text(&cx, &sid, "and again").await?;
+        assert_eq!(accounts.starts().iter().sum::<usize>(), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn on_pick_starts_the_named_account_only() {
+    for by_option in [false, true] {
+        let accounts = Accounts::new(
+            "start-named",
+            ON_PICK,
+            &[
+                ("a", "m1", 1, &[]),
+                ("b", "m2", 2, &[]),
+                ("c", "m3", 3, &[]),
+            ],
+        );
+        run_test(accounts.yaml.clone(), async |cx, observed| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let prompt = if by_option {
+                cx.send_request(SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "router.candidate".to_string(),
+                    SessionConfigOptionValue::value_id("c/m3"),
+                ))
+                .block_task()
+                .await?;
+                "review this"
+            } else {
+                "[router: candidate=c/m3]\nreview this"
+            };
+            prompt_text(&cx, &sid, prompt).await?;
+            assert!(agent_text(&observed, &sid).contains("echo:m3:"));
+            assert_eq!(accounts.starts(), [0, 0, 1]);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The other account of the same provider is next, not a different model, although
+/// account order keeps it out of the first ranking.
+async fn next_account_serves(case: &str, first: &[(&str, &str)], prompt: Vec<ContentBlock>) {
+    let accounts = on_pick_seats(&format!("start-{case}"), first);
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            cx.send_request(PromptRequest::new(sid.clone(), prompt))
+                .block_task(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the turn never moved on"))?;
+        assert_eq!(result.stop_reason, StopReason::EndTurn, "{case}");
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:opus:"), "{case}: {text}");
+        assert_eq!(accounts.starts(), [1, 1, 0], "{case}: {text}");
+        Ok(())
+    })
+    .await;
+}
+
+fn opus_prompt() -> Vec<ContentBlock> {
+    vec![ContentBlock::from(
+        "[router: prefer=claude@one/opus]\nreview this".to_string(),
+    )]
+}
+
+#[tokio::test]
+async fn a_picked_adapter_that_exits_leads_to_one_more_start() {
+    next_account_serves("exits", &[("MOCK_EXIT_AT_INIT", "1")], opus_prompt()).await;
+}
+
+#[tokio::test]
+async fn a_picked_adapter_that_hangs_leads_to_one_more_start() {
+    next_account_serves("hangs", &[("MOCK_HANG_INIT", "1")], opus_prompt()).await;
+}
+
+#[tokio::test]
+async fn a_picked_adapter_without_the_model_leads_to_one_more_start() {
+    next_account_serves("no-model", &[("MOCK_MODELS", "unrelated")], opus_prompt()).await;
+}
+
+#[tokio::test]
+async fn a_picked_adapter_that_dies_on_the_prompt_leads_to_one_more_start() {
+    next_account_serves("dies", &[("MOCK_EXIT_ON_PROMPT", "1")], opus_prompt()).await;
+}
+
+#[tokio::test]
+async fn a_picked_account_that_reports_a_limit_leads_to_one_more_start() {
+    for (case, env) in [
+        ("limited-prompt", ("MOCK_FAIL_PROMPT_MSG", TEAM_LIMIT)),
+        ("limited-open", ("MOCK_FAIL_NEW_MSG", "usage limit reached")),
+    ] {
+        next_account_serves(case, &[env], opus_prompt()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_picked_adapter_without_a_needed_feature_leads_to_one_more_start() {
+    let mut accounts = on_pick_seats("start-no-image", &[]);
+    accounts.yaml = accounts.yaml.replacen(
+        "{ name: MOCK_NAME, value: claude@two }",
+        "{ name: MOCK_NAME, value: claude@two }\n        - { name: MOCK_CAPS_IMAGE, value: \"1\" }",
+        1,
+    );
+    run_test(accounts.yaml.clone(), async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let mut prompt = opus_prompt();
+        prompt.push(ContentBlock::Image(
+            agent_client_protocol::schema::v1::ImageContent::new("aGk=", "image/png"),
+        ));
+        cx.send_request(PromptRequest::new(sid, prompt))
+            .block_task()
+            .await?;
+        assert_eq!(accounts.starts(), [1, 1, 0]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_exact_pick_that_cannot_start_moves_to_its_model_on_another_account() {
+    let accounts = on_pick_seats("start-exact", &[("MOCK_EXIT_AT_INIT", "1")]);
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            sid.clone(),
+            "router.candidate".to_string(),
+            SessionConfigOptionValue::value_id("claude@one/opus"),
+        ))
+        .block_task()
+        .await?;
+        prompt_text(&cx, &sid, "review this").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:opus:"));
+        assert_eq!(accounts.starts(), [1, 1, 0]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn when_no_account_starts_the_turn_ends_with_the_reason() {
+    let accounts = Accounts::new(
+        "start-none",
+        ON_PICK,
+        &[
+            ("a", "m1", 1, &[("MOCK_EXIT_AT_INIT", "1")]),
+            ("b", "m2", 2, &[("MOCK_EXIT_AT_INIT", "1")]),
+        ],
+    );
+    run_test(accounts.yaml.clone(), async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        let error = prompt_text(&cx, &sid, "review this").await.unwrap_err();
+        assert!(format!("{error}").contains("cannot start"), "{error}");
+        assert_eq!(accounts.starts(), [1, 1]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sessions_that_pick_an_account_while_it_starts_share_the_start() {
+    let accounts = Accounts::new(
+        "start-shared",
+        ON_PICK,
+        &[("a", "m1", 1, &[]), ("b", "m2", 9, &[])],
+    );
+    run_test(accounts.yaml.clone(), async |cx, _observed| {
+        init(&cx).await?;
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let cx = cx.clone();
+            turns.push(async move {
+                prompt_text(&cx, &sid, "[router: candidate=a/m1]\nreview this").await
+            });
+        }
+        for turn in futures::future::join_all(turns).await {
+            assert_eq!(turn?.stop_reason, StopReason::EndTurn);
+        }
+        assert_eq!(accounts.starts(), [1, 0]);
+        Ok(())
+    })
+    .await;
+}
+
+/// A Codex account whose usage answer arrives `after` seconds, at its weekly limit.
+fn limited_codex(after: u32) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"synthetic","refresh_token":"synthetic","account_id":"limited"}}"#,
+    )
+    .unwrap();
+    let codex = home.path().join("codex");
+    std::fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\nread -r a\necho '{{\"id\":1,\"result\":{{}}}}'\nread -r b\nsleep {after}\n\
+             echo '{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":\
+             {{\"usedPercent\":100,\"windowDurationMins\":10080,\"resetsAt\":4070908800}}}}}}}}'\n\
+             read -r c\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    home
+}
+
+fn limited_codex_accounts(label: &str, home: &std::path::Path) -> Accounts {
+    let home = home.display().to_string();
+    let path = format!("{home}:/usr/bin:/bin");
+    let mut accounts = Accounts::new(
+        label,
+        ON_PICK,
+        &[
+            (
+                "codex",
+                "gpt-5.5",
+                1,
+                &[("CODEX_HOME", &home), ("PATH", &path)],
+            ),
+            ("other", "m9", 9, &[]),
+        ],
+    );
+    accounts.yaml = accounts.yaml.replace(
+        "  - name: codex\n",
+        "  - name: codex\n    usage_source: { type: codex-rollout }\n",
+    );
+    accounts
+}
+
+#[tokio::test]
+async fn an_account_the_first_usage_check_finds_limited_is_not_picked() {
+    let home = limited_codex(2);
+    let accounts = limited_codex_accounts("start-usage", home.path());
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: prefer=codex/gpt-5.5]\nreview this").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("echo:m9:"), "{text}");
+        assert_eq!(accounts.starts(), [0, 1]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_first_pick_waits_five_seconds_at_most_for_usage_limits() {
+    let home = limited_codex(18);
+    let accounts = limited_codex_accounts("start-usage-slow", home.path());
+    run_test(accounts.yaml.clone(), async |cx, observed| {
+        let began = std::time::Instant::now();
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: prefer=codex/gpt-5.5]\nreview this").await?;
+        assert!(
+            began.elapsed() < Duration::from_secs(14),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(agent_text(&observed, &sid).contains("echo:gpt-5.5:"));
+        assert_eq!(accounts.starts(), [1, 0]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_sweep_and_the_end_of_a_limit_start_no_waiting_account() {
+    for limited in [false, true] {
+        let home = named_claude_account(None);
+        let log = temp_log("start-sweep");
+        let yaml = format!(
+            "{ON_PICK}\n{}",
+            limited_account_yaml("start-sweep", home.path(), &log, &[], "")
+        );
+        if limited {
+            save_limit(&yaml, "claude@a", Duration::from_secs(3600));
+        }
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            kory_router::session::refresh_signed_in_targets(&shared).await;
+            assert_eq!(adapter_starts(&log), 0, "limited: {limited}");
+            shared
+                .headroom
+                .lock()
+                .unwrap()
+                .clear_cordon_if_older_than("claude@a", far_cordon().resets_at);
+            kory_router::session::refresh_signed_in_targets(&shared).await;
+            assert_eq!(adapter_starts(&log), 0, "limited: {limited}");
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            prompt_text(&cx, &sid, "review this").await?;
+            assert!(agent_text(&observed, &sid).contains("echo:opus:"));
+            assert_eq!(adapter_starts(&log), 1);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// The proof of a working login that a sign-in leaves for every router.
+fn record_sign_in(shared: &Shared, home: &std::path::Path) {
+    let agent = &shared.agent_configs()[0];
+    let unproven = kory_router::credentials::request_generation(agent).unwrap();
+    let proof = serde_json::json!({
+        "generation": unproven.strip_suffix(":initial").unwrap(),
+        "epoch": "",
+        "outcome": "Repaired",
+        "attempted_at": "",
+    });
+    let account = kory_router::local_state::account(home).unwrap();
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::write(account.join("auth.json"), proof.to_string()).unwrap();
+}
+
+/// An account signed in after the router started can be picked after the sweep.
+#[tokio::test]
+async fn the_sweep_offers_a_new_sign_in_without_starting_it() {
+    let home = tempfile::tempdir().unwrap();
+    let log = temp_log("start-sign-in");
+    let yaml = format!(
+        "{ON_PICK}\n{}",
+        limited_account_yaml("start-sign-in", home.path(), &log, &[], "")
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        assert!(shared.routeable_or_held_candidates().is_empty());
+        let signed_in = claude_credential_fixture(None);
+        std::fs::copy(
+            signed_in.path().join(".credentials.json"),
+            home.path().join(".credentials.json"),
+        )
+        .unwrap();
+        record_sign_in(&shared, home.path());
+        kory_router::session::refresh_signed_in_targets(&shared).await;
+        assert_eq!(adapter_starts(&log), 0);
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "review this").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:opus:"));
+        assert_eq!(adapter_starts(&log), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_usage_limits_on_waiting_accounts_end_the_turn_at_once_when_asked() {
+    let accounts = Accounts::new(
+        "start-all-limited",
+        &format!("{ON_PICK}\nfailover: {{ on_usage_limit: fail }}"),
+        &[("a", "m1", 1, &[]), ("b", "m2", 2, &[])],
+    );
+    run_test_shared(accounts.yaml.clone(), async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("a", "m1"), ("b", "m2")]);
+        let data = ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 2, "{data}");
+        assert_eq!(accounts.starts(), [0, 0]);
+        Ok(())
+    })
+    .await;
+}
+
+/// Each review router has a new store, so a discovered version is known to it only
+/// from the list the other routers on the machine keep.
+#[tokio::test]
+async fn a_version_in_the_shared_discovery_list_can_be_picked_before_any_start() {
+    let shared_state = temp_state_file("start-shared-models");
+    let list = shared_state.with_file_name("discovered-models.json");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    let known = serde_json::json!({"models": [{"agent": "codex@one", "family": "sol",
+        "id": "gpt-6.3-sol", "version": "6.3"}]})
+    .to_string();
+    std::fs::write(&list, &known).unwrap();
+    for (on_pick, found) in [(true, true), (false, false)] {
+        let own = temp_state_file("start-own-models");
+        let mut yaml = sol_accounts_yaml(&own, SOL_NEW, SOL_OLD);
+        if on_pick {
+            yaml = format!("{ON_PICK}\n{yaml}");
+        }
+        run_test_config(
+            yaml,
+            |cfg| cfg.shared_state_file = Some(shared_state.clone()),
+            async |cx, observed, shared| {
+                let id = CandidateId::new("codex@one", "gpt-6.3-sol");
+                assert_eq!(shared.candidate_runtime(&id).is_some(), found);
+                if !on_pick {
+                    return Ok(());
+                }
+                init(&cx).await?;
+                let sid = new_session(&cx).await?.session_id.0.to_string();
+                prompt_text(
+                    &cx,
+                    &sid,
+                    "[router: candidate=codex@one/gpt-6.3-sol]\nreview this",
+                )
+                .await?;
+                let text = agent_text(&observed, &sid);
+                assert!(text.contains("echo:gpt-6.3-sol:"), "{text}");
+                Ok(())
+            },
+        )
+        .await;
+    }
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), known, "read only");
+}

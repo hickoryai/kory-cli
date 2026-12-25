@@ -14,6 +14,9 @@
 //! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
+//! - `MOCK_EXIT_AT_INIT=1`: `initialize` is logged and the process exits
+//! - `MOCK_FAIL_NEW_MSG=<text>`: every `session/new` fails with this text
+//! - `MOCK_HANG_INIT=1`: `initialize` is logged and never answered
 //! - `MOCK_EXIT_AFTER_INIT=1`: process exits shortly after initialize
 //! - `MOCK_EXIT_ON_PROMPT=1`: process exits on receiving a prompt
 //! - `MOCK_DROP_PROMPT_TRANSPORT=1`: disconnect before delivering a prompt to ACP
@@ -1615,6 +1618,12 @@ async fn main() {
                         "client_notices": req.client_capabilities.session.as_ref()
                             .is_some_and(|s| s.notices.is_some()),
                     }));
+                    if std::env::var_os("MOCK_EXIT_AT_INIT").is_some() {
+                        std::process::exit(1);
+                    }
+                    if std::env::var_os("MOCK_HANG_INIT").is_some() {
+                        return std::future::pending().await;
+                    }
                     let session_caps = if mock.supports_lifecycle {
                         agent_client_protocol::schema::v1::SessionCapabilities::new()
                             .list(Some(Default::default()))
@@ -1683,6 +1692,11 @@ async fn main() {
                         let mut state = mock.state.lock().unwrap();
                         if mock.auth_required && !state.authed {
                             (Err(AcpError::auth_required()), state.new_successes)
+                        } else if let Ok(message) = std::env::var("MOCK_FAIL_NEW_MSG") {
+                            (
+                                Err(AcpError::internal_error().data(message)),
+                                state.new_successes,
+                            )
                         } else if mock
                             .fail_new_after
                             .map(|n| state.new_successes >= n)

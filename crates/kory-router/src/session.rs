@@ -91,6 +91,9 @@ pub struct TargetRuntime {
     pub last_respawn: Option<std::time::Instant>,
     /// Startup left the adapter down because its account was at a usage limit.
     pub held_for_limit: bool,
+    /// `adapter_start: on-pick`: the adapter is down until a session picks this
+    /// account, and still counts as waiting until that start is confirmed.
+    pub waits_for_pick: bool,
     /// Held only across a cold start + probe, so two sessions opening the
     /// same missing process start it once.
     pub start_gate: Arc<tokio::sync::Mutex<()>>,
@@ -925,6 +928,7 @@ pub struct Shared {
     pub probe_cwd: PathBuf,
     pub router_env: Vec<(String, String)>,
     pub instance_pids: Arc<Mutex<HashSet<u32>>>,
+    pub(crate) first_usage_check: crate::usage::FirstCheck,
     /// Each running adapter process by target name: its PID and kernel start
     /// identity, so a session census names the exact process tree it means.
     pub process_identities: crate::transport::ProcessIdentities,
@@ -1038,6 +1042,7 @@ impl Shared {
                     dead: None,
                     last_respawn: None,
                     held_for_limit: false,
+                    waits_for_pick: false,
                     start_gate: Arc::default(),
                     stop: Default::default(),
                     stopped: Arc::default(),
@@ -1121,6 +1126,7 @@ impl Shared {
             probe_cwd,
             router_env,
             instance_pids: Arc::default(),
+            first_usage_check: Default::default(),
             process_identities: Arc::default(),
             startup_observer: {
                 let lock = OnceLock::new();
@@ -1301,6 +1307,44 @@ impl Shared {
         limited
     }
 
+    pub(crate) fn starts_on_pick(&self) -> bool {
+        self.cfg.adapter_start == crate::config::AdapterStart::OnPick
+    }
+
+    /// Leaves `key`'s adapter down until a session picks its account. False when
+    /// it is already running.
+    fn wait_for_pick(&self, key: &ProcessKey) -> bool {
+        {
+            let mut targets = self.targets.lock().unwrap();
+            let Some(target) = targets.get_mut(key).filter(|t| t.conn.is_none()) else {
+                return false;
+            };
+            if target.waits_for_pick {
+                return true;
+            }
+            target.waits_for_pick = true;
+            target.auth_pending = false;
+            target.dead = None;
+        }
+        self.update_candidates(key, |c| {
+            if matches!(
+                c.status,
+                CandidateStatus::AuthPending | CandidateStatus::Down(_)
+            ) {
+                c.status = CandidateStatus::Unverified;
+            }
+        });
+        true
+    }
+
+    fn target_waits(&self, key: &ProcessKey) -> bool {
+        self.targets
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|t| t.waits_for_pick)
+    }
+
     fn agent_cordoned(&self, agent: &str) -> bool {
         self.headroom.lock().unwrap().cordon_active(agent).is_some()
     }
@@ -1328,6 +1372,7 @@ impl Shared {
     pub fn set_target_auth_pending(&self, key: &ProcessKey) {
         if let Some(t) = self.targets.lock().unwrap().get_mut(key) {
             t.auth_pending = true;
+            t.waits_for_pick = false;
         }
         self.update_candidates(key, |c| {
             if !matches!(c.status, CandidateStatus::Invalid(_)) {
@@ -1351,6 +1396,7 @@ impl Shared {
         tracing::warn!(target = %key, reason, "downstream target died");
         if let Some(t) = self.targets.lock().unwrap().get_mut(key) {
             t.conn = None;
+            t.waits_for_pick = false;
             // `init` stays until a new process connects (`set_target_conn`):
             // an explicit pick of a dead target still needs its capabilities.
             t.dead = Some(reason.to_string());
@@ -1445,22 +1491,29 @@ impl Shared {
     }
 
     /// Routeable candidates and those whose adapter is only waiting for a usage
-    /// limit to end, for decisions that outlast the limit.
+    /// limit to end or for a pick, for decisions that outlast the wait.
     pub fn routeable_or_held_candidates(&self) -> Vec<CandidateRuntime> {
         // Adding an account locks `targets`, then `candidates`: never hold both here.
-        let held: HashSet<ProcessKey> = self
-            .targets
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, t)| t.held_for_limit)
-            .map(|(key, _)| key.clone())
-            .collect();
+        let (held, waiting) = {
+            let targets = self.targets.lock().unwrap();
+            let keys = |down: fn(&TargetRuntime) -> bool| -> HashSet<ProcessKey> {
+                targets
+                    .iter()
+                    .filter(|(_, t)| down(t))
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            };
+            (keys(|t| t.held_for_limit), keys(|t| t.waits_for_pick))
+        };
         self.candidates
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.status == CandidateStatus::Routeable || held.contains(&c.process_key))
+            .filter(|c| {
+                c.status == CandidateStatus::Routeable
+                    || held.contains(&c.process_key)
+                    || (c.status == CandidateStatus::Unverified && waiting.contains(&c.process_key))
+            })
             .cloned()
             .collect()
     }
@@ -2007,7 +2060,12 @@ impl Shared {
             });
             // Record the very gate that rejects this candidate, while holding
             // the same capacity/target snapshot used by the selection.
+            let waiting = c.status == CandidateStatus::Unverified
+                && targets
+                    .get(&c.process_key)
+                    .is_some_and(|t| t.waits_for_pick);
             let rejected = if c.status != CandidateStatus::Routeable
+                && !waiting
                 && !(explicit_pick && matches!(c.status, CandidateStatus::Down(_)))
             {
                 let held = targets
@@ -2031,16 +2089,21 @@ impl Shared {
                 Some("routing-disabled")
             } else if !c.auto_eligible && admit != Some(&c.id) {
                 Some("explicit-only")
-            } else if !targets.get(&c.process_key).is_some_and(|target| {
-                target.conn.is_some() || (explicit_pick && target.dead.is_some())
-            }) {
+            } else if !waiting
+                && !targets.get(&c.process_key).is_some_and(|target| {
+                    target.conn.is_some() || (explicit_pick && target.dead.is_some())
+                })
+            {
                 Some("target-unavailable")
             } else if self.auth_rejection(&c.id.agent).is_some() {
                 Some("authentication")
-            } else if !targets
-                .get(&c.process_key)
-                .and_then(|t| t.init.as_ref())
-                .is_some_and(|i| required.satisfied_by(&i.agent_capabilities.prompt_capabilities))
+            } else if !waiting
+                && !targets
+                    .get(&c.process_key)
+                    .and_then(|t| t.init.as_ref())
+                    .is_some_and(|i| {
+                        required.satisfied_by(&i.agent_capabilities.prompt_capabilities)
+                    })
             {
                 Some("capabilities")
             } else if !explicit_pick && headroom.is_quarantined(&c.id) {
@@ -2355,6 +2418,14 @@ impl Shared {
                 .collect();
             (usage, agents, exhausted, quarantined)
         };
+        let waiting: HashSet<ProcessKey> = self
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| t.waits_for_pick)
+            .map(|(key, _)| key.clone())
+            .collect();
         for agent in cfg.agents.iter().filter(|a| !a.account_disabled) {
             let options: Vec<SessionConfigSelectOption> = self
                 .candidates
@@ -2413,7 +2484,10 @@ impl Shared {
                     } else if let Some(reason) = self.auth_rejection(&c.id.agent) {
                         router_meta["available"] = json!(false);
                         router_meta["unavailable_reason"] = json!(reason);
-                    } else if c.status != CandidateStatus::Routeable {
+                    } else if c.status != CandidateStatus::Routeable
+                        && !(c.status == CandidateStatus::Unverified
+                            && waiting.contains(&c.process_key))
+                    {
                         router_meta["available"] = json!(false);
                         router_meta["unavailable_reason"] = json!(match &c.status {
                             CandidateStatus::AuthPending => "Sign in required".to_string(),
@@ -5082,13 +5156,17 @@ pub(crate) fn planning_pool_exclusions(shared: &Arc<Shared>, excluded: &[String]
             format!("sign-in rejected ({why}); run /login for this account")
         } else {
             match &candidate.status {
-                CandidateStatus::Routeable => candidate_unavailable_reason(shared, &candidate.id, false)
+                status
+                    if *status == CandidateStatus::Routeable
+                        || (*status == CandidateStatus::Unverified
+                            && shared.target_waits(&candidate.process_key)) =>
+                candidate_unavailable_reason(shared, &candidate.id, false)
                     .map(|(_, why)| why)
                     .unwrap_or_else(|| {
                         "routeable, but filtered by the requested effort, capabilities or provider group"
                             .to_string()
                     }),
-                CandidateStatus::Unverified => usage_limit_reason(shared, &candidate.id)
+                CandidateStatus::Routeable | CandidateStatus::Unverified => usage_limit_reason(shared, &candidate.id)
                     .unwrap_or_else(|| "not yet probed".to_string()),
                 CandidateStatus::AuthPending => "waiting for sign-in".to_string(),
                 CandidateStatus::Invalid(error) => format!("invalid: {error}"),
@@ -5615,7 +5693,9 @@ pub(crate) fn apply_failure(
             }
             // A provider outage takes the model down on every account; a
             // local adapter failure only concerns this process.
-            if !crate::limits::is_local_adapter_failure(&msg.to_lowercase()) {
+            let start_failed =
+                shared.starts_on_pick() && crate::limits::is_adapter_start_failure(&msg);
+            if !start_failed && !crate::limits::is_local_adapter_failure(&msg.to_lowercase()) {
                 shared.cordon_model_outage(candidate, &format!("provider outage ({msg})"));
             }
             shared.publish_config_options();
@@ -5666,7 +5746,8 @@ pub(crate) fn apply_failure(
 
 /// Respawn downstream processes that died, and start those held for a usage limit
 /// that has ended, subject to the failover respawn cooldown. Called before routing
-/// decisions so an agent that recovered rejoins the candidate pool.
+/// decisions so an agent that recovered rejoins the candidate pool. With
+/// `adapter_start: on-pick` they rejoin it without a start.
 pub(crate) async fn revive_dead_targets(shared: &Arc<Shared>) {
     let cooldown = std::time::Duration::from_secs(shared.cfg.failover.respawn_cooldown_secs);
     let now = std::time::Instant::now();
@@ -5693,6 +5774,10 @@ pub(crate) async fn revive_dead_targets(shared: &Arc<Shared>) {
             .collect()
     };
     for key in keys {
+        if shared.starts_on_pick() {
+            shared.wait_for_pick(&key);
+            continue;
+        }
         let Some(gate) = shared
             .targets
             .lock()
@@ -5747,6 +5832,7 @@ pub(crate) async fn ensure_target_ready(
     if ready(shared)? {
         return Ok(());
     }
+    let waited = shared.target_waits(key);
     let gate = shared
         .targets
         .lock()
@@ -5764,6 +5850,73 @@ pub(crate) async fn ensure_target_ready(
     if ready(shared)? {
         return Ok(());
     }
+    if !waited {
+        return start_and_confirm(shared, candidate, key).await;
+    }
+    if !shared.target_waits(key) {
+        return Err(AcpError::internal_error().data(format!(
+            "cannot start {candidate}: its adapter did not start for another session"
+        )));
+    }
+    start_for_pick(shared, candidate, key).await
+}
+
+/// How long a picked account may take to start before the next one is tried.
+const PICK_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn pick_start_limit(probe_timeout_ms: u64) -> std::time::Duration {
+    PICK_START_LIMIT.min(std::time::Duration::from_millis(probe_timeout_ms))
+}
+
+#[test]
+fn a_hung_start_is_given_up_after_thirty_seconds() {
+    assert_eq!(pick_start_limit(60_000).as_secs(), 30);
+    assert_eq!(pick_start_limit(1_500).as_millis(), 1_500);
+}
+
+/// The first start of an account that waited for a pick. Whatever stops it from
+/// serving `candidate` is an error here, so the caller moves to the next account.
+/// An adapter that can serve nothing does not keep running.
+async fn start_for_pick(
+    shared: &Arc<Shared>,
+    candidate: &CandidateId,
+    key: &ProcessKey,
+) -> Result<(), AcpError> {
+    let limit = pick_start_limit(shared.cfg.probe_timeout_ms);
+    let started = match tokio::time::timeout(limit, start_and_confirm(shared, candidate, key)).await
+    {
+        Ok(Ok(())) if shared.candidate_status(candidate) != Some(CandidateStatus::Routeable) => {
+            Err(AcpError::internal_error().data(format!(
+                "cannot start {candidate}: its account does not offer this model"
+            )))
+        }
+        Ok(started) => started,
+        Err(_) => {
+            let reason = format!("its adapter was not ready within {}s", limit.as_secs());
+            shared.set_target_failed(key, &reason);
+            Err(AcpError::internal_error().data(format!("cannot start {candidate}: {reason}")))
+        }
+    };
+    let serves = shared
+        .candidates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| &c.process_key == key && c.status == CandidateStatus::Routeable);
+    if let Some(target) = shared.targets.lock().unwrap().get_mut(key) {
+        target.waits_for_pick = false;
+        if !serves {
+            target.stop.cancel();
+        }
+    }
+    started
+}
+
+async fn start_and_confirm(
+    shared: &Arc<Shared>,
+    candidate: &CandidateId,
+    key: &ProcessKey,
+) -> Result<(), AcpError> {
     let (needs_start, dead) = {
         let mut targets = shared.targets.lock().unwrap();
         let t = targets
@@ -5900,27 +6053,24 @@ async fn pin_session(
         .with_session(router_sid, |s| s.required_prompt_caps)
         .unwrap_or_default();
     required.include(RequiredCaps::from_prompt(prompt));
-    let excluded: Vec<CandidateId> = exclude.into_iter().cloned().collect();
+    let mut excluded: Vec<CandidateId> = exclude.into_iter().cloned().collect();
     let ineligible_pick = shared
         .with_session(router_sid, |s| s.candidate_override.clone())
         .flatten()
         .filter(|pick| shared.interactive_blocks(router_sid, pick));
-    let RoutePlan {
-        mut ranked,
-        strategy_kind,
-        picked,
-        cordon_redirect,
-        cordons,
-    } = plan_route(
-        shared,
-        router_sid,
-        &profile,
-        required,
-        &excluded,
-        larger_context_than,
-        false,
-    )
-    .inspect_err(|_| {
+    crate::usage::first_check(shared).await;
+    let route = |excluded: &[CandidateId]| {
+        plan_route(
+            shared,
+            router_sid,
+            &profile,
+            required,
+            excluded,
+            larger_context_than,
+            false,
+        )
+    };
+    let mut plan = route(&excluded).inspect_err(|_| {
         // A held turn routes again later, on the same typed text.
         shared.with_session(router_sid, |s| {
             if s.planner_command_text.is_none() {
@@ -5939,30 +6089,107 @@ async fn pin_session(
             ),
         );
     }
-    note_pinned_versions(shared, router_sid, &mut ranked);
-    pin_ranked(
+    let mut proof = proof;
+    let mut skipped = Vec::new();
+    loop {
+        note_pinned_versions(shared, router_sid, &mut plan.ranked);
+        let walked = pin_ranked(
+            shared,
+            router_sid,
+            plan.ranked,
+            &mut skipped,
+            PinRun {
+                proof,
+                cancellation,
+                cwd: cwd.clone(),
+                dirs: dirs.clone(),
+                client_mcp: client_mcp.clone(),
+                run_label: run_label.clone(),
+                parent_session_id: parent_session_id.clone(),
+                session_kind,
+                profile: profile.clone(),
+                strategy_kind: plan.strategy_kind,
+                picked: plan.picked,
+                cordon_redirect: plan.cordon_redirect,
+                cordons: plan.cordons,
+                is_failover,
+                prompt,
+                required,
+            },
+        )
+        .await?;
+        let (failed, error) = match walked {
+            Walk::Ended(outcome) => return Ok(outcome),
+            Walk::FirstStartFailed(failed, error) => (failed, error),
+        };
+        // The ranking counted on this account. Without it another account of the
+        // same provider may come first, which account order had left out.
+        excluded.push(failed);
+        plan = match route(&excluded) {
+            Ok(plan) => plan,
+            Err(refused) => {
+                disclose_no_candidate(shared, router_sid, &skipped);
+                return Err(if crate::seat_exhausted::is(&refused) {
+                    refused
+                } else {
+                    error
+                });
+            }
+        };
+        let Some(next) = renewed(shared, router_sid, proof).await? else {
+            return Ok(PinOutcome::Cancelled);
+        };
+        proof = next;
+    }
+}
+
+/// How a walk down one ranking ended.
+enum Walk {
+    Ended(PinOutcome),
+    /// An account that waited for a pick could not serve after all.
+    FirstStartFailed(CandidateId, AcpError),
+}
+
+/// Even total failure is disclosed: the user needs to know every candidate was
+/// tried and why each one was skipped.
+fn disclose_no_candidate(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    skipped: &[(CandidateId, String)],
+) {
+    if skipped.is_empty() {
+        return;
+    }
+    let mut lines = vec!["kory · every candidate failed before the prompt".to_string()];
+    for (candidate, why) in skipped {
+        lines.push(format!("skipped {candidate}: {why}"));
+    }
+    notify_user(shared, router_sid, lines.join("\n"));
+}
+
+/// What `prompt_caps` asks for, checked on the adapter that just opened: an
+/// account waiting for its pick was ranked before its features were known.
+fn confirm_features(
+    shared: &Arc<Shared>,
+    candidate: &CandidateId,
+    opened: OpenedSession,
+    prompt_caps: &RequiredCaps,
+) -> Result<OpenedSession, AcpError> {
+    let supported = shared
+        .target_init(&opened.process_key)
+        .is_some_and(|init| prompt_caps.satisfied_by(&init.agent_capabilities.prompt_capabilities));
+    if supported {
+        return Ok(opened);
+    }
+    cleanup_failed_session(
         shared,
-        router_sid,
-        ranked,
-        PinRun {
-            proof,
-            cancellation,
-            cwd,
-            dirs,
-            client_mcp,
-            run_label,
-            parent_session_id,
-            session_kind,
-            profile,
-            strategy_kind,
-            picked,
-            cordon_redirect,
-            cordons,
-            is_failover,
-            prompt,
-        },
-    )
-    .await
+        &opened.process_key,
+        &opened.conn,
+        &opened.downstream_sid,
+    );
+    Err(AcpError::invalid_params().data(format!(
+        "{candidate} does not support the content this prompt carries"
+    )))
 }
 
 /// The session's routing decision, before any candidate is opened.
@@ -6785,14 +7012,16 @@ struct PinRun<'a> {
     cordons: Vec<(String, std::time::Duration, String)>,
     is_failover: bool,
     prompt: &'a [ContentBlock],
+    required: RequiredCaps,
 }
 
 async fn pin_ranked(
     shared: &Arc<Shared>,
     router_sid: &str,
     ranked: Vec<crate::strategies::RankedCandidate>,
+    skipped: &mut Vec<(CandidateId, String)>,
     run: PinRun<'_>,
-) -> Result<PinOutcome, AcpError> {
+) -> Result<Walk, AcpError> {
     let PinRun {
         mut proof,
         cancellation,
@@ -6809,13 +7038,13 @@ async fn pin_ranked(
         cordons,
         is_failover,
         prompt,
+        required,
     } = run;
     let excluded_patterns = shared
         .with_session(router_sid, |s| s.excluded.clone())
         .unwrap_or_default();
     // 4. Walk the ranked list until a candidate opens and verifies,
     //    remembering why each earlier candidate was skipped.
-    let mut skipped: Vec<(CandidateId, String)> = Vec::new();
     let mut last_err: Option<AcpError> = None;
     for (index, rc) in ranked.into_iter().enumerate() {
         if cancellation.is_some_and(RequestCancellation::is_cancelled)
@@ -6823,18 +7052,21 @@ async fn pin_ranked(
                 .with_session(router_sid, |s| s.cancelled)
                 .unwrap_or(false)
         {
-            return Ok(PinOutcome::Cancelled);
+            return Ok(Walk::Ended(PinOutcome::Cancelled));
         }
         // An answer is for one launch: a fallback needs another.
         if index > 0 {
             let Some(next) = renewed(shared, router_sid, proof).await? else {
-                return Ok(PinOutcome::Cancelled);
+                return Ok(Walk::Ended(PinOutcome::Cancelled));
             };
             proof = next;
         }
         let candidate = rc.candidate.clone();
         let (mcp_servers, delegate_attached) =
             mcp_servers_for_pin(shared, router_sid, &candidate, &client_mcp)?;
+        let first_start = shared
+            .candidate_runtime(&candidate)
+            .is_some_and(|c| shared.target_waits(&c.process_key));
         let opened = open_downstream_session(
             shared,
             &candidate,
@@ -6846,7 +7078,14 @@ async fn pin_ranked(
                 proof,
             },
         )
-        .await;
+        .await
+        .and_then(|opened| {
+            if first_start {
+                confirm_features(shared, &candidate, opened, &required)
+            } else {
+                Ok(opened)
+            }
+        });
         match opened {
             Ok(opened) => {
                 // 5-6. Commit the pin only now; persist.
@@ -7179,7 +7418,7 @@ async fn pin_ranked(
                 if let Some(note) = &rc.note {
                     lines.push(format!("note: {note}"));
                 }
-                for (skipped_candidate, why) in &skipped {
+                for (skipped_candidate, why) in skipped.iter() {
                     lines.push(format!("skipped {skipped_candidate}: {why}"));
                 }
                 for (agent, remaining, reason) in &cordons {
@@ -7226,11 +7465,11 @@ async fn pin_ranked(
                         .with_session(router_sid, |s| s.cancelled)
                         .unwrap_or(false)
                 {
-                    return Ok(PinOutcome::Cancelled);
+                    return Ok(Walk::Ended(PinOutcome::Cancelled));
                 }
                 forget_ineligible_pick(shared, router_sid);
                 crate::restoration::checkpoint(shared, router_sid)?;
-                return Ok(PinOutcome::Pinned);
+                return Ok(Walk::Ended(PinOutcome::Pinned));
             }
             Err(err) => {
                 crate::delegate_mcp::drop_parent_tokens(shared, router_sid);
@@ -7250,21 +7489,15 @@ async fn pin_ranked(
                     let class = crate::limits::classify_failure(&err);
                     apply_failure(shared, &candidate, &err, &class)
                 };
-                skipped.push((candidate, why));
+                skipped.push((candidate.clone(), why));
+                if first_start {
+                    return Ok(Walk::FirstStartFailed(candidate, err));
+                }
                 last_err = Some(err);
             }
         }
     }
-    // Even total failure is disclosed: the user needs to know every
-    // candidate was tried and why each one was skipped.
-    if !skipped.is_empty() {
-        let mut lines = Vec::new();
-        lines.push("kory · every candidate failed before the prompt".to_string());
-        for (skipped_candidate, why) in &skipped {
-            lines.push(format!("skipped {skipped_candidate}: {why}"));
-        }
-        notify_user(shared, router_sid, lines.join("\n"));
-    }
+    disclose_no_candidate(shared, router_sid, skipped);
     Err(last_err.unwrap_or_else(|| {
         AcpError::internal_error().data("all ranked candidates failed before the prompt")
     }))
@@ -12351,6 +12584,7 @@ async fn handle_meta_prompt(
     responder: Responder<PromptResponse>,
     proof: Proof,
 ) -> Result<(), AcpError> {
+    crate::usage::first_check(&shared).await;
     // Cheapest routeable candidate (title generation is trivial).
     let mut pool = shared.eligible_views(&RequiredCaps::default(), TaskClass::Writing);
     if !crate::planner_workflow::human_prompt(&req) {
@@ -12498,7 +12732,7 @@ fn build_initialize_response(shared: &Arc<Shared>) -> InitializeResponse {
     let mut seen_agents: Vec<String> = Vec::new();
     for key in keys {
         let Some(t) = targets.get(&key) else { continue };
-        if t.held_for_limit {
+        if t.held_for_limit || t.waits_for_pick {
             // Clients read this once, and the account serves later. Routing still
             // checks what each adapter supports.
             prompt.image = true;
@@ -12948,6 +13182,11 @@ fn on_initialize(
                 task_shared.set_target_auth_pending(key);
                 continue;
             }
+            // A limited account waits too: routing skips it until the limit ends.
+            if task_shared.starts_on_pick() {
+                task_shared.wait_for_pick(key);
+                continue;
+            }
             if task_shared.hold_target_for_limit(key) {
                 continue;
             }
@@ -12973,6 +13212,7 @@ fn on_initialize(
         let auth_pending = task_shared.has_auth_pending();
         if routeable.is_empty()
             && !auth_pending
+            && !keys.iter().any(|key| task_shared.target_waits(key))
             && !task_shared
                 .agent_configs()
                 .iter()
@@ -13281,6 +13521,9 @@ async fn refresh_provider_targets(shared: &Arc<Shared>, provider: &str) {
         })
         .collect();
     for key in keys {
+        if shared.starts_on_pick() && shared.wait_for_pick(&key) {
+            continue;
+        }
         if let Err(err) = crate::downstream::restart_after_repair(shared, &key).await {
             tracing::warn!(target = %key, %err, "signed-in target did not refresh");
         }
@@ -13338,6 +13581,9 @@ pub async fn refresh_signed_in_targets(shared: &Arc<Shared>) {
         })
         .collect();
     for key in keys {
+        if shared.starts_on_pick() && shared.wait_for_pick(&key) {
+            continue;
+        }
         tracing::info!(target = %key, "account signed in since startup: starting its target");
         if let Err(err) = crate::downstream::restart_after_repair(shared, &key).await {
             tracing::warn!(target = %key, %err, "signed-in target did not refresh");
@@ -15112,6 +15358,7 @@ async fn dispatch_prompt(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     crate::auth::refresh_before_selection(&shared).await;
+    crate::usage::first_check(&shared).await;
     // Mid-session routing (cordon escapes, skill and planner switches) picks
     // from live targets only; give dead ones their cooldown-gated respawn
     // first, as the initial pin does.

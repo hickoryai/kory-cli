@@ -247,6 +247,19 @@ SDK traps below, which were all discovered the hard way.
   capabilities and in `delegation_available`, which outlast the limit.
   Tests: `*_remembered_by_the_next_router`, `*skipped_account*`,
   `an_account_skipped_for_its_limit_*`, `the_sign_in_sweep_leaves_*`.
+- **Adapters that wait for a pick** (`adapter_start: on-pick`,
+  `TargetRuntime::waits_for_pick`, `dec_042cb4518ac8`): automatic review calls
+  start only the picked account; `eager` stays the default for chat. A waiting
+  account is `Unverified`, has no `conn` or `init`, and still counts as
+  selectable, so a gate that reads any of those must also ask `waits_for_pick`.
+  `ensure_target_ready` makes the first start (`start_for_pick`), and
+  `pin_session` ranks again after a failed one. `usage::first_check` holds the
+  first pick for the limits (5 s). `revive_dead_targets` and
+  `refresh_signed_in_targets` return an account to waiting and never start it.
+  `model_discovery::shared_cache` reads the user store's list
+  (`Config::shared_state_file`) and never writes it. Tests: `*on_pick*`,
+  `a_picked_*`, `the_sweep_*`, `an_account_the_first_usage_check_*`,
+  `a_version_in_the_shared_*`.
 - **Proactive usage cordons** (`cordon.*` + per-agent `usage_source`;
   `src/usage.rs`): a periodic poll (`spawn_usage_poller` in `serve_shared`,
   aborted on return) reads the provider usage API and marks exhausted candidates

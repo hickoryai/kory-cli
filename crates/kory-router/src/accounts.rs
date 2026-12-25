@@ -2690,6 +2690,7 @@ fn register(shared: &Arc<Shared>, agent: &AgentConfig) {
                 dead: None,
                 last_respawn: None,
                 held_for_limit: false,
+                waits_for_pick: false,
                 start_gate: Arc::default(),
                 stop: Default::default(),
                 stopped: Arc::default(),

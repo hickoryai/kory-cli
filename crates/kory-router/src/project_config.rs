@@ -152,6 +152,18 @@ pub(crate) fn base(path: &Path) -> Result<Option<Value>, String> {
         .map(|base| Some(base.unwrap_or_else(|| Value::Object(Map::new()))))
 }
 
+/// The state file the user configuration under the overlay `path` names. `None`
+/// when `path` is not an overlay.
+pub(crate) fn user_state_file(path: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(base(path)?.map(|user| {
+        user["state_file"]
+            .as_str()
+            .map_or_else(crate::local_state::default_state_file, |file| {
+                crate::config::expand_tilde(Path::new(&crate::config::interpolate_env(file)))
+            })
+    }))
+}
+
 /// Return the uninterpolated effective document. No environment values or
 /// expanded provider defaults are ever written back to either layer.
 pub(crate) fn read(path: &Path) -> Result<Option<String>, String> {

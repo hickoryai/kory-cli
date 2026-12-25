@@ -26,6 +26,13 @@ struct AccountRow {
     cause: Option<&'static str>,
 }
 
+pub(crate) fn is(error: &AcpError) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["state"] == STATE)
+}
+
 /// `None` unless a usage limit is what keeps at least one candidate `admits`
 /// allows from serving.
 pub(crate) fn error(

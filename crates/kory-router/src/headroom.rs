@@ -423,6 +423,13 @@ impl HeadroomTracker {
         self.availability_poll = availability;
     }
 
+    pub fn add_polled_availability(
+        &mut self,
+        availability: HashMap<CandidateId, SeatAvailability>,
+    ) {
+        self.availability_poll.extend(availability);
+    }
+
     /// Install a client availability hint for one agent's candidates, valid
     /// until `expires_at`. Replaces any previous hint for that agent.
     pub fn set_hinted_availability(

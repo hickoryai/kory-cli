@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::candidate::{CandidateId, ModelRow, ScoreTable};
-use crate::config::{AgentConfig, Config, ModelConfig, ModelSelectionConfig, parse_model_version};
+use crate::config::{
+    AdapterStart, AgentConfig, Config, ModelConfig, ModelSelectionConfig, parse_model_version,
+};
 use crate::downstream::ProcessKey;
 use crate::session::{CandidateRuntime, CandidateStatus, Shared, TargetRuntime};
 
@@ -224,17 +226,40 @@ struct CacheFile {
     models: Vec<Discovered>,
 }
 
+const CACHE_FILE: &str = "discovered-models.json";
+
 /// The discovery cache beside the state DB.
 pub fn cache_path(cfg: &Config) -> PathBuf {
     cfg.state_file
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join("discovered-models.json")
+        .join(CACHE_FILE)
 }
 
 /// Every cached discovery. An unreadable cache reads as empty.
 pub fn load_cache(cfg: &Config) -> Vec<Discovered> {
-    std::fs::read_to_string(cache_path(cfg))
+    read_cache(&cache_path(cfg))
+}
+
+/// What the machine's other routers discovered for accounts this router's own
+/// store says nothing about. An `adapter_start: on-pick` router picks an account
+/// before asking it for its models, and an overlay that replaced `state_file`
+/// starts from an empty store. Only read: the list belongs to the user's store.
+fn shared_cache(cfg: &Config, own: &[Discovered]) -> Vec<Discovered> {
+    let Some(shared) = cfg
+        .shared_state_file
+        .as_ref()
+        .filter(|_| cfg.adapter_start == AdapterStart::OnPick)
+    else {
+        return Vec::new();
+    };
+    let mut found = read_cache(&shared.with_file_name(CACHE_FILE));
+    found.retain(|entry| !own.iter().any(|known| known.agent == entry.agent));
+    found
+}
+
+fn read_cache(path: &Path) -> Vec<Discovered> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<CacheFile>(&text).ok())
         .map(|file| file.models)
@@ -452,10 +477,15 @@ fn resolve_cache(
     mut scores: ScoreTable,
     persist: bool,
 ) -> (Config, ScoreTable, Vec<DiscoveredRow>) {
-    let cached = load_cache(&cfg);
+    let own = load_cache(&cfg);
+    let shared = shared_cache(&cfg, &own);
     let mut present: Vec<DiscoveredRow> = Vec::new();
     let mut stale: Vec<Discovered> = Vec::new();
-    for entry in &cached {
+    for (entry, owned) in own
+        .iter()
+        .map(|entry| (entry, true))
+        .chain(shared.iter().map(|entry| (entry, false)))
+    {
         let Some(agent) = cfg.agents.iter().find(|a| a.name == entry.agent) else {
             continue;
         };
@@ -464,7 +494,8 @@ fn resolve_cache(
                 entry: entry.clone(),
                 row,
             }),
-            None => stale.push(entry.clone()),
+            None if owned => stale.push(entry.clone()),
+            None => {}
         }
     }
     if persist && !stale.is_empty() {
@@ -757,6 +788,7 @@ fn add_spawn_target(shared: &Arc<Shared>, agent: &AgentConfig, model: &ModelConf
                 dead: Some("new model; not started yet".into()),
                 last_respawn: None,
                 held_for_limit: false,
+                waits_for_pick: false,
                 start_gate: Arc::default(),
                 stop: Default::default(),
                 stopped: Arc::default(),

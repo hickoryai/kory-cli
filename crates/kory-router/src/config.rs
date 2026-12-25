@@ -779,6 +779,17 @@ impl Default for PreClassifierConfig {
     }
 }
 
+/// When the accounts' adapter processes start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdapterStart {
+    /// Every signed-in account's adapter starts with the router.
+    #[default]
+    Eager,
+    /// An account's adapter starts when a session picks that account.
+    OnPick,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnUsageLimit {
@@ -1814,8 +1825,16 @@ pub struct Config {
     /// Original file for router-owned account management. Never a YAML key.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+    /// The user configuration's `state_file` when a project overlay replaced it.
+    /// Never a YAML key.
+    #[serde(skip)]
+    pub shared_state_file: Option<PathBuf>,
     #[serde(default = "default_router")]
     pub router: StrategyKind,
+    /// `on-pick` suits a short automatic call: many routers starting together
+    /// then start one adapter each instead of one per account.
+    #[serde(default)]
+    pub adapter_start: AdapterStart,
     #[serde(default = "default_state_file")]
     pub state_file: PathBuf,
     /// How long to keep sessions in the state database before auto-pruning
@@ -2728,6 +2747,9 @@ impl Config {
 
     fn load_raw(path: &Path, yaml: &str) -> Result<Self, ConfigError> {
         let mut cfg = Self::from_yaml(yaml)?;
+        cfg.shared_state_file = crate::project_config::user_state_file(path)
+            .map_err(ConfigError)?
+            .filter(|shared| *shared != cfg.state_file);
         cfg.source_path = Some(if crate::project_config::is_project(path) {
             std::path::absolute(path).map_err(|e| ConfigError(e.to_string()))?
         } else {
@@ -3487,6 +3509,21 @@ agents:
             OnUsageLimit::Fail
         );
         assert!(parse("failover: { on_usage_limit: retry }").is_err());
+    }
+
+    #[test]
+    fn adapters_start_eagerly_unless_told_to_wait_for_a_pick() {
+        let parse = |setting: &str| {
+            Config::from_yaml(&format!("{}{setting}", minimal_yaml()))
+                .map(|config| config.adapter_start)
+        };
+        assert_eq!(parse("").unwrap(), AdapterStart::Eager);
+        assert_eq!(parse("adapter_start: eager").unwrap(), AdapterStart::Eager);
+        assert_eq!(
+            parse("adapter_start: on-pick").unwrap(),
+            AdapterStart::OnPick
+        );
+        assert!(parse("adapter_start: lazy").is_err());
     }
 
     /// 2026-11-23 (operator): "`default_mode: auto` should be the router-acp default mode, and not
