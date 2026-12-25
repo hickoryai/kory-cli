@@ -204,6 +204,10 @@ impl Fixture {
                     .arg(&evil)
                     .status();
                 assert!(copied.unwrap().success());
+                // Inside, because git cannot read it anywhere else.
+                let inside = git_dir.join("shared");
+                std::fs::rename(&evil, &inside).unwrap();
+                let evil = inside;
                 self.plant_config(&evil);
                 std::fs::write(git_dir.join("commondir"), evil.to_str().unwrap()).unwrap();
             }
@@ -469,14 +473,11 @@ fn the_reads_allowed_in_any_checkout_run_nothing_planted() {
     for how in [Plant::Config, Plant::CommonDir] {
         let f = Fixture::new(true);
         f.plant(&f.checkout, how);
-        for what in [
-            Read::Branch,
-            Read::Head,
-            Read::Toplevel,
-            Read::OriginUrl,
-            Read::CommonDir,
-        ] {
-            assert!(read(&f.checkout, what, Trust::Ticket).is_some(), "{what:?}");
+        for what in [Read::Branch, Read::Head, Read::Toplevel, Read::OriginUrl] {
+            assert!(
+                read(&f.checkout, what, Trust::of(&f.shared, SID)).is_some(),
+                "{what:?}"
+            );
         }
         assert_eq!(f.ran(), "", "{how:?}");
     }
@@ -732,7 +733,7 @@ async fn an_ordinary_session_never_trusts_a_checkout_it_took_from_a_ticket() {
     });
 
     for sid in ["adopter", "second", "continued"] {
-        assert_eq!(trust(sid), Trust::Ticket);
+        assert!(matches!(trust(sid), Trust::Ticket(_)));
         let access = Access::of(&f.shared, sid).unwrap();
         let checkout = access.checkout(&f.checkout);
         assert_eq!(
@@ -876,9 +877,81 @@ fn a_ticket_run_without_the_mark_is_still_a_tickets() {
     f.save_config(SID);
     f.open("adopter", None);
     f.adopt(SID, "adopter");
-    assert_eq!(Trust::of(&f.shared, "adopter"), Trust::Ticket);
+    assert!(matches!(Trust::of(&f.shared, "adopter"), Trust::Ticket(_)));
     let access = Access::of(&f.shared, "adopter").unwrap();
     assert_eq!(access.origin, Some(f.recorded_origin()));
+}
+
+/// An agent that can write a folder around the checkout can replace that one.
+#[tokio::test]
+async fn a_link_above_the_checkout_is_not_followed() {
+    let mut f = Fixture::new(true);
+    let outer = f.tmp.path().join("outer");
+    f.checkout = outer.join("packages/app");
+    repository(&f.checkout);
+    let theirs = f.tmp.path().join("theirs");
+    repository(&theirs.join("app"));
+    f.open("nested", Some("https://example.invalid/app.git".into()));
+    let access = Access::of(&f.shared, "nested").unwrap();
+    access.checkout(&f.checkout).head().await.unwrap();
+
+    std::fs::rename(outer.join("packages"), outer.join("aside")).unwrap();
+    std::os::unix::fs::symlink(&theirs, outer.join("packages")).unwrap();
+    let work = f.tmp.path().join("work");
+    assert!(access.clone(&f.checkout, &work).await.is_err());
+    assert!(access.checkout(&f.checkout).head().await.is_err());
+    let trust = Trust::of(&f.shared, "nested");
+    assert_eq!(read(&f.checkout, Read::Head, trust), None);
+}
+
+#[tokio::test]
+async fn a_checkout_the_host_names_by_a_link_still_works() {
+    let f = Fixture::new(true);
+    let link = f.tmp.path().join("link");
+    std::os::unix::fs::symlink(&f.checkout, &link).unwrap();
+    let recorded = TicketRepository::record(&link);
+    assert_eq!(recorded.origin, Some(f.recorded_origin()));
+    let access = Access::of(&f.shared, SID).unwrap();
+    access.checkout(&link).clean_head().await.unwrap();
+    let work = f.tmp.path().join("work");
+    access.clone(&link, &work).await.unwrap();
+}
+
+/// `send-input --to-agent` and `state-query` run beside the router.
+#[test]
+fn another_process_trusts_a_checkout_no_more_than_the_router() {
+    let f = Fixture::new(true);
+    workflow::ensure(&f.shared, SID).unwrap();
+    f.save_config(SID);
+    f.open("adopter", None);
+    f.open("plain", None);
+    f.adopt(SID, "adopter");
+    let cfg = &f.shared.cfg;
+    for sid in [SID, "ticket-session::delegate-d1", "adopter", "plain"] {
+        let saved = Trust::saved(cfg, &cfg.state_file, sid);
+        assert_eq!(saved, Trust::of(&f.shared, sid), "{sid}");
+        assert_eq!(saved == Trust::Host, sid == "plain", "{sid}");
+    }
+
+    // A person's command knows the folder alone.
+    let folder = |path: &Path| Trust::saved_folder(cfg, &cfg.state_file, path);
+    let inside = f.checkout.join("inside");
+    let workspace = f.tmp.path().join("workspace");
+    for path in [&inside, &workspace] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let state = f.shared.state.lock().unwrap();
+    state
+        .claim_planner_workspace(&workspace, "adopter", "work-1", "lease")
+        .unwrap();
+    drop(state);
+    for path in [&f.checkout, &inside, &workspace] {
+        assert_eq!(folder(path), Trust::of(&f.shared, SID), "{path:?}");
+    }
+    assert_eq!(folder(f.tmp.path()), Trust::Host);
+
+    let absent = f.tmp.path().join("absent.db");
+    assert_eq!(Trust::saved(cfg, &absent, SID), Trust::Host);
 }
 
 /// Adopting allocates nothing, so the first check has to fill what the works borrow.
@@ -1053,6 +1126,156 @@ async fn a_command_that_hangs_is_ended_with_its_children() {
     assert_eq!(ended.unwrap_err(), "git ls-remote timed out");
 }
 
+/// Ways an agent's own git files can name `other`, a repository it cannot read.
+const LEADS: [&str; 5] = [
+    "git-file",
+    "git-link",
+    "objects-link",
+    "alternates",
+    "folder",
+];
+
+fn lead_to(other: &Path, repo: &Path, how: &str) {
+    use std::os::unix::fs::symlink;
+    let (git, theirs) = (repo.join(".git"), other.join(".git"));
+    let head = setup(other, &["rev-parse", "HEAD"]);
+    let aside = repo.with_extension("aside");
+    match how {
+        "git-file" => {
+            std::fs::rename(&git, aside).unwrap();
+            std::fs::write(&git, format!("gitdir: {}\n", theirs.display())).unwrap();
+        }
+        "git-link" => {
+            std::fs::rename(&git, aside).unwrap();
+            symlink(&theirs, &git).unwrap();
+        }
+        "objects-link" => {
+            std::fs::rename(git.join("objects"), aside).unwrap();
+            symlink(theirs.join("objects"), git.join("objects")).unwrap();
+            std::fs::write(git.join("HEAD"), head).unwrap();
+        }
+        "alternates" => {
+            let line = format!("{}\n", theirs.join("objects").display());
+            std::fs::create_dir_all(git.join("objects/info")).unwrap();
+            std::fs::write(git.join("objects/info/alternates"), line).unwrap();
+            std::fs::write(git.join("HEAD"), head).unwrap();
+        }
+        "folder" => {
+            std::fs::rename(repo, aside).unwrap();
+            symlink(other, repo).unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// The router can read every repository of its user. An agent's sandbox cannot, and
+/// a clone lands where the agent reads.
+#[tokio::test]
+async fn no_git_file_of_a_ticket_leads_to_another_repository() {
+    let mut wrong = Vec::new();
+    for how in LEADS {
+        let f = Fixture::new(true);
+        let other = f.tmp.path().join("other");
+        repository(&other);
+        setup(&other, &["checkout", "--quiet", "-b", "their-branch"]);
+        let url = "https://example.invalid/theirs.git";
+        setup(&other, &["remote", "add", "origin", url]);
+        let theirs = commit(&other, "secret.txt", "secret\n");
+        let access = Access::of(&f.shared, SID).unwrap();
+        lead_to(&other, &f.checkout, how);
+
+        let mut found = |what: &str, is: bool| {
+            if is {
+                wrong.push(format!("{how}: {what}"));
+            }
+        };
+        let work = f.tmp.path().join("work");
+        found("clone", access.clone(&f.checkout, &work).await.is_ok());
+        found("cloned files", work.exists());
+        let checkout = access.checkout(&f.checkout);
+        found("head", checkout.head().await.is_ok());
+        found("import", checkout.tree(&theirs).await.is_some());
+        found(
+            "branch",
+            checkout.branch().await.is_some_and(|b| b.contains("their")),
+        );
+        let trust = || Trust::of(&f.shared, SID);
+        let branch = read(&f.checkout, Read::Branch, trust());
+        found("read branch", branch.as_deref() == Some("their-branch"));
+        let origin = read(&f.checkout, Read::OriginUrl, trust());
+        found("read origin", origin.as_deref() == Some(url));
+        if !matches!(how, "objects-link" | "alternates") {
+            // There the agent wrote the commit id into its own HEAD.
+            let named = access.named_head(&f.checkout, false).await;
+            found("named head", named.is_ok());
+            let head = read(&f.checkout, Read::Head, trust());
+            found("read head", head.is_some());
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// The workstation's sign-in must not speak for a session with a grant, even when
+/// its agent makes the folder unreadable.
+#[test]
+fn an_unreadable_ticket_folder_still_holds_its_grant() {
+    use crate::agent_network::holds_grant;
+    let f = Fixture::new(true);
+    f.save_config(SID);
+    f.open("plain", None);
+    let mut cfg = f.shared.cfg.clone();
+    let network = serde_json::json!({"server": "source", "repositories": ["theirs/*"]});
+    cfg.agent_networks = vec![serde_json::from_value(network).unwrap()];
+    let other = f.tmp.path().join("other");
+    repository(&other);
+    let url = "https://github.com/theirs/app.git";
+    setup(&other, &["remote", "add", "origin", url]);
+    lead_to(&other, &f.checkout, "git-file");
+    let holds = |sid: &str| holds_grant(&cfg, &cfg.state_file, sid, &f.checkout);
+    assert!(!holds(SID));
+    for sid in [SID, "plain"] {
+        let mark = crate::agent_network::grant_mark(&cfg.state_file, sid);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(mark, "").unwrap();
+    }
+    assert!(holds(SID) && holds(&format!("{SID}::delegate-d1")));
+    assert!(!holds("plain"));
+    assert!(crate::agent_network::remote_source(&cfg, &f.checkout).is_err());
+}
+
+#[tokio::test]
+async fn a_swapped_workspace_is_not_compared_with_its_commit() {
+    let f = Fixture::new(true);
+    let access = Access::of(&f.shared, SID).unwrap();
+    let checkout = access.checkout(&f.checkout);
+    let head = checkout.clean_head().await.unwrap();
+    let other = f.tmp.path().join("other");
+    setup(f.tmp.path(), &["clone", "--quiet", "checkout", "other"]);
+    lead_to(&other, &f.checkout, "folder");
+    assert!(checkout.verify_clean(&head).await.is_err());
+}
+
+/// `read` is called from threads that nothing else can end.
+#[test]
+fn a_read_that_hangs_is_ended() {
+    let f = Fixture::new(true);
+    let trust = Trust::of(&f.shared, SID);
+    for planted in ["HEAD", "config"] {
+        let file = f.checkout.join(".git").join(planted);
+        let saved = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let (done, ended) = std::sync::mpsc::channel();
+        let (checkout, trust) = (f.checkout.clone(), trust.clone());
+        std::thread::spawn(move || done.send(read(&checkout, Read::OriginUrl, trust)));
+        let answer = ended.recv_timeout(CHECKOUT_TIMEOUT * 3);
+        assert_eq!(answer, Ok(None), "{planted}");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, saved).unwrap();
+    }
+}
+
 /// One place starts git, so one place decides how a ticket's repository is read.
 #[test]
 fn only_this_module_starts_git() {
@@ -1182,14 +1405,15 @@ async fn a_closed_session_keeps_only_the_copies_custody_needs() {
     })
     .unwrap();
     tidy(&f.shared, SID);
+    // The folders leave the session's own folder first, and are removed after.
+    let left = || std::fs::read_dir(root.parent().unwrap()).unwrap().count();
     for _ in 0..100 {
-        if !root.exists() {
+        if left() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let left = std::fs::read_dir(root.parent().unwrap()).unwrap().count();
-    assert_eq!(left, 0);
+    assert_eq!(left(), 0);
 
     // The next check of a resumed session copies again.
     f.shared
@@ -1383,7 +1607,7 @@ async fn only_the_remote_question_uses_the_hosts_sign_in() {
 async fn the_first_check_of_a_real_checkout() {
     let mut f = Fixture::new(true);
     f.checkout = std::env::var_os("TICKET_GIT_CHECKOUT").unwrap().into();
-    let origin = read(&f.checkout, Read::OriginUrl, Trust::Ticket);
+    let origin = TicketRepository::record(&f.checkout).origin;
     f.shared.with_session(SID, |s| set_origin(s, origin));
     let checkout = Access::of(&f.shared, SID).unwrap().checkout(&f.checkout);
     for what in ["first", "second"] {

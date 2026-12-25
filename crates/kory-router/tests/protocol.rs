@@ -27917,20 +27917,22 @@ async fn sessions_with_messaging_grants_send_only_as_themselves() {
         };
         registered(3).await;
         let bearers = || observer.bearers.lock().unwrap().clone();
-        let mut registrations: Vec<String> = bearers()
-            .into_iter()
+        // Named, not shown: CI masks the values.
+        let mut registrations: Vec<&str> = bearers()
+            .iter()
             .filter(|(tool, _)| tool == "register_agent_session")
-            .map(|(_, bearer)| bearer)
+            .map(|(_, bearer)| match bearer.as_str() {
+                "Bearer agent-messaging|grant-ada" => "ada",
+                "Bearer agent-messaging|grant-bob" => "bob",
+                "Bearer t-1" => "plain",
+                // Kept by address, and a port can come back within this process.
+                "Bearer stored-upstream-token" => "another test's stored login",
+                granted if granted.starts_with("Bearer agent-messaging|") => "another grant",
+                _ => "an unknown sign-in",
+            })
             .collect();
         registrations.sort();
-        assert_eq!(
-            registrations,
-            [
-                "Bearer agent-messaging|grant-ada",
-                "Bearer agent-messaging|grant-bob",
-                "Bearer t-1"
-            ]
-        );
+        assert_eq!(registrations, ["ada", "bob", "plain"]);
         for call in observer.calls("register_agent_session") {
             assert!(call.get("launch_request").is_none(), "{call}");
         }
