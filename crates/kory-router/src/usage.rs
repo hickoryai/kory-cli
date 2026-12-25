@@ -93,7 +93,28 @@ pub fn spawn_usage_poller(shared: &Arc<Shared>) -> Option<tokio::task::JoinHandl
 /// availability sets and install them on `shared.headroom`. Shared by the
 /// periodic poller tick and the turn-end refresh ([`refresh_after_turn`]).
 pub async fn refresh_and_install(shared: &Arc<Shared>) {
-    let (cordons, availability, observed_agents, fresh_capacity_agents) = poll_all(shared).await;
+    let polled = poll(shared, &shared.agent_configs()).await;
+    install(shared, polled, |headroom, availability| {
+        headroom.set_polled_availability(availability)
+    });
+}
+
+/// `refresh_and_install` for one account, leaving what is known of the others.
+async fn refresh_account(shared: &Arc<Shared>, agent: &crate::config::AgentConfig) {
+    let polled = poll(shared, std::slice::from_ref(agent)).await;
+    install(shared, polled, |headroom, availability| {
+        headroom.add_polled_availability(availability)
+    });
+}
+
+fn install(
+    shared: &Arc<Shared>,
+    (cordons, availability, observed_agents, fresh_capacity_agents): Polled,
+    record_availability: impl FnOnce(
+        &mut crate::headroom::HeadroomTracker,
+        HashMap<CandidateId, SeatAvailability>,
+    ),
+) {
     for agent in shared
         .agent_configs()
         .iter()
@@ -113,7 +134,7 @@ pub async fn refresh_and_install(shared: &Arc<Shared>) {
                 );
             }
         }
-        headroom.set_polled_availability(availability);
+        record_availability(&mut headroom, availability);
         headroom.active_usage_cordons().len()
     };
     shared.publish_config_options();
@@ -124,12 +145,91 @@ pub async fn refresh_and_install(shared: &Arc<Shared>) {
     );
 }
 
+/// How long the first pick waits for the first usage check.
+const FIRST_CHECK_WAIT: Duration = Duration::from_secs(5);
+
+/// The usage check an `adapter_start: on-pick` router makes before its first pick.
+/// Nothing else would tell it that an account it has never started is limited.
+#[derive(Default)]
+pub(crate) struct FirstCheck {
+    done: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>,
+    /// Shared by every pick, so a slow check delays the router once.
+    wait_until: std::sync::OnceLock<tokio::time::Instant>,
+}
+
+/// Start the first usage check in the background. False when it already started.
+pub(crate) fn begin_first_check(shared: &Arc<Shared>) -> bool {
+    let (finished, done) = tokio::sync::watch::channel(false);
+    if shared.first_usage_check.done.set(done).is_err() {
+        return false;
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let agents = shared.agent_configs();
+        futures::future::join_all(agents.iter().map(|agent| async {
+            read_until_settled(
+                || crate::usage_cache::fetch_in_progress(agent),
+                || refresh_account(&shared, agent),
+            )
+            .await;
+        }))
+        .await;
+        finished.send_replace(true);
+    });
+    true
+}
+
+/// Read an account's usage again for as long as another router is fetching it.
+async fn read_until_settled<F: std::future::Future<Output = ()>>(
+    fetching: impl Fn() -> bool,
+    read: impl Fn() -> F,
+) {
+    loop {
+        // A fetch that ends during the read may publish what the read missed.
+        let before = fetching();
+        read().await;
+        if !before && !fetching() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A fetch that ends while the snapshot is being read published an answer the
+/// read may have missed.
+#[tokio::test]
+async fn usage_published_during_a_read_is_read_again() {
+    let (fetching, reads) = (std::cell::Cell::new(true), std::cell::Cell::new(0));
+    read_until_settled(
+        || fetching.get(),
+        || {
+            reads.set(reads.get() + 1);
+            fetching.set(false);
+            std::future::ready(())
+        },
+    )
+    .await;
+    assert_eq!(reads.get(), 2);
+}
+
+/// Wait for the first usage check, up to `FIRST_CHECK_WAIT` for all picks together.
+pub(crate) async fn first_check(shared: &Shared) {
+    let check = &shared.first_usage_check;
+    let Some(done) = check.done.get() else {
+        return;
+    };
+    let until = *check
+        .wait_until
+        .get_or_init(|| tokio::time::Instant::now() + FIRST_CHECK_WAIT);
+    let _ = tokio::time::timeout_at(until, done.clone().wait_for(|done| *done)).await;
+}
+
 /// Fire-and-forget usage refresh when a prompt turn completes on an agent
 /// that has a usage source — the moment the shared snapshot actually went
 /// stale. The cache self-throttles (min-refresh interval + cross-process
 /// lock), so this stays at most one upstream read per interval box-wide; and
 /// it must never delay or fail the turn itself, so it spawns and swallows
-/// every error inside (`poll_all` already fails open).
+/// every error inside (`poll` already fails open).
 pub fn refresh_after_turn(shared: &Arc<Shared>, agent: &str) {
     if !shared.cfg.cordon.enabled {
         return;
@@ -147,22 +247,22 @@ pub fn refresh_after_turn(shared: &Arc<Shared>, agent: &str) {
     });
 }
 
-/// Poll every agent that has a usage source and merge the results: proactive
-/// cordons (unroutable) plus graded seat availability (preference scaling).
-/// Agents whose poll errors contribute nothing (fail open).
-async fn poll_all(
-    shared: &Arc<Shared>,
-) -> (
+type Polled = (
     HashMap<CandidateId, UsageCordon>,
     HashMap<CandidateId, SeatAvailability>,
     HashSet<String>,
     HashMap<String, SystemTime>,
-) {
+);
+
+/// Poll each of `agents` that has a usage source and merge the results: proactive
+/// cordons (unroutable) plus graded seat availability (preference scaling).
+/// Agents whose poll errors contribute nothing (fail open).
+async fn poll(shared: &Arc<Shared>, agents: &[crate::config::AgentConfig]) -> Polled {
     let mut out: HashMap<CandidateId, UsageCordon> = HashMap::new();
     let mut avail: HashMap<CandidateId, SeatAvailability> = HashMap::new();
     let mut observed_agents = HashSet::new();
     let mut fresh_capacity_agents: HashMap<String, SystemTime> = HashMap::new();
-    for agent in &shared.agent_configs() {
+    for agent in agents {
         if agent.account_disabled || shared.account_login.lock().unwrap().contains(&agent.name) {
             continue;
         }
@@ -844,7 +944,7 @@ pub fn window_remaining_dollars(spent: f64, percent: f64) -> Option<f64> {
 
 /// Router-metered spend lookup: total `cost_usd` for one agent, optionally
 /// restricted to specific `"agent/model"` strings (a scoped window), since a
-/// given instant. `poll_all` builds the real one over `StateStore::
+/// given instant. `poll` builds the real one over `StateStore::
 /// llm_cost_since`; tests that don't care about dollar estimation pass
 /// `None` and every plan window falls back to its percent fraction.
 pub type SpendLookup<'a> = dyn Fn(Option<&[String]>, SystemTime) -> Option<f64> + 'a;

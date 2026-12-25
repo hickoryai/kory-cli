@@ -310,11 +310,13 @@ pub fn read_snapshot(path: &Path) -> Option<Snapshot> {
     serde_json::from_str(&text).ok()
 }
 
-/// Passive published view. A sibling's credentials or old access generation
-/// must never turn into this account's usage report.
-pub fn read_agent_snapshot(agent: &crate::config::AgentConfig) -> Option<Snapshot> {
+/// Where `agent`'s usage is published, with the account and access generation a
+/// snapshot there must belong to.
+fn agent_snapshot_source(
+    agent: &crate::config::AgentConfig,
+) -> Option<(PathBuf, String, Option<String>)> {
     use crate::config::UsageSourceConfig;
-    let (path, account, generation) = match agent.usage_source.as_ref()? {
+    Some(match agent.usage_source.as_ref()? {
         UsageSourceConfig::AnthropicOauth => {
             let creds = crate::usage::anthropic_oauth_credentials(Some(agent))?;
             (
@@ -356,7 +358,21 @@ pub fn read_agent_snapshot(agent: &crate::config::AgentConfig) -> Option<Snapsho
                 Some(fingerprint(&token)),
             )
         }
-    };
+    })
+}
+
+/// Whether a router on this machine is reading `agent`'s usage right now.
+pub(crate) fn fetch_in_progress(agent: &crate::config::AgentConfig) -> bool {
+    agent_snapshot_source(agent)
+        .and_then(|(path, ..)| std::fs::metadata(path.with_extension("json.lock")).ok())
+        .and_then(|lock| lock.modified().ok()?.elapsed().ok())
+        .is_some_and(|age| age <= Duration::from_secs(LOCK_STALE_SECS))
+}
+
+/// Passive published view. A sibling's credentials or old access generation
+/// must never turn into this account's usage report.
+pub fn read_agent_snapshot(agent: &crate::config::AgentConfig) -> Option<Snapshot> {
+    let (path, account, generation) = agent_snapshot_source(agent)?;
     let snapshot = read_snapshot(&path)?;
     if snapshot.account != account
         || snapshot.fetched_at > unix_now()

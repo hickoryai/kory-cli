@@ -488,3 +488,59 @@ fn symlinked_project_file_stays_an_overlay_after_account_edits() {
     let saved: Value = serde_yaml::from_str(&std::fs::read_to_string(target).unwrap()).unwrap();
     assert!(saved.get("history").is_none());
 }
+
+/// A review call's overlay gives its router a store of its own, so models the
+/// machine's routers discovered are read from the user configuration's store.
+#[test]
+fn an_overlay_with_its_own_store_reads_the_users_discovered_models_on_pick() {
+    let f = Fixture::new();
+    let shared = f.home.join("shared");
+    let own = f.home.join("own");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        &f.user,
+        format!(
+            "state_file: {}\nagents:\n- name: codex@shared\n",
+            shared.join("sessions.db").display()
+        ),
+    )
+    .unwrap();
+    let list = shared.join("discovered-models.json");
+    let known = json!({"models": [{"agent": "codex@shared", "family": "sol",
+        "id": "gpt-99.1-sol", "version": "99.1"}]})
+    .to_string();
+    std::fs::write(&list, &known).unwrap();
+    for (setting, found) in [
+        ("adapter_start: on-pick\n", true),
+        ("adapter_start: eager\n", false),
+        ("", false),
+    ] {
+        std::fs::write(
+            &f.overlay,
+            format!(
+                "{setting}state_file: {}\n",
+                own.join("completion.db").display()
+            ),
+        )
+        .unwrap();
+        let output = f
+            .command("check-config")
+            .arg("--config")
+            .arg(&f.overlay)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_eq!(
+            text.contains("codex@shared/gpt-99.1-sol"),
+            found,
+            "{setting}: {text}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), known);
+    assert!(!own.join("discovered-models.json").exists());
+}

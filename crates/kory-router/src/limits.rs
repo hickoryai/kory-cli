@@ -223,6 +223,13 @@ pub fn is_local_adapter_failure(lower: &str) -> bool {
         || (lower.contains("session/new on ") && lower.contains("timed out"))
 }
 
+/// An account's adapter that could not be started for a pick
+/// (`session::ensure_target_ready`). Whatever stopped it, other accounts may
+/// still run the model.
+pub fn is_adapter_start_failure(text: &str) -> bool {
+    text.contains("cannot start ") || text.contains("adapter startup is still in progress")
+}
+
 /// The start of a Codex transport failure printed as reply text (see
 /// [`response_transport_outage`]). The router holds such a chunk back from
 /// the model's prose until the turn shows whether it ended the turn.

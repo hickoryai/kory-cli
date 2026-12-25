@@ -41,6 +41,15 @@
 //!    command is a live adapter descendant born during this turn; the
 //!    adapter's own resident children (its CLI, MCP bridges) predate the turn
 //!    and never count. Test duration is never a stall.
+//!    A command that waits for input that never comes is blocked, not running,
+//!    and the turn stalls as usual (live 2026-12-25: a parent's `head` got no
+//!    file name and read the terminal for 40 minutes, holding back every wake
+//!    while a release was due). It must have used no CPU and started or ended
+//!    no process for a whole quiet window, and be seen reading its own terminal
+//!    or pipe. A silent wait on a timer, lock, socket or remote job is running,
+//!    and so is a reader of a named pipe or of a job that detached from the
+//!    command. macOS does not show what a command waits for, so there every
+//!    command is running.
 //! 3. **Adapter without its tools** (every planner parent turn): grok-1.0.70 can
 //!    leave a session with an MCP catalog that stays empty for good (`search_tool`
 //!    answers "still connecting" and `use_tool` answers "Tool not found", for an
@@ -48,7 +57,7 @@
 //!    parent without the router's tools cannot admit or finish anything and
 //!    waiting does not help, so the first such failure replaces the adapter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -281,7 +290,14 @@ pub(crate) fn tools_seen(shared: &Shared, sid: &str) -> bool {
 pub(crate) struct CommandWatch {
     adapter: crate::transport::ProcessIdentity,
     before: BTreeSet<(i32, u64)>,
+    /// The commands and their CPU time when a quiet window last ended.
+    last: Option<CommandSample>,
+    /// A command ran when a quiet window last ended.
+    ran: bool,
 }
+
+/// Each running command process and the CPU time it has used.
+type CommandSample = BTreeMap<(i32, u64), u64>;
 
 impl CommandWatch {
     /// Snapshot the adapter running `process_key`, or `None` when its
@@ -296,8 +312,12 @@ impl CommandWatch {
         read: impl Fn(u32) -> Option<BTreeSet<(i32, u64)>>,
     ) -> Option<Self> {
         let before = read(adapter.pid)?;
-        (crate::resource_guard::process_birth(adapter.pid) == Some(adapter.birth))
-            .then_some(Self { adapter, before })
+        (crate::resource_guard::process_birth(adapter.pid) == Some(adapter.birth)).then_some(Self {
+            adapter,
+            before,
+            last: None,
+            ran: false,
+        })
     }
 
     /// The same adapter still runs a process it started after the snapshot.
@@ -306,6 +326,43 @@ impl CommandWatch {
             && self.running_in(crate::resource_guard::descendant_identities(
                 self.adapter.pid,
             ))
+    }
+
+    /// A command runs and is not blocked on input. Callers ask once per quiet
+    /// window, so an unchanged sample covers a whole window.
+    pub(crate) fn command_progressing(&mut self) -> bool {
+        if !self.command_running() {
+            // A command seen in the last window has just ended, and its result
+            // may still be on its way.
+            return std::mem::take(&mut self.ran);
+        }
+        self.ran = true;
+        let sample = self.sample();
+        self.progressed(sample) || !self.waiting_for_input()
+    }
+
+    fn waiting_for_input(&self) -> bool {
+        self.last.as_ref().is_some_and(|commands| {
+            crate::resource_guard::waiting_for_input(
+                &commands.keys().map(|(pid, _)| *pid).collect(),
+            )
+        })
+    }
+
+    /// `None` when any command's CPU time cannot be read.
+    fn sample(&self) -> Option<CommandSample> {
+        crate::resource_guard::descendant_identities(self.adapter.pid)?
+            .difference(&self.before)
+            .map(|id| Some((*id, crate::resource_guard::cpu_time(id.0)?)))
+            .collect()
+    }
+
+    /// Only two equal readings show that a command did nothing. A first or
+    /// unreadable sample shows nothing, so the command counts as running.
+    fn progressed(&mut self, now: Option<CommandSample>) -> bool {
+        let idle = now.is_some() && now == self.last;
+        self.last = now;
+        !idle
     }
 
     fn running_in(&self, now: Option<BTreeSet<(i32, u64)>>) -> bool {
@@ -334,13 +391,14 @@ pub(crate) fn delegate_command_watch(shared: &Shared, sub_sid: &str) -> Option<C
 }
 
 /// A quiet turn still runs a foreground command: an open tool call backed by
-/// a process its adapter started during this turn.
+/// a process its adapter started during this turn, and that process is not
+/// blocked. Call it once per quiet window.
 pub(crate) fn foreground_command_running(
     shared: &Shared,
     sid: &str,
-    watch: Option<&CommandWatch>,
+    watch: Option<&mut CommandWatch>,
 ) -> bool {
-    tools_in_flight(shared, sid) && watch.is_some_and(CommandWatch::command_running)
+    tools_in_flight(shared, sid) && watch.is_some_and(CommandWatch::command_progressing)
 }
 
 pub(crate) fn tools_in_flight(shared: &Shared, sid: &str) -> bool {
@@ -554,7 +612,7 @@ where
             }
             let quiet = quiet_for(shared, sid, started);
             if quiet >= limit {
-                if foreground_command_running(shared, sid, commands.as_ref()) {
+                if foreground_command_running(shared, sid, commands.as_mut()) {
                     tracing::info!(
                         session = sid,
                         quiet_secs = quiet.as_secs(),
@@ -765,6 +823,8 @@ mod tests {
         let watch = CommandWatch {
             adapter: crate::transport::ProcessIdentity { pid: 1, birth: 1 },
             before: BTreeSet::from([(5, 50)]),
+            last: None,
+            ran: false,
         };
         assert!(!watch.running_in(Some(BTreeSet::from([(5, 50)]))));
         assert!(!watch.running_in(Some(BTreeSet::new())));
@@ -772,6 +832,121 @@ mod tests {
         assert!(watch.running_in(Some(BTreeSet::from([(5, 50), (9, 90)]))));
         // A recycled PID with a new birth is a new process.
         assert!(watch.running_in(Some(BTreeSet::from([(5, 51)]))));
+    }
+
+    #[test]
+    fn only_an_unchanged_command_sample_is_idle() {
+        let mut watch = CommandWatch {
+            adapter: crate::transport::ProcessIdentity { pid: 1, birth: 1 },
+            before: BTreeSet::new(),
+            last: None,
+            ran: false,
+        };
+        let sample = |rows: &[((i32, u64), u64)]| Some(rows.iter().copied().collect());
+        assert!(watch.progressed(sample(&[((9, 90), 7)])), "first window");
+        assert!(!watch.progressed(sample(&[((9, 90), 7)])), "unchanged");
+        assert!(watch.progressed(sample(&[((9, 90), 8)])), "used CPU");
+        // A poll loop replaces its `sleep` each round.
+        assert!(watch.progressed(sample(&[((9, 90), 8), ((10, 1), 1)])));
+        assert!(watch.progressed(sample(&[((9, 90), 8), ((11, 1), 1)])));
+        // An unreadable sample never proves a stall, nor does the one after it.
+        assert!(watch.progressed(None));
+        assert!(watch.progressed(None));
+        assert!(watch.progressed(sample(&[((9, 90), 8)])));
+        assert!(!watch.progressed(sample(&[((9, 90), 8)])));
+        // This adapter runs nothing now: the command's end counts once, even
+        // when its last sample was unreadable.
+        watch.progressed(None);
+        watch.ran = true;
+        assert!(watch.command_progressing());
+        assert!(!watch.command_progressing());
+    }
+
+    // Live 2026-12-25: `head -n 20 $(ls missing-*)` waited for terminal input
+    // and held its parent's turn. Only a blocked reader is idle: a poll loop or
+    // a silent wait, even one that feeds a reader, is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_command_is_idle_and_a_poll_loop_is_not() {
+        use std::io::Write;
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        use std::process::{Command, Stdio};
+        let idle_after = |script: &str| {
+            let mut adapter = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = adapter.id();
+            let mut watch = CommandWatch {
+                adapter: crate::transport::ProcessIdentity {
+                    pid,
+                    birth: crate::resource_guard::process_birth(pid).unwrap(),
+                },
+                before: BTreeSet::new(),
+                last: None,
+                ran: false,
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !watch.command_running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(watch.command_running(), "{script}");
+            // Let the command finish starting before the first window ends.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(watch.command_progressing(), "one window proves nothing");
+            std::thread::sleep(Duration::from_millis(700));
+            let idle = !watch.command_progressing();
+            for child in crate::resource_guard::descendant_identities(pid).unwrap() {
+                unsafe { libc::kill(child.0, libc::SIGKILL) };
+            }
+            adapter.kill().unwrap();
+            adapter.wait().unwrap();
+            idle
+        };
+        assert!(idle_after("head -n 20; echo done"));
+        assert!(idle_after("head -n 20 | wc -l; echo done"));
+        // Ubuntu 26.04's `cat` waits in `splice`, and its `head` reads a
+        // duplicate of its input descriptor.
+        assert!(idle_after("cat; echo done"));
+        assert!(idle_after("bash -c 'read -r -u 3 line 3<&0'; echo done"));
+        assert!(!idle_after("sleep 30; echo done"));
+        assert!(!idle_after("sleep 30 | cat; echo done"));
+        assert!(!idle_after("cat | sleep 30; echo done"));
+        assert!(!idle_after("(sleep 5 &) | cat; echo done"));
+        let named_pipe = |name: &str| {
+            let path = std::env::temp_dir().join(format!("kory-{name}-{}", std::process::id()));
+            let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            path
+        };
+        let empty = named_pipe("empty");
+        assert!(!idle_after(&format!(
+            "exec 3<>{}; cat <&3; echo done",
+            empty.display()
+        )));
+        // `cat` has input left and waits for the reader of its output. Fill the
+        // pipe at the 1 MiB that Ubuntu 26.04's `cat` would enlarge it to.
+        let full = named_pipe("full");
+        let mut filler = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&full)
+            .unwrap();
+        unsafe { libc::fcntl(filler.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
+        while filler.write(&[0; 4096]).is_ok() {}
+        assert!(!idle_after(&format!(
+            "exec 3<>{}; cat >&3 <<end\ninput\nend\necho done",
+            full.display()
+        )));
+        assert!(!idle_after(
+            "(while :; do sleep 0.05; done) & wait; echo done"
+        ));
+        for path in [empty, full] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     // Live 2026-12-11: an Antigravity parent's fold test streamed nothing for
@@ -815,6 +990,8 @@ mod tests {
                 birth: identity.birth + 1,
             },
             before: watch.before.clone(),
+            last: None,
+            ran: false,
         };
         assert!(!stale.command_running());
         for child in crate::resource_guard::descendant_identities(pid).unwrap() {

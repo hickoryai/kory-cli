@@ -667,6 +667,15 @@ async fn prepare_parent(shared: &Arc<Shared>, sid: &str, proof: Proof) -> Result
         },
     )
     .await
+    .and_then(|opened| {
+        if !shared.starts_on_pick() {
+            return Ok(opened);
+        }
+        let required = shared
+            .with_session(sid, |s| s.required_prompt_caps)
+            .unwrap_or_default();
+        session::confirm_features(shared, &selection.candidate, opened, &required)
+    })
     .map_err(|e| e.to_string())?;
     let mut prepared = Prepared {
         shared: Arc::downgrade(shared),

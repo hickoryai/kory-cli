@@ -609,9 +609,16 @@ pub(crate) async fn restart_after_repair(
     }
 }
 
-/// True for the reason [`ProbeOutcome::TimedOut`] carries.
+/// Why the first start of a picked account was given up.
+pub(crate) fn not_ready_in_time(limit: Duration) -> String {
+    format!("its adapter was not ready within {}s", limit.as_secs())
+}
+
+/// True for the reason [`ProbeOutcome::TimedOut`] carries and for
+/// [`not_ready_in_time`].
 pub(crate) fn is_probe_timeout(msg: &str) -> bool {
     msg.contains("did not finish initialize/probe within")
+        || msg.contains("its adapter was not ready within")
 }
 
 async fn probe_target_once(shared: &Arc<Shared>, key: &ProcessKey) -> ProbeOutcome {

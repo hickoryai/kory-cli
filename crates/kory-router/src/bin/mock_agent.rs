@@ -11,6 +11,7 @@
 //!   an adapter waiting on an interactive sign-in
 //! - `MOCK_FAIL_NEW_AFTER=<n>`: `session/new` fails after the first n
 //!   successes (probe succeeds, pin-time creation fails)
+//! - `MOCK_FAIL_NEW_AFTER_MSG=<text>`: what those failures say
 //! - `MOCK_HANG_NEW_WHILE=<path>`: `session/new` is logged and never answered
 //!   while that file exists
 //! - `MOCK_SLOW_NEW_WHILE=<path>`: `session/new` is logged and answered once
@@ -18,6 +19,9 @@
 //! - `MOCK_FAIL_EFFORT_AT=<n>`: only the nth effort change fails (from 1)
 //! - `MOCK_IGNORE_SET_CONFIG=1`: `set_config_option` silently keeps the old
 //!   model (verification must catch this)
+//! - `MOCK_EXIT_AT_INIT=1`: `initialize` is logged and the process exits
+//! - `MOCK_FAIL_NEW_MSG=<text>`: every `session/new` fails with this text
+//! - `MOCK_HANG_INIT=1`: `initialize` is logged and never answered
 //! - `MOCK_EXIT_AFTER_INIT=1`: process exits shortly after initialize
 //! - `MOCK_EXIT_ON_PROMPT=1`: process exits on receiving a prompt
 //! - `MOCK_DROP_PROMPT_TRANSPORT=1`: disconnect before delivering a prompt to ACP
@@ -62,9 +66,9 @@
 //! - `HANG_IGNORING_CANCEL` — go silent forever and ignore `session/cancel`
 //! - `RUN:<shell>` — run `/bin/sh -c <shell>` as this process's child and wait
 //!   for it to exit
-//! - `RUN_SILENT:<secs>` — open an execute tool call, run `/bin/sleep <secs>`
-//!   as this process's child with no frames until it exits, then complete
-//!   the call and reply `ran-silent` (Antigravity's `run_command`)
+//! - `RUN_SILENT:<secs>` — open an execute tool call, run a working shell command
+//!   for `<secs>` that streams nothing, then complete the call
+//! - `RUN_BLOCKED` — the same call with a command that waits for input forever
 //! - `WAIT_FILE_IGNORING_CANCEL:<path>` — delay cancellation completion until released
 //! - `DETACH_ON_CANCEL:<ms>` — go silent until `session/cancel`, answer the
 //!   prompt `cancelled`, then stream `detached-after-cancel` `<ms>` later
@@ -726,10 +730,12 @@ async fn run_prompt(
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             ));
-        } else if let Some(secs) = line.strip_prefix("RUN_SILENT:") {
+        } else if line.starts_with("RUN_SILENT:") || line == "RUN_BLOCKED" {
             // Antigravity's run_command: an open execute call whose shell
             // command runs as this adapter's child and streams nothing until
             // it exits. A cancel kills the command and ends the turn.
+            // RUN_SILENT works in short steps for its seconds, like a build.
+            // RUN_BLOCKED reads input that never comes, like `head` without a file.
             tool_seq += 1;
             let id = format!("tc-{tool_seq}");
             let started = |status| {
@@ -743,8 +749,23 @@ async fn run_prompt(
                 )
             };
             let _ = cx.send_notification(started(ToolCallStatus::InProgress));
-            let mut command = tokio::process::Command::new("/bin/sleep")
-                .arg(secs)
+            let mut command = match line.strip_prefix("RUN_SILENT:") {
+                Some(secs) => {
+                    let mut command = tokio::process::Command::new("/bin/sh");
+                    command.args([
+                        "-c",
+                        "end=$(($(date +%s) + $1)); while [ $(date +%s) -lt $end ]; do sleep 0.1; done",
+                        "sh",
+                        secs,
+                    ]);
+                    command
+                }
+                None => {
+                    let mut command = tokio::process::Command::new("/bin/cat");
+                    command.stdin(std::process::Stdio::piped());
+                    command
+                }
+            }
                 .kill_on_drop(true)
                 .spawn()
                 .expect("spawn the silent command");
@@ -1619,6 +1640,12 @@ async fn main() {
                         "client_notices": req.client_capabilities.session.as_ref()
                             .is_some_and(|s| s.notices.is_some()),
                     }));
+                    if std::env::var_os("MOCK_EXIT_AT_INIT").is_some() {
+                        std::process::exit(1);
+                    }
+                    if std::env::var_os("MOCK_HANG_INIT").is_some() {
+                        return std::future::pending().await;
+                    }
                     let session_caps = if mock.supports_lifecycle {
                         agent_client_protocol::schema::v1::SessionCapabilities::new()
                             .list(Some(Default::default()))
@@ -1703,6 +1730,11 @@ async fn main() {
                         let mut state = mock.state.lock().unwrap();
                         if mock.auth_required && !state.authed {
                             (Err(AcpError::auth_required()), state.new_successes)
+                        } else if let Ok(message) = std::env::var("MOCK_FAIL_NEW_MSG") {
+                            (
+                                Err(AcpError::internal_error().data(message)),
+                                state.new_successes,
+                            )
                         } else if mock
                             .fail_new_after
                             .map(|n| state.new_successes >= n)
@@ -1710,7 +1742,11 @@ async fn main() {
                         {
                             (
                                 Err(AcpError::internal_error()
-                                    .data("mock: session creation disabled")),
+                                    .data(
+                                        std::env::var("MOCK_FAIL_NEW_AFTER_MSG").unwrap_or_else(
+                                            |_| "mock: session creation disabled".into(),
+                                        ),
+                                    )),
                                 state.new_successes,
                             )
                         } else {

@@ -615,6 +615,70 @@ pub fn descendant_identities(root: u32) -> Option<std::collections::BTreeSet<(i3
     Some(descendants_of(&rows, root))
 }
 
+/// The CPU time `pid` has used since it started, in units that only compare
+/// with another reading of the same process, or `None` when it cannot be read.
+#[allow(dead_code)]
+pub fn cpu_time(pid: i32) -> Option<u64> {
+    native::cpu_time(pid)
+}
+
+/// Whether nothing in one command can go on until input arrives: every process
+/// waits for a child or reads its own terminal or pipe, and at least one reads.
+/// An unreadable process, any other wait (a timer, lock or socket), or a pipe
+/// that a process outside the command can still write to, is `false`.
+#[allow(dead_code)]
+pub fn waiting_for_input(command: &std::collections::BTreeSet<i32>) -> bool {
+    let mut reads = false;
+    let mut pipes = std::collections::BTreeSet::new();
+    for pid in command {
+        match native::command_wait(*pid) {
+            Some(CommandWait::Terminal) => reads = true,
+            Some(CommandWait::Pipe(pipe)) => {
+                reads = true;
+                pipes.insert(pipe);
+            }
+            Some(CommandWait::Child) => {}
+            None => return false,
+        }
+    }
+    reads && (pipes.is_empty() || !native::written_from_outside(&pipes, command))
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandWait {
+    Terminal,
+    /// The `/proc` name of an anonymous pipe, such as `pipe:[123]`.
+    Pipe(String),
+    Child,
+}
+
+/// What a read of `stdin` waits for. A named pipe shows its path, and any
+/// process may open it later, so it is not known to be blocked.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn input_wait(stdin: &str) -> Option<CommandWait> {
+    if stdin.starts_with("/dev/pts/") || stdin.starts_with("/dev/tty") {
+        Some(CommandWait::Terminal)
+    } else if stdin.starts_with("pipe:[") {
+        Some(CommandWait::Pipe(stdin.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// Total run time in the `schedstat` text of each thread. The kernel prints
+/// zeros when it keeps no run time, so a zero total is unknown.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn schedstat_total(threads: impl IntoIterator<Item = String>) -> Option<u64> {
+    let mut total = 0u64;
+    for text in threads {
+        total = total.saturating_add(text.split_whitespace().next()?.parse().ok()?);
+    }
+    (total != 0).then_some(total)
+}
+
 /// The descendants of `root` in one process-table sample, by parent links.
 #[allow(dead_code)]
 fn descendants_of(
@@ -865,6 +929,146 @@ mod native {
             parent: p.pbi_ppid as i32,
             group: p.pbi_pgid as i32,
             birth: p.pbi_start_tvsec * 1_000_000 + p.pbi_start_tvusec,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub fn cpu_time(pid: i32) -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+        let returned = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        (returned == size).then(|| {
+            let info = unsafe { info.assume_init() };
+            info.pti_total_user.saturating_add(info.pti_total_system)
+        })
+    }
+
+    /// Nanoseconds on a CPU, summed over live threads. The clock ticks in
+    /// `stat` are too coarse to tell a light poll loop from a blocked process.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn cpu_time(pid: i32) -> Option<u64> {
+        schedstat_total(thread_files(pid, "schedstat")?)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_files(pid: i32, name: &str) -> Option<Vec<String>> {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .ok()?
+            .map(|task| std::fs::read_to_string(task.ok()?.path().join(name)).ok())
+            .collect()
+    }
+
+    /// macOS does not show another process's system call.
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub fn command_wait(_pid: i32) -> Option<CommandWait> {
+        None
+    }
+
+    /// What a single-threaded process waits for. Shells wait for a child in
+    /// `wait4`, `waitid` or, as zsh does, `rt_sigsuspend`.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn command_wait(pid: i32) -> Option<CommandWait> {
+        let threads = thread_files(pid, "syscall")?;
+        let [thread] = threads.as_slice() else {
+            return None;
+        };
+        let mut fields = thread.split_whitespace();
+        let call: libc::c_long = fields.next()?.parse().ok()?;
+        let first_argument = fields.next()?.strip_prefix("0x")?;
+        if [libc::SYS_wait4, libc::SYS_waitid, libc::SYS_rt_sigsuspend].contains(&call) {
+            return Some(CommandWait::Child);
+        }
+        if call != libc::SYS_read && call != libc::SYS_splice {
+            return None;
+        }
+        // Some readers, such as the Rust coreutils, read a duplicate of stdin.
+        let descriptor = u32::from_str_radix(first_argument, 16).ok()?;
+        let target = |fd: u32| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok();
+        let stdin = target(0)?;
+        if target(descriptor)? != stdin {
+            return None;
+        }
+        let wait = input_wait(stdin.to_str()?)?;
+        // `splice` also waits for a slow reader of its output.
+        if call == libc::SYS_splice {
+            let channel = std::fs::read_to_string(format!("/proc/{pid}/wchan")).ok()?;
+            let input_channel = match wait {
+                CommandWait::Terminal => "wait_woken",
+                _ => "pipe_wait_readable",
+            };
+            if channel != input_channel {
+                return None;
+            }
+        }
+        Some(wait)
+    }
+
+    /// Whether a process that is neither in `command` nor started it can write
+    /// to one of `pipes`, such as a job that detached from the command. The
+    /// processes that started it are its idle adapter and this router. Another
+    /// user's processes cannot be read and are not seen.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn written_from_outside(
+        pipes: &std::collections::BTreeSet<String>,
+        command: &std::collections::BTreeSet<i32>,
+    ) -> bool {
+        let Ok(rows) = processes(&[]) else {
+            return true;
+        };
+        let mut known = command.clone();
+        for pid in command {
+            let mut parent = rows.get(pid).map(|row| row.parent);
+            while let Some(pid) = parent.filter(|pid| known.insert(*pid)) {
+                parent = rows.get(&pid).map(|row| row.parent);
+            }
+        }
+        rows.keys()
+            .filter(|pid| !known.contains(pid))
+            .any(|pid| writes_to(*pid, pipes))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub fn written_from_outside(
+        _pipes: &std::collections::BTreeSet<String>,
+        _command: &std::collections::BTreeSet<i32>,
+    ) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn writes_to(pid: i32, pipes: &std::collections::BTreeSet<String>) -> bool {
+        let Ok(files) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return false;
+        };
+        files.flatten().any(|file| {
+            let is_pipe = std::fs::read_link(file.path())
+                .is_ok_and(|target| target.to_str().is_some_and(|name| pipes.contains(name)));
+            is_pipe && {
+                let number = file.file_name();
+                let info = std::fs::read_to_string(format!(
+                    "/proc/{pid}/fdinfo/{}",
+                    number.to_string_lossy()
+                ));
+                let flags = info.ok().and_then(|info| {
+                    let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
+                    i32::from_str_radix(flags.trim(), 8).ok()
+                });
+                flags.is_none_or(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY)
+            }
         })
     }
 
@@ -1195,6 +1399,31 @@ mod tests {
             parent,
             group: pid,
             birth,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zero_run_time_total_is_unknown() {
+        let total = |threads: &[&str]| schedstat_total(threads.iter().map(|t| t.to_string()));
+        assert_eq!(total(&["0 0 0\n"]), None);
+        assert_eq!(total(&["1200 5 3\n"]), Some(1200));
+        assert_eq!(total(&["1200 5 3\n", "0 0 0\n"]), Some(1200));
+        assert_eq!(total(&["1200 5 3\n", ""]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_terminal_or_an_anonymous_pipe_is_an_input_wait() {
+        for terminal in ["/dev/pts/3", "/dev/tty", "/dev/tty1", "/dev/ttyS0"] {
+            assert_eq!(input_wait(terminal), Some(CommandWait::Terminal));
+        }
+        assert_eq!(
+            input_wait("pipe:[123]"),
+            Some(CommandWait::Pipe("pipe:[123]".into()))
+        );
+        for other in ["/dev/null", "/tmp/job.fifo", "socket:[123]"] {
+            assert_eq!(input_wait(other), None);
         }
     }
 
