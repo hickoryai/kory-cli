@@ -33,7 +33,6 @@ use tokio::io::AsyncWriteExt;
 use crate::config::{PlannerAuditConfig, PlannerWorkspaceConfig};
 use crate::planner_capacity::{self, HOLD_MS};
 use crate::planner_workflow::{self, PlannerRun, RunStatus, Wake, WorkStatus};
-use crate::repo_git::Access;
 use crate::session::Shared;
 
 /// Delay before each turn-end re-prompt of a parent that keeps ending its
@@ -1229,8 +1228,7 @@ pub(crate) struct CheckedWake {
 struct WakeTarget {
     attempt: Option<String>,
     handoff: Option<crate::delegate_hook::Handoff>,
-    /// Path, lease and whether a ticket's agents wrote it.
-    workspace: Option<(std::path::PathBuf, String, bool)>,
+    workspace: Option<(std::path::PathBuf, String)>,
 }
 
 fn unavailable_wake_audit(error: &str) -> String {
@@ -1240,24 +1238,21 @@ fn unavailable_wake_audit(error: &str) -> String {
 }
 
 async fn audit_heads(
-    access: &Access,
     cwd: &Path,
     targets: &BTreeMap<String, WakeTarget>,
 ) -> Result<BTreeMap<std::path::PathBuf, String>, String> {
     let mut heads = BTreeMap::new();
     let workspaces = targets
         .values()
-        .filter_map(|target| target.workspace.as_ref())
-        .map(|(path, _, adopted)| (path.as_path(), *adopted));
-    for (path, adopted) in std::iter::once((cwd, false)).chain(workspaces) {
+        .filter_map(|target| target.workspace.as_ref().map(|(path, _)| path.as_path()));
+    for path in std::iter::once(cwd).chain(workspaces) {
         if !heads.contains_key(path)
             && path
                 .join(".git")
                 .try_exists()
                 .map_err(|_| unavailable_wake_audit("cannot inspect worktree"))?
         {
-            let head = access
-                .named_head(path, adopted)
+            let head = planner_workflow::git(path, &["rev-parse", "--verify", "HEAD"])
                 .await
                 .map_err(|_| unavailable_wake_audit("cannot resolve worktree HEAD"))?;
             heads.insert(path.to_owned(), head);
@@ -1292,7 +1287,6 @@ pub(crate) async fn check_wake_for_save(
     };
     let wake = run.wakes.get(wake_id).ok_or("unknown wake receipt")?;
     let cwd = session_cwd(shared, sid)?;
-    let access = Access::of(shared, sid)?;
     let input = audit_input(
         shared,
         sid,
@@ -1315,7 +1309,7 @@ pub(crate) async fn check_wake_for_save(
                     workspace: work
                         .workspace
                         .as_ref()
-                        .map(|w| (w.path.clone(), w.lease.clone(), w.ticket.is_some())),
+                        .map(|w| (w.path.clone(), w.lease.clone())),
                 },
             )
         })
@@ -1328,13 +1322,13 @@ pub(crate) async fn check_wake_for_save(
             || prior.targets != targets
             || (latest != prior.audit.as_ref()
                 && latest.is_none_or(|audit| !audit.ok || audit.actionable()))
-            || prior.heads != audit_heads(&access, &cwd, &targets).await?
+            || prior.heads != audit_heads(&cwd, &targets).await?
         {
             return Err(changed.into());
         }
         return Ok(());
     }
-    let before = audit_heads(&access, &cwd, &targets).await?;
+    let before = audit_heads(&cwd, &targets).await?;
     match ask_audit(cfg, sid, &cwd, &input).await {
         Err(error) => Err(unavailable_wake_audit(&error)),
         Ok(reply) => {
@@ -1345,7 +1339,7 @@ pub(crate) async fn check_wake_for_save(
                 .collect();
             if unresolved.is_empty() {
                 // A Git commit alone does not conflict with the planner save.
-                let heads = audit_heads(&access, &cwd, &targets).await?;
+                let heads = audit_heads(&cwd, &targets).await?;
                 if before != heads {
                     return Err(changed.into());
                 }

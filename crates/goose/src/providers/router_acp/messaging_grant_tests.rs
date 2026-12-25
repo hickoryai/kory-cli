@@ -148,7 +148,7 @@ fn saved(dir: &Path, text: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_granted_run_registers_as_itself_and_never_acknowledges_an_unsaved_message() {
+async fn a_granted_run_registers_as_itself_and_never_acknowledges_an_unread_message() {
     let source = FakeSource::default();
     let url = source.serve().await;
     let root = tempfile::tempdir().unwrap();
@@ -221,6 +221,7 @@ agents:
         terminal: false,
         notification_callback: None,
         messaging_grant: Some(MessagingGrant::new(GRANT)),
+        one_turn: true,
     };
     let provider = connect_shared(KORY_PROVIDER_NAME, GooseMode::Auto, provider_config, shared)
         .await
@@ -247,8 +248,8 @@ agents:
     let ending = async {
         until("registration", || source.called("register_agent_session")).await;
         source.queue("m-last-moment", "body-of-the-last-moment");
-        until("the message to be taken", || {
-            source.status("m-last-moment") != "queued"
+        until("the message to be saved", || {
+            saved(&path.join("state"), "body-of-the-last-moment")
         })
         .await;
         std::fs::write(path.join("finish"), "").unwrap();
@@ -263,8 +264,7 @@ agents:
     source.queue("m-too-late", "body-too-late");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    assert_eq!(source.status("m-last-moment"), "accepted");
-    assert!(saved(&path.join("state"), "body-of-the-last-moment"));
+    assert_eq!(source.status("m-last-moment"), "queued", "never read");
     assert_eq!(source.status("m-too-late"), "queued");
     assert!(!saved(path, "body-too-late"));
     for (tool, bearer) in source.calls.lock().unwrap().iter() {

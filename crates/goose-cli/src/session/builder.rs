@@ -198,6 +198,8 @@ pub struct SessionBuilderConfig {
     pub stats: bool,
     /// The host's messaging grant for this session
     pub messaging_grant: Option<MessagingGrant>,
+    /// The process runs one turn and exits
+    pub one_turn: bool,
 }
 
 /// Manual implementation of Default to ensure proper initialization of output_format
@@ -226,6 +228,7 @@ impl Default for SessionBuilderConfig {
             container: None,
             stats: false,
             messaging_grant: None,
+            one_turn: false,
         }
     }
 }
@@ -707,6 +710,10 @@ pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
             .set_messaging_grant(&session_id, grant);
     }
 
+    if session_config.one_turn {
+        agent.config.providers.set_one_turn();
+    }
+
     let (_new_provider, effective_provider_name, effective_model_name, effective_model_config) =
         match session_provider(
             &agent,
@@ -1090,6 +1097,7 @@ mod tests {
             container: None,
             stats: false,
             messaging_grant: None,
+            one_turn: false,
         };
 
         assert_eq!(config.extensions.len(), 1);

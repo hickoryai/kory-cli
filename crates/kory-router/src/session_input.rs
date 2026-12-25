@@ -290,6 +290,34 @@ pub fn send_from(
     }
 }
 
+/// Withdraw one input unless it was read. Unlike `withdraw`, a delivery in
+/// flight does not refuse it: the router that claimed it is ending.
+pub(crate) fn withdraw_unread(
+    store: &StateStore,
+    sid: &str,
+    id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let mut input = load(store, sid, id)?.ok_or("unknown session input")?;
+    if input.resolved() {
+        return Ok(());
+    }
+    input.withdrawn = Some(InputWithdrawal {
+        at_ms: chrono::Utc::now().timestamp_millis(),
+        reason: reason.into(),
+    });
+    save(store, sid, id, &mut input)
+}
+
+/// Whether an input of the delegate `sid` still goes to its planner
+/// assignment, after the interrupt it carries ended the delegate's own session.
+pub(crate) fn awaits_assignment(store: &StateStore, sid: &str) -> bool {
+    load_all(store, sid).is_ok_and(|all| {
+        all.iter()
+            .any(|(_, input)| !input.resolved() && input.worker.is_some())
+    })
+}
+
 /// Withdraw pending inputs, keeping the original text and the reason. A
 /// delivery in flight must finish first; this never cancels a turn.
 pub fn withdraw(

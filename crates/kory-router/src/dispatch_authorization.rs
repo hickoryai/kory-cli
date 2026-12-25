@@ -16,7 +16,7 @@ use futures::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::config::{Config, PlannerHostConfig};
+use crate::config::Config;
 use crate::session::{RouterSession, Shared};
 use crate::state::{LogEntry, StateStore, TicketMarks};
 
@@ -310,22 +310,6 @@ pub(crate) fn required(shared: &Shared, sid: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether agents of this session may use the terminals its client runs. Those
-/// run outside the launcher's isolation, so a ticket session has none.
-pub(crate) fn client_terminals(shared: &Shared, sid: &str) -> bool {
-    shared.upstream_client_capabilities().terminal
-        && shared.with_session(sid, |s| protected(shared, s)) == Some(false)
-}
-
-pub(crate) const UNCONFIGURED: &str = "a session with dispatch_claim_id needs \
-     ticket_dispatch.authorization and ticket_dispatch.launcher on this router";
-
-/// The grant command and the launcher. A ticket session needs both.
-pub(crate) fn hosts(shared: &Shared) -> Option<(&PlannerHostConfig, &PlannerHostConfig)> {
-    let dispatch = shared.cfg.ticket_dispatch.as_ref()?;
-    Some((&dispatch.authorization, dispatch.launcher.as_ref()?))
-}
-
 /// Typed, so an answer that repeats a field with another value is malformed
 /// instead of read as its last value.
 #[derive(serde::Deserialize)]
@@ -375,7 +359,10 @@ async fn ask(
     step: Step,
     action: Option<Action>,
 ) -> Result<(), Refusal> {
-    let (host, _) = hosts(shared).ok_or_else(|| Refusal::new("not-configured"))?;
+    let host = match &shared.cfg.ticket_dispatch {
+        Some(dispatch) => &dispatch.authorization,
+        None => return Err(Refusal::new("not-configured")),
+    };
     let (input_id, claim, checkout) = shared
         .with_session(sid, |s| {
             (
@@ -751,8 +738,7 @@ mod tests {
         let at = dir.path().display();
         let yaml = format!(
             "state_file: {at}/state.db\nticket_dispatch:\n  \
-             authorization: {{ command: /bin/sh, args: ['-c', 'echo asked >> {at}/asked'] }}\n  \
-             launcher: {{ command: /bin/true }}\nagents:\n  - name: a\n    \
+             authorization: {{ command: /bin/sh, args: ['-c', 'echo asked >> {at}/asked'] }}\nagents:\n  - name: a\n    \
              command: {{ type: stdio, command: /bin/true }}\n    \
              model_selection: {{ type: config-option }}\n    \
              models: [{{ id: m, cost_rank: 1 }}]\n"
@@ -792,7 +778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_needs_configuration_and_every_open_needs_a_live_session() {
+    async fn a_claim_needs_configuration_and_a_tool_gate_outlives_its_session() {
         let dir = tempfile::tempdir().unwrap();
         let yaml = format!(
             "state_file: {}/state.db\nagents:\n  - name: a\n    \
@@ -803,7 +789,6 @@ mod tests {
         );
         let cfg = crate::config::Config::from_yaml(&yaml).unwrap();
         let shared = Shared::new(cfg).unwrap();
-        let launch = |sid: &str| crate::ticket_launch::required(&shared, sid, Path::new("/"));
         for (input, claim, protected) in [
             (None, None, false),
             (Some("kickoff-1"), None, false),
@@ -840,11 +825,8 @@ mod tests {
                 "{claim:?}"
             );
             assert_eq!(tool_gate(&shared, &sid).is_some(), protected);
-            assert_eq!(launch(&sid).is_err(), protected);
             shared.sessions.lock().unwrap().remove(&sid);
-            assert!(launch(&sid).is_err(), "closed: {claim:?}");
             shared.state.lock().unwrap().remove(&sid);
-            assert!(launch(&sid).is_err(), "deleted: {claim:?}");
             assert!(tool_gate(&shared, &sid).is_some(), "deleted: {claim:?}");
         }
     }

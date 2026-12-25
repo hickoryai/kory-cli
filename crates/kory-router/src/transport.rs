@@ -376,7 +376,6 @@ pub struct ProcessTransport {
     pub instance_pids: Option<std::sync::Arc<Mutex<HashSet<u32>>>>,
     pub process_identities: Option<ProcessIdentities>,
     pub scrub_auth_env: bool,
-    pub launch: Option<crate::ticket_launch::TicketLaunch>,
 }
 
 impl ProcessTransport {
@@ -450,12 +449,8 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         self,
         client: impl ConnectTo<R::Counterpart>,
     ) -> Result<(), agent_client_protocol::Error> {
-        let (command, args) = match &self.launch {
-            Some(launch) => (&launch.launcher.command, &launch.launcher.args),
-            None => (&self.command, &self.args),
-        };
-        let mut cmd = tokio::process::Command::new(command);
-        cmd.args(args)
+        let mut cmd = tokio::process::Command::new(&self.command);
+        cmd.args(&self.args)
             .stdin(ProcessStdio::piped())
             .stdout(ProcessStdio::piped())
             .stderr(ProcessStdio::piped())
@@ -488,14 +483,14 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
         }
         let mut child = cmd.spawn().map_err(|e| {
             agent_client_protocol::Error::internal_error()
-                .data(format!("failed to spawn `{command}`: {e}"))
+                .data(format!("failed to spawn `{}`: {e}", self.command))
         })?;
         // Track the PID and unregister when this connection future is dropped.
         let pid = child.id();
         let _pid_guard = DownstreamPidGuard::with_instance(pid, self.instance_pids.clone())
             .with_identity(&self.name, self.process_identities.clone());
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = child.stdout.take().expect("piped stdout");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
 
         // Surface downstream stderr in our logs. This never resolves: only
@@ -516,15 +511,7 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
             }
             std::future::pending::<()>().await
         };
-        tokio::pin!(stderr_task);
 
-        if let Some(launch) = &self.launch {
-            // Drained meanwhile: a full stderr pipe would block the launcher.
-            tokio::select! {
-                confirmed = launch.confirm(&self.command, &self.args, &mut stdin, &mut stdout) => confirmed?,
-                () = &mut stderr_task => {}
-            }
-        }
         let protocol = process_lines::<R>(stdin, stdout, client);
         tokio::pin!(protocol);
 
@@ -547,7 +534,7 @@ impl<R: Role> ConnectTo<R> for ProcessTransport {
                     .await
                     .unwrap_or(result)
             },
-            () = &mut stderr_task => Ok(()),
+            () = stderr_task => Ok(()),
         }
     }
 }

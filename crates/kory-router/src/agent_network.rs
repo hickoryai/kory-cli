@@ -63,9 +63,10 @@
 //! A session without a network, or whose Source is unreachable, runs as
 //! before.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,7 +82,7 @@ use crate::config::{AgentNetworkConfig, Config, TicketRule};
 use crate::dispatch_authorization::{Guard, Step, check_live};
 use crate::mcp_broker::{Broker, CallFailure, ToolCall};
 use crate::mcp_oauth::RemoteServer;
-use crate::repo_git::{Read, Trust, read};
+use crate::planner_workflow::InputWithdrawal;
 use crate::session::Shared;
 use crate::state::StateStore;
 
@@ -180,23 +181,28 @@ pub fn participates(network: &AgentNetworkConfig, repo: &str) -> bool {
     network.repositories.iter().any(|p| glob_match(p, repo))
 }
 
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
 /// The network a checkout joins, its server and its repository.
 pub fn resolve(
     networks: &[AgentNetworkConfig],
     cwd: &Path,
 ) -> Option<(AgentNetworkConfig, RemoteServer, String)> {
-    resolve_as(networks, cwd, Trust::Host)
-}
-
-fn resolve_as(
-    networks: &[AgentNetworkConfig],
-    cwd: &Path,
-    trust: Trust,
-) -> Option<(AgentNetworkConfig, RemoteServer, String)> {
     if networks.is_empty() {
         return None;
     }
-    let repo = repo_slug(&read(cwd, Read::OriginUrl, trust.clone())?)?;
+    let repo = repo_slug(&git(cwd, &["remote", "get-url", "origin"])?)?;
     let legacy = std::cell::OnceCell::new();
     let project = std::cell::OnceCell::new();
     networks.iter().find_map(|network| {
@@ -205,7 +211,7 @@ fn resolve_as(
         }
         let server = if let Some(url) = &network.gateway_url {
             let mut server = match project
-                .get_or_init(|| gateway_project_servers(cwd, trust.clone()))
+                .get_or_init(|| gateway_project_servers(cwd))
                 .as_ref()?
             {
                 Some(servers) => servers
@@ -230,11 +236,8 @@ fn resolve_as(
 
 /// The inner option represents confirmed absence. Inspection and read
 /// failures must never authorize a gateway fallback.
-fn gateway_project_servers(
-    cwd: &Path,
-    trust: Trust,
-) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
-    let root = PathBuf::from(read(cwd, Read::Toplevel, trust)?);
+fn gateway_project_servers(cwd: &Path) -> Option<Option<Vec<crate::mcp_oauth::ProjectServer>>> {
+    let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
     let cwd = cwd.canonicalize().ok()?;
     let root = root.canonicalize().ok()?;
     cwd.strip_prefix(&root).ok()?;
@@ -765,6 +768,19 @@ pub trait Inbox: Send + Sync + 'static {
     fn metadata(&self) -> impl Future<Output = Option<Metadata>> + Send;
     /// Take one received message, durably. Must be idempotent by message id.
     fn accept(&self, message: &Value) -> Result<(), Refusal>;
+    /// Whether the session ends with the turn its host opened it for. Taking
+    /// a message is then not enough to acknowledge it: `outcome` decides.
+    fn one_turn(&self) -> bool {
+        false
+    }
+    /// What to acknowledge for a message a one-turn session took; none until
+    /// its agent has read it.
+    fn outcome(&self, _message_id: &str) -> Option<(&'static str, String)> {
+        None
+    }
+    /// The registration is ending: these messages are never delivered now,
+    /// unless their agent read them already.
+    fn end_unread(&self, _message_ids: &BTreeSet<String>) {}
     /// Hold the first registration: a delegate waits for its parent's
     /// address on the same network, so it registers with `parent_session`.
     fn awaiting_parent(&self) -> bool {
@@ -878,6 +894,9 @@ pub fn queue_message(
         .filter(|b| !b.trim().is_empty())
         .ok_or_else(|| Refusal::Rejected("the message has no body".into()))?;
     let input_id = format!("{INPUT_PREFIX}{id}");
+    if ended_unread(store, sid, id) {
+        return Err(Refusal::Rejected(SESSION_ENDED.into()));
+    }
     let interrupt = message.get("mode").and_then(Value::as_str) == Some("interrupt");
     let session = store
         .get(sid)
@@ -991,7 +1010,12 @@ pub struct Link<I> {
     verification: Mutex<Verification>,
     registration: Mutex<Option<registration::Registration>>,
     registration_cwd: Option<PathBuf>,
+    held: Held,
 }
+
+/// Messages a link took whose agent has not read them, by message id. Source
+/// keeps them queued.
+type Held = Arc<Mutex<BTreeSet<String>>>;
 
 impl<I: Inbox> Link<I> {
     pub fn new(source: Arc<Source>, book: AddressBook, sid: String, inbox: I) -> Self {
@@ -1004,6 +1028,7 @@ impl<I: Inbox> Link<I> {
             verification: Mutex::default(),
             registration: Mutex::default(),
             registration_cwd: None,
+            held: Held::default(),
         }
     }
 
@@ -1198,13 +1223,67 @@ impl<I: Inbox> Link<I> {
     fn deliver(&self, message: &Value) -> Option<(String, &'static str, String)> {
         let id = message.get("id").and_then(Value::as_str)?.to_string();
         match self.inbox.accept(message) {
+            // `settle` acknowledges it, now or on the last pass.
+            Ok(()) if self.inbox.one_turn() => {
+                self.held.lock().unwrap().insert(id);
+                None
+            }
             Ok(()) => Some((id, "accepted", String::new())),
-            Err(Refusal::Rejected(why)) => Some((id, "rejected", why)),
+            Err(Refusal::Rejected(why)) => {
+                self.held.lock().unwrap().remove(&id);
+                Some((id, "rejected", why))
+            }
             Err(Refusal::Later(why)) => {
                 tracing::warn!(sid = self.sid, %why, "agent network message left queued");
                 None
             }
         }
+    }
+
+    async fn acknowledge(
+        &self,
+        lease: &Lease,
+        id: &str,
+        outcome: &str,
+        reason: &str,
+    ) -> Result<(), SourceError> {
+        let args = json!({"session_id": lease.session_id, "lease": lease.lease,
+            "message_id": id, "outcome": outcome, "reason": reason});
+        self.source.call("ack_agent_message", args).await.map(drop)
+    }
+
+    /// Acknowledge the held messages whose outcome is known now. One that
+    /// fails or hangs stays held and holds up no other: this may be the last
+    /// pass before the registration closes.
+    async fn settle(&self, lease: &Lease) -> Result<(), SourceError> {
+        let held = self.held.lock().unwrap().clone();
+        let mut due: Vec<futures::future::BoxFuture<'_, _>> = Vec::new();
+        for id in held {
+            if let Some((outcome, reason)) = self.inbox.outcome(&id) {
+                due.push(Box::pin(async move {
+                    let result = self.acknowledge(lease, &id, outcome, &reason).await;
+                    (id, result)
+                }));
+            }
+        }
+        let mut acknowledged = futures::stream::iter(due).buffer_unordered(8);
+        let mut failed = Ok(());
+        while let Some((id, result)) = acknowledged.next().await {
+            match result {
+                // Refused: Source no longer has the message.
+                Ok(()) | Err(SourceError::Refused(_)) => {
+                    self.held.lock().unwrap().remove(&id);
+                }
+                Err(error @ (SourceError::Replaced | SourceError::Ended)) => return Err(error),
+                Err(error) => failed = Err(error),
+            }
+        }
+        failed
+    }
+
+    fn end_unread(&self) {
+        let held = self.held.lock().unwrap().clone();
+        self.inbox.end_unread(&held);
     }
 
     async fn poll(&self, lease: &Lease) -> Result<(), SourceError> {
@@ -1217,9 +1296,7 @@ impl<I: Inbox> Link<I> {
             .flatten()
         {
             if let Some((id, outcome, reason)) = self.deliver(message) {
-                let args = json!({"session_id": lease.session_id, "lease": lease.lease,
-                    "message_id": id, "outcome": outcome, "reason": reason});
-                self.source.call("ack_agent_message", args).await?;
+                self.acknowledge(lease, &id, outcome, &reason).await?;
             }
         }
         Ok(())
@@ -1272,6 +1349,7 @@ impl<I: Inbox> Link<I> {
         let mut renew_due = Instant::now() + t.renew_every;
         let mut poll_due = Instant::now();
         let mut meta_due = Instant::now() + t.metadata_every;
+        let mut settle_due = Instant::now();
         let mut launch_woken: Option<String> = None;
         let mut ticker = tokio::time::interval(t.tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1386,6 +1464,14 @@ impl<I: Inbox> Link<I> {
                             _ => {}
                         }
                     }
+                    if now >= settle_due {
+                        match self.settle(lease).await {
+                            Ok(()) => {}
+                            Err(SourceError::Replaced) => return Exit::Obsolete,
+                            Err(SourceError::Ended) => return Exit::Ended,
+                            Err(_) => settle_due = now + t.poll_every,
+                        }
+                    }
                     if stream.is_none() && now >= poll_due {
                         poll_due = now + t.poll_every;
                         match self.poll(lease).await {
@@ -1440,11 +1526,22 @@ impl<I: Inbox> Link<I> {
                     continue;
                 }
             };
-            let exit = self.connected(&lease, &mut meta, &mut stop).await;
+            // A request in progress must not use up the time a one-turn
+            // session has to close. Every message it took is held by then;
+            // another session's link would leave one saved, unacknowledged.
+            let mut ending = stop.clone();
+            let exit = tokio::select! {
+                _ = stopped(&mut ending), if self.inbox.one_turn() => Exit::Stop,
+                exit = self.connected(&lease, &mut meta, &mut stop) => exit,
+            };
             self.registration.lock().unwrap().take();
             self.book.retire(&self.sid, &lease);
             match exit {
                 Exit::Stop => {
+                    self.end_unread();
+                    // `shutdown` allows `close` in all: keep half to close.
+                    let last_pass = self.timing.close / 2;
+                    let _ = tokio::time::timeout(last_pass, self.settle(&lease)).await;
                     self.close(&lease).await;
                     return;
                 }
@@ -1457,7 +1554,11 @@ impl<I: Inbox> Link<I> {
                     );
                     return;
                 }
-                Exit::Ended => {}
+                // Source expired what it still had queued.
+                Exit::Ended => {
+                    self.end_unread();
+                    self.held.lock().unwrap().clear();
+                }
             }
         }
     }
@@ -1494,11 +1595,69 @@ struct SessionInbox {
     parent_address: ParentAddress,
     repo: String,
     workstation: String,
-    /// Not asked in a ticket's folder: the command runs outside its isolation,
-    /// and `gh` obeys the git configuration it finds there.
     pr: PrLookup,
     association_file: Option<PathBuf>,
     reply: Reply,
+    /// The host ends the session with the turn it opened it for, so a saved
+    /// message may never be read: only a read one is acknowledged.
+    one_turn: bool,
+}
+
+/// Why a one-turn session's unread message is withdrawn. Closing the
+/// registration expires it at Source, so this is acknowledged only when a
+/// close was lost and a later registration receives the message again.
+const SESSION_ENDED: &str = "the session ended before its agent read this message";
+
+/// Whether the agent of `sid` read a message `queue_message` saved, and why
+/// the message was withdrawn.
+fn saved_message(
+    store: &StateStore,
+    sid: &str,
+    message_id: &str,
+) -> Option<(bool, Option<InputWithdrawal>)> {
+    let id = format!("{INPUT_PREFIX}{message_id}");
+    if let Ok(input) = crate::session_input::status(store, sid, &id) {
+        return Some((input.acknowledged, input.withdrawn));
+    }
+    let input = crate::planner_input::status(store, sid, &id).ok()?;
+    Some((input.delivered || input.acknowledged, input.withdrawn))
+}
+
+/// Whether an earlier one-turn run of `sid` ended before its agent read this.
+fn ended_unread(store: &StateStore, sid: &str, message_id: &str) -> bool {
+    matches!(saved_message(store, sid, message_id),
+        Some((false, Some(withdrawn))) if withdrawn.reason == SESSION_ENDED)
+}
+
+/// What became of a message `queue_message` saved for `sid`.
+fn read_outcome(store: &StateStore, sid: &str, message_id: &str) -> Option<(&'static str, String)> {
+    let (read, withdrawn) = saved_message(store, sid, message_id)?;
+    match withdrawn {
+        _ if read => Some(("accepted", String::new())),
+        Some(withdrawn) if withdrawn.reason != SESSION_ENDED => {
+            Some(("rejected", withdrawn.reason))
+        }
+        _ => None,
+    }
+}
+
+/// Withdraw the messages no agent has read, so that no later resume shows a
+/// message whose sender was told it expired.
+fn withdraw_unread(store: &StateStore, sid: &str, message_ids: &BTreeSet<String>) {
+    for message_id in message_ids {
+        if read_outcome(store, sid, message_id).is_some() {
+            continue;
+        }
+        let id = format!("{INPUT_PREFIX}{message_id}");
+        let withdrawn = if crate::session_input::status(store, sid, &id).is_ok() {
+            crate::session_input::withdraw_unread(store, sid, &id, SESSION_ENDED)
+        } else {
+            crate::planner_input::withdraw_unread(store, sid, &id, SESSION_ENDED)
+        };
+        if let Err(error) = withdrawn {
+            tracing::warn!(sid, %error, "an unread agent network message was not withdrawn");
+        }
+    }
 }
 
 /// The pull request of a checkout's branch: looked up again when the branch
@@ -1570,7 +1729,10 @@ async fn pr_number(command: &[String], cwd: &Path) -> Option<String> {
 impl Inbox for SessionInbox {
     async fn metadata(&self) -> Option<Metadata> {
         let live = match &self.parent {
-            Some(parent) => crate::delegate_message::runs(&self.shared, parent, &self.sid),
+            Some(parent) => {
+                crate::delegate_message::runs(&self.shared, parent, &self.sid)
+                    || self.one_turn && reassigned(&self.shared, &self.sid)
+            }
             None => self.shared.sessions.lock().unwrap().contains_key(&self.sid),
         };
         if !live {
@@ -1579,19 +1741,14 @@ impl Inbox for SessionInbox {
         let session = self.shared.state.lock().unwrap().get(&self.sid)?;
         let task = session.title.unwrap_or_default();
         let cwd = session.cwd;
-        // Asked each time: a session can adopt a ticket's run after it joined.
-        let trust = Trust::of(&self.shared, &self.sid);
         let branch = {
-            let (cwd, trust) = (cwd.clone(), trust.clone());
-            tokio::task::spawn_blocking(move || read(&cwd, Read::Branch, trust))
+            let cwd = cwd.clone();
+            tokio::task::spawn_blocking(move || git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]))
                 .await
                 .ok()
                 .flatten()
         };
-        let pr = match trust {
-            Trust::Host => self.pr.number(branch.as_deref(), &cwd).await,
-            Trust::Ticket(_) => String::new(),
-        };
+        let pr = self.pr.number(branch.as_deref(), &cwd).await;
         let parent_session = self
             .parent_address
             .current(&self.book, self.parent.as_deref());
@@ -1617,6 +1774,18 @@ impl Inbox for SessionInbox {
             message,
             self.reply,
         )
+    }
+
+    fn one_turn(&self) -> bool {
+        self.one_turn
+    }
+
+    fn outcome(&self, message_id: &str) -> Option<(&'static str, String)> {
+        read_outcome(&self.shared.state.lock().unwrap(), &self.sid, message_id)
+    }
+
+    fn end_unread(&self, message_ids: &BTreeSet<String>) {
+        withdraw_unread(&self.shared.state.lock().unwrap(), &self.sid, message_ids);
     }
 
     fn attestation(&self) -> Attestation {
@@ -1659,7 +1828,16 @@ enum Joined {
         stop: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
         source: Arc<Source>,
+        held: Held,
     },
+}
+
+/// Whether the ended delegate `sid` has input that goes to its planner
+/// assignment instead, while this router still runs its parent.
+fn reassigned(shared: &Shared, sid: &str) -> bool {
+    crate::session_input::delegate_parent(sid)
+        .is_some_and(|parent| shared.sessions.lock().unwrap().contains_key(parent))
+        && crate::session_input::awaits_assignment(&shared.state.lock().unwrap(), sid)
 }
 
 /// A checkout's network, and what a messaging grant would do there.
@@ -1691,8 +1869,8 @@ impl Route {
     }
 }
 
-fn route(networks: &[AgentNetworkConfig], cwd: &Path, trust: Trust) -> Option<Route> {
-    let (network, server, repo) = resolve_as(networks, cwd, trust)?;
+fn route(networks: &[AgentNetworkConfig], cwd: &Path) -> Option<Route> {
+    let (network, server, repo) = resolve(networks, cwd)?;
     let grants = if network.messaging_credential_command.is_none() {
         Grants::Ignored
     } else if crate::mcp_oauth::account_chosen(cwd, &server) {
@@ -1720,7 +1898,12 @@ pub struct Links {
     /// The messaging grant of each session, held in memory only. A session
     /// keeps the one its link started with.
     grants: Mutex<HashMap<String, Arc<str>>>,
+    /// The sessions their host opened for one turn. A link keeps the rule it
+    /// started with, and a delegate follows its parent.
+    one_turn: Mutex<HashSet<String>>,
     receipts: Receipts,
+    /// Set by `shutdown`, under the `joined` lock: no link starts after it.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl Links {
@@ -1747,12 +1930,13 @@ pub(crate) fn note_update(shared: &Shared, sid: &str, params: &Value) {
 
 /// The mark that `sid` holds a grant, for the `send-input` command, which runs
 /// outside this process. It says nothing about the grant.
-pub(crate) fn grant_mark(state_file: &Path, sid: &str) -> PathBuf {
+fn grant_mark(state_file: &Path, sid: &str) -> PathBuf {
     AddressBook::new(state_file, "granted").file(sid)
 }
 
-/// Hold the host's `_meta.router_acp` messaging grant and start request of a
-/// session/new, load or resume for that session's registration. Call under the `sessions` lock that
+/// Hold the host's `_meta.router_acp` messaging grant, start request and
+/// `one_turn` mark of a session/new, load or resume for that session's
+/// registration. Call under the `sessions` lock that
 /// makes the session visible, so its first registration already carries
 /// both and the supervisor's cleanup never drops them. A lease that registered
 /// earlier takes the start request on its next renewal; a grant that arrives
@@ -1782,6 +1966,19 @@ pub fn note_host_meta(
     let joined = links.joined.lock().unwrap();
     if joined.contains_key(sid) {
         return;
+    }
+    let one_turn = meta
+        .and_then(|m| m.get("router_acp"))
+        .and_then(|r| r.get("one_turn"))
+        .and_then(Value::as_bool)
+        .unwrap_or_default();
+    {
+        let mut marked = links.one_turn.lock().unwrap();
+        if one_turn {
+            marked.insert(sid.to_string());
+        } else {
+            marked.remove(sid);
+        }
     }
     let mark = grant_mark(&shared.cfg.state_file, sid);
     let Some(grant) = field("messaging_grant") else {
@@ -1843,12 +2040,19 @@ fn start(
         pr: PrLookup::new(network.pr_command.clone(), PR_EVERY),
         association_file: network.workstation_association_file.clone(),
         reply,
+        one_turn: shared
+            .agent_network
+            .one_turn
+            .lock()
+            .unwrap()
+            .contains(parent.unwrap_or(sid)),
     };
     let (stop, stopped) = watch::channel(false);
     let mut link = Link::new(source.clone(), book, sid.to_string(), inbox);
     link.registration_cwd = Some(cwd);
     Joined::Running {
         stop,
+        held: link.held.clone(),
         task: tokio::spawn(link.run(stopped)),
         source,
     }
@@ -1864,8 +2068,23 @@ async fn reconcile(shared: &Arc<Shared>) {
         .cloned()
         .collect();
     loaded.extend(crate::delegate_message::children(shared));
+    let holding: Vec<String> = shared
+        .agent_network
+        .joined
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, link)| {
+            matches!(link, Joined::Running { held, .. } if !held.lock().unwrap().is_empty())
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    loaded.extend(holding.into_iter().filter(|sid| reassigned(shared, sid)));
     let fresh: Vec<String> = {
         let mut joined = shared.agent_network.joined.lock().unwrap();
+        if shared.agent_network.ended.load(Ordering::SeqCst) {
+            return;
+        }
         let mut closing = shared.agent_network.closing.lock().unwrap();
         closing.retain(|task| !task.is_finished());
         joined.retain(|sid, link| {
@@ -1894,16 +2113,12 @@ async fn reconcile(shared: &Arc<Shared>) {
         let parent = crate::session_input::delegate_parent(&sid);
         let grant = shared.agent_network.grant(parent.unwrap_or(&sid));
         let parent_granted = parent.and_then(|parent| shared.agent_network.granted(parent));
-        let trust = Trust::of(shared, &sid);
         let parent_cwd = parent
             .and_then(|parent| shared.state.lock().unwrap().get(parent))
             .map(|s| s.cwd);
-        let parent_checkout = parent
-            .zip(parent_cwd)
-            .map(|(parent, cwd)| (Trust::of(shared, parent), cwd));
         let networks = shared.cfg.agent_networks.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            let own = route(&networks, &cwd, trust)?;
+            let own = route(&networks, &cwd)?;
             let has_grant = grant.is_some();
             let Some(granted) = own.joins_with(has_grant) else {
                 tracing::warn!(
@@ -1914,8 +2129,8 @@ async fn reconcile(shared: &Arc<Shared>) {
                 return None;
             };
             let grant = grant.filter(|_| granted);
-            let parent_joins = parent_checkout
-                .and_then(|(trust, cwd)| route(&networks, &cwd, trust))
+            let parent_joins = parent_cwd
+                .and_then(|cwd| route(&networks, &cwd))
                 .is_some_and(|parent| {
                     parent.server.store_key() == own.server.store_key()
                         && parent_granted.or_else(|| parent.joins_with(has_grant)) == Some(granted)
@@ -1956,6 +2171,12 @@ async fn reconcile(shared: &Arc<Shared>) {
         .lock()
         .unwrap()
         .retain(|sid, _| sessions.contains_key(sid) || joined.contains_key(sid));
+    shared
+        .agent_network
+        .one_turn
+        .lock()
+        .unwrap()
+        .retain(|sid| sessions.contains_key(sid) || joined.contains_key(sid));
     shared.agent_network.receipts.retain(|sid| {
         let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
         sessions.contains_key(holder)
@@ -1986,8 +2207,20 @@ pub async fn shutdown(shared: &Shared, within: Duration) {
         .unwrap()
         .drain(..)
         .collect();
-    for (_, link) in shared.agent_network.joined.lock().unwrap().drain() {
-        if let Joined::Running { stop, task, .. } = link {
+    let running: Vec<(String, Joined)> = {
+        let mut joined = shared.agent_network.joined.lock().unwrap();
+        shared.agent_network.ended.store(true, Ordering::SeqCst);
+        joined.drain().collect()
+    };
+    for (sid, link) in running {
+        if let Joined::Running {
+            stop, task, held, ..
+        } = link
+        {
+            // Now, not when the link gets to it: a link busy with a slow
+            // Source must not leave the wake loop an unread message to start.
+            let held = held.lock().unwrap().clone();
+            withdraw_unread(&shared.state.lock().unwrap(), &sid, &held);
             let _ = stop.send(true);
             tasks.push(task);
         }
@@ -2024,8 +2257,7 @@ pub(crate) const SESSION_TOOLS: [&str; 3] = [SEND_TOOL_NAME, STATUS_TOOL_NAME, F
 /// `cwd`: its router connection then carries the tools.
 pub(crate) fn sends_with_grant(shared: &Shared, sid: &str, cwd: &Path) -> bool {
     shared.agent_network.grant(sid).is_some()
-        && route(&shared.cfg.agent_networks, cwd, Trust::of(shared, sid))
-            .is_some_and(|route| route.grants == Grants::Used)
+        && route(&shared.cfg.agent_networks, cwd).is_some_and(|route| route.grants == Grants::Used)
 }
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
@@ -2274,13 +2506,8 @@ async fn send_as(shared: &Shared, sid: &str, args: &SendArgs) -> Result<Value, S
 /// on the network of `cwd`: the workstation's sign-in then never speaks for it.
 pub fn holds_grant(cfg: &Config, state_file: &Path, sid: &str, cwd: &Path) -> bool {
     let holder = crate::session_input::delegate_parent(sid).unwrap_or(sid);
-    if !grant_mark(state_file, holder).exists() {
-        return false;
-    }
-    let trust = Trust::saved(cfg, state_file, sid);
-    // Its agent can make a ticket's folder unreadable, which proves nothing.
-    let unknown = trust != Trust::Host;
-    route(&cfg.agent_networks, cwd, trust).map_or(unknown, |route| route.grants != Grants::Ignored)
+    grant_mark(state_file, holder).exists()
+        && route(&cfg.agent_networks, cwd).is_some_and(|route| route.grants != Grants::Ignored)
 }
 
 /// This command's caller names the sender, so it never speaks for a session
@@ -2335,11 +2562,7 @@ fn refuse_ticket_sender(cfg: &Config, state_file: &Path, sid: &str) -> Result<()
 /// The Source a checkout's agent network names, reached with the sign-in the
 /// router already holds. No decision evidence travels on this path.
 pub fn remote_source(cfg: &Config, cwd: &Path) -> Result<Source, String> {
-    source_as(cfg, cwd, Trust::saved_folder(cfg, &cfg.state_file, cwd))
-}
-
-fn source_as(cfg: &Config, cwd: &Path, trust: Trust) -> Result<Source, String> {
-    let (network, server, _) = resolve_as(&cfg.agent_networks, cwd, trust)
+    let (network, server, _) = resolve(&cfg.agent_networks, cwd)
         .ok_or("this checkout joins no agent network under the router's `agent_networks` policy")?;
     let broker = Broker::new(
         crate::mcp_oauth::store_root(),
@@ -2377,7 +2600,7 @@ pub async fn send_remote(
 ) -> Result<Value, String> {
     refuse_granted_sender(cfg, state_file, sid, cwd)?;
     refuse_ticket_sender(cfg, state_file, sid)?;
-    let source = source_as(cfg, cwd, Trust::saved(cfg, state_file, sid))?;
+    let source = remote_source(cfg, cwd)?;
     let from = AddressBook::new(state_file, &source.key()).get(sid);
     send_via(&source, from.as_deref(), to, id, message, interrupt).await
 }
@@ -2422,8 +2645,7 @@ pub async fn remote_status(
     message_id: &str,
 ) -> Result<Value, String> {
     refuse_granted_sender(cfg, state_file, sid, cwd)?;
-    let source = source_as(cfg, cwd, Trust::saved(cfg, state_file, sid))?;
-    status_via(&source, to, message_id).await
+    status_via(&remote_source(cfg, cwd)?, to, message_id).await
 }
 
 pub async fn status_via(source: &Source, to: &str, message_id: &str) -> Result<Value, String> {
