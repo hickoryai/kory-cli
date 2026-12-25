@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -9,7 +10,7 @@ use crate::acp::MessagingGrant;
 use crate::config::Config;
 use crate::providers::base::Provider;
 use crate::providers::provider_registry::ProviderEntry;
-use crate::providers::router_acp::{connect_granted_session, is_kory_router};
+use crate::providers::router_acp::{connect_marked_session, is_kory_router};
 use crate::session::extension_data::EnabledExtensionsState;
 use crate::session::Session;
 
@@ -21,6 +22,7 @@ pub struct ProviderManager {
     shared: tokio::sync::Mutex<SharedProviders>,
     sessions: Mutex<HashMap<String, SessionSlot>>,
     messaging_grants: Mutex<HashMap<String, MessagingGrant>>,
+    one_turn: AtomicBool,
 }
 
 impl ProviderManager {
@@ -45,15 +47,14 @@ impl ProviderManager {
         );
         let working_dir = session.working_dir.clone();
         let grant = self.messaging_grant(&session.id);
-        let provider: Arc<dyn Provider> = match grant.filter(|_| is_kory_router(&name)) {
-            Some(grant) => {
-                Arc::new(connect_granted_session(&name, extensions, working_dir, grant).await?)
-            }
-            None => {
-                entry
-                    .create_with_working_dir(extensions, working_dir)
-                    .await?
-            }
+        let one_turn = self.one_turn.load(Ordering::Relaxed);
+        let provider: Arc<dyn Provider> = if is_kory_router(&name) && (grant.is_some() || one_turn)
+        {
+            Arc::new(connect_marked_session(&name, extensions, working_dir, grant, one_turn).await?)
+        } else {
+            entry
+                .create_with_working_dir(extensions, working_dir)
+                .await?
         };
         let model_config = entry.normalize_model_config(model_config_for(session)?)?;
         if let Err(e) = provider.apply_model_selection(&model_config).await {
@@ -88,6 +89,12 @@ impl ProviderManager {
             .lock()
             .unwrap()
             .insert(session_id.to_string(), grant);
+    }
+
+    /// The process ends with one turn, and with it every session here,
+    /// subagents included. Set before any session's provider is built.
+    pub fn set_one_turn(&self) {
+        self.one_turn.store(true, Ordering::Relaxed);
     }
 
     fn messaging_grant(&self, session_id: &str) -> Option<MessagingGrant> {

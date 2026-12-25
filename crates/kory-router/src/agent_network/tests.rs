@@ -14,6 +14,8 @@ use axum::routing::{get, post};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod one_turn;
+
 #[derive(Debug, Clone)]
 struct FakeSession {
     lease: String,
@@ -53,6 +55,10 @@ struct FakeState {
     /// Drop acknowledgements on the floor, as a connection lost right
     /// after the router accepted would.
     ignore_acks: bool,
+    /// Answer the acknowledgement of this message with a server error.
+    fail_ack: Option<String>,
+    /// Never answer an acknowledgement; count them here.
+    hang_acks: Option<usize>,
     /// Stream acknowledgements received, applied or not.
     stream_acks: usize,
     /// Close every open stream with this code (0 drops it without a frame).
@@ -368,6 +374,18 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, body: String) -> Resp
         .into_response(),
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
+            let hangs = name == "ack_agent_message"
+                && fake
+                    .state
+                    .lock()
+                    .unwrap()
+                    .hang_acks
+                    .as_mut()
+                    .map(|hung| *hung += 1)
+                    .is_some();
+            if hangs {
+                std::future::pending::<()>().await;
+            }
             let mut state = fake.state.lock().unwrap();
             state.params.push(message["params"].clone());
             state.tool_auth.push(bearer.clone());
@@ -378,6 +396,11 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, body: String) -> Resp
             }
             let mut args = message["params"]["arguments"].clone();
             let sent = args.clone();
+            if name == "ack_agent_message"
+                && args["message_id"].as_str() == state.fail_ack.as_deref()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let refused = state
                 .workstation_tokens
                 .then(|| pin_workstation(&state, name, &mut args, &bearer))
@@ -2686,6 +2709,7 @@ impl Messaging {
         shared.agent_network.joined.lock().unwrap().insert(
             Self::SID.into(),
             Joined::Running {
+                held: Held::default(),
                 stop: watch::channel(false).0,
                 task: tokio::spawn(async {}),
                 source: source.clone(),

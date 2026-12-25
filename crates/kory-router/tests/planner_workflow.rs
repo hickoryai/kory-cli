@@ -1052,6 +1052,52 @@ fn an_acknowledged_agent_input_is_retired_only_by_id() {
     );
 }
 
+/// A router that ends while it holds the claim on an unread input withdraws it,
+/// so no later resume delivers it. An input the parent has keeps its receipt.
+#[test]
+fn an_ending_router_withdraws_an_unread_input_it_claimed_itself() {
+    use kory_router::planner_input;
+    let f = fixture(|_| {});
+    authorize(&f.shared);
+    let store = StateStore::load(
+        &f.state_path,
+        Retention {
+            max_age: std::time::Duration::MAX,
+        },
+    );
+    let me = planner_workflow::RunOwner::current();
+    for id in ["unread", "read"] {
+        planner_input::send(&store, SID, &f.repo, id, "a correction").unwrap();
+    }
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        for id in ["unread", "read"] {
+            let wake = run.wakes.get_mut(&format!("input:{id}")).unwrap();
+            wake.claim_pid = me.pid;
+            wake.claim_started_at_ms = me.started_at_ms;
+        }
+        let read = run.inputs.get_mut("read").unwrap();
+        read.delivered_to.insert(SID.into());
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        planner_input::withdraw(&store, SID, &f.repo, Some("unread"), false, "ended", true)
+            .unwrap_err()
+            .contains("active delivery")
+    );
+    for id in ["unread", "read"] {
+        planner_input::withdraw_unread(&store, SID, id, "ended").unwrap();
+    }
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(
+        planner_input::withdrawal(&run, "unread").unwrap().reason,
+        "ended"
+    );
+    assert!(planner_input::withdrawal(&run, "read").is_none());
+    assert!(!run.parent_queue.iter().any(|q| q.input_id == "unread"));
+    assert!(run.wakes["input:unread"].acknowledged);
+}
+
 #[test]
 fn queue_withdrawal_is_explicit_atomic_and_survives_adoption() {
     use kory_router::planner_input;

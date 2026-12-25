@@ -106,6 +106,53 @@ pub fn list(store: &StateStore, sid: &str) -> Result<Vec<InputStatus>, String> {
         .collect()
 }
 
+fn retire(run: &mut PlannerRun, ids: &[String], reason: &str) -> Result<(), String> {
+    for id in ids {
+        let receipt = planner_workflow::InputWithdrawal {
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            reason: reason.into(),
+        };
+        run.receipts.insert(
+            format!("input-withdrawal:{id}"),
+            serde_json::to_string(&receipt).map_err(|e| e.to_string())?,
+        );
+        run.inputs
+            .get_mut(id)
+            .ok_or("unknown planner input")?
+            .acknowledged = true;
+        if let Some(wake) = run.wakes.get_mut(&format!("input:{id}")) {
+            wake.acknowledged = true;
+            wake.claim_pid = 0;
+        }
+    }
+    run.parent_queue
+        .retain(|queued| !ids.contains(&queued.input_id));
+    Ok(())
+}
+
+/// Withdraw one input unless the parent has it. Unlike `withdraw`, a claimed
+/// delivery does not refuse it: the router that claimed it is ending.
+pub fn withdraw_unread(
+    store: &StateStore,
+    sid: &str,
+    id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    for _ in 0..16 {
+        let mut run = store.load(sid)?.ok_or("planner run missing")?;
+        let input = run.inputs.get(id).ok_or("unknown planner input")?;
+        if input.resolved() || input.delivered_to.contains(sid) {
+            return Ok(());
+        }
+        retire(&mut run, &[id.to_string()], reason)?;
+        match store.save(sid, &mut run) {
+            Err(e) if e.starts_with("planner state changed concurrently") => continue,
+            saved => return saved,
+        }
+    }
+    Err("planner state remained contended; retry the withdrawal".into())
+}
+
 /// Remove selected pending delivery/reconciliation work, retaining the original
 /// input and an explicit withdrawal reason. Preview and apply use the same
 /// selection; agent-only is the default. Never fake the parent's acknowledgment.
@@ -177,23 +224,7 @@ pub fn withdraw(
                 ));
             }
         }
-        for id in &ids {
-            let receipt = planner_workflow::InputWithdrawal {
-                at_ms: chrono::Utc::now().timestamp_millis(),
-                reason: reason.into(),
-            };
-            run.receipts.insert(
-                format!("input-withdrawal:{id}"),
-                serde_json::to_string(&receipt).map_err(|e| e.to_string())?,
-            );
-            run.inputs.get_mut(id).unwrap().acknowledged = true;
-            if let Some(wake) = run.wakes.get_mut(&format!("input:{id}")) {
-                wake.acknowledged = true;
-                wake.claim_pid = 0;
-            }
-        }
-        run.parent_queue
-            .retain(|queued| !ids.contains(&queued.input_id));
+        retire(&mut run, &ids, reason)?;
         match store.save(sid, &mut run) {
             Ok(()) => return ids.iter().map(|id| report(&run, sid, id)).collect(),
             Err(e) if e.starts_with("planner state changed concurrently") => continue,

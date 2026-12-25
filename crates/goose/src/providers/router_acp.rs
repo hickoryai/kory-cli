@@ -613,6 +613,7 @@ pub async fn connect_completion_session(
         terminal: false,
         notification_callback: None,
         messaging_grant: None,
+        one_turn: false,
     };
     AcpProvider::connect_with_transport(
         KORY_PROVIDER_NAME.to_string(),
@@ -623,19 +624,29 @@ pub async fn connect_completion_session(
     .await
 }
 
-/// The built-in router for one session that holds the host's messaging grant.
-pub(crate) async fn connect_granted_session(
+/// The built-in router for one session the host has something to say about: its
+/// messaging grant, or that it ends with one turn.
+pub(crate) async fn connect_marked_session(
     provider_name: &str,
     extensions: Vec<crate::config::ExtensionConfig>,
     working_dir: PathBuf,
-    grant: MessagingGrant,
+    grant: Option<MessagingGrant>,
+    one_turn: bool,
 ) -> Result<AcpProvider> {
     let provider_name = if provider_name == ROUTER_ACP_PROVIDER_NAME {
         ROUTER_ACP_PROVIDER_NAME
     } else {
         KORY_PROVIDER_NAME
     };
-    create_in_process(provider_name, extensions, working_dir, false, Some(grant)).await
+    create_in_process(
+        provider_name,
+        extensions,
+        working_dir,
+        false,
+        grant,
+        one_turn,
+    )
+    .await
 }
 
 fn create_in_process(
@@ -644,6 +655,7 @@ fn create_in_process(
     working_dir: PathBuf,
     use_default_model: bool,
     messaging_grant: Option<MessagingGrant>,
+    one_turn: bool,
 ) -> BoxFuture<'static, Result<AcpProvider>> {
     Box::pin(async move {
         let config = Config::global();
@@ -684,9 +696,28 @@ fn create_in_process(
             terminal: true,
             notification_callback: None,
             messaging_grant,
+            one_turn,
         };
         connect_shared(provider_name, goose_mode, provider_config, shared).await
     })
+}
+
+static IN_PROCESS: std::sync::Mutex<Vec<std::sync::Weak<kory_router::session::Shared>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Close the agent network registrations of this process's routers. A process
+/// that exits drops its routers before they can, so call it first.
+pub async fn leave_agent_networks() {
+    let routers: Vec<_> = IN_PROCESS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    futures::future::join_all(routers.iter().map(|router| {
+        kory_router::agent_network::shutdown(router, std::time::Duration::from_secs(5))
+    }))
+    .await;
 }
 
 async fn connect_shared(
@@ -695,6 +726,11 @@ async fn connect_shared(
     provider_config: AcpProviderConfig,
     shared: Arc<kory_router::session::Shared>,
 ) -> Result<AcpProvider> {
+    {
+        let mut routers = IN_PROCESS.lock().unwrap();
+        routers.retain(|router| router.strong_count() > 0);
+        routers.push(Arc::downgrade(&shared));
+    }
     let (server_chan, client_chan) = agent_client_protocol::Channel::duplex();
     tokio::spawn(async move {
         if let Err(err) = kory_router::session::serve_shared(shared, server_chan).await {
@@ -729,7 +765,14 @@ impl ProviderDef for KoryProvider {
         working_dir: PathBuf,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        create_in_process(KORY_PROVIDER_NAME, extensions, working_dir, false, None)
+        create_in_process(
+            KORY_PROVIDER_NAME,
+            extensions,
+            working_dir,
+            false,
+            None,
+            false,
+        )
     }
 
     fn from_env_with_default_model(
@@ -742,6 +785,7 @@ impl ProviderDef for KoryProvider {
             current_working_dir(),
             true,
             None,
+            false,
         )
     }
 }
@@ -769,6 +813,7 @@ impl ProviderDef for RouterAcpProvider {
             working_dir,
             false,
             None,
+            false,
         )
     }
 
@@ -782,6 +827,7 @@ impl ProviderDef for RouterAcpProvider {
             current_working_dir(),
             true,
             None,
+            false,
         )
     }
 }

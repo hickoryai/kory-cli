@@ -2196,6 +2196,7 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         container: session_opts.container.map(Container::new),
         stats: false,
         messaging_grant: None,
+        one_turn: false,
     })
     .await;
 
@@ -2449,6 +2450,7 @@ async fn handle_run_command(
         container: session_opts.container.map(Container::new),
         stats: run_behavior.stats,
         messaging_grant,
+        one_turn: !run_behavior.interactive,
     })
     .await;
 
@@ -2466,6 +2468,7 @@ async fn handle_run_command(
         );
 
         let mut result = session.headless(contents).await;
+        goose::providers::router_acp::leave_agent_networks().await;
         if let Some(check) = completion_check {
             let response = session
                 .message_history()
@@ -2936,6 +2939,7 @@ async fn handle_default_session(resume: Option<String>) -> Result<()> {
         container: None,
         stats: false,
         messaging_grant: None,
+        one_turn: false,
     })
     .await;
     session.interactive(None).await

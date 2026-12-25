@@ -38,7 +38,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as TokioMutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
-use crate::acp::messaging_grant::MessagingGrant;
+use crate::acp::messaging_grant::{session_meta, MessagingGrant};
 use crate::acp::terminal::TerminalManager;
 use crate::acp::{map_permission_response, PermissionDecision};
 use crate::config::{Config, ExtensionConfig, GooseMode};
@@ -89,6 +89,8 @@ pub struct AcpProviderConfig {
     pub notification_callback: Option<Arc<dyn Fn(SessionNotification) + Send + Sync>>,
     /// Sent on every session this provider opens.
     pub messaging_grant: Option<MessagingGrant>,
+    /// The process ends with the turn it opens a session for.
+    pub one_turn: bool,
 }
 
 enum ClientRequest {
@@ -2435,12 +2437,10 @@ async fn handle_requests(
                     .send_request(
                         NewSessionRequest::new(config.work_dir.clone())
                             .mcp_servers(mcp_servers)
-                            .meta(
-                                config
-                                    .messaging_grant
-                                    .as_ref()
-                                    .map(MessagingGrant::session_meta),
-                            ),
+                            .meta(session_meta(
+                                config.messaging_grant.as_ref(),
+                                config.one_turn,
+                            )),
                     )
                     .block_task()
                     .await;
@@ -2481,7 +2481,8 @@ async fn handle_requests(
                     let loaded = cx
                         .send_request(
                             LoadSessionRequest::new(session_id.clone(), config.work_dir.clone())
-                                .mcp_servers(mcp_servers),
+                                .mcp_servers(mcp_servers)
+                                .meta(session_meta(None, config.one_turn)),
                         )
                         .block_task()
                         .await;
@@ -5137,6 +5138,7 @@ mod tests {
             terminal: false,
             notification_callback: None,
             messaging_grant: None,
+            one_turn: false,
         }
     }
 
