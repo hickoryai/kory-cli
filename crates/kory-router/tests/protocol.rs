@@ -26530,6 +26530,26 @@ async fn a_crashed_adapter_beside_a_limit_waits_and_recovers_when_limits_fail() 
     .await;
 }
 
+/// Starting this adapter again cannot serve the turn: its own account is limited.
+#[tokio::test]
+async fn a_crashed_adapter_on_a_limited_account_ends_at_once_when_asked() {
+    let yaml = capped_accounts_yaml(
+        "limit-fail-crashed-limited",
+        "{ on_usage_limit: fail, respawn_cooldown_secs: 3600 }",
+        &[],
+        &(agent_yaml("a", &[("m1", 1)], &[]) + &agent_yaml("b", &[("m2", 2)], &[])),
+    );
+    run_test_shared(yaml, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        limit(&shared, &[("a", "m1"), ("b", "m2")]);
+        crash(&shared, "b", "m2");
+        ends_seat_exhausted(prompt_text(&cx, &sid, "review this")).await;
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_crashed_disabled_account_beside_a_limit_ends_at_once_when_asked() {
     let disabled = agent_yaml("off", &[("m2", 2)], &[]).replace(
