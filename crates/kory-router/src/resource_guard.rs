@@ -986,18 +986,21 @@ mod native {
         };
         let mut fields = thread.split_whitespace();
         let call: libc::c_long = fields.next()?.parse().ok()?;
-        let first_argument = fields.next()?;
+        let first_argument = fields.next()?.strip_prefix("0x")?;
         if [libc::SYS_wait4, libc::SYS_waitid, libc::SYS_rt_sigsuspend].contains(&call) {
             return Some(CommandWait::Child);
         }
-        if call != libc::SYS_read || first_argument != "0x0" {
+        if call != libc::SYS_read {
             return None;
         }
-        input_wait(
-            std::fs::read_link(format!("/proc/{pid}/fd/0"))
-                .ok()?
-                .to_str()?,
-        )
+        // Some readers, such as the Rust coreutils, read a duplicate of stdin.
+        let descriptor = u32::from_str_radix(first_argument, 16).ok()?;
+        let target = |fd: u32| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok();
+        let stdin = target(0)?;
+        if target(descriptor)? != stdin {
+            return None;
+        }
+        input_wait(stdin.to_str()?)
     }
 
     /// Whether a process that is neither in `command` nor started it can write

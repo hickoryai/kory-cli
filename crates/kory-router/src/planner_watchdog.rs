@@ -889,6 +889,8 @@ mod tests {
         };
         assert!(idle_after("head -n 20; echo done"));
         assert!(idle_after("head -n 20 | wc -l; echo done"));
+        // Ubuntu 26.04's `head` reads a duplicate of its input descriptor.
+        assert!(idle_after("bash -c 'read -r -u 3 line 3<&0'; echo done"));
         assert!(!idle_after("sleep 30; echo done"));
         assert!(!idle_after("sleep 30 | cat; echo done"));
         assert!(!idle_after("cat | sleep 30; echo done"));
