@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Record a passing author self-review for the current commit.
+
+Reads the review on stdin. Writes ``<git dir>/author-self-review/<sha>.json``
+only when the text has one self-review section, its Head line is HEAD and it has
+no Blocker. The section starts at the robot marker and ends at the model footer.
+The record stays in the git directory, so it is never committed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+MARKER = "\U0001f916 **Author self-review**"
+SECTION = re.compile(
+    r"^" + re.escape(MARKER) + r"[ \t]*\n.*?\n---\nModels?:[^\n]*", re.DOTALL | re.MULTILINE
+)
+MARKER_LINE = re.compile(r"^" + re.escape(MARKER) + r"[ \t]*$", re.MULTILINE)
+HEAD = re.compile(r"^Head `([0-9a-f]{40})`$", re.MULTILINE)
+ROLE = re.compile(r"^Role: self-review$", re.MULTILINE)
+BLOCKER = "\U0001f6d1"
+
+
+def git(*args: str) -> str:
+    done = subprocess.run(["git", *args], capture_output=True, text=True, timeout=30, check=False)
+    if done.returncode != 0 or not done.stdout.strip():
+        raise ValueError(f"git {args[0]} failed: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def record(text: str) -> str:
+    sections = SECTION.findall(text)
+    # An unfinished section runs into the next one and matches as one section.
+    if len(sections) != 1 or len(MARKER_LINE.findall(text)) != 1:
+        raise ValueError(f"Expected one section from `{MARKER}` to the model line.")
+    section = sections[0].strip()
+    if not ROLE.search(section):
+        raise ValueError("Role is not self-review.")
+    found = HEAD.search(section)
+    current = git("rev-parse", "HEAD")
+    if not found or found.group(1) != current:
+        raise ValueError(f"The Head line must name the current commit, {current}.")
+    # Badge lines only. The word blocker in prose does not count.
+    if any(line.strip().startswith(BLOCKER) for line in section.splitlines()):
+        raise ValueError("The review has a Blocker. Fix it and review the new commit.")
+    folder = Path(git("rev-parse", "--git-dir")) / "author-self-review"
+    folder.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(section.encode()).hexdigest()
+    data = {"blocker_count": 0, "body_sha256": digest, "passed": True, "sha": current}
+    (folder / f"{current}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return current
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.write(f"recorded {record(sys.stdin.read())}\n")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Not recorded: {exc}")

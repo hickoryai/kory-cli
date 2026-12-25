@@ -1,0 +1,86 @@
+{
+  "entries": {
+    ".agents/hooks.json": [
+      "named-hooks",
+      "51e8f3a4ed7a63d8af031a4f89c9fb0f5e9a5c82cdc2ee6145727a23342844d3"
+    ],
+    ".claude/settings.json": [
+      "hooks",
+      "1787536b8d652e530778ac22d070df1c46a4a27f377f651bca889868f1da3516"
+    ],
+    ".codex/config.toml": [
+      "mcp-toml",
+      "c03263c88c8936da0a6806c8edabf6ab80ff57203d98f1ba2cbb84eba5267d2d"
+    ],
+    ".codex/hooks.json": [
+      "hooks",
+      "40dd0b9d41649857ea2f96a6d3a43849d32407550e6fc2bbe1e0434cd4d1c871"
+    ],
+    ".mcp.json": [
+      "mcp-json",
+      "31ab557d788cbb9a653c7bc844bbfcb5d14885fefdf5a9f92600e6592cb11c6a"
+    ],
+    "AGENTS.md": [
+      "section",
+      "00d14c4d6351dc0a2775b28ab0d143ddd50267b8df9e8132e6cd8fc918645630"
+    ]
+  },
+  "files": {
+    ".agents/hooks/kory-source/files.json": "61e05f1af175ca97954114c89e1f0a6e703b031ba595f923829ac3868c82dc57",
+    ".agents/hooks/kory-source/guard.py": "a8dfc647efc74f2375524199ba2370054875b3f22419b91b8055f9467a5dbd02",
+    ".agents/hooks/kory-source/hook.py": "7bec454b02307d33a88c118f2d0aa0e5b3881f309200d9638f8c0ce1d79042ab",
+    ".agents/hooks/kory-source/install_state.py": "2a720f3b65e284d88214be8dc1ffcc743076cb3b4b85d511b235d86a1ee191fb",
+    ".agents/hooks/kory-source/payload.py": "ea73e8c9f24f6a52c4b4192921a44edbeb8707002134b8f744b6be75a3cce930",
+    ".agents/hooks/kory-source/saved_rules.py": "669ffb7794149fafabd8df0a8f08b5ab17b09735b9b742e45561ffc7e1b9a003",
+    ".agents/hooks/kory-source/scratch_copies.py": "14a941d8ab373b3b0b955c915fa817034e87947c2a1d84b0863bb27fd12d0aea",
+    ".agents/hooks/kory-source/shell_commands.py": "c435a4c8837996f195f4d2fbbc2ba0f8dc21fd0cc83500eb50a577cef0157329",
+    ".agents/hooks/kory-source/text_checks.py": "c8825ea32cfc0e44d74b6f89c50caab98c7fe064788aac8ffdf42c80742803ed",
+    ".agents/hooks/kory-source/toml_reader.py": "fb364418e18920e07e09ab6756f2e0c581d3fc00c6f058219b1518169de601b2",
+    ".agents/plugins/kory-source/hooks/hooks.json": "d98c81fa39db67292026ab485802efa31188b852c72f75deb5ee7d9bb307f40d",
+    ".agents/plugins/kory-source/mcp_config.json": "a56782a6deeda2f5fefe035f968c59713753218fd871984226d6a555b0cc8c5b",
+    ".agents/plugins/kory-source/plugin.json": "86f9c86c43fb7e438ead1023e446f05c999c44371959f0738846b440da66f614",
+    ".agents/skills/create-plan": "a982dd5fcecc99087b96baf9a027245f21bec53d619e39fa72b9d2a121c45a1a",
+    ".agents/skills/finalize-pr": "1265359580a133deeb9f21053acc25b8adbf088869580acb677192f6001ea4b5",
+    ".agents/skills/implement-work": "95ecb62a602b11a35743ee8268296a2881d75522f09a05eeccb5441910d5c127",
+    ".agents/skills/integrate-plan": "02d815e415f75706e0ac3eead20a57c2cb2cb2f5b16945d665258e15d03734c4",
+    ".agents/skills/investigate": "ab7768fa855eeba57d20444b98c933fffa447ebcfb8312e91eb59d9aa61e7027",
+    ".agents/skills/linear": "777c9681202757cc2c85db49b178a7b717239a9db95f48403ded1d621aae877e",
+    ".agents/skills/review-pr": "a173c0b4964c9002b0eba7e491067656ea6e7e56ff6cb41348d0431547329e49",
+    ".agents/skills/review-work": "557fe253931e6cbafea81150f027fce730eed6e9b9a76f7879cd568682755667",
+    ".agents/skills/select-plan": "cd00bcaf9737addbb43e5d9bd7994fe646b953e62c4917fb925e5653b8c595bd",
+    ".agents/skills/ship-pr": "d43a912c03deb1d377a290a5ec8463ca984ad2d830f2d12d29f8631984c16da6",
+    ".claude/skills/create-plan/SKILL.md": "ff396d61289dfe0b947560b6d133c33e3f0b8b7cc8cefc8386a641e63c74dc8e",
+    ".claude/skills/finalize-pr/SKILL.md": "0f3971bb223c2d18cbf38f135f197b4df589a2373ecc5aff48e5b70df90b03f0",
+    ".claude/skills/finalize-pr/references/draft-first-loop.md": "a26506efa94f060aa7bcb9bb7cba76e14dc81a267ae4bc2611727f357d591dca",
+    ".claude/skills/finalize-pr/references/review-loop-traps.md": "9b25fffd55ff5c729370aebe2044086a7e6eabc7319522191409cb861f36dea3",
+    ".claude/skills/implement-work/SKILL.md": "98063882ef26f48ba897315091af6025bb21f68c56ac901e3253a338170e8e99",
+    ".claude/skills/integrate-plan/SKILL.md": "0c6f31ba8d11495d9b2f93f2f4c9eec9798aa5fbeaafe423972a5edcc5f851c2",
+    ".claude/skills/investigate/SKILL.md": "caf37a8f56be54ed158eaa2e3e0d2d7b9fb40ebf2907d629a8f7a0d62449f2a2",
+    ".claude/skills/investigate/references/review-verdicts.md": "69180a9b02ac04a9e592795755f7a577f8fa2073d1d1c4f046ea316650f1eafc",
+    ".claude/skills/linear/SKILL.md": "5c50c2c615e195bf5ec1e9f588abf553933b50eb85d5ea3f1d66cd953c861ac1",
+    ".claude/skills/review-pr/SKILL.md": "76bb37d221b4200ebad5a88e7b9fd3498eb625045f3f9b3d38605c9333cfab7e",
+    ".claude/skills/review-pr/references/author-pass.md": "51fd1eaf76599a9b56f8734cf5255d27596a60826654a9971a7f92c7d91c45a5",
+    ".claude/skills/review-pr/references/decisions.md": "c795cf204748fd420cc564ee476320e28b5ec7a35714675b87ae93d4b7d8e302",
+    ".claude/skills/review-pr/references/footguns.md": "4ff6a7ee636217d3e7abdd74d26a8a7b9a50fee75616f57ac38ea24d2e3fdfe4",
+    ".claude/skills/review-pr/references/posting.md": "ac9d9003b19fc44884a90db7a17de5fddf326e08d66d3d68a3ee252050388b11",
+    ".claude/skills/review-pr/references/rubric.md": "ebc6cc223238bcea9fa7961fb3ddc826f9db5bcc68bb0f1e66ec48c420989476",
+    ".claude/skills/review-pr/scripts/decisions-summary.mjs": "62be16669b60064ce4a395a87ca2bbd4480d99cc8a7cb5d453ae5ab844dbea04",
+    ".claude/skills/review-pr/scripts/diff.mjs": "b6bf4ab2bde1b8c4b4941369f19b34e2b878b231919b66bee3f4aaee893d4d00",
+    ".claude/skills/review-pr/scripts/record-author-self-review": "30909ccb0b30e36f9fdd5ec391f1a9cbe1c6cc5fdd36a7c9104c8d35f36fb306",
+    ".claude/skills/review-work/SKILL.md": "f0d987911e1f637a761cc01870dda158d4920e2f80524c5a5a06edd206188df3",
+    ".claude/skills/select-plan/SKILL.md": "9de41aabfbc79f4539bbd4d0e303b3dca49a57c36dff973775b0e55dc07ce2af",
+    ".claude/skills/ship-pr/SKILL.md": "6ab85f45510cc7f1dc6fca031ecfc657367d25ce8f6e4b5b9867364cbde86f3e",
+    ".claude/skills/ship-pr/references/ci-outage.md": "482f57e58d1e6739ca0c9a0d8ccfb59b329d9bbcdd6729ef6ce457f1a905f38a",
+    ".claude/skills/ship-pr/references/ci-wait.md": "91147b3a13f59297ed5e32b14a8a958be90c4f333936418963b4eff26cbfa24d",
+    ".claude/skills/ship-pr/references/kory-source-gate.md": "5a50f86c27a542e774bc4021ec83ac3f7208434d241efc798e86941f49e7d5c4",
+    ".claude/skills/ship-pr/references/rebase-only-when-needed.md": "8de8aa50d3dffbd3f02843eb3fd2a2952601d1a49efb9c1d191daf1f9d52e2ad",
+    ".claude/skills/ship-pr/references/repository.md": "9113b78b5e6fbfc862e2c271db5ff68ec8b14c95af0d076193416202e9f74efe",
+    ".claude/skills/ship-pr/scripts/ship-target.sh": "29b898c48f051cc9b1d8d1408b551321a545aeea1cd32577c29302e317b318d0",
+    ".claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh": "e797c64d1e768300bba5785bb9e1b01d4684a0db5721785264cf7c26ff2ff40c",
+    ".claude/skills/ship-pr/support/kory_head_review.py": "37c11165e0cc52d5bc4175528f7b5d1cd172eb87ef10d99174b94d552d0faa22",
+    ".claude/skills/ship-pr/support/kory_source_review.py": "33d83da3de880fd46d5473d3393084c5ce12ba1e09f7d7897d2719922bf152f9",
+    ".claude/skills/ship-pr/support/kory_source_ship_outage.py": "56f3e72241d541b43ffe4e7f7d965780a3154583b7c517275316335a1650b6bc"
+  },
+  "mcp_url": "https://kory.hickory.ai/mcp",
+  "source": "f8e21503e67ffabe3596554c906b8c5888b4d5ec436d9d1dadeb8271a63a619d"
+}

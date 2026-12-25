@@ -1,0 +1,42 @@
+{
+  "kory-source": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agents/hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agents/hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agents/hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.agents/hooks/kory-source/hook.py\"; [ ! -f \"$f\" ] || python3 \"$f\" Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}
