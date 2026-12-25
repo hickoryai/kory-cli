@@ -245,6 +245,9 @@ pub struct RouterSession {
     pub(crate) kickoff: KickoffProgress,
     /// The assignment the host's owner grant must name (`dispatch_authorization`).
     pub(crate) dispatch_claim_id: Option<String>,
+    /// Set for a claimed session, and for an ordinary one that continues a ticket
+    /// in its repository.
+    pub(crate) ticket_repository: Option<crate::repo_git::TicketRepository>,
     /// Holds a ticket's history that no person has continued yet, so every step
     /// without one is refused (`restoration::release_history`).
     pub(crate) history_hold: bool,
@@ -572,6 +575,7 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
+            ticket_repository: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -703,6 +707,7 @@ impl RouterSession {
             dispatch_input_sent: false,
             kickoff: Default::default(),
             dispatch_claim_id: None,
+            ticket_repository: None,
             history_hold: false,
             unclaimed_history: false,
             dispatch_checks: Default::default(),
@@ -4582,25 +4587,12 @@ pub fn close_downstream_session(shared: &Arc<Shared>, key: &ProcessKey, downstre
 
 /// Best-effort `(branch, sha)` for a working directory that is a git repo.
 /// Returns `(None, None)` when git is unavailable or `cwd` isn't a repo.
-fn git_head(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
-    let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .args(crate::planner_workflow::NO_FSMONITOR)
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    (
-        run(&["rev-parse", "--abbrev-ref", "HEAD"]),
-        run(&["rev-parse", "HEAD"]),
-    )
+fn git_head(
+    cwd: &std::path::Path,
+    trust: crate::repo_git::Trust,
+) -> (Option<String>, Option<String>) {
+    use crate::repo_git::{Read, read};
+    (read(cwd, Read::Branch, trust), read(cwd, Read::Head, trust))
 }
 
 /// Close any delegate sub-sessions kept open (`keep_open`) under a parent
@@ -7132,7 +7124,7 @@ async fn pin_ranked(
 
                 // Tag the run with its git branch/HEAD (best-effort) so it can be
                 // joined to a CI/merge outcome later.
-                let (branch, sha) = git_head(&cwd);
+                let (branch, sha) = git_head(&cwd, crate::repo_git::Trust::of(shared, router_sid));
                 if branch.is_some() || sha.is_some() {
                     shared.state.lock().unwrap().set_git(
                         router_sid,
@@ -13135,6 +13127,7 @@ fn on_session_new(
     };
     cx.spawn(async move {
         // A ticket keeps the real path of its checkout: an alias can be repointed.
+        let mut ticket_repository = None;
         if dispatch_claim_id.is_some() {
             match tokio::fs::canonicalize(&req.cwd).await {
                 Ok(checkout) => req.cwd = checkout,
@@ -13144,6 +13137,9 @@ fn on_session_new(
                     );
                 }
             }
+            let checkout = req.cwd.clone();
+            let record = move || crate::repo_git::TicketRepository::record(&checkout);
+            ticket_repository = tokio::task::spawn_blocking(record).await.ok();
         }
         crate::auth::refresh_before_selection(&shared).await;
         // Management commands must remain accessible when every login is
@@ -13189,6 +13185,9 @@ fn on_session_new(
                 session.pending_history = crate::restoration::lookup_context(&shared, &router_sid);
             }
             session.dispatch_input_id = dispatch_input_id;
+            if dispatch_claim_id.is_some() {
+                session.ticket_repository = ticket_repository;
+            }
             session.dispatch_claim_id = dispatch_claim_id;
             let config = serde_json::to_value(crate::restoration::SessionConfig::capture(&shared, &session))
                 .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
@@ -14990,6 +14989,7 @@ fn prepare_parent_prompt_inner(
                     && let Some(report) =
                         crate::planner_adopt::adopt_on_implement(shared.as_ref(), &router_sid)
                 {
+                    crate::repo_git::tidy(&shared, &report.from);
                     // The first shaping saw an empty destination. Replay only
                     // that admitted command's shaping against the adopted state,
                     // retaining its input identity and authentic scope. Otherwise

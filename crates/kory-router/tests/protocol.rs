@@ -10080,6 +10080,57 @@ async fn a_claimed_ticket_is_restored_only_in_its_own_checkout() {
     .await;
 }
 
+/// The agent can rewrite its checkout's origin, so only the first one counts.
+#[tokio::test]
+async fn a_ticket_keeps_the_origin_its_checkout_had_before_any_agent() {
+    use agent_client_protocol::schema::v1::{DeleteSessionRequest, ResumeSessionRequest};
+    let host = GrantHost::new();
+    let log = temp_log("ticket-origin");
+    let repo = planner_wire_repository();
+    let checkout = repo.path().join("repo").canonicalize().unwrap();
+    let set_origin = |action: &str, url: &str| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(["remote", action, "origin", url])
+            .status();
+        assert!(status.unwrap().success());
+    };
+    set_origin("add", "https://example.invalid/first.git");
+    host.run(&log, async |cx, _observed, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = new_claimed_session_at(&cx, &checkout, ids).await?;
+        let saved = || {
+            let session = shared.state.lock().unwrap().get(&sid).unwrap();
+            session.session_config.unwrap()["ticket_repository"]["origin"].clone()
+        };
+        assert_eq!(saved(), "https://example.invalid/first.git");
+
+        // Closing with no custody owed removes the router's copies of its commits.
+        let private = host.dir.path().join("ticket-git").join(&sid);
+        std::fs::create_dir_all(private.join("checkout.git")).unwrap();
+        set_origin("set-url", "https://example.invalid/planted.git");
+        cx.send_request(CloseSessionRequest::new(sid.clone()))
+            .block_task()
+            .await?;
+        eventually("the closed session's copies go", || !private.exists()).await;
+        cx.send_request(ResumeSessionRequest::new(sid.clone(), checkout.clone()))
+            .block_task()
+            .await?;
+        assert_eq!(saved(), "https://example.invalid/first.git");
+
+        std::fs::create_dir_all(private.join("checkout.git")).unwrap();
+        let delete = DeleteSessionRequest::new(sid.clone());
+        cx.send_request(delete).block_task().await?;
+        eventually("the deleted session's copies go", || !private.exists()).await;
+        Ok(())
+    })
+    .await;
+}
+
 /// The agent process is shared, so closing the session does not end its start.
 #[tokio::test]
 async fn an_ordinary_session_closed_while_its_agent_starts_opens_nothing() {
@@ -10495,6 +10546,68 @@ async fn deleting_a_ticket_at_any_moment_of_its_launch_leaves_nothing_behind() {
         assert_eq!(targets, 1, "only the ordinary adapter");
         let ordinary = new_session(&cx).await?.session_id.to_string();
         prompt_text(&cx, &ordinary, "ordinary").await?;
+        Ok(())
+    })
+    .await;
+}
+
+/// A claimed planner session whose work `work-1` is admitted.
+async fn planner_ticket(
+    cx: &ConnectionTo<AgentPeer>,
+    checkout: &Path,
+    router: serde_json::Value,
+) -> Result<String, AcpError> {
+    let sid = new_claimed_session_at(cx, checkout, router).await?;
+    prompt_with_input_id(cx, &sid, "kickoff-1", "/implement the assigned work").await?;
+    prompt_text(cx, &sid, planner_admit_wire_prompt()).await?;
+    Ok(sid)
+}
+
+fn planner_ticket_yaml(host: &GrantHost, log: &Path) -> String {
+    format!(
+        "router: planner\nrouters:\n  planner:\n    planning_candidates: ['mock/m1']\n    \
+         implementation_candidates: ['mock/m1', 'helper/m2']\n{}",
+        with_helper(host, log)
+    )
+}
+
+const START_WORK: &str = "MCP_CALL:router-delegate delegate_task \
+     {\"work_id\":\"work-1\",\"task\":\"planner child work\"}";
+
+/// The launcher contract already carries what a planner worker needs: its own
+/// workspace as `cwd`, beside the session's checkout.
+#[tokio::test]
+async fn a_tickets_planner_worker_starts_in_its_workspace_through_the_launcher() {
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let host = GrantHost::new();
+    let log = temp_log("ticket-planner-worker");
+    let repo = planner_wire_repository();
+    let checkout = repo.path().join("repo").canonicalize().unwrap();
+    host.set("granted");
+    host.launcher("planner-workspace");
+    let yaml = planner_ticket_yaml(&host, &log);
+    run_test_shared(yaml, async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let sid = planner_ticket(&cx, &checkout, ids).await?;
+        prompt_text(&cx, &sid, START_WORK).await?;
+        wait_for_mock_prompt(&log, "planner child work").await;
+        let run = kory_router::planner_workflow::load(&shared, &sid)
+            .unwrap()
+            .unwrap();
+        let workspace = run.works["work-1"].workspace.as_ref().unwrap();
+        assert!(workspace.ticket.is_some());
+        let launch = host
+            .launches()
+            .into_iter()
+            .find(|launch| launch["cwd"] == workspace.path.to_str().unwrap())
+            .expect("the worker went through the launcher");
+        assert_eq!(launch["checkout"], checkout.to_str().unwrap());
+        assert_eq!(launch["session"], sid);
+        let private = host.dir.path().join("ticket-git").join(&sid);
+        assert!(private.join("checkout.git").exists());
         Ok(())
     })
     .await;
@@ -19505,10 +19618,12 @@ async fn planner_child_streaming_failure_fences_initial_and_followup_receipts() 
         let delegate_id = shared.live_delegates.lock().unwrap().keys().next().cloned().unwrap();
         for (label, healthy) in [("failed-followup", false), ("healthy-followup", true)] {
             if healthy { db.execute_batch("DROP TRIGGER synthetic_child_write_failure;").unwrap(); }
-            let followup = format!("MCP_CALL:router-delegate delegate_followup {}", serde_json::json!({
+            // Not through the parent: a prompt can join the turn the router
+            // starts when a child ends, where the mock runs no tool.
+            let followup = serde_json::from_value(serde_json::json!({
                 "delegate_id": delegate_id, "message": format!("TEXT:{label}"), "input_ids": ["child-input"]
-            }));
-            prompt_text(&cx, &sid, &followup).await?;
+            })).unwrap();
+            let _ = kory_router::delegate_mcp::run_delegate_followup(&shared, &sid, followup).await;
             let expected = format!("Here's what I'd like you to do next.\n\nTEXT:{label}");
             let events = wait_for_mock_prompt(&log, &expected).await;
             assert!(events.iter().any(|event| {
@@ -28032,9 +28147,14 @@ async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sen
         "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
         with_helper(&host, &log)
     );
+    let folders = host.dir.path().join("pr-folders");
+    let command = format!("pwd >> '{}'; echo 7", folders.display());
     run_test_config(
         yaml,
-        messaging_with_grants(url),
+        |cfg| {
+            messaging_with_grants(url)(cfg);
+            cfg.agent_networks[0].pr_command = vec!["/bin/sh".into(), "-c".into(), command];
+        },
         async |cx, observed, shared| {
             init(&cx).await?;
             let ids = serde_json::json!({
@@ -28123,6 +28243,13 @@ async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sen
                 fake.calls("register_agent_session").len() == 2
             })
             .await;
+            for registered in fake.calls("register_agent_session") {
+                assert_eq!(registered["pr"], "");
+            }
+            assert!(
+                !folders.exists(),
+                "neither folder ran the pull request command"
+            );
             let delegate = shared
                 .live_delegates
                 .lock()
@@ -28163,6 +28290,71 @@ async fn dispatch_authorization_covers_each_message_a_ticket_or_its_delegate_sen
             Ok(())
         },
     )
+    .await;
+}
+
+/// The command runs outside a ticket's isolation, and `gh` obeys the git
+/// configuration of the folder it starts in.
+#[tokio::test]
+async fn the_pull_request_command_never_runs_in_a_tickets_folders() {
+    use kory_router::delegate_mcp::{DelegateTaskArgs, run_delegate_task};
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let fake = FakeAgentNetwork::default();
+    let url = fake.serve().await;
+    let repo = planner_wire_repository();
+    let checkout = repo.path().join("repo").canonicalize().unwrap();
+    let origin = ["remote", "add", "origin", "git@github.com:example/app.git"];
+    let added = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(origin)
+        .status();
+    assert!(added.unwrap().success());
+    let ordinary = checkout_with(origin[3], &url);
+    std::fs::remove_file(ordinary.path().join(".mcp.json")).unwrap();
+    let host = GrantHost::new();
+    let log = temp_log("ticket-pr-command");
+    host.set("granted");
+    let folders = host.dir.path().join("pr-folders");
+    let yaml = format!(
+        "agent_networks:\n  - server: source\n    repositories: [example/*]\n{}",
+        planner_ticket_yaml(&host, &log)
+    );
+    let command = format!("pwd -P >> '{}'; echo 7", folders.display());
+    let adjust = |cfg: &mut Config| {
+        messaging_with_grants(url)(cfg);
+        cfg.agent_networks[0].pr_command = vec!["/bin/sh".into(), "-c".into(), command];
+    };
+    run_test_config(yaml, adjust, async |cx, _, shared| {
+        init(&cx).await?;
+        let registered = async |count: usize| {
+            eventually("a session registers", || {
+                fake.calls("register_agent_session").len() >= count
+            })
+            .await;
+            fake.calls("register_agent_session")[count - 1].clone()
+        };
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1",
+            "messaging_grant": "grant-ada"
+        });
+        let sid = planner_ticket(&cx, &checkout, ids).await?;
+        assert_eq!(registered(1).await["pr"], "");
+        let work = serde_json::json!({
+            "work_id": "work-1", "task": "SLEEP:3000 planner child work"
+        });
+        let work = serde_json::from_value::<DelegateTaskArgs>(work).unwrap();
+        run_delegate_task(&shared, &sid, work).await.unwrap();
+        assert_eq!(registered(2).await["pr"], "");
+        assert!(!folders.exists());
+
+        granted_session(&cx, ordinary.path(), "grant-bob").await?;
+        assert_eq!(registered(3).await["pr"], "7");
+        let ran = std::fs::read_to_string(&folders).unwrap();
+        let expected = ordinary.path().canonicalize().unwrap();
+        assert!(ran.lines().all(|line| Path::new(line) == expected), "{ran}");
+        Ok(())
+    })
     .await;
 }
 
@@ -28455,6 +28647,57 @@ async fn the_history_of_a_tickets_delegate_is_held_too() {
         shared.state.lock().unwrap().remove(&ordinary);
         let orphan = new_claimed_session(&cx, from(&ordinary_child)).await?;
         agent_prompt(&orphan, "continues an orphan", true).await;
+        Ok(())
+    })
+    .await;
+}
+
+/// A person's Continue makes an ordinary session, but the ticket's agents could
+/// still write that checkout, so the router goes on asking the recorded remote.
+#[tokio::test]
+async fn a_continued_ticket_keeps_its_checkout_untrusted() {
+    let host = GrantHost::new();
+    let log = temp_log("ticket-checkout");
+    host.set("granted");
+    let checkout = checkout_with("git@github.com:example/app.git", "http://127.0.0.1:9/mcp");
+    let inside = checkout.path().join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let linked = outside.path().join("linked");
+    let commit = "-c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m first";
+    let worktree = format!("worktree add -q --detach {}", linked.display());
+    for args in [commit, &worktree] {
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("-C").arg(checkout.path()).args(args.split(' '));
+        assert!(git.status().unwrap().success());
+    }
+    run_test_shared(host.yaml(&log), async |cx, _, shared| {
+        init(&cx).await?;
+        let ids = serde_json::json!({
+            "dispatch_input_id": "kickoff-1", "dispatch_claim_id": "claim-1"
+        });
+        let ticket = new_claimed_session_at(&cx, checkout.path(), ids).await?;
+        let from = |source: &str| serde_json::json!({"continue_from": source});
+        let first = new_claimed_session_at(&cx, checkout.path(), from(&ticket)).await?;
+        prompt_text(&cx, &first, "a person continues").await?;
+        let again = new_claimed_session_at(&cx, checkout.path(), from(&first)).await?;
+        let elsewhere = new_claimed_session(&cx, from(&ticket)).await?;
+        let mut nearby = Vec::new();
+        for folder in [&inside, &linked] {
+            nearby.push(new_claimed_session_at(&cx, folder, from(&ticket)).await?);
+        }
+        let saved = |sid: &str| {
+            let saved = shared.state.lock().unwrap().get(sid).unwrap();
+            let config = saved.session_config.unwrap();
+            config["ticket_repository"]["origin"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        let origin = Some("git@github.com:example/app.git".to_owned());
+        for sid in [&ticket, &first, &again].into_iter().chain(&nearby) {
+            assert_eq!(saved(sid), origin);
+        }
+        assert_eq!(saved(&elsewhere), None);
         Ok(())
     })
     .await;
