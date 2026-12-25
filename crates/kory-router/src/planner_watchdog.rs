@@ -868,6 +868,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn blocked_command_is_idle_and_a_poll_loop_is_not() {
+        use std::io::Write;
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         use std::process::{Command, Stdio};
         let idle_after = |script: &str| {
             let mut adapter = Command::new("/bin/sh")
@@ -913,19 +915,38 @@ mod tests {
         assert!(!idle_after("sleep 30 | cat; echo done"));
         assert!(!idle_after("cat | sleep 30; echo done"));
         assert!(!idle_after("(sleep 5 &) | cat; echo done"));
-        let fifo = std::env::temp_dir().join(format!("kory-watchdog-{}", std::process::id()));
-        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let pipe = fifo.display();
-        assert!(!idle_after(&format!("exec 3<>{pipe}; cat <&3; echo done")));
-        // `cat` has input left and waits for the reader of its output.
+        let named_pipe = |name: &str| {
+            let path = std::env::temp_dir().join(format!("kory-{name}-{}", std::process::id()));
+            let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            path
+        };
+        let empty = named_pipe("empty");
         assert!(!idle_after(&format!(
-            "exec 3<>{pipe}; head -c 100000 /dev/zero | cat >&3; echo done"
+            "exec 3<>{}; cat <&3; echo done",
+            empty.display()
+        )));
+        // `cat` has input left and waits for the reader of its output. Fill the
+        // pipe at the 1 MiB that Ubuntu 26.04's `cat` would enlarge it to.
+        let full = named_pipe("full");
+        let mut filler = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&full)
+            .unwrap();
+        unsafe { libc::fcntl(filler.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
+        while filler.write(&[0; 4096]).is_ok() {}
+        assert!(!idle_after(&format!(
+            "exec 3<>{}; cat >&3 <<end\ninput\nend\necho done",
+            full.display()
         )));
         assert!(!idle_after(
             "(while :; do sleep 0.05; done) & wait; echo done"
         ));
-        std::fs::remove_file(fifo).unwrap();
+        for path in [empty, full] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     // Live 2026-12-11: an Antigravity parent's fold test streamed nothing for
