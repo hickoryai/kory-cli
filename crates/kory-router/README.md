@@ -165,8 +165,10 @@ retains `retired_ci_at_ms` and the original build verdict. Environment
 observations and unrelated delegate failures still require reconciliation.
 
 On macOS the router keeps the machine from idle-sleeping while an implementation run
-is running, and releases it when the run pauses, is stopped with no live worker, or
-finishes. The display can still sleep, and closing the lid or choosing Sleep still works.
+can still advance. It releases the machine when the run pauses or finishes, or when no
+worker is live and the run waits on you (a Stop, an unanswered permission). The display
+can still sleep, and closing the lid or choosing Sleep still works. Set
+`routers.planner.keep_awake: false` to turn this off.
 
 Planner health readers can inspect `planner_wake_observation` session-log events.
 They report the wake loop's current decision, owning process identity, observation

@@ -1609,6 +1609,10 @@ pub struct PlannerRouterConfig {
     /// How long a stalled turn may take to end after its `session/cancel`.
     #[serde(default = "default_stuck_turn_cancel_secs")]
     pub stuck_turn_cancel_secs: u64,
+    /// Keep a Mac from idle-sleeping while a run can still advance. On by
+    /// default; see `crate::keep_awake`.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
 }
 
 impl PlannerRouterConfig {
@@ -1653,6 +1657,7 @@ impl Default for PlannerRouterConfig {
             planning_instructions: String::new(),
             stuck_turn_secs: default_stuck_turn_secs(),
             stuck_turn_cancel_secs: default_stuck_turn_cancel_secs(),
+            keep_awake: true,
         }
     }
 }
