@@ -191,8 +191,10 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let shared = shared.clone();
     spawn_task(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut awake = crate::keep_awake::KeepAwake::new(shared.cfg.routers.planner.keep_awake);
         loop {
             tick.tick().await;
+            let mut stay_awake = false;
             let ids = shared
                 .sessions
                 .lock()
@@ -202,6 +204,10 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                 .collect::<Vec<_>>();
             for sid in ids {
                 if shared.dispatch_reserved(&sid) {
+                    stay_awake |= planner_workflow::load(&shared, &sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|run| crate::keep_awake::wanted(&run));
                     continue;
                 }
                 // `send-input` to this session's delegates (planner workers
@@ -214,6 +220,7 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                     crate::session_input::tick(&shared, &sid);
                     continue;
                 };
+                stay_awake |= crate::keep_awake::wanted(&run);
                 // This router has the parent loaded: it owns the run and
                 // confirms so on a heartbeat. A run whose owner died, or whose
                 // owner stopped confirming it, is what a new `/implement`
@@ -264,6 +271,7 @@ pub(crate) fn spawn(shared: &Arc<Shared>) -> tokio::task::JoinHandle<()> {
                 let authorized = Authorized::exempt(&shared, &sid);
                 dispatch_pending(&shared, &sid, &run, authorized);
             }
+            awake.set(stay_awake, std::time::Instant::now());
         }
     })
 }
