@@ -25,6 +25,7 @@ pub mod external_message;
 pub mod goals;
 pub mod headless;
 pub mod headroom;
+mod keep_awake;
 pub mod lifecycle;
 pub mod limits;
 pub mod llm_proxy;
